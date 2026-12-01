@@ -75,3 +75,45 @@ export function createGeminiCliDetector(options?: DetectorOptions): HarnessAdapt
     homeDir: options?.homeDir,
   });
 }
+
+export function createAgyCliDetector(options?: DetectorOptions): HarnessAdapter {
+  return createDirectoryDetectorAdapter({
+    id: "agy-cli",
+    displayName: "Antigravity CLI (agy)",
+    candidateRelDirs: [
+      ".gemini/antigravity-cli/brain",
+      ".gemini/antigravity-cli/conversations",
+      ".gemini/antigravity-cli",
+      ".local/bin/agy",
+    ],
+    homeDir: options?.homeDir,
+  });
+}
+
+export function createKimiDetector(options?: DetectorOptions): HarnessAdapter {
+  return createDirectoryDetectorAdapter({
+    id: "kimi",
+    displayName: "Kimi CLI",
+    candidateRelDirs: [
+      ".kimi/sessions",
+      ".kimi",
+      ".kimi-code/sessions",
+      ".kimi-code",
+    ],
+    homeDir: options?.homeDir,
+  });
+}
+
+export function createZcodeDetector(options?: DetectorOptions): HarnessAdapter {
+  return createDirectoryDetectorAdapter({
+    id: "zcode",
+    displayName: "ZCode",
+    candidateRelDirs: [
+      ".zcode/cli/db/db.sqlite",
+      ".zcode/cli",
+      ".zcode/v2",
+      ".zcode",
+    ],
+    homeDir: options?.homeDir,
+  });
+}
