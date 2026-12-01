@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { HumaRepository } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import { LocalDirectoryBlobStore, syncBlobsDown, syncBlobsUp } from "./blobs.ts";
+import { resolveRemoteEncryptionSecret } from "./crypto-codec.ts";
 import {
   type BlobStore,
   parseRemoteUrl,
@@ -28,7 +29,13 @@ export class GitStorageTransport implements StorageTransport {
     } else {
       const parsed = parseRemoteUrl(url);
       if (parsed.kind === "git-local" && existsSync(parsed.localPath)) {
-        this.blobStore = new LocalDirectoryBlobStore(join(parsed.localPath, "huma-blobs"));
+        this.blobStore = new LocalDirectoryBlobStore(join(parsed.localPath, "huma-blobs"), {
+          resolveSecret: () =>
+            resolveRemoteEncryptionSecret({
+              repo: this.repo,
+              remoteName: this.remoteName,
+            }),
+        });
       } else {
         this.blobStore = null;
       }

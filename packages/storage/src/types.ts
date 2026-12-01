@@ -245,6 +245,9 @@ export interface StorageSyncOptions {
   branch?: string;
   force?: boolean;
   autoForkOnDiverge?: boolean;
+  passphrase?: string;
+  encryptionPassphrase?: string;
+  encryptionKey?: string | Uint8Array;
 }
 
 export interface StorageSyncResult {
@@ -259,6 +262,7 @@ export interface StorageSyncResult {
   blobsUploaded?: number;
   blobsDownloaded?: number;
   manifestGeneration?: number;
+  encrypted?: boolean;
   message?: string;
 }
 

@@ -143,6 +143,8 @@ export interface S3TransportConfigHints {
   accountId?: string;
 }
 
+export type S3TransportOptions = ObjectBundleTransportOptions;
+
 export class S3StorageTransport extends ObjectBundleTransport {
   constructor(
     repo: HumaRepository,
@@ -150,7 +152,7 @@ export class S3StorageTransport extends ObjectBundleTransport {
     url: string,
     credential?: S3Credential | null,
     hints?: S3TransportConfigHints,
-    options?: ObjectBundleTransportOptions,
+    options?: S3TransportOptions,
   ) {
     const parsed = parseRemoteUrl(url);
     if (parsed.kind !== "s3") {
@@ -219,6 +221,10 @@ export class S3StorageTransport extends ObjectBundleTransport {
       region,
     });
 
-    super(repo, remoteName, parsed.sanitizedUrl, store, options);
+    super(repo, remoteName, parsed.sanitizedUrl, store, {
+      ...options,
+      encryptionPassphrase:
+        options?.encryptionPassphrase ?? options?.passphrase ?? credential?.encryptionPassphrase,
+    });
   }
 }

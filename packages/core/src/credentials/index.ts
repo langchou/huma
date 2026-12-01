@@ -13,6 +13,7 @@ export function loadCredentials(paths: HumaPaths): CredentialsFile {
     return CredentialsFileSchema.parse({
       schemaVersion: HUMA_SCHEMA_VERSION,
       remotes: {},
+      encryption: {},
       updatedAt: new Date().toISOString(),
     });
   }
@@ -74,6 +75,70 @@ export function deleteRemoteCredential(paths: HumaPaths, remoteName: string): bo
   saveCredentials(paths, {
     ...file,
     remotes: nextRemotes,
+  });
+  return true;
+}
+
+export function getRemoteEncryptionSecret(
+  paths: HumaPaths,
+  remoteName: string,
+): string | null {
+  const file = loadCredentials(paths);
+  const fromMap = file.encryption[remoteName]?.trim();
+  if (fromMap) {
+    return fromMap;
+  }
+  const fromCred = file.remotes[remoteName]?.encryptionPassphrase?.trim();
+  return fromCred || null;
+}
+
+export function setRemoteEncryptionSecret(
+  paths: HumaPaths,
+  remoteName: string,
+  passphrase: string,
+): void {
+  const trimmed = passphrase.trim();
+  if (!trimmed) {
+    throw new Error(`Encryption passphrase for remote "${remoteName}" cannot be empty.`);
+  }
+  const file = loadCredentials(paths);
+  saveCredentials(paths, {
+    ...file,
+    encryption: {
+      ...file.encryption,
+      [remoteName]: trimmed,
+    },
+  });
+}
+
+export function deleteRemoteEncryptionSecret(
+  paths: HumaPaths,
+  remoteName: string,
+): boolean {
+  if (!existsSync(paths.credentialsPath)) {
+    return false;
+  }
+  const file = loadCredentials(paths);
+  const hadMapEntry = remoteName in file.encryption;
+  const remoteCred = file.remotes[remoteName];
+  const hadCredField = Boolean(remoteCred?.encryptionPassphrase);
+  if (!hadMapEntry && !hadCredField) {
+    return false;
+  }
+
+  const nextEncryption = { ...file.encryption };
+  delete nextEncryption[remoteName];
+
+  const nextRemotes = { ...file.remotes };
+  if (remoteCred && remoteCred.encryptionPassphrase !== undefined) {
+    const { encryptionPassphrase: _removed, ...rest } = remoteCred;
+    nextRemotes[remoteName] = RemoteCredentialSchema.parse(rest);
+  }
+
+  saveCredentials(paths, {
+    ...file,
+    remotes: nextRemotes,
+    encryption: nextEncryption,
   });
   return true;
 }

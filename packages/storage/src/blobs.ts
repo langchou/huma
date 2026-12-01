@@ -5,7 +5,14 @@ import {
   BlobPointerSchema,
   getBlobCacheAbsPath,
   type HumaRepository,
+  sha256Hex,
 } from "@huma/core";
+import {
+  CiphertextIntegrityError,
+  decodeStoragePayload,
+  encodeStoragePayload,
+  type EncryptionSecretInput,
+} from "./crypto-codec.ts";
 import type { BlobStore } from "./types.ts";
 
 export interface ReferencedBlob {
@@ -87,6 +94,12 @@ export async function syncBlobsDown(
       missingRemote.push(pointer.sha256);
       continue;
     }
+    const actualSha = sha256Hex(bytes);
+    if (actualSha !== pointer.sha256) {
+      throw new CiphertextIntegrityError(
+        `Downloaded blob "${pointer.sha256}" failed SHA-256 integrity verification (got "${actualSha}").`,
+      );
+    }
     mkdirSync(dirname(localAbs), { recursive: true });
     writeFileSync(localAbs, bytes);
     downloaded += 1;
@@ -95,14 +108,30 @@ export async function syncBlobsDown(
   return { downloaded, missingRemote };
 }
 
+export interface LocalDirectoryBlobStoreOptions {
+  compress?: boolean;
+  secret?: EncryptionSecretInput | null;
+  resolveSecret?: () => EncryptionSecretInput | null | undefined;
+}
+
 /**
  * Filesystem-backed content-addressed BlobStore used for local/NAS bare Git remotes.
  */
 export class LocalDirectoryBlobStore implements BlobStore {
   readonly rootDir: string;
+  private readonly compress: boolean;
+  private readonly secret?: EncryptionSecretInput | null;
+  private readonly resolveSecret?: () => EncryptionSecretInput | null | undefined;
 
-  constructor(rootDir: string) {
+  constructor(rootDir: string, options?: LocalDirectoryBlobStoreOptions) {
     this.rootDir = rootDir;
+    this.compress = options?.compress !== false;
+    this.secret = options?.secret;
+    this.resolveSecret = options?.resolveSecret;
+  }
+
+  private activeSecret(): EncryptionSecretInput | null {
+    return this.resolveSecret?.() ?? this.secret ?? null;
   }
 
   private blobPath(sha256: string): string {
@@ -115,8 +144,12 @@ export class LocalDirectoryBlobStore implements BlobStore {
 
   async put(sha256: string, content: Uint8Array): Promise<void> {
     const target = this.blobPath(sha256);
+    const encoded = encodeStoragePayload(content, {
+      compress: this.compress,
+      secret: this.activeSecret(),
+    });
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, content);
+    writeFileSync(target, encoded);
   }
 
   async get(sha256: string): Promise<Uint8Array | null> {
@@ -124,7 +157,10 @@ export class LocalDirectoryBlobStore implements BlobStore {
     if (!existsSync(target)) {
       return null;
     }
-    return new Uint8Array(readFileSync(target));
+    const raw = new Uint8Array(readFileSync(target));
+    return decodeStoragePayload(raw, {
+      secret: this.activeSecret(),
+    });
   }
 
   async delete(sha256: string): Promise<void> {

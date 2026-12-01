@@ -31,6 +31,8 @@ export interface RcloneExecResult {
 
 export interface RcloneTransportOptions extends ObjectBundleTransportOptions {
   rcloneBin?: string;
+  /** Optional client-side AES-256-GCM encryption passphrase (inherited from ObjectBundleTransportOptions). */
+  passphrase?: string;
 }
 
 export class RcloneRunner {

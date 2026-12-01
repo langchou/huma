@@ -1,14 +1,20 @@
 import {
   deleteRemoteCredential,
   getRemoteCredential,
+  HumaConfigSchema,
+  type HumaRepository,
   type RemoteConfigEntry,
   type RemoteKind,
   setRemoteCredential,
-  HumaConfigSchema,
-  type HumaRepository,
 } from "@huma/core";
 import { CfR2StorageTransport, type CfR2TransportOptions } from "./cf-r2-store.ts";
+import {
+  deleteRemoteEncryptionPassphrase,
+  getRemoteEncryptionPassphrase,
+  setRemoteEncryptionPassphrase,
+} from "./crypto-codec.ts";
 import { GitStorageTransport } from "./git-transport.ts";
+import type { ObjectBundleTransportOptions } from "./object-bundle-transport.ts";
 import { RcloneStorageTransport, type RcloneTransportOptions } from "./rclone-transport.ts";
 import { S3StorageTransport } from "./s3-store.ts";
 import {
@@ -28,6 +34,7 @@ export interface ConfiguredRemote {
   region?: string;
   accountId?: string;
   hasStoredCredentials: boolean;
+  hasEncryptionPassphrase?: boolean;
   isDefault: boolean;
   updatedAt: string;
 }
@@ -44,6 +51,9 @@ export interface RemoteConfigureOptions {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  // End-to-end client-side encryption (supported on any remote kind)
+  passphrase?: string;
+  encryptionPassphrase?: string;
 }
 
 export interface BidirectionalSyncResult {
@@ -78,6 +88,9 @@ function persistCredentialsIfProvided(
   parsed: ParsedRemoteUrl,
   options?: RemoteConfigureOptions,
 ): boolean {
+  let saved = false;
+  const encPassphrase = (options?.encryptionPassphrase ?? options?.passphrase)?.trim();
+
   if (parsed.kind === "webdav") {
     const username = options?.username ?? parsed.username;
     const password = options?.password ?? parsed.password;
@@ -89,12 +102,9 @@ function persistCredentialsIfProvided(
         password,
         bearerToken,
       });
-      return true;
+      saved = true;
     }
-    return false;
-  }
-
-  if (parsed.kind === "s3") {
+  } else if (parsed.kind === "s3") {
     const accessKeyId = options?.accessKeyId;
     const secretAccessKey = options?.secretAccessKey;
     if (accessKeyId && secretAccessKey) {
@@ -107,12 +117,16 @@ function persistCredentialsIfProvided(
         region: options?.region ?? parsed.region,
         accountId: options?.accountId ?? parsed.accountId,
       });
-      return true;
+      saved = true;
     }
-    return false;
   }
 
-  return false;
+  if (encPassphrase) {
+    setRemoteEncryptionPassphrase(repo.paths, name, encPassphrase);
+    saved = true;
+  }
+
+  return saved;
 }
 
 export async function addRemote(
@@ -145,6 +159,7 @@ export async function addRemote(
   }
 
   const savedCreds = persistCredentialsIfProvided(repo, name, parsed, options);
+  const hasEnc = getRemoteEncryptionPassphrase(repo.paths, name) !== null;
 
   const entry: RemoteConfigEntry = {
     url: parsed.sanitizedUrl,
@@ -178,7 +193,9 @@ export async function addRemote(
     endpoint: entry.endpoint,
     region: entry.region,
     accountId: entry.accountId,
-    hasStoredCredentials: savedCreds || getRemoteCredential(repo.paths, name) !== null,
+    hasStoredCredentials:
+      savedCreds || hasEnc || getRemoteCredential(repo.paths, name) !== null,
+    hasEncryptionPassphrase: hasEnc,
     isDefault: nextDefault === name,
     updatedAt: now,
   };
@@ -217,8 +234,10 @@ export async function setRemoteUrl(
   // Clear old mismatched credentials when switching transport kinds
   if (prevKind !== kind) {
     deleteRemoteCredential(repo.paths, name);
+    deleteRemoteEncryptionPassphrase(repo.paths, name);
   }
   const savedCreds = persistCredentialsIfProvided(repo, name, parsed, options);
+  const hasEnc = getRemoteEncryptionPassphrase(repo.paths, name) !== null;
 
   const entry: RemoteConfigEntry = {
     url: parsed.sanitizedUrl,
@@ -250,7 +269,9 @@ export async function setRemoteUrl(
     endpoint: entry.endpoint,
     region: entry.region,
     accountId: entry.accountId,
-    hasStoredCredentials: savedCreds || getRemoteCredential(repo.paths, name) !== null,
+    hasStoredCredentials:
+      savedCreds || hasEnc || getRemoteCredential(repo.paths, name) !== null,
+    hasEncryptionPassphrase: hasEnc,
     isDefault: updated.defaultRemote === name,
     updatedAt: now,
   };
@@ -270,6 +291,7 @@ export async function removeRemote(repo: HumaRepository, rawName: string): Promi
     await repo.git.removeRemote(name);
   }
   deleteRemoteCredential(repo.paths, name);
+  deleteRemoteEncryptionPassphrase(repo.paths, name);
 
   const nextRemotes = { ...config.remotes };
   delete nextRemotes[name];
@@ -290,17 +312,21 @@ export function listConfiguredRemotes(repo: HumaRepository): ConfiguredRemote[] 
   repo.ensureInitialized();
   const config = repo.loadConfig();
   return Object.entries(config.remotes)
-    .map(([name, entry]) => ({
-      name,
-      url: entry.url,
-      kind: entry.kind,
-      endpoint: entry.endpoint,
-      region: entry.region,
-      accountId: entry.accountId,
-      hasStoredCredentials: getRemoteCredential(repo.paths, name) !== null,
-      isDefault: config.defaultRemote === name,
-      updatedAt: entry.updatedAt,
-    }))
+    .map(([name, entry]) => {
+      const hasEnc = getRemoteEncryptionPassphrase(repo.paths, name) !== null;
+      return {
+        name,
+        url: entry.url,
+        kind: entry.kind,
+        endpoint: entry.endpoint,
+        region: entry.region,
+        accountId: entry.accountId,
+        hasStoredCredentials: hasEnc || getRemoteCredential(repo.paths, name) !== null,
+        hasEncryptionPassphrase: hasEnc,
+        isDefault: config.defaultRemote === name,
+        updatedAt: entry.updatedAt,
+      };
+    })
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -335,6 +361,7 @@ export function createStorageTransport(
   explicitRemoteName?: string,
   rcloneOptions?: RcloneTransportOptions,
   cfR2Options?: CfR2TransportOptions,
+  transportOptions?: ObjectBundleTransportOptions,
 ): StorageTransport {
   const remoteName = resolveRemoteName(repo, explicitRemoteName);
   const config = repo.loadConfig();
@@ -342,7 +369,10 @@ export function createStorageTransport(
   const cred = getRemoteCredential(repo.paths, remoteName);
 
   if (entry.kind === "cf-r2") {
-    return new CfR2StorageTransport(repo, remoteName, entry.url, cfR2Options);
+    return new CfR2StorageTransport(repo, remoteName, entry.url, {
+      ...transportOptions,
+      ...cfR2Options,
+    });
   }
 
   if (entry.kind === "webdav") {
@@ -351,6 +381,7 @@ export function createStorageTransport(
       remoteName,
       entry.url,
       cred?.kind === "webdav" ? cred : null,
+      transportOptions,
     );
   }
 
@@ -365,11 +396,15 @@ export function createStorageTransport(
         region: entry.region,
         accountId: entry.accountId,
       },
+      transportOptions,
     );
   }
 
   if (entry.kind === "rclone") {
-    return new RcloneStorageTransport(repo, remoteName, entry.url, rcloneOptions);
+    return new RcloneStorageTransport(repo, remoteName, entry.url, {
+      ...transportOptions,
+      ...rcloneOptions,
+    });
   }
 
   return new GitStorageTransport(repo, remoteName, entry.url);
@@ -380,18 +415,35 @@ export async function syncWithRemote(
   options?: StorageSyncOptions & {
     remoteName?: string;
     rcloneOptions?: RcloneTransportOptions;
+    cfR2Options?: CfR2TransportOptions;
   },
 ): Promise<BidirectionalSyncResult> {
-  const transport = createStorageTransport(repo, options?.remoteName, options?.rcloneOptions);
+  const transport = createStorageTransport(
+    repo,
+    options?.remoteName,
+    options?.rcloneOptions,
+    options?.cfR2Options,
+    {
+      passphrase: options?.passphrase,
+      encryptionPassphrase: options?.encryptionPassphrase,
+      encryptionKey: options?.encryptionKey,
+    },
+  );
 
   const pull = await transport.pull({
     branch: options?.branch,
+    passphrase: options?.passphrase,
+    encryptionPassphrase: options?.encryptionPassphrase,
+    encryptionKey: options?.encryptionKey,
   });
 
   const push = await transport.push({
     branch: options?.branch,
     force: options?.force,
     autoForkOnDiverge: options?.autoForkOnDiverge ?? true,
+    passphrase: options?.passphrase,
+    encryptionPassphrase: options?.encryptionPassphrase,
+    encryptionKey: options?.encryptionKey,
   });
 
   return {

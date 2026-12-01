@@ -162,6 +162,7 @@ export const WebdavCredentialSchema = z.object({
   username: z.string().optional(),
   password: z.string().optional(),
   bearerToken: z.string().optional(),
+  encryptionPassphrase: z.string().optional(),
 });
 export type WebdavCredential = z.infer<typeof WebdavCredentialSchema>;
 
@@ -173,6 +174,7 @@ export const S3CredentialSchema = z.object({
   endpoint: z.string().optional(),
   region: z.string().optional(),
   accountId: z.string().optional(),
+  encryptionPassphrase: z.string().optional(),
 });
 export type S3Credential = z.infer<typeof S3CredentialSchema>;
 
@@ -185,6 +187,7 @@ export type RemoteCredential = z.infer<typeof RemoteCredentialSchema>;
 export const CredentialsFileSchema = z.object({
   schemaVersion: z.literal(HUMA_SCHEMA_VERSION).default(HUMA_SCHEMA_VERSION),
   remotes: z.record(z.string(), RemoteCredentialSchema).default({}),
+  encryption: z.record(z.string(), z.string().min(1)).default({}),
   updatedAt: z.string().datetime(),
 });
 export type CredentialsFile = z.infer<typeof CredentialsFileSchema>;

@@ -251,13 +251,17 @@ export class WebdavObjectStore implements RemoteObjectStore {
   }
 }
 
+export interface WebdavTransportOptions extends ObjectBundleTransportOptions {
+  fetchImpl?: typeof fetch;
+}
+
 export class WebdavStorageTransport extends ObjectBundleTransport {
   constructor(
     repo: HumaRepository,
     remoteName: string,
     url: string,
     credential?: WebdavCredential | null,
-    options?: ObjectBundleTransportOptions & { fetchImpl?: typeof fetch },
+    options?: WebdavTransportOptions,
   ) {
     const parsed = parseRemoteUrl(url);
     if (parsed.kind !== "webdav") {
@@ -276,6 +280,10 @@ export class WebdavStorageTransport extends ObjectBundleTransport {
       fetchImpl: options?.fetchImpl,
     });
 
-    super(repo, remoteName, parsed.sanitizedUrl, store, options);
+    super(repo, remoteName, parsed.sanitizedUrl, store, {
+      ...options,
+      encryptionPassphrase:
+        options?.encryptionPassphrase ?? options?.passphrase ?? credential?.encryptionPassphrase,
+    });
   }
 }

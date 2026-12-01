@@ -13,6 +13,8 @@ import {
 export interface CfR2TransportOptions extends ObjectBundleTransportOptions {
   /** Override the Wrangler CLI invocation (e.g. for tests or custom binary). */
   wranglerCommand?: string[];
+  /** Optional client-side AES-256-GCM encryption passphrase (inherited from ObjectBundleTransportOptions). */
+  passphrase?: string;
 }
 
 interface ExecResult {
