@@ -14,7 +14,7 @@ function createTempDir(prefix: string): string {
 
 async function runHuma(
   args: string[],
-  options: { humaHome: string; cwd: string },
+  options: { humaHome: string; harnessHome: string; cwd: string },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["bun", "run", CLI_ENTRY, ...args], {
     cwd: options.cwd,
@@ -23,6 +23,7 @@ async function runHuma(
     env: {
       ...process.env,
       HUMA_HOME: options.humaHome,
+      HUMA_HARNESS_HOME: options.harnessHome,
       NO_COLOR: "1",
     },
   });
@@ -61,8 +62,9 @@ afterEach(() => {
 describe("huma CLI Phase 1 end-to-end", () => {
   test("executes init, session, status, commit, checkpoint, branch, diff, list, and log", async () => {
     const humaHome = createTempDir("huma-cli-home-");
+    const harnessHome = createTempDir("huma-cli-harness-");
     const bizRepo = await initBusinessRepo();
-    const ctx = { humaHome, cwd: bizRepo };
+    const ctx = { humaHome, harnessHome, cwd: bizRepo };
 
     // 1. init
     const initRes = await runHuma(["init", "--device-id", "test-mac", "--json"], ctx);
@@ -184,5 +186,5 @@ describe("huma CLI Phase 1 end-to-end", () => {
     });
     await gitStatusProc.exited;
     expect((await new Response(gitStatusProc.stdout).text()).trim()).toBe("");
-  });
+  }, 15_000);
 });

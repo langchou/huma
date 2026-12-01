@@ -1,32 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { parseRemoteUrl, toHumaRemoteUrl } from "../src/index.ts";
+import { parseRemoteUrl } from "../src/index.ts";
 
 describe("Storage remote URL parser", () => {
-  test("parses huma:// and huma+http:// URLs and normalizes HTTP host URLs", () => {
-    expect(parseRemoteUrl("huma://my-huma.workers.dev/")).toEqual({
-      kind: "huma",
-      rawUrl: "huma://my-huma.workers.dev/",
-      sanitizedUrl: "huma://my-huma.workers.dev",
-      httpBaseUrl: "https://my-huma.workers.dev",
-    });
-
-    expect(parseRemoteUrl("huma+http://127.0.0.1:8787/hub/")).toEqual({
-      kind: "huma",
-      rawUrl: "huma+http://127.0.0.1:8787/hub/",
-      sanitizedUrl: "huma+http://127.0.0.1:8787/hub",
-      httpBaseUrl: "http://127.0.0.1:8787/hub",
-    });
-
-    expect(toHumaRemoteUrl("https://huma-host.you.workers.dev/")).toEqual({
-      remoteUrl: "huma://huma-host.you.workers.dev",
-      httpBaseUrl: "https://huma-host.you.workers.dev",
-    });
-
-    expect(toHumaRemoteUrl("127.0.0.1:8787")).toEqual({
-      remoteUrl: "huma+http://127.0.0.1:8787",
-      httpBaseUrl: "http://127.0.0.1:8787",
-    });
-
+  test("parses cf-r2:// URLs", () => {
     expect(parseRemoteUrl("cf-r2://huma-storage")).toEqual({
       kind: "cf-r2",
       rawUrl: "cf-r2://huma-storage",
@@ -152,7 +128,6 @@ describe("Storage remote URL parser", () => {
 
   test("rejects empty or invalid URLs", () => {
     expect(() => parseRemoteUrl("   ")).toThrow();
-    expect(() => parseRemoteUrl("huma:///no-host")).toThrow();
     expect(() => parseRemoteUrl("cf-r2:///no-bucket")).toThrow();
     expect(() => parseRemoteUrl("rclone:///")).toThrow();
     expect(() => parseRemoteUrl("webdavs:///no-host")).toThrow();

@@ -1,5 +1,5 @@
 /**
- * Best-effort cross-platform browser launcher for OAuth and Huma device login flows.
+ * Best-effort cross-platform browser launcher for cloud storage OAuth flows.
  */
 export function openBrowserUrl(url: string): boolean {
   if (process.env.HUMA_NO_BROWSER === "1" || process.env.CI === "true") {

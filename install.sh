@@ -176,8 +176,8 @@ main() {
   say ""
   say "Next steps:"
   say "  huma mount cloudflare            # Zero-server: open browser to authorize Cloudflare R2 & sync"
-  say "  huma host deploy                 # Optional: add a Cloudflare Workers Web Portal on top of R2"
   say "  huma sync                        # Snapshot & sync local AI coding sessions"
+  say "  huma daemon start                # Optional: enable automatic background sync"
 }
 
 main "$@"

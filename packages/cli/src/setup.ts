@@ -22,7 +22,7 @@ description: >-
   with the huma CLI. Use when the user asks to pull sessions from another
   computer, list huma sessions, checkout/resume a synced session into the
   Antigravity sidebar, create a huma checkpoint, or sync sessions to Cloudflare
-  R2 / Huma Host / WebDAV / Git.
+  R2 / WebDAV / S3 / Git.
 ---
 
 # Huma Session Sync & Sidebar Restore Skill

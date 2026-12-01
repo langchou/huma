@@ -317,8 +317,6 @@ export function formatCheckoutOutput(result: CheckoutActionResult): string {
 
 function formatTransportKindBadge(kind: ConfiguredRemote["kind"]): string {
   switch (kind) {
-    case "huma":
-      return pc.green("[huma]");
     case "cf-r2":
       return pc.yellow("[cf-r2]");
     case "webdav":
@@ -335,7 +333,7 @@ function formatTransportKindBadge(kind: ConfiguredRemote["kind"]): string {
 export function formatRemotesOutput(remotes: ConfiguredRemote[]): string {
   if (remotes.length === 0) {
     return pc.dim(
-      "No remotes configured. Run `huma mount cloudflare` or `huma remote add origin cf-r2://... | huma://... | webdavs://... | r2://... | git@...`",
+      "No remotes configured. Run `huma mount cloudflare` or `huma remote add origin cf-r2://... | webdavs://... | r2://... | git@...`",
     );
   }
   return remotes

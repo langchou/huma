@@ -9,7 +9,6 @@ import {
 } from "@huma/core";
 import { CfR2StorageTransport, type CfR2TransportOptions } from "./cf-r2-store.ts";
 import { GitStorageTransport } from "./git-transport.ts";
-import { HumaHttpStorageTransport } from "./huma-store.ts";
 import { RcloneStorageTransport, type RcloneTransportOptions } from "./rclone-transport.ts";
 import { S3StorageTransport } from "./s3-store.ts";
 import {
@@ -34,10 +33,6 @@ export interface ConfiguredRemote {
 }
 
 export interface RemoteConfigureOptions {
-  // Huma Host auth
-  humaToken?: string;
-  humaTokenId?: string;
-  humaLabel?: string;
   // WebDAV auth
   username?: string;
   password?: string;
@@ -70,7 +65,6 @@ function validateRemoteName(name: string): string {
 }
 
 function mapParsedKind(parsed: ParsedRemoteUrl): RemoteKind {
-  if (parsed.kind === "huma") return "huma";
   if (parsed.kind === "cf-r2") return "cf-r2";
   if (parsed.kind === "rclone") return "rclone";
   if (parsed.kind === "webdav") return "webdav";
@@ -84,20 +78,6 @@ function persistCredentialsIfProvided(
   parsed: ParsedRemoteUrl,
   options?: RemoteConfigureOptions,
 ): boolean {
-  if (parsed.kind === "huma") {
-    const token = options?.humaToken ?? options?.bearerToken;
-    if (token) {
-      setRemoteCredential(repo.paths, name, {
-        kind: "huma",
-        token,
-        tokenId: options?.humaTokenId,
-        label: options?.humaLabel,
-      });
-      return true;
-    }
-    return false;
-  }
-
   if (parsed.kind === "webdav") {
     const username = options?.username ?? parsed.username;
     const password = options?.password ?? parsed.password;
@@ -346,7 +326,7 @@ export function resolveRemoteName(repo: HumaRepository, explicitName?: string): 
     return names[0];
   }
   throw new Error(
-    `No storage remote configured. Run "huma login <host-url>" or "huma remote add origin <url>" (supports huma://, webdavs://, s3://, r2://, git@..., or rclone://).`,
+    `No storage remote configured. Run "huma mount cloudflare" or "huma remote add origin <url>" (supports cf-r2://, webdavs://, s3://, r2://, git@..., or rclone://).`,
   );
 }
 
@@ -360,15 +340,6 @@ export function createStorageTransport(
   const config = repo.loadConfig();
   const entry = config.remotes[remoteName]!;
   const cred = getRemoteCredential(repo.paths, remoteName);
-
-  if (entry.kind === "huma") {
-    return new HumaHttpStorageTransport(
-      repo,
-      remoteName,
-      entry.url,
-      cred?.kind === "huma" ? cred : null,
-    );
-  }
 
   if (entry.kind === "cf-r2") {
     return new CfR2StorageTransport(repo, remoteName, entry.url, cfR2Options);

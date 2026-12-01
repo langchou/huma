@@ -27,7 +27,6 @@ export interface HumaPaths {
   readonly cacheDir: string;
   readonly blobsCacheDir: string;
   readonly bundlesCacheDir: string;
-  readonly serverDataDir: string;
 }
 
 export function createHumaPaths(humaHome?: string): HumaPaths {
@@ -49,7 +48,6 @@ export function createHumaPaths(humaHome?: string): HumaPaths {
     cacheDir,
     blobsCacheDir: join(cacheDir, "blobs"),
     bundlesCacheDir: join(cacheDir, "bundles"),
-    serverDataDir: join(home, "server-data"),
   };
 }
 

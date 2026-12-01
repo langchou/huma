@@ -27,13 +27,5 @@ jobs:
       - name: Run tests
         run: bun test
 
-      - name: Verify Cloudflare Worker bundle (zero node:* imports)
-        run: |
-          bun build packages/server/src/worker.ts --target=browser --format=esm --minify --outfile=/tmp/huma-worker.mjs
-          if grep -Eq '["'\'']node:[a-z]+["'\'']' /tmp/huma-worker.mjs; then
-            echo "ERROR: Worker bundle contains node:* imports!"
-            exit 1
-          fi
-
       - name: Build CLI bundle
         run: bun run build

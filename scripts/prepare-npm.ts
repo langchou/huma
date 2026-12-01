@@ -1,6 +1,5 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { withEmbeddedWorkerBundle } from "./build-binary.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const OUT_DIR = join(ROOT, "dist", "npm");
@@ -21,27 +20,25 @@ rmSync(OUT_DIR, { recursive: true, force: true });
 mkdirSync(BIN_DIR, { recursive: true });
 mkdirSync(BUNDLE_DIR, { recursive: true });
 
-// 1. Bundle CLI + all internal @huma/* packages + embedded Cloudflare Worker bundle
-await withEmbeddedWorkerBundle(async () => {
-  const buildProc = Bun.spawnSync(
-    [
-      process.execPath,
-      "build",
-      join(ROOT, "packages", "cli", "src", "index.ts"),
-      "--outfile",
-      join(BUNDLE_DIR, "index.js"),
-      "--target",
-      "bun",
-      "--format",
-      "esm",
-    ],
-    { stdout: "inherit", stderr: "inherit" },
-  );
+// 1. Bundle CLI + all internal @huma/* packages
+const buildProc = Bun.spawnSync(
+  [
+    process.execPath,
+    "build",
+    join(ROOT, "packages", "cli", "src", "index.ts"),
+    "--outfile",
+    join(BUNDLE_DIR, "index.js"),
+    "--target",
+    "bun",
+    "--format",
+    "esm",
+  ],
+  { stdout: "inherit", stderr: "inherit" },
+);
 
-  if (buildProc.exitCode !== 0) {
-    throw new Error(`Failed to bundle CLI for npm package (exit ${buildProc.exitCode}).`);
-  }
-});
+if (buildProc.exitCode !== 0) {
+  throw new Error(`Failed to bundle CLI for npm package (exit ${buildProc.exitCode}).`);
+}
 
 // 2. Write universal Node + Bun CLI shim (bin/huma.mjs)
 const launcherSource = `#!/usr/bin/env node
@@ -213,8 +210,8 @@ const npmPkg = {
     "antigravity",
     "claude-code",
     "codex",
-    "cloudflare-workers",
-    "self-hosted",
+    "cloudflare-r2",
+    "zero-server",
     "webdav",
     "r2",
     "s3",

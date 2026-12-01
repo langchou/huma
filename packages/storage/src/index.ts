@@ -1,7 +1,6 @@
 export * from "./blobs.ts";
 export * from "./cf-r2-store.ts";
 export * from "./git-transport.ts";
-export * from "./huma-store.ts";
 export * from "./manager.ts";
 export * from "./object-bundle-transport.ts";
 export * from "./rclone-transport.ts";

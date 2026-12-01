@@ -2,9 +2,9 @@
 
 # `huma`
 
-**Git-native AI coding session version control & self-hostable session hub.**
+**Git-native, zero-server AI coding session version control across harnesses and clouds.**
 
-Branch, checkpoint, diff, sync, browse, and hand off AI coding conversations across machines, harnesses, and clouds — without ever polluting your code repositories.
+Branch, checkpoint, diff, sync, and hand off AI coding conversations across machines, harnesses, and your own cloud storage — without running a server or polluting your code repositories.
 
 [![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
@@ -12,7 +12,7 @@ Branch, checkpoint, diff, sync, browse, and hand off AI coding conversations acr
 
 **English** · [简体中文](./README.zh-CN.md)
 
-[Install](#-installation) · [Huma Host](#-huma-host-your-personal-session-hub) · [Connect a Second Device](#-connect-a-second-computer-in-1-command) · [BYO Storage](#%EF%B8%8F-bring-your-own-storage) · [CLI Usage](#-usage) · [Architecture](#-architecture)
+[Install](#installation) · [1-Command Cloud Mount](#zero-server-cloudflare-r2-mount) · [Connect a Second Device](#connect-a-second-computer-in-1-command) · [BYO Storage](#bring-your-own-storage) · [CLI Usage](#usage) · [Architecture](#architecture)
 
 </div>
 
@@ -38,8 +38,6 @@ Mounted Cloudflare R2 via browser OAuth!
 $ huma checkout refactor-auth-pipeline --to claude-code
 ```
 
-> Want a GitHub-like **Web Portal** on top of the exact same R2 bucket (browse sessions from any phone/browser & mint per-device tokens)? Run **`huma host deploy`** anytime — zero data migration.
-
 ---
 
 ## Why `huma`?
@@ -48,16 +46,15 @@ AI-assisted coding produces high-value engineering context — architectural tra
 
 | Pain Point | How `huma` Solves It |
 | :--- | :--- |
-| **Hard to clone sessions on a new machine with raw disks** | **Huma Host** gives you a GitHub-like Web Portal + sync API (`Cloudflare Workers + R2` or `Docker` / `huma serve`). New computers onboard with `huma login <url> --clone` and 1-click browser approval. |
-| **Too many API keys & CLI configs just to deploy a host** | `huma host deploy` opens your browser for Cloudflare OAuth (`wrangler login`), provisions the R2 bucket, deploys your Worker + Web Portal, and binds your local CLI automatically. |
+| **Hard to sync & clone sessions across machines without running a server** | `huma mount cloudflare` mounts Cloudflare R2 directly via browser OAuth (`wrangler login`) — zero server to deploy or maintain, zero manual API keys, and automatic session clone on every new laptop. |
 | **Sessions shouldn't clutter your business code repo** | Zero files written inside your project directory. `huma` links sessions to projects automatically via **Git Root Commit + normalized Remote URL fingerprint** inside isolated `~/.huma/repo/`. |
 | **Concurrent work across two laptops causes overwrites** | Every turn is an individual file (`0001_<device>_<hash>.json`), and divergent pushes auto-fork to `device/<deviceId>/<branch>` — never force-overwriting another machine's work. |
-| **Locked into one hosting model or cloud vendor** | Use **Huma Host** (Cloudflare Workers / Docker / `huma serve`) OR hot-switch anytime to **Native Git**, **Native WebDAV**, **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
-| **Want to continue an old checkpoint in another AI harness** | `huma checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into a live Antigravity conversation or portable `HANDOFF.md` bundle. |
+| **Locked into one cloud vendor or sync protocol** | Hot-switch anytime between **Cloudflare R2 (Browser OAuth)**, **Native Git**, **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist), **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
+| **Want to continue an old checkpoint in another AI harness** | `huma checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into native resumable transcripts or a portable `HANDOFF.md` bundle. |
 
 ---
 
-## ⚡ Installation
+## Installation
 
 ### Standalone Binary (macOS / Linux — Recommended)
 
@@ -65,7 +62,7 @@ AI-assisted coding produces high-value engineering context — architectural tra
 curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 ```
 
-Automatically detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies SHA-256 checksums against GitHub Releases, and installs into `~/.local/bin/huma` (with automatic source-build fallback). The standalone binary also embeds the Cloudflare Worker bundle so `huma host deploy` works anywhere without cloning this repository.
+Automatically detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies SHA-256 checksums against GitHub Releases, and installs into `~/.local/bin/huma` (with automatic source-build fallback).
 
 <details>
 <summary>Alternative: Bun / npm or build from source</summary>
@@ -91,49 +88,29 @@ install -m 755 dist/huma ~/.local/bin/huma
 
 ---
 
-## 🌐 Huma Host (Your Personal Session Hub)
+## Zero-Server Cloudflare R2 Mount
 
-Huma Host is a single lightweight **Hono** server with a built-in **Web Portal** where you can browse Projects, Sessions, Turns, `context.md`, Artifacts, Branches, Checkpoints, manage per-device API tokens, and copy 1-click `huma checkout` / `huma login` commands.
-
-### Option A: 1-Command Deploy to Cloudflare Workers + R2 (Browser OAuth)
-
-No manual API tokens or dashboard clicks — `huma` opens your browser for Cloudflare OAuth, creates your R2 bucket, sets your `HUMA_ADMIN_TOKEN`, deploys the Worker, and binds your local CLI:
+No server to maintain and no access keys to copy — `huma` opens your browser for Cloudflare OAuth, creates (or reuses) your R2 bucket (10 GB/month free tier), binds `cf-r2://huma-storage`, and pulls any existing sessions automatically:
 
 ```bash
-huma host deploy
+huma mount cloudflare
 ```
 
 <details>
-<summary>Cloudflare deploy options</summary>
+<summary>Custom bucket, prefix, or remote options</summary>
 
 ```bash
-huma host deploy \
-  --name my-huma-hub \
+huma mount cloudflare \
   --bucket my-huma-storage \
+  --prefix work \
   --remote origin
 ```
 
 </details>
 
-### Option B: Self-Host with Docker (VPS / Homelab / NAS)
-
-```bash
-git clone https://github.com/langchou/huma.git
-cd huma
-docker compose up -d
-```
-
-Open `http://localhost:8787` (check `docker compose logs huma-host` for the auto-generated `HUMA_ADMIN_TOKEN`, or pass your own via `.env`).
-
-### Option C: Local Single-Process Server
-
-```bash
-huma serve --host 0.0.0.0 --port 8787 --open
-```
-
 ---
 
-## 💻 Connect a Second Computer in 1 Command
+## Connect a Second Computer in 1 Command
 
 On any new laptop or workstation:
 
@@ -141,8 +118,8 @@ On any new laptop or workstation:
 # 1. Install huma
 curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
-# 2. Authenticate via 1-click browser approval & pull all sessions
-huma login https://huma-host.you.workers.dev --clone
+# 2. Authorize Cloudflare R2 via browser OAuth (or clone from any configured storage URL)
+huma mount cloudflare
 
 # 3. Inspect, resume, and enable automatic background sync
 huma list --all
@@ -150,21 +127,21 @@ huma checkout <session-slug>
 huma daemon start
 ```
 
-> **Headless / SSH machines?** Mint a revocable device token in the Huma Hub Web Portal (`+ Connect Device` or `Tokens`) and run:
+> **Using Git, WebDAV, S3/R2 keys, or `rclone://` instead?** Clone directly on a new machine with:
 > ```bash
-> huma login https://huma-host.you.workers.dev --token huma_tok_... --clone
+> huma clone git@github.com:you/my-ai-sessions.git
+> # or: huma clone webdavs://dav.example.com/dav/huma --username alice --password app-password
 > ```
 
 ---
 
-## ☁️ Bring Your Own Storage
+## Bring Your Own Storage
 
-Prefer direct cloud storage without running a host server? Huma keeps all zero-dependency BYO backends — hot-switch anytime with `huma remote set-url origin <url>`. Secrets stay isolated in `~/.huma/credentials.json` (`0600`).
+Every backend speaks huma's Git-native bundle + content-addressed blob protocol with zero server required — hot-switch anytime with `huma remote set-url origin <url>`. Secrets stay isolated in `~/.huma/credentials.json` (`0600`).
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
 | **Cloudflare R2 (Browser OAuth, Zero Server)** | `cf-r2://huma-storage` | `wrangler` (auto via `huma mount cloudflare`) | **1-click browser login**, zero keys, zero server, auto-clone on new laptops |
-| **Huma Host** (Cloudflare Workers / Docker / `huma serve`) | `https://...` / `huma://...` | **None** | Web Portal + Device OAuth + HTTP `ETag` CAS + Blob Store |
 | **Native Git** (GitHub / GitLab / SSH / NAS) | `git@github.com:...` / `https://...git` | `git` only | Git fast-forward + device branch auto-fork |
 | **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist) | `webdavs://...` / `webdav://...` | **None** | Auto `MKCOL` + HTTP `ETag`/`If-Match` CAS + Blob Store |
 | **Native S3 / Cloudflare R2 / MinIO / OSS** | `r2://...` / `s3://...` | **None** | `Bun.S3Client` SigV4 + Manifest CAS + Blob Store |
@@ -188,22 +165,22 @@ huma remote verify origin
 
 ---
 
-## 🤖 AI Agent Quick Start
+## AI Agent Quick Start
 
 Paste this prompt into **Antigravity**, **Claude Code**, **Codex CLI**, or **Cursor** to let your coding agent set everything up for you:
 
 ```text
-Please install and set up huma (Git-native AI coding session version control & hub) on my machine:
+Please install and set up huma (Git-native zero-server AI coding session version control) on my machine:
 1. Install `huma` using: `curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh`
 2. Verify installation with `huma --version` (add ~/.local/bin to PATH if needed).
 3. Run `huma init` to initialize ~/.huma/ and detect installed AI harnesses.
 4. Run `huma status` and `huma list --all` to show detected projects and existing sessions.
-5. Ask me if I want to deploy a personal Huma Host to Cloudflare Workers + R2 (`huma host deploy`), connect to an existing Huma Host (`huma login <url> --clone`), or attach a BYO backend (WebDAV / R2 / S3 / Git), then help me run an initial `huma sync` and `huma daemon start`.
+5. Ask me if I want to mount Cloudflare R2 via browser OAuth (`huma mount cloudflare`) or attach a BYO backend (Git / WebDAV / R2 / S3 / rclone), then help me run an initial `huma sync` and `huma daemon start`.
 ```
 
 ---
 
-## 🚀 Usage
+## Usage
 
 ### Daily Workflow
 
@@ -256,11 +233,8 @@ huma checkout v1-spec:my-session-slug --handoff-only
 | Command | Description |
 | :--- | :--- |
 | `huma mount cloudflare [--bucket <name>]` | **Zero-server** browser Cloudflare OAuth mount (`cf-r2://`) + auto-pull existing sessions |
-| `huma host deploy` | Optional: 1-command Cloudflare Workers + R2 Web Portal deployment with browser OAuth |
-| `huma serve` | Start local / self-hosted Huma Host server + Web Portal |
-| `huma login <hostUrl> [--clone] [--token <tok>]` | Authenticate with Huma Host (1-click browser approval or device token) |
-| `huma logout [remote]` | Clear stored credentials for a remote |
-| `huma clone [url]` | Initialize `~/.huma/` and pull sessions from a Huma Host or storage URL |
+| `huma clone [url]` | Initialize `~/.huma/` and pull sessions from a storage remote |
+| `huma logout [remote]` | Clear saved credentials for a storage remote |
 | `huma init` | Initialize `~/.huma/` and detect installed local AI harnesses |
 | `huma status [--all] [--no-live]` | Show project fingerprint, pending repo changes, and live harness deltas |
 | `huma list [--all \| --project <fp>]` | List tracked and live sessions aggregated by project |
@@ -271,8 +245,8 @@ huma checkout v1-spec:my-session-slug --handoff-only
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
 | `huma checkout <target> [--to <harness>] [--exec]` | Restore a session into Antigravity sidebar / terminal (`--exec`) or switch branches |
-| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Huma Host, Git, WebDAV, S3/R2, and rclone |
-| `huma push / pull / sync` | Push, pull, or bidirectionally sync commits, tags, blobs, and portal index |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone |
+| `huma push / pull / sync` | Push, pull, or bidirectionally sync commits, tags, and content-addressed blobs |
 | `huma daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
 
 All commands support `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`.
@@ -281,19 +255,18 @@ All commands support `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>
 
 ---
 
-## 📐 Architecture
+## Architecture
 
 ```mermaid
 flowchart LR
     H["AI Harnesses\n(Antigravity · Claude Code · Codex · Gemini CLI)"] --> A["@huma/adapters\nTranscript & Artifact Parsers"]
     A --> C["@huma/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
     C --> R["~/.huma/repo/\nIsolated Git Repository"]
-    R --> S["@huma/storage\nHuma HTTP · Native Git · WebDAV · S3/R2 · rclone"]
-    S --> HUB["@huma/server (Hono)\nCloudflare Workers + R2  OR  Docker / huma serve"]
-    HUB --> WEB["Huma Hub Web Portal\nBrowse Sessions · Device Approval · Copy Checkout"]
+    R --> S["@huma/storage\nCloudflare R2 OAuth · Native Git · WebDAV · S3/R2 · rclone"]
+    S --> B["Zero-Server Cloud Storage\nR2 Bucket · Git Remote · WebDAV · S3 · rclone"]
     D["huma daemon\nfs.watch + Poll Loop"] -. auto-snapshot & sync .-> A
     D -.-> S
-    C --> O["huma checkout\nConversationService / agy / Portable HANDOFF.md"]
+    C --> O["huma checkout\nNative Writeback / ConversationService / Portable HANDOFF.md"]
 ```
 
 <details>
@@ -302,10 +275,9 @@ flowchart LR
 ```text
 ~/.huma/
 ├── config.json                  # Device ID, default branch, remote URLs (no secrets)
-├── credentials.json             # Local-only secrets & device tokens (chmod 0600, never synced)
+├── credentials.json             # Local-only storage credentials (chmod 0600, never synced)
 ├── device-paths.json            # Local machine path ↔ project fingerprint map
 ├── daemon.pid / daemon.log      # Background daemon PID, telemetry, and logs
-├── server-data/                 # Default storage directory for local `huma serve`
 ├── cache/                       # Content-addressed blob cache, bundles, checkout handoffs
 └── repo/                        # Real Git repository managed by huma
     ├── huma.json
@@ -325,12 +297,11 @@ flowchart LR
 
 ---
 
-## 🗺️ Roadmap
+## Roadmap
 
 - [x] **Phase 1 — Core Git IR Engine & CLI**: Canonical IR (Zod), cross-machine Git project fingerprinting, `~/.huma/` isolation, semantic IR diff, `init / status / commit / checkpoint / branch / log / diff`
 - [x] **Phase 2 — Antigravity Adapter**: Read-only `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + artifact sync, incremental `list / commit / checkout` (`ConversationService` / `agy` / portable Handoff)
-- [x] **Phase 3 — Switchable Storage Backends & Daemon**: Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://` Bundle Transport, large-file Blob Store, and `huma daemon`
-- [x] **Phase 3.5 — Huma Host & Browser-First Onboarding**: Dual-runtime Hono server (`Cloudflare Workers + R2` & `Docker` / `huma serve`), built-in Web Portal, `huma host deploy` (browser Cloudflare OAuth), and `huma login --clone` (browser 1-click device approval)
+- [x] **Phase 3 — Zero-Server Storage Backends & Daemon**: `huma mount cloudflare` browser OAuth R2 mount, Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://` Bundle Transport, large-file Blob Store, and `huma daemon`
 - [ ] **Phase 4 — Dual-Layer 3-Way `huma merge`**: Layer 1 lossless structural turn/artifact merge + Layer 2 pluggable LLM (Gemini / Anthropic / OpenAI / Ollama) semantic synthesis & conflict resolution (`--no-llm` fallback)
 - [x] **Phase 5 — Multi-Harness Native Sync & Writeback**: Bidirectional transcript ingestion & native scrollable-history writeback for **Claude Code** (`~/.claude/projects/`), **Codex CLI** (`~/.codex/sessions/`), plus experimental **Antigravity** native `.pb` + SQLite mirror (`--mode native`) and `huma setup antigravity` Skill
 
@@ -338,7 +309,7 @@ See [DESIGN.md](./DESIGN.md) for the full architecture specification.
 
 ---
 
-## 🤝 Contributing & Development
+## Contributing & Development
 
 ```bash
 git clone https://github.com/langchou/huma.git
@@ -352,6 +323,6 @@ bun run build:npm    # Stage publishable huma-git npm package (dist/npm)
 
 Issues and PRs are welcome!
 
-## 📄 License
+## License
 
 [MIT](./LICENSE) © 2026 [langchou](https://github.com/langchou)

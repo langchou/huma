@@ -2,13 +2,12 @@
   "name": "huma-monorepo",
   "private": true,
   "version": "0.2.0",
-  "description": "Git-Native Multi-Harness AI Coding Session Version Control & Self-Hostable Session Hub",
+  "description": "Git-Native Zero-Server Multi-Harness AI Coding Session Version Control",
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
     "huma": "bun run packages/cli/src/index.ts",
-    "serve": "bun run packages/cli/src/index.ts serve",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "build": "bun build packages/cli/src/index.ts --outdir dist --target bun",

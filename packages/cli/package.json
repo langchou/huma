@@ -13,7 +13,6 @@
   "dependencies": {
     "@huma/adapters": "workspace:*",
     "@huma/core": "workspace:*",
-    "@huma/server": "workspace:*",
     "@huma/storage": "workspace:*",
     "commander": "^13.1.0",
     "picocolors": "^1.1.1"

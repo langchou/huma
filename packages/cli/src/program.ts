@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { Command } from "commander";
 import pc from "picocolors";
@@ -13,7 +12,6 @@ import {
 } from "@huma/adapters";
 import {
   deleteRemoteCredential,
-  getRemoteCredential,
   GLOBAL_PROJECT_FINGERPRINT,
   type HarnessType,
   HarnessTypeSchema,
@@ -21,22 +19,16 @@ import {
   HumaRepository,
   TurnRoleSchema,
 } from "@huma/core";
-import { startBunHumaServer } from "@huma/server";
 import {
   addRemote,
   createStorageTransport,
   listConfiguredRemotes,
-  pollBrowserDeviceLogin,
-  probeHumaHost,
   removeRemote,
   resolveRemoteName,
   setRemoteUrl,
-  startBrowserDeviceLogin,
   syncWithRemote,
-  toHumaRemoteUrl,
-  verifyHumaHostToken,
 } from "@huma/storage";
-import { openBrowserUrl } from "./browser.ts";
+import { prepareCloudflareR2Bucket } from "./cf-mount.ts";
 import {
   getDaemonStatus,
   runDaemonForeground,
@@ -57,7 +49,6 @@ import {
   formatStatusOutput,
   formatSyncResultOutput,
 } from "./format.ts";
-import { deployToCloudflareWorkers, prepareCloudflareR2Bucket } from "./host-deploy.ts";
 import { installAntigravitySkill, uninstallAntigravitySkill } from "./setup.ts";
 
 export interface GlobalCliOptions {
@@ -94,119 +85,12 @@ function emitOutput(data: unknown, text: string, asJson?: boolean): void {
   }
 }
 
-async function authenticateWithHumaHost(options: {
-  httpBaseUrl: string;
-  deviceName: string;
-  explicitToken?: string;
-  openBrowser: boolean;
-  timeoutSeconds?: number;
-  quiet?: boolean;
-}): Promise<{ token: string; tokenId?: string; label?: string; role: "admin" | "device" }> {
-  const health = await probeHumaHost(options.httpBaseUrl);
-  if (!health) {
-    throw new Error(
-      `Could not reach Huma Host at ${options.httpBaseUrl}/api/v1/health. Verify the URL and ensure the server is running.`,
-    );
-  }
-
-  if (options.explicitToken && options.explicitToken.trim().length > 0) {
-    const token = options.explicitToken.trim();
-    const who = await verifyHumaHostToken(options.httpBaseUrl, token);
-    if (!who.ok) {
-      throw new Error(`Authentication failed at ${options.httpBaseUrl}: ${who.error ?? "Invalid token"}`);
-    }
-    return {
-      token,
-      tokenId: who.tokenId,
-      label: who.label ?? options.deviceName,
-      role: who.role ?? "device",
-    };
-  }
-
-  // Browser 1-click Device Approval Flow
-  const started = await startBrowserDeviceLogin(options.httpBaseUrl, options.deviceName);
-  const opened = options.openBrowser ? openBrowserUrl(started.approveUrl) : false;
-
-  if (!options.quiet) {
-    console.error("");
-    console.error(pc.bold("Authorize this device in your browser:"));
-    console.error(`  URL:  ${pc.cyan(started.approveUrl)}`);
-    console.error(`  Code: ${pc.yellow(pc.bold(started.userCode))}`);
-    console.error(
-      pc.dim(
-        opened
-          ? "  Browser opened automatically. Click 'Approve Device' to finish login…"
-          : "  Open the URL above in your browser and click 'Approve Device'…",
-      ),
-    );
-  }
-
-  const deadlineMs = Date.now() + (options.timeoutSeconds ?? 300) * 1000;
-  while (Date.now() < deadlineMs) {
-    await Bun.sleep(1500);
-    const poll = await pollBrowserDeviceLogin(options.httpBaseUrl, started.id, started.pollSecret);
-    if (poll.status === "approved" && poll.token) {
-      return {
-        token: poll.token,
-        tokenId: poll.tokenId,
-        label: poll.label ?? options.deviceName,
-        role: "device",
-      };
-    }
-    if (poll.status === "denied") {
-      throw new Error("Device authorization was denied in the browser.");
-    }
-    if (poll.status === "expired") {
-      throw new Error("Device authorization request expired. Run `huma login` again.");
-    }
-    if (poll.status === "invalid") {
-      throw new Error("Device authorization request became invalid.");
-    }
-  }
-
-  throw new Error("Timed out waiting for browser device approval. Run `huma login` again.");
-}
-
-async function resolveRemoteInputUrl(rawUrl: string, forceHuma?: boolean): Promise<{
-  effectiveUrl: string;
-  detectedHumaBaseUrl: string | null;
-}> {
-  const trimmed = rawUrl.trim();
-  if (forceHuma || trimmed.startsWith("huma://") || trimmed.startsWith("huma+http://")) {
-    const normalized = toHumaRemoteUrl(trimmed);
-    return {
-      effectiveUrl: normalized.remoteUrl,
-      detectedHumaBaseUrl: normalized.httpBaseUrl,
-    };
-  }
-
-  // Auto-detect plain http(s):// Huma Host URLs (skip obvious .git URLs)
-  if (
-    (trimmed.startsWith("https://") || trimmed.startsWith("http://")) &&
-    !trimmed.endsWith(".git")
-  ) {
-    const health = await probeHumaHost(trimmed, 3_000);
-    if (health?.ok) {
-      const normalized = toHumaRemoteUrl(trimmed);
-      return {
-        effectiveUrl: normalized.remoteUrl,
-        detectedHumaBaseUrl: normalized.httpBaseUrl,
-      };
-    }
-  }
-
-  return {
-    effectiveUrl: trimmed,
-    detectedHumaBaseUrl: null,
-  };
-}
-
 export function createProgram(): Command {
   const program = new Command();
 
   program
     .name("huma")
-    .description("Git-Native Multi-Harness AI Coding Session Version Control & Self-Hostable Hub")
+    .description("Git-Native Zero-Server Multi-Harness AI Coding Session Version Control")
     .version("0.2.0")
     .option("--home <path>", "Override ~/.huma home directory (or set HUMA_HOME)")
     .option("--harness-home <path>", "Override user home for harness discovery (or set HUMA_HARNESS_HOME)")
@@ -355,109 +239,11 @@ export function createProgram(): Command {
       );
     });
 
-  // huma login
-  program
-    .command("login")
-    .argument("<hostUrl>", "Huma Host URL (e.g. https://my-huma.workers.dev or http://127.0.0.1:8787)")
-    .description("Authenticate this machine with a Huma Host (opens browser for 1-click approval)")
-    .option("-r, --remote <name>", "Remote name to configure", "origin")
-    .option("-t, --token <token>", "Authenticate directly using an Admin or Device API token (headless/SSH)")
-    .option("--clone", "Immediately pull all synced sessions after logging in")
-    .option("-b, --branch <name>", "Branch name to pull when using --clone", "main")
-    .option("--device-id <id>", "Explicit device identifier")
-    .option("--device-name <name>", "Friendly device label shown in Huma Hub")
-    .option("--no-browser", "Do not automatically open the browser")
-    .option("--timeout <seconds>", "Max seconds to wait for browser approval", "300")
-    .action(async (hostUrl, options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const repo = getRepo(globals);
-      const registry = getRegistry(globals);
-      const { results, configEntries } = await registry.detectAll();
-
-      const initResult = await repo.init({
-        defaultBranch: options.branch,
-        deviceId: options.deviceId,
-        detectedHarnesses: configEntries,
-      });
-
-      const { remoteUrl, httpBaseUrl } = toHumaRemoteUrl(hostUrl);
-      const deviceName = options.deviceName?.trim() || initResult.config.deviceName || hostname();
-      const timeoutSeconds = Number.parseInt(options.timeout, 10) || 300;
-
-      const auth = await authenticateWithHumaHost({
-        httpBaseUrl,
-        deviceName,
-        explicitToken: options.token,
-        openBrowser: options.browser !== false,
-        timeoutSeconds,
-        quiet: Boolean(globals.json),
-      });
-
-      const remote = await setRemoteUrl(repo, options.remote, remoteUrl, {
-        humaToken: auth.token,
-        humaTokenId: auth.tokenId,
-        humaLabel: auth.label,
-      });
-
-      let pullResult = null;
-      if (options.clone) {
-        const transport = createStorageTransport(repo, remote.name);
-        pullResult = await transport.pull({ branch: options.branch });
-      }
-
-      const projects = repo.listProjects();
-      const sessions = repo.listSessions({ all: true });
-
-      const lines = [
-        `${pc.green("Signed in to Huma Host")} ${pc.bold(httpBaseUrl)}`,
-        `  Remote:    ${pc.bold(remote.name)} ${pc.green("[huma]")} → ${remote.url}`,
-        `  Role:      ${pc.cyan(auth.role)}${auth.label ? pc.dim(` (${auth.label})`) : ""}`,
-        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
-      ];
-      if (pullResult) {
-        lines.push(
-          `  Pull:      ${pullResult.diverged ? pc.yellow(pullResult.message ?? "Diverged") : pc.green(pullResult.message ?? "Done")}`,
-          `  Synced:    ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
-        );
-      }
-      lines.push(
-        "",
-        pc.bold("Next steps:"),
-        ...(pullResult
-          ? [
-              "  huma list --all                  # Inspect synced sessions",
-              "  huma checkout <session-slug>     # Resume any session locally",
-              "  huma daemon start                # Enable automatic background sync",
-            ]
-          : [
-              "  huma sync                        # Pull & push sessions with your Huma Host",
-              "  huma clone                       # Pull all sessions onto this machine",
-              "  huma daemon start                # Enable automatic background sync",
-            ]),
-      );
-
-      emitOutput(
-        {
-          hostUrl: httpBaseUrl,
-          remote,
-          role: auth.role,
-          tokenId: auth.tokenId ?? null,
-          label: auth.label ?? null,
-          pull: pullResult,
-          projectsCount: projects.length,
-          sessionsCount: sessions.length,
-          scannedHarnesses: results,
-        },
-        lines.join("\n"),
-        globals.json,
-      );
-    });
-
   // huma logout
   program
     .command("logout")
     .argument("[remote]", "Remote name to clear stored credentials for")
-    .description("Remove stored Huma Host or storage credentials for a remote")
+    .description("Remove stored credentials for a storage remote")
     .action((remote, _options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -472,145 +258,20 @@ export function createProgram(): Command {
       );
     });
 
-  // huma serve
-  program
-    .command("serve")
-    .description("Start a self-hosted Huma Host server + Web Portal on this machine")
-    .option("-p, --port <port>", "Port to listen on", process.env.PORT ?? "8787")
-    .option("-H, --host <hostname>", "Bind hostname (use 0.0.0.0 for LAN/Docker)", process.env.HOST ?? "127.0.0.1")
-    .option("-d, --data-dir <path>", "Directory for persisted bundles, blobs, index, and tokens")
-    .option("--admin-token <token>", "Explicit HUMA_ADMIN_TOKEN (auto-generated & saved if omitted)")
-    .option("--open", "Open the Huma Hub Web Portal in your browser")
-    .action(async (options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const repo = getRepo(globals);
-      const port = Number.parseInt(options.port, 10);
-      if (!Number.isFinite(port) || port < 0 || port > 65535) {
-        throw new Error(`Invalid --port value: "${options.port}"`);
-      }
-
-      const dataDir = options.dataDir ? resolve(options.dataDir) : repo.paths.serverDataDir;
-      const running = startBunHumaServer({
-        port,
-        host: options.host,
-        dataDir,
-        adminToken: options.adminToken ?? process.env.HUMA_ADMIN_TOKEN,
-      });
-
-      const displayUrl =
-        options.host === "0.0.0.0" ? `http://127.0.0.1:${running.port}` : running.url;
-
-      if (options.open) {
-        openBrowserUrl(displayUrl);
-      }
-
-      console.log(`${pc.green(pc.bold("Huma Host listening"))} at ${pc.cyan(running.url)}`);
-      console.log(`  Web Portal:  ${pc.cyan(displayUrl)}`);
-      console.log(`  Data Dir:    ${pc.dim(running.dataDir)}`);
-      if (running.adminTokenGenerated) {
-        console.log(`  Admin Token: ${pc.yellow(pc.bold(running.adminToken))} ${pc.dim("(generated & saved with 0600)")}`);
-      } else {
-        console.log(`  Admin Token: ${pc.dim("(loaded from existing .admin-token or HUMA_ADMIN_TOKEN)")}`);
-      }
-      console.log("");
-      console.log(pc.bold("Connect any computer:"));
-      console.log(`  ${pc.cyan(`huma login ${displayUrl} --clone`)}`);
-      console.log("");
-      console.log(pc.dim("Press Ctrl+C to stop."));
-
-      await new Promise<void>((resolveStop) => {
-        const stop = () => {
-          running.stop();
-          resolveStop();
-        };
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
-      });
-    });
-
-  // huma host
-  const hostCmd = program
-    .command("host")
-    .description("Deploy or manage your personal Huma Host (Cloudflare Workers + R2 or local server)");
-
-  hostCmd
-    .command("deploy")
-    .description("1-command deploy Huma Host to Cloudflare Workers + R2 (opens browser for Cloudflare OAuth)")
-    .option("-n, --name <workerName>", "Cloudflare Worker name", "huma-host")
-    .option("--bucket <bucketName>", "Cloudflare R2 bucket name", "huma-storage")
-    .option("--admin-token <token>", "Use an explicit HUMA_ADMIN_TOKEN instead of generating one")
-    .option("--relogin", "Force fresh Cloudflare OAuth login in your browser")
-    .option("-r, --remote <name>", "Local remote name to bind automatically", "origin")
-    .option("--no-bind", "Do not automatically bind local ~/.huma/ remote")
-    .option("--no-open", "Do not open the deployed Web Portal in your browser")
-    .action(async (options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const deployed = await deployToCloudflareWorkers({
-        workerName: options.name,
-        bucketName: options.bucket,
-        adminToken: options.adminToken,
-        relogin: Boolean(options.relogin),
-        openBrowser: options.open !== false && !globals.json,
-        quiet: Boolean(globals.json),
-        log: globals.json ? () => {} : (line) => console.error(line),
-      });
-
-      let boundRemote = null;
-      if (options.bind !== false) {
-        const repo = getRepo(globals);
-        const registry = getRegistry(globals);
-        const { configEntries } = await registry.detectAll();
-        await repo.init({ detectedHarnesses: configEntries });
-        const { remoteUrl } = toHumaRemoteUrl(deployed.url);
-        boundRemote = await setRemoteUrl(repo, options.remote, remoteUrl, {
-          humaToken: deployed.adminToken,
-          humaLabel: "cloudflare-host-admin",
-        });
-      }
-
-      const lines = [
-        "",
-        `${pc.green(pc.bold("Huma Host deployed to Cloudflare Workers + R2!"))}`,
-        `  Web Portal:  ${pc.cyan(pc.bold(deployed.url))}`,
-        `  Worker:      ${deployed.workerName}`,
-        `  R2 Bucket:   ${deployed.bucketName}`,
-        `  Admin Token: ${pc.yellow(pc.bold(deployed.adminToken))}`,
-        `  Health:      ${deployed.healthVerified ? pc.green("verified") : pc.yellow("propagating")} · Auth: ${deployed.authVerified ? pc.green("verified") : pc.yellow("propagating")}`,
-        ...(boundRemote
-          ? [`  Local CLI:   bound remote ${pc.bold(boundRemote.name)} → ${boundRemote.url}`]
-          : []),
-        "",
-        pc.bold("Save your Admin Token (needed to sign in to the Web Portal), then:"),
-        `  ${pc.cyan("huma sync")}                                       # Push sessions from this machine`,
-        `  ${pc.cyan(`huma login ${deployed.url} --clone`)}   # Connect any other laptop via browser 1-click approval`,
-      ];
-
-      emitOutput(
-        {
-          ...deployed,
-          remote: boundRemote,
-        },
-        lines.join("\n"),
-        globals.json,
-      );
-    });
-
   // huma clone
   program
     .command("clone")
     .argument(
       "[url]",
-      "Huma Host URL or remote storage URL (omit if already logged in via `huma login`)",
+      "Remote storage URL (omit if a remote is already configured)",
     )
-    .description("Initialize ~/.huma/ on a new machine and pull existing sessions from a Huma Host or storage remote")
+    .description("Initialize ~/.huma/ on a new machine and pull existing sessions from a storage remote")
     .option("-r, --remote <name>", "Remote name", "origin")
     .option("-b, --branch <name>", "Branch name to pull", "main")
     .option("--device-id <id>", "Explicit device identifier")
-    .option("--huma", "Force treating <url> as a Huma Host server")
-    .option("--no-browser", "Do not automatically open the browser if Huma Host login is required")
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
-    .option("--token <bearer>", "Huma Host API token or WebDAV Bearer token")
+    .option("--token <bearer>", "WebDAV Bearer token")
     .option("--access-key <id>", "S3 / R2 Access Key ID")
     .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
     .option("--session-token <token>", "Optional temporary S3 session token")
@@ -635,31 +296,7 @@ export function createProgram(): Command {
       let remoteObj = null;
 
       if (url) {
-        const resolved = await resolveRemoteInputUrl(url, Boolean(options.huma));
-        let humaToken = options.token as string | undefined;
-        let humaTokenId: string | undefined;
-        let humaLabel: string | undefined;
-
-        if (resolved.detectedHumaBaseUrl) {
-          const existingCred = getRemoteCredential(repo.paths, options.remote);
-          const hasExistingHumaToken = existingCred?.kind === "huma" && Boolean(existingCred.token);
-          if (!humaToken && !hasExistingHumaToken && !process.env.HUMA_TOKEN) {
-            const auth = await authenticateWithHumaHost({
-              httpBaseUrl: resolved.detectedHumaBaseUrl,
-              deviceName: initResult.config.deviceName || hostname(),
-              openBrowser: options.browser !== false,
-              quiet: Boolean(globals.json),
-            });
-            humaToken = auth.token;
-            humaTokenId = auth.tokenId;
-            humaLabel = auth.label;
-          }
-        }
-
-        const configured = await setRemoteUrl(repo, options.remote, resolved.effectiveUrl, {
-          humaToken,
-          humaTokenId,
-          humaLabel,
+        const configured = await setRemoteUrl(repo, options.remote, url.trim(), {
           username: options.username,
           password: options.password,
           bearerToken: options.token,
@@ -1142,7 +779,7 @@ export function createProgram(): Command {
   // huma remote
   const remoteCmd = program
     .command("remote")
-    .description("Manage switchable storage backends (Huma Host, Native Git, WebDAV, S3/R2, or rclone://)");
+    .description("Manage switchable storage backends (Cloudflare R2, Native Git, WebDAV, S3/R2, or rclone://)");
 
   remoteCmd
     .command("list", { isDefault: true })
@@ -1160,13 +797,12 @@ export function createProgram(): Command {
     .argument("<name>", "Remote name (e.g. origin)")
     .argument(
       "<url>",
-      "Storage URL (huma://..., webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
+      "Storage URL (cf-r2://..., webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
     )
     .description("Add a new storage remote (credentials stored securely in ~/.huma/credentials.json)")
-    .option("--huma", "Force treating <url> as a Huma Host server")
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
-    .option("--token <bearer>", "Huma Host API token or WebDAV Bearer token")
+    .option("--token <bearer>", "WebDAV Bearer token")
     .option("--access-key <id>", "S3 / R2 Access Key ID")
     .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
     .option("--session-token <token>", "Optional temporary S3 session token")
@@ -1176,9 +812,7 @@ export function createProgram(): Command {
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const resolved = await resolveRemoteInputUrl(url, Boolean(options.huma));
-      const added = await addRemote(repo, name, resolved.effectiveUrl, {
-        humaToken: options.token,
+      const added = await addRemote(repo, name, url.trim(), {
         username: options.username,
         password: options.password,
         bearerToken: options.token,
@@ -1201,11 +835,10 @@ export function createProgram(): Command {
     .command("set-url")
     .argument("<name>", "Remote name")
     .argument("<url>", "New storage backend URL")
-    .description("Switch an existing remote to another Huma Host, Git, WebDAV, S3/R2, or rclone backend")
-    .option("--huma", "Force treating <url> as a Huma Host server")
+    .description("Switch an existing remote to another Cloudflare R2, Git, WebDAV, S3/R2, or rclone backend")
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
-    .option("--token <bearer>", "Huma Host API token or WebDAV Bearer token")
+    .option("--token <bearer>", "WebDAV Bearer token")
     .option("--access-key <id>", "S3 / R2 Access Key ID")
     .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
     .option("--session-token <token>", "Optional temporary S3 session token")
@@ -1215,9 +848,7 @@ export function createProgram(): Command {
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const resolved = await resolveRemoteInputUrl(url, Boolean(options.huma));
-      const updated = await setRemoteUrl(repo, name, resolved.effectiveUrl, {
-        humaToken: options.token,
+      const updated = await setRemoteUrl(repo, name, url.trim(), {
         username: options.username,
         password: options.password,
         bearerToken: options.token,
@@ -1251,7 +882,7 @@ export function createProgram(): Command {
   remoteCmd
     .command("verify")
     .argument("[name]", "Remote name (defaults to default remote)")
-    .description("Verify connectivity to the configured Git or rclone remote")
+    .description("Verify connectivity to the configured storage remote")
     .action(async (name, _options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);

@@ -1,7 +1,0 @@
-node_modules
-dist
-dist-assets
-.git
-.env
-*.log
-GUI_DESIGN.md
