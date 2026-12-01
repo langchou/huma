@@ -251,6 +251,12 @@ function buildGenericLaunchHint(
       return `${cdPrefix}codex "Read ${handoffPath} and continue the restored session."`;
     case "gemini-cli":
       return `${cdPrefix}gemini -i "Read ${handoffPath} and continue the restored session."`;
+    case "pi":
+      return `${cdPrefix}pi "Read ${handoffPath} and continue the restored session."`;
+    case "pi-desktop":
+      return `Open ${handoffPath} in Pi Desktop to continue.`;
+    case "workbuddy":
+      return `Open ${handoffPath} in WorkBuddy to continue.`;
     case "antigravity":
       return `${cdPrefix}agy -i "$(cat ${quoted})"`;
     default:

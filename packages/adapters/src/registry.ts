@@ -6,11 +6,14 @@ import {
   createGeminiCliDetector,
   type DetectorOptions,
 } from "./detectors.ts";
+import { createPiAdapter } from "./pi/adapter.ts";
+import { createPiDesktopAdapter } from "./pi-desktop/adapter.ts";
 import {
   detectionToConfigEntry,
   type HarnessAdapter,
   type HarnessDetectionResult,
 } from "./types.ts";
+import { createWorkBuddyAdapter } from "./workbuddy/adapter.ts";
 
 export class AdapterRegistry {
   private readonly adapters = new Map<HarnessType, HarnessAdapter>();
@@ -46,5 +49,8 @@ export function createDefaultAdapterRegistry(options?: DetectorOptions): Adapter
     .register(createAntigravityAdapter({ homeDir: options?.homeDir }))
     .register(createClaudeCodeAdapter({ homeDir: options?.homeDir }))
     .register(createCodexAdapter({ homeDir: options?.homeDir }))
-    .register(createGeminiCliDetector(options));
+    .register(createGeminiCliDetector(options))
+    .register(createPiAdapter({ homeDir: options?.homeDir }))
+    .register(createPiDesktopAdapter({ homeDir: options?.homeDir }))
+    .register(createWorkBuddyAdapter({ homeDir: options?.homeDir }));
 }
