@@ -5,8 +5,8 @@ import type {
   HarnessType,
   HistoricalSessionSnapshot,
   SessionMeta,
-  SgitPaths,
-} from "@sgit/core";
+  HumaPaths,
+} from "@huma/core";
 
 export interface HarnessDetectionResult {
   harness: HarnessType;
@@ -57,7 +57,7 @@ export interface ExportSessionOptions {
 }
 
 export interface RestoreSessionOptions {
-  paths: SgitPaths;
+  paths: HumaPaths;
   targetProjectPath?: string | null;
   mode?: "auto" | "conversation-service" | "handoff" | "agy-cli";
   model?: string;

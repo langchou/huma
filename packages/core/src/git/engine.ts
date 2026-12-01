@@ -157,12 +157,12 @@ export class GitEngine {
     // Ensure repo has valid commit identity even on fresh machines without global git config
     const existingName = await this.exec(["config", "user.name"], { allowFailure: true });
     if (existingName.exitCode !== 0 || existingName.stdout.trim().length === 0) {
-      await this.exec(["config", "user.name", options?.authorName ?? "sgit"]);
+      await this.exec(["config", "user.name", options?.authorName ?? "huma"]);
     }
 
     const existingEmail = await this.exec(["config", "user.email"], { allowFailure: true });
     if (existingEmail.exitCode !== 0 || existingEmail.stdout.trim().length === 0) {
-      await this.exec(["config", "user.email", options?.authorEmail ?? "sgit@local"]);
+      await this.exec(["config", "user.email", options?.authorEmail ?? "huma@local"]);
     }
   }
 

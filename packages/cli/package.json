@@ -1,9 +1,9 @@
 {
-  "name": "@sgit/cli",
-  "version": "0.1.0",
+  "name": "@huma/cli",
+  "version": "0.2.0",
   "type": "module",
   "bin": {
-    "sgit": "./src/index.ts"
+    "huma": "./src/index.ts"
   },
   "main": "./src/index.ts",
   "types": "./src/index.ts",
@@ -11,9 +11,10 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@sgit/adapters": "workspace:*",
-    "@sgit/core": "workspace:*",
-    "@sgit/storage": "workspace:*",
+    "@huma/adapters": "workspace:*",
+    "@huma/core": "workspace:*",
+    "@huma/server": "workspace:*",
+    "@huma/storage": "workspace:*",
     "commander": "^13.1.0",
     "picocolors": "^1.1.1"
   }

@@ -1,6 +1,6 @@
 import { appendFileSync, closeSync, existsSync, type FSWatcher, mkdirSync, openSync, watch } from "node:fs";
 import { dirname } from "node:path";
-import { type AdapterRegistry, ingestLiveSessions } from "@sgit/adapters";
+import { type AdapterRegistry, ingestLiveSessions } from "@huma/adapters";
 import {
   clearDaemonPid,
   type DaemonState,
@@ -8,12 +8,12 @@ import {
   type DaemonSyncSummary,
   getDaemonStatus,
   readDaemonState,
-  type SgitRepository,
+  type HumaRepository,
   stopDaemonProcess,
   writeDaemonPid,
   writeDaemonState,
-} from "@sgit/core";
-import { listConfiguredRemotes, syncWithRemote } from "@sgit/storage";
+} from "@huma/core";
+import { listConfiguredRemotes, syncWithRemote } from "@huma/storage";
 
 export interface DaemonTickOptions {
   remoteName?: string | null;
@@ -27,7 +27,7 @@ export interface DaemonLoopOptions extends DaemonTickOptions {
 }
 
 export interface StartDetachedDaemonOptions {
-  sgitHome: string;
+  humaHome: string;
   harnessHome?: string;
   intervalMs: number;
   remoteName?: string | null;
@@ -45,7 +45,7 @@ function appendDaemonLog(logPath: string, level: "INFO" | "WARN" | "ERROR", mess
 }
 
 export async function runDaemonTick(
-  repo: SgitRepository,
+  repo: HumaRepository,
   registry: AdapterRegistry,
   options?: DaemonTickOptions,
 ): Promise<DaemonSyncSummary> {
@@ -61,8 +61,8 @@ export async function runDaemonTick(
     all: true,
     message:
       ingestion.created > 0 || ingestion.updated > 0
-        ? `sgit(daemon): auto-snapshot (+${ingestion.totalTurnsAdded} turn(s), ${ingestion.totalArtifactsWritten} artifact(s))`
-        : "sgit(daemon): auto-snapshot pending session updates",
+        ? `huma(daemon): auto-snapshot (+${ingestion.totalTurnsAdded} turn(s), ${ingestion.totalArtifactsWritten} artifact(s))`
+        : "huma(daemon): auto-snapshot pending session updates",
   });
   committed = commitRes.committed;
   commitSha = commitRes.sha;
@@ -108,7 +108,7 @@ export async function runDaemonTick(
 }
 
 export async function runDaemonForeground(
-  repo: SgitRepository,
+  repo: HumaRepository,
   registry: AdapterRegistry,
   options: DaemonLoopOptions,
 ): Promise<void> {
@@ -120,7 +120,7 @@ export async function runDaemonForeground(
 
   const existing = getDaemonStatus(paths);
   if (existing.running && existing.pid !== process.pid) {
-    throw new Error(`sgit daemon is already running (PID ${existing.pid}).`);
+    throw new Error(`huma daemon is already running (PID ${existing.pid}).`);
   }
 
   const prev = readDaemonState(paths);
@@ -145,7 +145,7 @@ export async function runDaemonForeground(
   appendDaemonLog(
     paths.daemonLogPath,
     "INFO",
-    `sgit daemon started (pid=${process.pid}, intervalMs=${intervalMs}, remote=${state.remoteName ?? "none"}, autoPush=${state.autoPush})`,
+    `huma daemon started (pid=${process.pid}, intervalMs=${intervalMs}, remote=${state.remoteName ?? "none"}, autoPush=${state.autoPush})`,
   );
 
   let ticking = false;
@@ -252,7 +252,7 @@ export async function runDaemonForeground(
       };
       writeDaemonState(paths, state);
       clearDaemonPid(paths);
-      appendDaemonLog(paths.daemonLogPath, "INFO", `sgit daemon stopped (${signal})`);
+      appendDaemonLog(paths.daemonLogPath, "INFO", `huma daemon stopped (${signal})`);
       resolvePromise();
     };
 
@@ -262,7 +262,7 @@ export async function runDaemonForeground(
 }
 
 export async function startDetachedDaemon(
-  repo: SgitRepository,
+  repo: HumaRepository,
   options: StartDetachedDaemonOptions,
 ): Promise<DaemonStatusReport> {
   repo.ensureInitialized();
@@ -286,7 +286,7 @@ export async function startDetachedDaemon(
   const args = [
     ...spawnCmd,
     "--home",
-    options.sgitHome,
+    options.humaHome,
     ...(options.harnessHome ? ["--harness-home", options.harnessHome] : []),
     "daemon",
     "_run",
@@ -303,8 +303,8 @@ export async function startDetachedDaemon(
     detached: true,
     env: {
       ...process.env,
-      SGIT_HOME: options.sgitHome,
-      ...(options.harnessHome ? { SGIT_HARNESS_HOME: options.harnessHome } : {}),
+      HUMA_HOME: options.humaHome,
+      ...(options.harnessHome ? { HUMA_HARNESS_HOME: options.harnessHome } : {}),
     },
   });
   child.unref();

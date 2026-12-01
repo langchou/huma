@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { z } from "zod";
-import { type SgitRepository, shortHash } from "@sgit/core";
+import { type HumaRepository, shortHash } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import { syncBlobsDown, syncBlobsUp } from "./blobs.ts";
 import {
@@ -116,12 +116,12 @@ export class ObjectBundleTransport implements StorageTransport {
   readonly store: RemoteObjectStore;
   readonly blobStore: ObjectBlobStore;
 
-  protected readonly repo: SgitRepository;
+  protected readonly repo: HumaRepository;
   protected readonly lockLeaseMs: number;
   protected readonly maxLockRetries: number;
 
   constructor(
-    repo: SgitRepository,
+    repo: HumaRepository,
     remoteName: string,
     url: string,
     store: RemoteObjectStore,
@@ -693,7 +693,7 @@ export class ObjectBundleTransport implements StorageTransport {
       diverged: true,
       blobsDownloaded,
       manifestGeneration: manifest.generation,
-      message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "sgit merge ${this.remoteName}/${branch}".`,
+      message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "huma merge ${this.remoteName}/${branch}".`,
     };
   }
 }

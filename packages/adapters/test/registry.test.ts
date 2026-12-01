@@ -14,7 +14,7 @@ afterEach(() => {
 
 describe("AdapterRegistry harness detection", () => {
   test("detects installed harnesses inside configured home directory", async () => {
-    const fakeHome = mkdtempSync(join(tmpdir(), "sgit-fake-home-"));
+    const fakeHome = mkdtempSync(join(tmpdir(), "huma-fake-home-"));
     tempDirs.push(fakeHome);
 
     mkdirSync(join(fakeHome, ".gemini", "antigravity", "brain"), { recursive: true });

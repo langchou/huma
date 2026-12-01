@@ -1,5 +1,5 @@
 import { S3Client } from "bun";
-import type { S3Credential, SgitRepository } from "@sgit/core";
+import type { S3Credential, HumaRepository } from "@huma/core";
 import {
   ObjectBundleTransport,
   type ObjectBundleTransportOptions,
@@ -145,7 +145,7 @@ export interface S3TransportConfigHints {
 
 export class S3StorageTransport extends ObjectBundleTransport {
   constructor(
-    repo: SgitRepository,
+    repo: HumaRepository,
     remoteName: string,
     url: string,
     credential?: S3Credential | null,

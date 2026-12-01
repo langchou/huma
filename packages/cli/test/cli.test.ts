@@ -12,9 +12,9 @@ function createTempDir(prefix: string): string {
   return dir;
 }
 
-async function runSgit(
+async function runHuma(
   args: string[],
-  options: { sgitHome: string; cwd: string },
+  options: { humaHome: string; cwd: string },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["bun", "run", CLI_ENTRY, ...args], {
     cwd: options.cwd,
@@ -22,7 +22,7 @@ async function runSgit(
     stderr: "pipe",
     env: {
       ...process.env,
-      SGIT_HOME: options.sgitHome,
+      HUMA_HOME: options.humaHome,
       NO_COLOR: "1",
     },
   });
@@ -35,7 +35,7 @@ async function runSgit(
 }
 
 async function initBusinessRepo(): Promise<string> {
-  const dir = createTempDir("sgit-cli-biz-");
+  const dir = createTempDir("huma-cli-biz-");
   const run = async (args: string[]) => {
     const proc = Bun.spawn(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" });
     if ((await proc.exited) !== 0) {
@@ -58,21 +58,21 @@ afterEach(() => {
   }
 });
 
-describe("sgit CLI Phase 1 end-to-end", () => {
+describe("huma CLI Phase 1 end-to-end", () => {
   test("executes init, session, status, commit, checkpoint, branch, diff, list, and log", async () => {
-    const sgitHome = createTempDir("sgit-cli-home-");
+    const humaHome = createTempDir("huma-cli-home-");
     const bizRepo = await initBusinessRepo();
-    const ctx = { sgitHome, cwd: bizRepo };
+    const ctx = { humaHome, cwd: bizRepo };
 
     // 1. init
-    const initRes = await runSgit(["init", "--device-id", "test-mac", "--json"], ctx);
+    const initRes = await runHuma(["init", "--device-id", "test-mac", "--json"], ctx);
     expect(initRes.exitCode).toBe(0);
     const initJson = JSON.parse(initRes.stdout);
     expect(initJson.alreadyInitialized).toBe(false);
     expect(initJson.config.deviceId).toBe("test-mac");
 
     // 2. status on clean repo
-    const st1 = await runSgit(["status", "--json"], ctx);
+    const st1 = await runHuma(["status", "--json"], ctx);
     expect(st1.exitCode).toBe(0);
     const st1Json = JSON.parse(st1.stdout);
     expect(st1Json.isClean).toBe(true);
@@ -80,23 +80,23 @@ describe("sgit CLI Phase 1 end-to-end", () => {
     expect(st1Json.branch).toBe("main");
 
     // 3. create session & append turn & attach artifact
-    const newSess = await runSgit(
+    const newSess = await runHuma(
       ["session", "new", "API Refactor", "--harness", "antigravity", "--json"],
       ctx,
     );
     expect(newSess.exitCode).toBe(0);
     expect(JSON.parse(newSess.stdout).slug).toBe("api-refactor");
 
-    const addTurn = await runSgit(
+    const addTurn = await runHuma(
       ["session", "turn", "api-refactor", "Migrate REST endpoints to RPC", "--role", "user", "--json"],
       ctx,
     );
     expect(addTurn.exitCode).toBe(0);
     expect(JSON.parse(addTurn.stdout).turn.sequence).toBe(1);
 
-    const tmpArtifact = join(createTempDir("sgit-cli-art-"), "spec.md");
+    const tmpArtifact = join(createTempDir("huma-cli-art-"), "spec.md");
     writeFileSync(tmpArtifact, "# RPC Spec\nAll methods typed.\n");
-    const addArt = await runSgit(
+    const addArt = await runHuma(
       ["session", "artifact", "api-refactor", tmpArtifact, "--json"],
       ctx,
     );
@@ -104,7 +104,7 @@ describe("sgit CLI Phase 1 end-to-end", () => {
     expect(JSON.parse(addArt.stdout).storedAsBlobPointer).toBe(false);
 
     // 4. list sessions
-    const listRes = await runSgit(["list", "--json"], ctx);
+    const listRes = await runHuma(["list", "--json"], ctx);
     expect(listRes.exitCode).toBe(0);
     const listJson = JSON.parse(listRes.stdout);
     expect(listJson.sessions).toHaveLength(1);
@@ -112,12 +112,12 @@ describe("sgit CLI Phase 1 end-to-end", () => {
     expect(listJson.sessions[0].artifactCount).toBe(1);
 
     // 5. commit
-    const commitRes = await runSgit(["commit", "-m", "Snapshot API refactor start", "--json"], ctx);
+    const commitRes = await runHuma(["commit", "-m", "Snapshot API refactor start", "--json"], ctx);
     expect(commitRes.exitCode).toBe(0);
     expect(JSON.parse(commitRes.stdout).committed).toBe(true);
 
     // 6. checkpoint
-    const cpRes = await runSgit(
+    const cpRes = await runHuma(
       ["checkpoint", "rpc-v1", "-m", "RPC spec approved", "--session", "api-refactor", "--json"],
       ctx,
     );
@@ -125,12 +125,12 @@ describe("sgit CLI Phase 1 end-to-end", () => {
     expect(JSON.parse(cpRes.stdout).tagName).toBe("checkpoint/rpc-v1");
 
     // 7. branch off checkpoint and switch
-    const brRes = await runSgit(["branch", "exp/graphql", "rpc-v1", "-c", "--json"], ctx);
+    const brRes = await runHuma(["branch", "exp/graphql", "rpc-v1", "-c", "--json"], ctx);
     expect(brRes.exitCode).toBe(0);
     expect(JSON.parse(brRes.stdout).branch.isCurrent).toBe(true);
 
     // 8. commit --note on experiment branch
-    const noteCommit = await runSgit(
+    const noteCommit = await runHuma(
       [
         "commit",
         "--session",
@@ -147,34 +147,34 @@ describe("sgit CLI Phase 1 end-to-end", () => {
     expect(JSON.parse(noteCommit.stdout).committed).toBe(true);
 
     // 9. semantic diff between main and exp/graphql (JSON and human readable)
-    const diffJsonRes = await runSgit(["diff", "main", "exp/graphql", "--json"], ctx);
+    const diffJsonRes = await runHuma(["diff", "main", "exp/graphql", "--json"], ctx);
     expect(diffJsonRes.exitCode).toBe(0);
     const diffJson = JSON.parse(diffJsonRes.stdout);
     expect(diffJson.hasChanges).toBe(true);
     expect(diffJson.projects[0].sessions[0].turns).toHaveLength(1);
     expect(diffJson.projects[0].sessions[0].turns[0].contentPreview).toContain("GraphQL");
 
-    const diffHumanRes = await runSgit(["diff", "main", "exp/graphql"], ctx);
+    const diffHumanRes = await runHuma(["diff", "main", "exp/graphql"], ctx);
     expect(diffHumanRes.exitCode).toBe(0);
     expect(diffHumanRes.stdout).toContain("Session api-refactor");
     expect(diffHumanRes.stdout).toContain("GraphQL");
 
     // 10. log (JSON, oneline, graph)
-    const logJsonRes = await runSgit(["log", "--all", "--json"], ctx);
+    const logJsonRes = await runHuma(["log", "--all", "--json"], ctx);
     expect(logJsonRes.exitCode).toBe(0);
     const logEntries = JSON.parse(logJsonRes.stdout).entries;
     expect(logEntries.length).toBeGreaterThanOrEqual(4);
 
-    const logGraphRes = await runSgit(["log", "--graph", "--all"], ctx);
+    const logGraphRes = await runHuma(["log", "--graph", "--all"], ctx);
     expect(logGraphRes.exitCode).toBe(0);
     expect(logGraphRes.stdout).toContain("rpc-v1");
 
     // 11. branch list & switch back
-    const brList = await runSgit(["branch", "--json"], ctx);
+    const brList = await runHuma(["branch", "--json"], ctx);
     expect(brList.exitCode).toBe(0);
     expect(JSON.parse(brList.stdout).branches).toHaveLength(2);
 
-    const brSwitch = await runSgit(["branch", "-s", "main", "--json"], ctx);
+    const brSwitch = await runHuma(["branch", "-s", "main", "--json"], ctx);
     expect(brSwitch.exitCode).toBe(0);
     expect(JSON.parse(brSwitch.stdout).branch.name).toBe("main");
 

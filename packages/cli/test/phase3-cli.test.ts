@@ -23,7 +23,7 @@ function createTempDir(prefix: string): string {
 }
 
 function createMockRcloneBin(): { binPath: string; cloudRoot: string } {
-  const root = createTempDir("sgit-cli-rclone-");
+  const root = createTempDir("huma-cli-rclone-");
   const cloudRoot = join(root, "cloud");
   mkdirSync(cloudRoot, { recursive: true });
   const binPath = join(root, "mock-rclone");
@@ -76,9 +76,9 @@ process.exit(1);
   return { binPath, cloudRoot };
 }
 
-async function runSgit(
+async function runHuma(
   args: string[],
-  options: { sgitHome: string; harnessHome: string; cwd: string; rcloneBin: string },
+  options: { humaHome: string; harnessHome: string; cwd: string; rcloneBin: string },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["bun", "run", CLI_ENTRY, ...args], {
     cwd: options.cwd,
@@ -86,9 +86,9 @@ async function runSgit(
     stderr: "pipe",
     env: {
       ...process.env,
-      SGIT_HOME: options.sgitHome,
-      SGIT_HARNESS_HOME: options.harnessHome,
-      SGIT_RCLONE_BIN: options.rcloneBin,
+      HUMA_HOME: options.humaHome,
+      HUMA_HARNESS_HOME: options.harnessHome,
+      HUMA_RCLONE_BIN: options.rcloneBin,
       NO_COLOR: "1",
     },
   });
@@ -101,7 +101,7 @@ async function runSgit(
 }
 
 function seedHarness(projectDir: string): { harnessHome: string; transcriptPath: string } {
-  const harnessHome = createTempDir("sgit-p3-harness-");
+  const harnessHome = createTempDir("huma-p3-harness-");
   const agyDir = join(harnessHome, ".gemini", "antigravity");
   const convId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
   const logsDir = join(agyDir, "brain", convId, ".system_generated", "logs");
@@ -160,51 +160,51 @@ afterEach(() => {
   }
 });
 
-describe("sgit CLI Phase 3 remote, sync, and daemon", () => {
+describe("huma CLI Phase 3 remote, sync, and daemon", () => {
   test("remote add/set-url/verify, sync via rclone://, and detached daemon start/status/auto-sync/stop", async () => {
-    const projectDir = createTempDir("sgit-p3-proj-");
-    const sgitHome = createTempDir("sgit-p3-home-");
+    const projectDir = createTempDir("huma-p3-proj-");
+    const humaHome = createTempDir("huma-p3-home-");
     const { harnessHome, transcriptPath } = seedHarness(projectDir);
     const { binPath: rcloneBin, cloudRoot } = createMockRcloneBin();
-    const ctx = { sgitHome, harnessHome, cwd: projectDir, rcloneBin };
+    const ctx = { humaHome, harnessHome, cwd: projectDir, rcloneBin };
 
     // 1. init
-    expect((await runSgit(["init", "--device-id", "mac-daemon"], ctx)).exitCode).toBe(0);
+    expect((await runHuma(["init", "--device-id", "mac-daemon"], ctx)).exitCode).toBe(0);
 
-    // 2. remote add rclone://gdrive/sgit + verify
-    const addRes = await runSgit(["remote", "add", "origin", "rclone://gdrive/sgit", "--json"], ctx);
+    // 2. remote add rclone://gdrive/huma + verify
+    const addRes = await runHuma(["remote", "add", "origin", "rclone://gdrive/huma", "--json"], ctx);
     expect(addRes.exitCode).toBe(0);
     expect(JSON.parse(addRes.stdout).kind).toBe("rclone");
 
-    const verRes = await runSgit(["remote", "verify", "origin", "--json"], ctx);
+    const verRes = await runHuma(["remote", "verify", "origin", "--json"], ctx);
     expect(verRes.exitCode).toBe(0);
     expect(JSON.parse(verRes.stdout).ok).toBe(true);
 
-    // 3. sgit sync ingests Antigravity session, commits, and pushes bundle to Google Drive mock
-    const syncRes = await runSgit(["sync", "--json"], ctx);
+    // 3. huma sync ingests Antigravity session, commits, and pushes bundle to Google Drive mock
+    const syncRes = await runHuma(["sync", "--json"], ctx);
     expect(syncRes.exitCode).toBe(0);
     const syncJson = JSON.parse(syncRes.stdout);
     expect(syncJson.localSnapshot.commit.committed).toBe(true);
     expect(syncJson.push.updated).toBe(true);
     expect(syncJson.push.manifestGeneration).toBe(1);
-    expect(existsSync(join(cloudRoot, "gdrive", "sgit", "manifest.json"))).toBe(true);
+    expect(existsSync(join(cloudRoot, "gdrive", "huma", "manifest.json"))).toBe(true);
 
     // 4. Switch remote to r2 and back via set-url
-    const sw1 = await runSgit(["remote", "set-url", "origin", "rclone://r2/sgit", "--json"], ctx);
+    const sw1 = await runHuma(["remote", "set-url", "origin", "rclone://r2/huma", "--json"], ctx);
     expect(sw1.exitCode).toBe(0);
-    expect(JSON.parse(sw1.stdout).url).toBe("rclone://r2/sgit");
-    const sw2 = await runSgit(["remote", "set-url", "origin", "rclone://gdrive/sgit", "--json"], ctx);
+    expect(JSON.parse(sw1.stdout).url).toBe("rclone://r2/huma");
+    const sw2 = await runHuma(["remote", "set-url", "origin", "rclone://gdrive/huma", "--json"], ctx);
     expect(sw2.exitCode).toBe(0);
 
     // 5. Detached daemon start -> verify running -> append live turn -> daemon auto-commits & pushes -> stop!
     try {
-      const startRes = await runSgit(["daemon", "start", "--interval", "1", "--json"], ctx);
+      const startRes = await runHuma(["daemon", "start", "--interval", "1", "--json"], ctx);
       expect(startRes.exitCode).toBe(0);
       const startJson = JSON.parse(startRes.stdout);
       expect(startJson.running).toBe(true);
       expect(startJson.pid).toBeGreaterThan(0);
 
-      const statusRes = await runSgit(["daemon", "status", "--json"], ctx);
+      const statusRes = await runHuma(["daemon", "status", "--json"], ctx);
       expect(statusRes.exitCode).toBe(0);
       expect(JSON.parse(statusRes.stdout).running).toBe(true);
 
@@ -228,7 +228,7 @@ describe("sgit CLI Phase 3 remote, sync, and daemon", () => {
       const deadline = Date.now() + 6000;
       let pushedGen = 1;
       while (Date.now() < deadline) {
-        const manifestRaw = readFileSync(join(cloudRoot, "gdrive", "sgit", "manifest.json"), "utf-8");
+        const manifestRaw = readFileSync(join(cloudRoot, "gdrive", "huma", "manifest.json"), "utf-8");
         pushedGen = JSON.parse(manifestRaw).generation;
         if (pushedGen >= 2) break;
         await Bun.sleep(200);
@@ -236,21 +236,21 @@ describe("sgit CLI Phase 3 remote, sync, and daemon", () => {
       expect(pushedGen).toBeGreaterThanOrEqual(2);
     } finally {
       // Always stop detached daemon so no background process leaks!
-      const stopRes = await runSgit(["daemon", "stop", "--json"], ctx);
+      const stopRes = await runHuma(["daemon", "stop", "--json"], ctx);
       expect(stopRes.exitCode).toBe(0);
       expect(JSON.parse(stopRes.stdout).stopped).toBe(true);
     }
 
-    const afterStop = await runSgit(["daemon", "status", "--json"], ctx);
+    const afterStop = await runHuma(["daemon", "status", "--json"], ctx);
     expect(afterStop.exitCode).toBe(0);
     expect(JSON.parse(afterStop.stdout).running).toBe(false);
 
-    // 6. Second machine onboarding via one-command `sgit clone rclone://gdrive/sgit`
-    const sgitHomeB = createTempDir("sgit-p3-homeB-");
-    const harnessHomeB = createTempDir("sgit-p3-harnessB-");
-    const cloneRes = await runSgit(
-      ["clone", "rclone://gdrive/sgit", "--device-id", "mac-b", "--json"],
-      { sgitHome: sgitHomeB, harnessHome: harnessHomeB, cwd: projectDir, rcloneBin },
+    // 6. Second machine onboarding via one-command `huma clone rclone://gdrive/huma`
+    const humaHomeB = createTempDir("huma-p3-homeB-");
+    const harnessHomeB = createTempDir("huma-p3-harnessB-");
+    const cloneRes = await runHuma(
+      ["clone", "rclone://gdrive/huma", "--device-id", "mac-b", "--json"],
+      { humaHome: humaHomeB, harnessHome: harnessHomeB, cwd: projectDir, rcloneBin },
     );
     expect(cloneRes.exitCode).toBe(0);
     const cloneJson = JSON.parse(cloneRes.stdout);

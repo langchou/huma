@@ -1,4 +1,4 @@
-import type { SgitRepository, WebdavCredential } from "@sgit/core";
+import type { HumaRepository, WebdavCredential } from "@huma/core";
 import {
   ObjectBundleTransport,
   type ObjectBundleTransportOptions,
@@ -253,7 +253,7 @@ export class WebdavObjectStore implements RemoteObjectStore {
 
 export class WebdavStorageTransport extends ObjectBundleTransport {
   constructor(
-    repo: SgitRepository,
+    repo: HumaRepository,
     remoteName: string,
     url: string,
     credential?: WebdavCredential | null,
@@ -264,9 +264,9 @@ export class WebdavStorageTransport extends ObjectBundleTransport {
       throw new Error(`Expected webdav:// or webdavs:// URL, got "${url}".`);
     }
 
-    const username = credential?.username ?? parsed.username ?? process.env.SGIT_WEBDAV_USER;
-    const password = credential?.password ?? parsed.password ?? process.env.SGIT_WEBDAV_PASS;
-    const bearerToken = credential?.bearerToken ?? process.env.SGIT_WEBDAV_TOKEN;
+    const username = credential?.username ?? parsed.username ?? process.env.HUMA_WEBDAV_USER;
+    const password = credential?.password ?? parsed.password ?? process.env.HUMA_WEBDAV_PASS;
+    const bearerToken = credential?.bearerToken ?? process.env.HUMA_WEBDAV_TOKEN;
 
     const store = new WebdavObjectStore({
       baseUrl: parsed.httpBaseUrl,

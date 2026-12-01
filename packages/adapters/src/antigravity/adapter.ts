@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { HistoricalSessionSnapshot } from "@sgit/core";
+import type { HistoricalSessionSnapshot } from "@huma/core";
 import type {
   ExportedHarnessSession,
   ExportSessionOptions,

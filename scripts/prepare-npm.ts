@@ -1,5 +1,6 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { withEmbeddedWorkerBundle } from "./build-binary.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const OUT_DIR = join(ROOT, "dist", "npm");
@@ -11,36 +12,38 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8")) as
   description: string;
 };
 
-const REPO = "langchou/sgit";
-const NPM_PACKAGE_NAME = "sgit-cli";
-const VERSION = process.env.SGIT_RELEASE_VERSION?.replace(/^v/, "") || rootPkg.version;
+const REPO = "langchou/huma";
+const NPM_PACKAGE_NAME = "huma-git";
+const VERSION = process.env.HUMA_RELEASE_VERSION?.replace(/^v/, "") || rootPkg.version;
 
 // Clean previous npm staging directory
 rmSync(OUT_DIR, { recursive: true, force: true });
 mkdirSync(BIN_DIR, { recursive: true });
 mkdirSync(BUNDLE_DIR, { recursive: true });
 
-// 1. Bundle CLI + all internal @sgit/* packages + deps into one self-contained Bun ESM module
-const buildProc = Bun.spawnSync(
-  [
-    process.execPath,
-    "build",
-    join(ROOT, "packages", "cli", "src", "index.ts"),
-    "--outfile",
-    join(BUNDLE_DIR, "index.js"),
-    "--target",
-    "bun",
-    "--format",
-    "esm",
-  ],
-  { stdout: "inherit", stderr: "inherit" },
-);
+// 1. Bundle CLI + all internal @huma/* packages + embedded Cloudflare Worker bundle
+await withEmbeddedWorkerBundle(async () => {
+  const buildProc = Bun.spawnSync(
+    [
+      process.execPath,
+      "build",
+      join(ROOT, "packages", "cli", "src", "index.ts"),
+      "--outfile",
+      join(BUNDLE_DIR, "index.js"),
+      "--target",
+      "bun",
+      "--format",
+      "esm",
+    ],
+    { stdout: "inherit", stderr: "inherit" },
+  );
 
-if (buildProc.exitCode !== 0) {
-  throw new Error(`Failed to bundle CLI for npm package (exit ${buildProc.exitCode}).`);
-}
+  if (buildProc.exitCode !== 0) {
+    throw new Error(`Failed to bundle CLI for npm package (exit ${buildProc.exitCode}).`);
+  }
+});
 
-// 2. Write universal Node + Bun CLI shim (bin/sgit.mjs)
+// 2. Write universal Node + Bun CLI shim (bin/huma.mjs)
 const launcherSource = `#!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -49,7 +52,7 @@ import { homedir, platform, arch } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const REPO = process.env.SGIT_REPO || ${JSON.stringify(REPO)};
+const REPO = process.env.HUMA_REPO || ${JSON.stringify(REPO)};
 const PKG_VERSION = ${JSON.stringify(VERSION)};
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BUNDLE_PATH = resolve(__dirname, "..", "dist", "index.js");
@@ -66,7 +69,7 @@ function exitWithChild(res) {
   process.exit(res.status ?? 0);
 }
 
-// Fast path 1: Already running inside Bun (e.g. bunx sgit-cli or bun)
+// Fast path 1: Already running inside Bun (e.g. bunx huma-git or bun)
 if (typeof process.versions.bun === "string") {
   const mod = await import(BUNDLE_PATH);
   await mod.runCli(process.argv);
@@ -74,7 +77,7 @@ if (typeof process.versions.bun === "string") {
 }
 
 // Fast path 2: Running under Node, but Bun is available on PATH (zero download)
-if (process.env.SGIT_PREFER_BINARY !== "1") {
+if (process.env.HUMA_PREFER_BINARY !== "1") {
   const bunCheck = spawnSync("bun", ["--version"], { stdio: "ignore" });
   if (bunCheck.status === 0) {
     const res = spawnSync("bun", [BUNDLE_PATH, ...process.argv.slice(2)], {
@@ -93,14 +96,14 @@ function detectTarget() {
   if (osName === "darwin") osPart = "darwin";
   else if (osName === "linux") osPart = "linux";
   else {
-    throw new Error(\`Unsupported OS "\${osName}" for standalone binary. Install Bun (https://bun.sh) to run sgit-cli.\`);
+    throw new Error(\`Unsupported OS "\${osName}" for standalone binary. Install Bun (https://bun.sh) to run huma-git.\`);
   }
 
   let archPart;
   if (cpuArch === "arm64") archPart = "arm64";
   else if (cpuArch === "x64") archPart = "x64";
   else {
-    throw new Error(\`Unsupported CPU architecture "\${cpuArch}". Install Bun (https://bun.sh) to run sgit-cli.\`);
+    throw new Error(\`Unsupported CPU architecture "\${cpuArch}". Install Bun (https://bun.sh) to run huma-git.\`);
   }
 
   return \`\${osPart}-\${archPart}\`;
@@ -116,11 +119,11 @@ async function downloadFile(url) {
 
 async function ensureStandaloneBinary() {
   const target = detectTarget();
-  const asset = \`sgit-\${target}\`;
+  const asset = \`huma-\${target}\`;
   const cacheRoot = process.env.XDG_CACHE_HOME
-    ? join(process.env.XDG_CACHE_HOME, "sgit", "bin")
-    : join(homedir(), ".cache", "sgit", "bin");
-  const binPath = join(cacheRoot, \`sgit-v\${PKG_VERSION}-\${target}\`);
+    ? join(process.env.XDG_CACHE_HOME, "huma", "bin")
+    : join(homedir(), ".cache", "huma", "bin");
+  const binPath = join(cacheRoot, \`huma-v\${PKG_VERSION}-\${target}\`);
 
   if (existsSync(binPath)) {
     return binPath;
@@ -185,7 +188,7 @@ try {
 }
 `;
 
-const binPath = join(BIN_DIR, "sgit.mjs");
+const binPath = join(BIN_DIR, "huma.mjs");
 writeFileSync(binPath, launcherSource, "utf-8");
 chmodSync(binPath, 0o755);
 
@@ -197,11 +200,11 @@ const npmPkg = {
   type: "module",
   license: "MIT",
   bin: {
-    sgit: "bin/sgit.mjs",
+    huma: "bin/huma.mjs",
   },
   files: ["bin", "dist", "README.md"],
   keywords: [
-    "sgit",
+    "huma",
     "git",
     "ai",
     "coding-agent",
@@ -210,10 +213,11 @@ const npmPkg = {
     "antigravity",
     "claude-code",
     "codex",
+    "cloudflare-workers",
+    "self-hosted",
     "webdav",
     "r2",
     "s3",
-    "rclone",
   ],
   repository: {
     type: "git",

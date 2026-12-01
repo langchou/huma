@@ -1,14 +1,14 @@
-import type { SgitRepository } from "@sgit/core";
+import type { HumaRepository } from "@huma/core";
 
 /**
- * Determines whether the local sgit repository is still in its pristine, empty
- * post-`sgit init` bootstrap state with zero user sessions and no common ancestor
+ * Determines whether the local huma repository is still in its pristine, empty
+ * post-`huma init` bootstrap state with zero user sessions and no common ancestor
  * with the remote history. Only in this strictly verified case may `pull` safely
  * adopt the remote branch tip instead of treating the independent init commit as a
  * true divergence.
  */
 export async function canSafelyAdoptRemoteHistory(
-  repo: SgitRepository,
+  repo: HumaRepository,
   localCommit: string,
   remoteCommit: string,
 ): Promise<boolean> {
@@ -29,18 +29,18 @@ export async function canSafelyAdoptRemoteHistory(
     return false;
   }
 
-  // Must have only the single initial bootstrap commit created by `sgit init`
+  // Must have only the single initial bootstrap commit created by `huma init`
   const entries = await repo.git.log({ limit: 2, ref: localCommit });
   if (entries.length !== 1) {
     return false;
   }
 
   const onlyCommit = entries[0]!;
-  return onlyCommit.subject.startsWith("sgit: initialize session repository");
+  return onlyCommit.subject.startsWith("huma: initialize session repository");
 }
 
 export async function adoptRemoteBranchTip(
-  repo: SgitRepository,
+  repo: HumaRepository,
   branch: string,
   remoteCommit: string,
 ): Promise<void> {

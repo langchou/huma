@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SgitRepository } from "@sgit/core";
+import { HumaRepository } from "@huma/core";
 import {
   addRemote,
   createStorageTransport,
@@ -30,7 +30,7 @@ function createTempDir(prefix: string): string {
 }
 
 async function createBareGitRemote(): Promise<string> {
-  const dir = createTempDir("sgit-bare-remote-");
+  const dir = createTempDir("huma-bare-remote-");
   const proc = Bun.spawn(["git", "-C", dir, "init", "--bare", "-b", "main"], {
     stdout: "pipe",
     stderr: "pipe",
@@ -50,7 +50,7 @@ function createMockRclone(remotes: string[] = ["gdrive", "r2"]): {
   binPath: string;
   cloudRoot: string;
 } {
-  const root = createTempDir("sgit-mock-rclone-");
+  const root = createTempDir("huma-mock-rclone-");
   const cloudRoot = join(root, "cloud");
   mkdirSync(cloudRoot, { recursive: true });
   const binPath = join(root, "mock-rclone");
@@ -142,11 +142,11 @@ afterEach(() => {
 describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
   test("Native Git transport syncs multi-device sessions, large blobs, checkpoints, and auto-forks on divergence", async () => {
     const bareRemote = await createBareGitRemote();
-    const homeA = createTempDir("sgit-git-macA-");
-    const homeB = createTempDir("sgit-git-macB-");
+    const homeA = createTempDir("huma-git-macA-");
+    const homeB = createTempDir("huma-git-macB-");
 
-    const repoA = new SgitRepository({ sgitHome: homeA });
-    const repoB = new SgitRepository({ sgitHome: homeB });
+    const repoA = new HumaRepository({ humaHome: homeA });
+    const repoB = new HumaRepository({ humaHome: homeB });
 
     await repoA.init({ deviceId: "mac-a", blobThresholdBytes: 64 });
     await repoB.init({ deviceId: "mac-b", blobThresholdBytes: 64 });
@@ -185,8 +185,8 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     // Pull on B -> notice B has a different root init commit, so first let's align B by checking divergence or cloning from A's history
     // Actually: B initialized its own independent root commit! In real multi-device onboarding, B pulls into an empty repo or shares history.
     // Let's simulate Device B joining from remote (fresh repo with shared history) AND test independent divergence!
-    const homeB2 = createTempDir("sgit-git-macB2-");
-    const repoB2 = new SgitRepository({ sgitHome: homeB2 });
+    const homeB2 = createTempDir("huma-git-macB2-");
+    const repoB2 = new HumaRepository({ humaHome: homeB2 });
     await repoB2.init({ deviceId: "mac-b2", blobThresholdBytes: 64 });
     await addRemote(repoB2, "origin", bareRemote);
     const transportB2 = createStorageTransport(repoB2, "origin");
@@ -235,16 +235,16 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
 
   test("rclone Bundle Transport syncs multi-device bundles, blobs, checkpoints, divergence auto-fork, and switches backends", async () => {
     const mock = createMockRclone(["gdrive", "r2"]);
-    const homeA = createTempDir("sgit-rc-macA-");
-    const homeB = createTempDir("sgit-rc-macB-");
+    const homeA = createTempDir("huma-rc-macA-");
+    const homeB = createTempDir("huma-rc-macB-");
 
-    const repoA = new SgitRepository({ sgitHome: homeA });
-    const repoB = new SgitRepository({ sgitHome: homeB });
+    const repoA = new HumaRepository({ humaHome: homeA });
+    const repoB = new HumaRepository({ humaHome: homeB });
     await repoA.init({ deviceId: "mac-a", blobThresholdBytes: 64 });
     await repoB.init({ deviceId: "mac-b", blobThresholdBytes: 64 });
 
-    await addRemote(repoA, "origin", "rclone://gdrive/sgit");
-    await addRemote(repoB, "origin", "rclone://gdrive/sgit");
+    await addRemote(repoA, "origin", "rclone://gdrive/huma");
+    await addRemote(repoB, "origin", "rclone://gdrive/huma");
 
     const rcloneOpts = { rcloneBin: mock.binPath };
     const transportA = createStorageTransport(repoA, "origin", rcloneOpts) as RcloneStorageTransport;
@@ -273,9 +273,9 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     expect(push1.updated).toBe(true);
     expect(push1.manifestGeneration).toBe(1);
     expect(push1.blobsUploaded).toBe(1);
-    expect(existsSync(join(mock.cloudRoot, "gdrive", "sgit", "manifest.json"))).toBe(true);
+    expect(existsSync(join(mock.cloudRoot, "gdrive", "huma", "manifest.json"))).toBe(true);
     // Advisory lock MUST be cleaned up after push
-    expect(existsSync(join(mock.cloudRoot, "gdrive", "sgit", "locks", "sync.lock.json"))).toBe(false);
+    expect(existsSync(join(mock.cloudRoot, "gdrive", "huma", "locks", "sync.lock.json"))).toBe(false);
 
     // Idempotent second push -> no-op, generation stays 1
     const pushNoop = await transportA.push();
@@ -324,7 +324,7 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     expect(pushB4.deviceBranchCreated).toBe("device/mac-b/main");
     expect(pushB4.manifestGeneration).toBe(4);
 
-    // Switch remote backend from rclone://gdrive/sgit -> local bare Git repo seamlessly!
+    // Switch remote backend from rclone://gdrive/huma -> local bare Git repo seamlessly!
     const bareGit = await createBareGitRemote();
     const switched = await setRemoteUrl(repoA, "origin", bareGit);
     expect(switched.kind).toBe("git");
@@ -336,18 +336,18 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
 
   test("rclone optimistic lock rejects active remote lock and recovers expired lock", async () => {
     const mock = createMockRclone(["gdrive"]);
-    const homeA = createTempDir("sgit-rc-lock-");
-    const repoA = new SgitRepository({ sgitHome: homeA });
+    const homeA = createTempDir("huma-rc-lock-");
+    const repoA = new HumaRepository({ humaHome: homeA });
     await repoA.init({ deviceId: "mac-lock" });
-    await addRemote(repoA, "origin", "rclone://gdrive/sgit");
+    await addRemote(repoA, "origin", "rclone://gdrive/huma");
 
-    const transport = new RcloneStorageTransport(repoA, "origin", "rclone://gdrive/sgit", {
+    const transport = new RcloneStorageTransport(repoA, "origin", "rclone://gdrive/huma", {
       rcloneBin: mock.binPath,
       maxLockRetries: 1,
     });
 
-    const lockFile = join(mock.cloudRoot, "gdrive", "sgit", "locks", "sync.lock.json");
-    mkdirSync(join(mock.cloudRoot, "gdrive", "sgit", "locks"), { recursive: true });
+    const lockFile = join(mock.cloudRoot, "gdrive", "huma", "locks", "sync.lock.json");
+    mkdirSync(join(mock.cloudRoot, "gdrive", "huma", "locks"), { recursive: true });
 
     // Active non-expired lock held by another device -> must fail with OptimisticLockConflictError
     writeFileSync(
@@ -377,7 +377,7 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     expect(res.updated).toBe(true);
     expect(res.manifestGeneration).toBe(1);
     expect(existsSync(lockFile)).toBe(false);
-    expect(readFileSync(join(mock.cloudRoot, "gdrive", "sgit", "manifest.json"), "utf-8")).toContain(
+    expect(readFileSync(join(mock.cloudRoot, "gdrive", "huma", "manifest.json"), "utf-8")).toContain(
       '"generation": 1',
     );
   });

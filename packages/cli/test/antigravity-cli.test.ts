@@ -14,9 +14,9 @@ function createTempDir(prefix: string): string {
   return dir;
 }
 
-async function runSgit(
+async function runHuma(
   args: string[],
-  options: { sgitHome: string; harnessHome: string; cwd: string },
+  options: { humaHome: string; harnessHome: string; cwd: string },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn(["bun", "run", CLI_ENTRY, ...args], {
     cwd: options.cwd,
@@ -24,8 +24,8 @@ async function runSgit(
     stderr: "pipe",
     env: {
       ...process.env,
-      SGIT_HOME: options.sgitHome,
-      SGIT_HARNESS_HOME: options.harnessHome,
+      HUMA_HOME: options.humaHome,
+      HUMA_HARNESS_HOME: options.harnessHome,
       ANTIGRAVITY_LS_ADDRESS: "",
       ANTIGRAVITY_CSRF_TOKEN: "",
       NO_COLOR: "1",
@@ -40,7 +40,7 @@ async function runSgit(
 }
 
 async function createRepo(): Promise<string> {
-  const dir = join(createTempDir("sgit-p2-repo-"), "sample-service");
+  const dir = join(createTempDir("huma-p2-repo-"), "sample-service");
   mkdirSync(dir, { recursive: true });
   const run = async (args: string[]) => {
     const proc = Bun.spawn(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" });
@@ -63,7 +63,7 @@ function seedAntigravityHome(projectDir: string): {
   convId: string;
   transcriptPath: string;
 } {
-  const harnessHome = createTempDir("sgit-p2-harness-");
+  const harnessHome = createTempDir("huma-p2-harness-");
   const agyDir = join(harnessHome, ".gemini", "antigravity");
   const convId = "44444444-5555-6666-7777-888888888888";
   const convBrain = join(agyDir, "brain", convId);
@@ -135,18 +135,18 @@ afterEach(() => {
   }
 });
 
-describe("sgit CLI Phase 2 Antigravity integration", () => {
+describe("huma CLI Phase 2 Antigravity integration", () => {
   test("list -> commit -> incremental commit -> diff -> historical checkout", async () => {
     const projectDir = await createRepo();
-    const sgitHome = createTempDir("sgit-p2-home-");
+    const humaHome = createTempDir("huma-p2-home-");
     const { harnessHome, convId, transcriptPath } = seedAntigravityHome(projectDir);
-    const ctx = { sgitHome, harnessHome, cwd: projectDir };
+    const ctx = { humaHome, harnessHome, cwd: projectDir };
 
     // 1. init
-    expect((await runSgit(["init", "--device-id", "mac-p2"], ctx)).exitCode).toBe(0);
+    expect((await runHuma(["init", "--device-id", "mac-p2"], ctx)).exitCode).toBe(0);
 
     // 2. list shows untracked live Antigravity session
-    const list1 = await runSgit(["list", "--json"], ctx);
+    const list1 = await runHuma(["list", "--json"], ctx);
     expect(list1.exitCode).toBe(0);
     const list1Json = JSON.parse(list1.stdout);
     expect(list1Json.sessions).toHaveLength(0);
@@ -154,7 +154,7 @@ describe("sgit CLI Phase 2 Antigravity integration", () => {
     expect(list1Json.untrackedLiveSessions[0].summary.conversationId).toBe(convId);
 
     // 3. commit automatically ingests Antigravity session + artifacts
-    const commit1 = await runSgit(["commit", "-m", "Capture billing session", "--json"], ctx);
+    const commit1 = await runHuma(["commit", "-m", "Capture billing session", "--json"], ctx);
     expect(commit1.exitCode).toBe(0);
     const commit1Json = JSON.parse(commit1.stdout);
     expect(commit1Json.committed).toBe(true);
@@ -163,12 +163,12 @@ describe("sgit CLI Phase 2 Antigravity integration", () => {
     expect(commit1Json.ingestion.totalArtifactsWritten).toBe(1);
 
     // 4. immediate second commit is a clean no-op
-    const commitNoop = await runSgit(["commit", "--json"], ctx);
+    const commitNoop = await runHuma(["commit", "--json"], ctx);
     expect(commitNoop.exitCode).toBe(0);
     expect(JSON.parse(commitNoop.stdout).committed).toBe(false);
 
     // 5. checkpoint v1
-    const cp1 = await runSgit(["checkpoint", "billing-v1", "--json"], ctx);
+    const cp1 = await runHuma(["checkpoint", "billing-v1", "--json"], ctx);
     expect(cp1.exitCode).toBe(0);
 
     // 6. append a new live turn and run incremental commit
@@ -186,7 +186,7 @@ describe("sgit CLI Phase 2 Antigravity integration", () => {
         "\n",
     );
 
-    const commit2 = await runSgit(["commit", "-m", "Add metrics turn", "--json"], ctx);
+    const commit2 = await runHuma(["commit", "-m", "Add metrics turn", "--json"], ctx);
     expect(commit2.exitCode).toBe(0);
     const commit2Json = JSON.parse(commit2.stdout);
     expect(commit2Json.committed).toBe(true);
@@ -194,14 +194,14 @@ describe("sgit CLI Phase 2 Antigravity integration", () => {
     expect(commit2Json.ingestion.totalTurnsAdded).toBe(1);
 
     // 7. diff billing-v1..HEAD shows exact incremental turn
-    const diffRes = await runSgit(["diff", "billing-v1", "HEAD", "--json"], ctx);
+    const diffRes = await runHuma(["diff", "billing-v1", "HEAD", "--json"], ctx);
     expect(diffRes.exitCode).toBe(0);
     const diffJson = JSON.parse(diffRes.stdout);
     expect(diffJson.projects[0].sessions[0].turns).toHaveLength(1);
     expect(diffJson.projects[0].sessions[0].turns[0].contentPreview).toContain("Prometheus");
 
     // 8. checkout historical billing-v1 snapshot to portable Handoff bundle
-    const checkoutHist = await runSgit(
+    const checkoutHist = await runHuma(
       ["checkout", "billing-v1:refactor-billing-pipeline", "--handoff-only", "--json"],
       ctx,
     );
@@ -216,7 +216,7 @@ describe("sgit CLI Phase 2 Antigravity integration", () => {
     expect(handoffText).toContain("billing_spec.md");
 
     // 9. checkout HEAD session to codex cross-harness handoff
-    const checkoutCodex = await runSgit(
+    const checkoutCodex = await runHuma(
       ["checkout", "refactor-billing-pipeline", "--to", "codex", "--json"],
       ctx,
     );

@@ -1,7 +1,7 @@
 import {
   type HistoricalSessionSnapshot,
   materializeHandoffBundle,
-} from "@sgit/core";
+} from "@huma/core";
 import type { RestoreSessionOptions, RestoreSessionResult } from "../types.ts";
 
 export interface ConversationServiceConfig {
@@ -141,10 +141,10 @@ export async function restoreToAntigravity(
         : undefined;
 
     const projectId = options.projectId ?? envConfig.defaultProjectId ?? metadataProjectId;
-    const tags = Array.from(new Set(["sgit", "sgit-restored", ...snapshot.meta.tags]));
+    const tags = Array.from(new Set(["huma", "huma-restored", ...snapshot.meta.tags]));
 
     const payload: CreateConversationRequest = {
-      title: `[sgit] ${snapshot.meta.title}`,
+      title: `[huma] ${snapshot.meta.title}`,
       model: options.model ?? "pro",
       tags,
       ...(projectId ? { projectId } : {}),

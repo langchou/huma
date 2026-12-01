@@ -1,4 +1,4 @@
-import type { HarnessConfigEntry, HarnessType } from "@sgit/core";
+import type { HarnessConfigEntry, HarnessType } from "@huma/core";
 import { createAntigravityAdapter } from "./antigravity/adapter.ts";
 import {
   createClaudeCodeDetector,

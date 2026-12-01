@@ -3,17 +3,17 @@ import { join, posix, resolve } from "node:path";
 
 export const GLOBAL_PROJECT_FINGERPRINT = "_global";
 export const DEFAULT_BLOB_THRESHOLD_BYTES = 1024 * 1024; // 1 MiB
-export const SGIT_SCHEMA_VERSION = 1 as const;
+export const HUMA_SCHEMA_VERSION = 1 as const;
 
-export function resolveSgitHome(override?: string): string {
-  const raw = override ?? process.env.SGIT_HOME;
+export function resolveHumaHome(override?: string): string {
+  const raw = override ?? process.env.HUMA_HOME;
   if (raw && raw.trim().length > 0) {
     return resolve(raw.trim());
   }
-  return join(homedir(), ".sgit");
+  return join(homedir(), ".huma");
 }
 
-export interface SgitPaths {
+export interface HumaPaths {
   readonly home: string;
   readonly configPath: string;
   readonly credentialsPath: string;
@@ -27,10 +27,11 @@ export interface SgitPaths {
   readonly cacheDir: string;
   readonly blobsCacheDir: string;
   readonly bundlesCacheDir: string;
+  readonly serverDataDir: string;
 }
 
-export function createSgitPaths(sgitHome?: string): SgitPaths {
-  const home = resolveSgitHome(sgitHome);
+export function createHumaPaths(humaHome?: string): HumaPaths {
+  const home = resolveHumaHome(humaHome);
   const repoDir = join(home, "repo");
   const cacheDir = join(home, "cache");
 
@@ -43,11 +44,12 @@ export function createSgitPaths(sgitHome?: string): SgitPaths {
     daemonStatePath: join(home, "daemon-state.json"),
     daemonLogPath: join(home, "daemon.log"),
     repoDir,
-    repoConfigPath: join(repoDir, "sgit.json"),
+    repoConfigPath: join(repoDir, "huma.json"),
     projectsDir: join(repoDir, "projects"),
     cacheDir,
     blobsCacheDir: join(cacheDir, "blobs"),
     bundlesCacheDir: join(cacheDir, "bundles"),
+    serverDataDir: join(home, "server-data"),
   };
 }
 
@@ -87,10 +89,10 @@ export function getBlobStorageKey(sha256: string): string {
   return posix.join("blobs", "sha256", sha256.slice(0, 2), sha256);
 }
 
-export function toRepoAbsPath(paths: SgitPaths, repoRelPath: string): string {
+export function toRepoAbsPath(paths: HumaPaths, repoRelPath: string): string {
   return join(paths.repoDir, ...repoRelPath.split("/"));
 }
 
-export function getBlobCacheAbsPath(paths: SgitPaths, sha256: string): string {
+export function getBlobCacheAbsPath(paths: HumaPaths, sha256: string): string {
   return join(paths.blobsCacheDir, "sha256", sha256.slice(0, 2), sha256);
 }

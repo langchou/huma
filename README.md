@@ -1,160 +1,200 @@
 <div align="center">
 
-# `sgit`
+# `huma`
 
-**Git-native version control for your AI coding sessions.**
+**Git-native AI coding session version control & self-hostable session hub.**
 
-Branch, checkpoint, diff, sync, and hand off AI coding conversations across machines, cloud backends, and harnesses — without ever polluting your code repositories.
+Branch, checkpoint, diff, sync, browse, and hand off AI coding conversations across machines, harnesses, and clouds — without ever polluting your code repositories.
 
-[![CI](https://github.com/langchou/sgit/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/sgit/actions/workflows/ci.yml)
-[![Release](https://github.com/langchou/sgit/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/sgit/actions/workflows/release.yml)
-[![npm version](https://img.shields.io/npm/v/sgit-cli.svg)](https://www.npmjs.com/package/sgit-cli)
+[![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
+[![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** · [简体中文](./README.zh-CN.md)
 
-[AI Quick Start](#-ai-agent-quick-start) · [Install](#-installation) · [Storage Backends](#-bring-your-own-storage) · [CLI Usage](#-usage) · [Architecture](#-architecture) · [Roadmap](#-roadmap)
+[Install](#-installation) · [Huma Host](#-huma-host-your-personal-session-hub) · [Connect a Second Device](#-connect-a-second-computer-in-1-command) · [BYO Storage](#%EF%B8%8F-bring-your-own-storage) · [CLI Usage](#-usage) · [Architecture](#-architecture)
 
 </div>
 
 ---
 
 ```bash
-$ cd ~/code/my-app
-$ sgit status
-sgit on branch main @ f5c4ec9
-Project: my-app [my-app-217375793d43] (tracked)
-Live Harness Sessions (1 found, 1 unsynced):
-  [new] [antigravity] Refactor Auth Pipeline 46068662 · 156 steps
+# 1. Deploy your own Huma Host + Web Portal to Cloudflare Workers & R2
+#    (opens your browser for Cloudflare OAuth — zero manual API key setup)
+$ huma host deploy
+Huma Host deployed to Cloudflare Workers + R2!
+  Web Portal:  https://huma-host.you.workers.dev
+  R2 Bucket:   huma-storage
+  Local CLI:   bound remote origin → huma://huma-host.you.workers.dev
 
-$ sgit commit -m "Finalize JWT rotation design"
-Ingested live sessions: 1 new, 0 updated (+41 turn(s), 2 artifact(s))
-[main 1803161] Finalize JWT rotation design
+# 2. Snapshot & sync your AI coding sessions
+$ huma sync
+Committed [main 1803161] huma: sync snapshot (+41 turn(s), 2 artifact(s))
+Push [huma] origin/main — Pushed bundle + Web Portal index
 
-$ sgit checkpoint v1-auth -m "Baseline before experimenting with passkeys"
-$ sgit branch exp/passkeys v1-auth -c
-$ sgit diff main exp/passkeys
-Session Diff: main → exp/passkeys (3 file(s))
-[~] Project my-app [my-app-217375793d43]
-  [~] Session refactor-auth-pipeline — Refactor Auth Pipeline
-    Turns (1):
-      + #0042 [assistant] (gemini-4-neon) Switch refresh flow to WebAuthn passkeys
-
-$ sgit sync                         # Push to Git / WebDAV / R2 / S3 / rclone
-$ sgit checkout v1-auth:refactor-auth-pipeline --to claude-code
+# 3. On any other laptop: 1 command opens your browser for 1-click approval & clones everything
+$ huma login https://huma-host.you.workers.dev --clone
+$ huma checkout refactor-auth-pipeline --to claude-code
 ```
 
 ---
 
-## Why `sgit`?
+## Why `huma`?
 
-Modern AI-assisted development produces some of your highest-value engineering context — architectural trade-offs, debugging trails, plans, and generated artifacts — yet today it lives in fragile, machine-local silos:
+AI-assisted coding produces high-value engineering context — architectural trade-offs, debugging trails, plans, and artifacts — yet today it is trapped in fragile, machine-local silos:
 
-| Pain Point | How `sgit` Solves It |
+| Pain Point | How `huma` Solves It |
 | :--- | :--- |
-| **Switch laptops or reinstall your IDE → context gone** | Every conversation is normalized into a Git-tracked Canonical IR (`~/.sgit/repo/`) and synced automatically via `sgit daemon`. |
-| **Sessions shouldn't clutter your business code repo** | Zero files written inside your project directory. `sgit` links sessions to projects automatically via **Git Root Commit + normalized Remote URL fingerprint**. |
-| **Concurrent work across two laptops causes overwrite conflicts** | Each turn is stored as an individual file (`0001_<device>_<hash>.json`), and divergent pushes automatically fork to `device/<deviceId>/<branch>` — never force-overwriting another machine's work. |
-| **Locked into one cloud vendor or third-party sync tool** | Built-in zero-dependency **Native Git**, **Native WebDAV** (HTTP `ETag`/`If-Match` CAS), and **Native S3 / Cloudflare R2 / MinIO** (`Bun.S3Client`), plus optional `rclone://` for 70+ cloud drives. Switch backends with one command. |
-| **Want to continue an old checkpoint in another AI harness** | `sgit checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into a live Antigravity conversation or portable `HANDOFF.md` bundle. |
-
----
-
-## 🤖 AI Agent Quick Start
-
-Don't configure it by hand — paste this prompt directly into **Antigravity**, **Claude Code**, **Codex CLI**, **Cursor**, or **Windsurf**, and let your agent install and configure `sgit` for you:
-
-```text
-Please install and set up sgit (Git-native AI coding session version control) on my machine:
-1. Install the `sgit` CLI globally using the best option for this environment:
-   - With Bun: `bun install -g sgit-cli`
-   - With npm: `npm install -g sgit-cli`
-   - Or standalone binary (no Node/Bun needed): `curl -fsSL https://raw.githubusercontent.com/langchou/sgit/main/install.sh | sh`
-2. Verify installation with `sgit --version` (if installed via install.sh, ensure ~/.local/bin is in PATH).
-3. Run `sgit init` to initialize ~/.sgit/ and detect installed AI harnesses.
-4. Run `sgit status` and `sgit list --all` to show detected projects and existing sessions.
-5. Ask me which storage backend I want to use (GitHub/GitLab private repo, WebDAV, Cloudflare R2 / S3 / MinIO, or rclone), then configure `sgit remote add origin ...`, test with `sgit remote verify origin`, run an initial `sgit sync`, and ask if I want background auto-sync enabled via `sgit daemon start`.
-```
+| **Hard to clone sessions on a new machine with raw disks** | **Huma Host** gives you a GitHub-like Web Portal + sync API (`Cloudflare Workers + R2` or `Docker` / `huma serve`). New computers onboard with `huma login <url> --clone` and 1-click browser approval. |
+| **Too many API keys & CLI configs just to deploy a host** | `huma host deploy` opens your browser for Cloudflare OAuth (`wrangler login`), provisions the R2 bucket, deploys your Worker + Web Portal, and binds your local CLI automatically. |
+| **Sessions shouldn't clutter your business code repo** | Zero files written inside your project directory. `huma` links sessions to projects automatically via **Git Root Commit + normalized Remote URL fingerprint** inside isolated `~/.huma/repo/`. |
+| **Concurrent work across two laptops causes overwrites** | Every turn is an individual file (`0001_<device>_<hash>.json`), and divergent pushes auto-fork to `device/<deviceId>/<branch>` — never force-overwriting another machine's work. |
+| **Locked into one hosting model or cloud vendor** | Use **Huma Host** (Cloudflare Workers / Docker / `huma serve`) OR hot-switch anytime to **Native Git**, **Native WebDAV**, **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
+| **Want to continue an old checkpoint in another AI harness** | `huma checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into a live Antigravity conversation or portable `HANDOFF.md` bundle. |
 
 ---
 
 ## ⚡ Installation
 
-### Bun / npm (Recommended)
+### Standalone Binary (macOS / Linux — Recommended)
 
 ```bash
-# Global install via Bun (runs bundled CLI directly, zero extra download)
-bun install -g sgit-cli
-
-# Global install via npm (uses Bun if available, or auto-fetches standalone binary on pure Node)
-npm install -g sgit-cli
-
-# Or run without installing
-bunx sgit-cli status
-npx sgit-cli status
+curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 ```
 
-### Standalone Binary Installer (macOS / Linux — No Node or Bun Required)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/langchou/sgit/main/install.sh | sh
-```
-
-The installer detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies SHA-256 against GitHub Releases, and installs into `~/.local/bin/sgit` (with automatic source-build fallback if a prebuilt binary isn't published yet).
+Automatically detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies SHA-256 checksums against GitHub Releases, and installs into `~/.local/bin/huma` (with automatic source-build fallback). The standalone binary also embeds the Cloudflare Worker bundle so `huma host deploy` works anywhere without cloning this repository.
 
 <details>
-<summary>Installer options & building from source</summary>
+<summary>Alternative: Bun / npm or build from source</summary>
 
 ```bash
-# Custom install directory or version
-SGIT_INSTALL_DIR=/usr/local/bin SGIT_VERSION=v0.1.0 \
-  curl -fsSL https://raw.githubusercontent.com/langchou/sgit/main/install.sh | sh
+# Global install via Bun or npm
+bun install -g huma-git
+npm install -g huma-git
+
+# Custom installer directory or version
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.0 \
+  curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
-git clone https://github.com/langchou/sgit.git
-cd sgit
+git clone https://github.com/langchou/huma.git
+cd huma
 bun install
 bun run build:binary
-install -m 755 dist/sgit ~/.local/bin/sgit
+install -m 755 dist/huma ~/.local/bin/huma
 ```
 
 </details>
 
 ---
 
+## 🌐 Huma Host (Your Personal Session Hub)
+
+Huma Host is a single lightweight **Hono** server with a built-in **Web Portal** where you can browse Projects, Sessions, Turns, `context.md`, Artifacts, Branches, Checkpoints, manage per-device API tokens, and copy 1-click `huma checkout` / `huma login` commands.
+
+### Option A: 1-Command Deploy to Cloudflare Workers + R2 (Browser OAuth)
+
+No manual API tokens or dashboard clicks — `huma` opens your browser for Cloudflare OAuth, creates your R2 bucket, sets your `HUMA_ADMIN_TOKEN`, deploys the Worker, and binds your local CLI:
+
+```bash
+huma host deploy
+```
+
+<details>
+<summary>Cloudflare deploy options</summary>
+
+```bash
+huma host deploy \
+  --name my-huma-hub \
+  --bucket my-huma-storage \
+  --remote origin
+```
+
+</details>
+
+### Option B: Self-Host with Docker (VPS / Homelab / NAS)
+
+```bash
+git clone https://github.com/langchou/huma.git
+cd huma
+docker compose up -d
+```
+
+Open `http://localhost:8787` (check `docker compose logs huma-host` for the auto-generated `HUMA_ADMIN_TOKEN`, or pass your own via `.env`).
+
+### Option C: Local Single-Process Server
+
+```bash
+huma serve --host 0.0.0.0 --port 8787 --open
+```
+
+---
+
+## 💻 Connect a Second Computer in 1 Command
+
+On any new laptop or workstation:
+
+```bash
+# 1. Install huma
+curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
+
+# 2. Authenticate via 1-click browser approval & pull all sessions
+huma login https://huma-host.you.workers.dev --clone
+
+# 3. Inspect, resume, and enable automatic background sync
+huma list --all
+huma checkout <session-slug>
+huma daemon start
+```
+
+> **Headless / SSH machines?** Mint a revocable device token in the Huma Hub Web Portal (`+ Connect Device` or `Tokens`) and run:
+> ```bash
+> huma login https://huma-host.you.workers.dev --token huma_tok_... --clone
+> ```
+
+---
+
 ## ☁️ Bring Your Own Storage
 
-Switch storage backends at any time with `sgit remote set-url origin <new-url>`. Secrets are isolated locally in `~/.sgit/credentials.json` (`0600`) and never committed to Git.
+Prefer direct cloud storage without running a host server? Huma keeps all zero-dependency BYO backends — hot-switch anytime with `huma remote set-url origin <url>`. Secrets stay isolated in `~/.huma/credentials.json` (`0600`).
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
-| **Native Git** (GitHub / GitLab / SSH / NAS) | `git@github.com:...` / `https://...` | `git` only | Git fast-forward + device branch auto-fork |
+| **Huma Host** (Cloudflare Workers / Docker / `huma serve`) | `https://...` / `huma://...` | **None** | Web Portal + Device OAuth + HTTP `ETag` CAS + Blob Store |
+| **Native Git** (GitHub / GitLab / SSH / NAS) | `git@github.com:...` / `https://...git` | `git` only | Git fast-forward + device branch auto-fork |
 | **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist) | `webdavs://...` / `webdav://...` | **None** | Auto `MKCOL` + HTTP `ETag`/`If-Match` CAS + Blob Store |
 | **Native S3 / Cloudflare R2 / MinIO / OSS** | `r2://...` / `s3://...` | **None** | `Bun.S3Client` SigV4 + Manifest CAS + Blob Store |
-| **rclone** (Google Drive / OneDrive / Dropbox / `crypt`) | `rclone://<remote>/<path>` | `rclone` CLI | Bundle transport + Advisory lease CAS + Blob Store |
+| **Optional `rclone://`** (Google Drive / OneDrive / `crypt`) | `rclone://<remote>/<path>` | `rclone` CLI | Bundle transport + Advisory lease CAS + Blob Store |
 
 ```bash
 # Native WebDAV (Jianguoyun / Nextcloud / Synology NAS / Alist)
-sgit remote add origin webdavs://dav.example.com/dav/sgit \
+huma remote add origin webdavs://dav.example.com/dav/huma \
   --username alice --password app-password
 
-# Native Cloudflare R2 (zero rclone required)
-sgit remote add origin r2://my-sgit-bucket/sessions \
+# Native Cloudflare R2 / S3 / MinIO
+huma remote add origin r2://my-huma-bucket/sessions \
   --account-id <cf-account-id> --access-key <key> --secret-key <secret>
 
-# Native S3 / MinIO / Aliyun OSS
-sgit remote add origin s3://my-bucket/sgit \
-  --endpoint https://minio.example.com --access-key <key> --secret-key <secret>
-
 # Native Git (private GitHub/GitLab repo)
-sgit remote add origin git@github.com:you/my-ai-sessions.git
-
-# Optional rclone (Google Drive, OneDrive, rclone crypt, etc.)
-sgit remote add origin rclone://gdrive/sgit
+huma remote add origin git@github.com:you/my-ai-sessions.git
 
 # Verify & hot-switch anytime
-sgit remote verify origin
-sgit remote set-url origin r2://my-sgit-bucket/sessions --account-id <id> --access-key <k> --secret-key <s>
+huma remote verify origin
+```
+
+---
+
+## 🤖 AI Agent Quick Start
+
+Paste this prompt into **Antigravity**, **Claude Code**, **Codex CLI**, or **Cursor** to let your coding agent set everything up for you:
+
+```text
+Please install and set up huma (Git-native AI coding session version control & hub) on my machine:
+1. Install `huma` using: `curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh`
+2. Verify installation with `huma --version` (add ~/.local/bin to PATH if needed).
+3. Run `huma init` to initialize ~/.huma/ and detect installed AI harnesses.
+4. Run `huma status` and `huma list --all` to show detected projects and existing sessions.
+5. Ask me if I want to deploy a personal Huma Host to Cloudflare Workers + R2 (`huma host deploy`), connect to an existing Huma Host (`huma login <url> --clone`), or attach a BYO backend (WebDAV / R2 / S3 / Git), then help me run an initial `huma sync` and `huma daemon start`.
 ```
 
 ---
@@ -164,51 +204,46 @@ sgit remote set-url origin r2://my-sgit-bucket/sessions --account-id <id> --acce
 ### Daily Workflow
 
 ```bash
-# 1. Initialize once per machine
-sgit init
+# Initialize once per machine
+huma init
 
-# 2. Inside any project directory, inspect live harness sessions & repo status
-sgit status
-sgit list                  # Current project (all harnesses aggregated)
-sgit list --all            # Every project + _global sessions
+# Inside any project directory, inspect live harness sessions & repo status
+huma status
+huma list                  # Current project (all harnesses aggregated)
+huma list --all            # Every project + _global sessions
 
-# 3. Incrementally snapshot live sessions (idempotent — only new turns/artifacts are written)
-sgit commit -m "Capture auth refactor discussion"
-sgit commit --all          # Snapshot across all projects
+# Incrementally snapshot live sessions (idempotent)
+huma commit -m "Capture auth refactor discussion"
+huma commit --all          # Snapshot across all projects
 
-# 4. Sync manually or turn on the background daemon
-sgit sync                  # Ingest → Commit → Pull (FF) → Push (or auto-fork on diverge)
-sgit daemon start          # Auto-watch + auto-snapshot + auto-sync every 30s
-sgit daemon status
-sgit daemon stop
-
-# 5. Join from a second computer in one command
-sgit clone webdavs://dav.example.com/dav/sgit --username alice --password app-password
-sgit list --all
-sgit checkout <session-slug>
+# Sync manually or turn on the background daemon
+huma sync                  # Ingest → Commit → Pull (FF) → Push (auto-fork on diverge)
+huma daemon start          # Auto-watch + auto-snapshot + auto-sync every 30s
+huma daemon status
+huma daemon stop
 ```
 
 ### Branching, Checkpoints, Semantic Diff & Time-Travel Checkout
 
 ```bash
 # Tag a named milestone (creates annotated tag checkpoint/<name>)
-sgit checkpoint v1-spec -m "API contract approved"
+huma checkpoint v1-spec -m "API contract approved"
 
 # Fork a session branch from a checkpoint
-sgit branch exp/graphql v1-spec -c
+huma branch exp/graphql v1-spec -c
 
 # Inspect structured semantic diff (turns, artifacts, metadata, context.md)
-sgit diff main exp/graphql
-sgit diff main exp/graphql --raw
+huma diff main exp/graphql
+huma diff main exp/graphql --raw
 
 # Inspect commit tree & milestones
-sgit log --graph --all
+huma log --graph --all
 
 # Restore any current or historical session into Antigravity or another harness
-sgit checkout my-session-slug
-sgit checkout v1-spec:my-session-slug --handoff-only
-sgit checkout my-session-slug --to claude-code
-sgit checkout my-session-slug --to codex
+huma checkout my-session-slug
+huma checkout v1-spec:my-session-slug --handoff-only
+huma checkout my-session-slug --to claude-code
+huma checkout my-session-slug --to codex
 ```
 
 <details>
@@ -216,20 +251,25 @@ sgit checkout my-session-slug --to codex
 
 | Command | Description |
 | :--- | :--- |
-| `sgit init` | Initialize `~/.sgit/` and detect installed local AI harnesses |
-| `sgit status [--all] [--no-live]` | Show project fingerprint, pending repo changes, and live harness deltas |
-| `sgit list [--all \| --project <fp>]` | List tracked and live sessions aggregated by project |
-| `sgit commit [-m "..."] [--all \| --conversation <id>]` | Incrementally ingest live harness deltas and commit to `~/.sgit/repo/` |
-| `sgit checkpoint [name] [-m "..."]` | Create a named milestone commit and `checkpoint/<name>` annotated tag |
-| `sgit branch [name] [fromRef] [-c \| -s \| -d]` | List, create, switch, or delete session branches |
-| `sgit diff [refA] [refB] [--raw] [--project]` | Semantic diff of projects, sessions, turns, artifacts, and `context.md` |
-| `sgit log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
-| `sgit checkout <target> [--to <harness>] [--handoff-only]` | Restore a session at `HEAD` or `<ref>:<slug>`, or switch branches |
-| `sgit remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Git, WebDAV, S3/R2, and rclone remotes |
-| `sgit push / pull / sync` | Push, pull, or bidirectionally sync commits, tags, and large blobs |
-| `sgit daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
+| `huma host deploy` | 1-command Cloudflare Workers + R2 deployment with browser OAuth |
+| `huma serve` | Start local / self-hosted Huma Host server + Web Portal |
+| `huma login <hostUrl> [--clone] [--token <tok>]` | Authenticate with Huma Host (1-click browser approval or device token) |
+| `huma logout [remote]` | Clear stored credentials for a remote |
+| `huma clone [url]` | Initialize `~/.huma/` and pull sessions from a Huma Host or storage URL |
+| `huma init` | Initialize `~/.huma/` and detect installed local AI harnesses |
+| `huma status [--all] [--no-live]` | Show project fingerprint, pending repo changes, and live harness deltas |
+| `huma list [--all \| --project <fp>]` | List tracked and live sessions aggregated by project |
+| `huma commit [-m "..."] [--all \| --conversation <id>]` | Incrementally ingest live harness deltas and commit to `~/.huma/repo/` |
+| `huma checkpoint [name] [-m "..."]` | Create a named milestone commit and `checkpoint/<name>` annotated tag |
+| `huma branch [name] [fromRef] [-c \| -s \| -d]` | List, create, switch, or delete session branches |
+| `huma diff [refA] [refB] [--raw] [--project]` | Semantic diff of projects, sessions, turns, artifacts, and `context.md` |
+| `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
+| `huma checkout <target> [--to <harness>] [--handoff-only]` | Restore a session at `HEAD` or `<ref>:<slug>`, or switch branches |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Huma Host, Git, WebDAV, S3/R2, and rclone |
+| `huma push / pull / sync` | Push, pull, or bidirectionally sync commits, tags, blobs, and portal index |
+| `huma daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
 
-All commands support `--json`, `--home <dir>` (or `SGIT_HOME`), and `--cwd <dir>`.
+All commands support `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`.
 
 </details>
 
@@ -239,27 +279,30 @@ All commands support `--json`, `--home <dir>` (or `SGIT_HOME`), and `--cwd <dir>
 
 ```mermaid
 flowchart LR
-    H["AI Harnesses\n(Antigravity · Claude Code · Codex · Gemini CLI)"] --> A["@sgit/adapters\nTranscript & Artifact Parsers"]
-    A --> C["@sgit/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
-    C --> R["~/.sgit/repo/\nIsolated Git Repository"]
-    R --> S["@sgit/storage\nNative Git · WebDAV · S3/R2 · rclone + Blob Store"]
-    D["sgit daemon\nfs.watch + Poll Loop"] -. auto-snapshot & sync .-> A
+    H["AI Harnesses\n(Antigravity · Claude Code · Codex · Gemini CLI)"] --> A["@huma/adapters\nTranscript & Artifact Parsers"]
+    A --> C["@huma/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
+    C --> R["~/.huma/repo/\nIsolated Git Repository"]
+    R --> S["@huma/storage\nHuma HTTP · Native Git · WebDAV · S3/R2 · rclone"]
+    S --> HUB["@huma/server (Hono)\nCloudflare Workers + R2  OR  Docker / huma serve"]
+    HUB --> WEB["Huma Hub Web Portal\nBrowse Sessions · Device Approval · Copy Checkout"]
+    D["huma daemon\nfs.watch + Poll Loop"] -. auto-snapshot & sync .-> A
     D -.-> S
-    C --> O["sgit checkout\nConversationService / agy / Portable HANDOFF.md"]
+    C --> O["huma checkout\nConversationService / agy / Portable HANDOFF.md"]
 ```
 
 <details>
-<summary>Repository & <code>~/.sgit/</code> Layout</summary>
+<summary>Repository & <code>~/.huma/</code> Layout</summary>
 
 ```text
-~/.sgit/
+~/.huma/
 ├── config.json                  # Device ID, default branch, remote URLs (no secrets)
-├── credentials.json             # Local-only secrets (chmod 0600, never synced)
+├── credentials.json             # Local-only secrets & device tokens (chmod 0600, never synced)
 ├── device-paths.json            # Local machine path ↔ project fingerprint map
 ├── daemon.pid / daemon.log      # Background daemon PID, telemetry, and logs
+├── server-data/                 # Default storage directory for local `huma serve`
 ├── cache/                       # Content-addressed blob cache, bundles, checkout handoffs
-└── repo/                        # Real Git repository managed by sgit
-    ├── sgit.json
+└── repo/                        # Real Git repository managed by huma
+    ├── huma.json
     └── projects/
         ├── _global/
         └── <project-fingerprint>/
@@ -267,7 +310,7 @@ flowchart LR
             └── sessions/<session-slug>/
                 ├── meta.yaml
                 ├── turns/0001_<device>_<hash>.json
-                ├── artifacts/   # Large files (>1 MiB) become .sgit-blob.json pointers
+                ├── artifacts/   # Large files (>1 MiB) become .huma-blob.json pointers
                 ├── context.md
                 └── merges/
 ```
@@ -278,10 +321,11 @@ flowchart LR
 
 ## 🗺️ Roadmap
 
-- [x] **Phase 1 — Core Git IR Engine & CLI**: Canonical IR (Zod), cross-machine Git project fingerprinting, `~/.sgit/` isolation, semantic IR diff, `init / status / commit / checkpoint / branch / log / diff`
+- [x] **Phase 1 — Core Git IR Engine & CLI**: Canonical IR (Zod), cross-machine Git project fingerprinting, `~/.huma/` isolation, semantic IR diff, `init / status / commit / checkpoint / branch / log / diff`
 - [x] **Phase 2 — Antigravity Adapter**: Read-only `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + artifact sync, incremental `list / commit / checkout` (`ConversationService` / `agy` / portable Handoff)
-- [x] **Phase 3 — Switchable Storage Backends & Daemon**: Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://` Bundle Transport, large-file Blob Store, and `sgit daemon`
-- [ ] **Phase 4 — Dual-Layer 3-Way `sgit merge`**: Layer 1 lossless structural turn/artifact merge + Layer 2 pluggable LLM (Gemini / Anthropic / OpenAI / Ollama) semantic synthesis & conflict resolution (`--no-llm` fallback)
+- [x] **Phase 3 — Switchable Storage Backends & Daemon**: Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://` Bundle Transport, large-file Blob Store, and `huma daemon`
+- [x] **Phase 3.5 — Huma Host & Browser-First Onboarding**: Dual-runtime Hono server (`Cloudflare Workers + R2` & `Docker` / `huma serve`), built-in Web Portal, `huma host deploy` (browser Cloudflare OAuth), and `huma login --clone` (browser 1-click device approval)
+- [ ] **Phase 4 — Dual-Layer 3-Way `huma merge`**: Layer 1 lossless structural turn/artifact merge + Layer 2 pluggable LLM (Gemini / Anthropic / OpenAI / Ollama) semantic synthesis & conflict resolution (`--no-llm` fallback)
 - [ ] **Phase 5 — Multi-Harness Parsers**: Native transcript ingestion & bidirectional checkout for Claude Code (`~/.claude/projects/`), Codex CLI (`~/.codex/sessions/`), and Gemini CLI
 
 See [DESIGN.md](./DESIGN.md) for the full architecture specification.
@@ -291,13 +335,13 @@ See [DESIGN.md](./DESIGN.md) for the full architecture specification.
 ## 🤝 Contributing & Development
 
 ```bash
-git clone https://github.com/langchou/sgit.git
-cd sgit
+git clone https://github.com/langchou/huma.git
+cd huma
 bun install
 bun run typecheck    # Strict TypeScript check across all workspaces
-bun test             # 27 hermetic unit & integration tests (isolated temp dirs)
-bun run build:binary # Compile standalone single-file executable (dist/sgit)
-bun run build:npm    # Stage publishable sgit-cli npm package (dist/npm)
+bun test             # Full hermetic unit & integration test suite
+bun run build:binary # Compile standalone single-file executable (dist/huma)
+bun run build:npm    # Stage publishable huma-git npm package (dist/npm)
 ```
 
 Issues and PRs are welcome!

@@ -135,7 +135,7 @@ export function readAntigravitySummaries(antigravityDir: string): AntigravitySum
     return querySummariesFromFile(dbPath);
   } catch {
     // Fallback: copy DB + WAL/SHM to isolated temp directory and read snapshot
-    const snapshotDir = mkdtempSync(join(tmpdir(), "sgit-agy-db-"));
+    const snapshotDir = mkdtempSync(join(tmpdir(), "huma-agy-db-"));
     try {
       const dstDb = join(snapshotDir, "conversation_summaries.db");
       copyFileSync(dbPath, dstDb);

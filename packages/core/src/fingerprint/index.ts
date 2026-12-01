@@ -125,13 +125,13 @@ export function computeProjectFingerprint(input: FingerprintInput): string {
 
   let seed: string | null = null;
   if (rootCommit && normalizedRemote) {
-    seed = `sgit:v1:git:${rootCommit}:${normalizedRemote}`;
+    seed = `huma:v1:git:${rootCommit}:${normalizedRemote}`;
   } else if (rootCommit) {
-    seed = `sgit:v1:root:${rootCommit}`;
+    seed = `huma:v1:root:${rootCommit}`;
   } else if (normalizedRemote) {
-    seed = `sgit:v1:remote:${normalizedRemote}`;
+    seed = `huma:v1:remote:${normalizedRemote}`;
   } else if (input.localPath) {
-    seed = `sgit:v1:dir:${resolve(input.localPath)}`;
+    seed = `huma:v1:dir:${resolve(input.localPath)}`;
   }
 
   if (!seed) {

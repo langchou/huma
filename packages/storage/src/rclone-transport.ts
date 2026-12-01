@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SgitRepository } from "@sgit/core";
+import type { HumaRepository } from "@huma/core";
 import {
   type BundleManifest,
   type BundleManifestEntry,
@@ -37,7 +37,7 @@ export class RcloneRunner {
   readonly bin: string;
 
   constructor(bin?: string) {
-    this.bin = bin ?? process.env.SGIT_RCLONE_BIN ?? "rclone";
+    this.bin = bin ?? process.env.HUMA_RCLONE_BIN ?? "rclone";
   }
 
   async exec(args: string[], options?: { allowFailure?: boolean }): Promise<RcloneExecResult> {
@@ -158,7 +158,7 @@ export class RcloneObjectStore implements RemoteObjectStore {
   }
 
   async read(key: string): Promise<ObjectReadResult | null> {
-    const tmpDir = mkdtempSync(join(tmpdir(), "sgit-rclone-get-"));
+    const tmpDir = mkdtempSync(join(tmpdir(), "huma-rclone-get-"));
     try {
       const dst = join(tmpDir, "obj");
       const ok = await this.runner.copyFileDown(this.target(key), dst);
@@ -176,7 +176,7 @@ export class RcloneObjectStore implements RemoteObjectStore {
     bytes: Uint8Array,
     _options?: ObjectWriteOptions,
   ): Promise<{ etag?: string }> {
-    const tmpDir = mkdtempSync(join(tmpdir(), "sgit-rclone-put-"));
+    const tmpDir = mkdtempSync(join(tmpdir(), "huma-rclone-put-"));
     try {
       const src = join(tmpDir, "obj");
       writeFileSync(src, bytes);
@@ -201,7 +201,7 @@ export class RcloneStorageTransport extends ObjectBundleTransport {
   readonly rcloneRemotePath: string;
 
   constructor(
-    repo: SgitRepository,
+    repo: HumaRepository,
     remoteName: string,
     url: string,
     options?: RcloneTransportOptions,

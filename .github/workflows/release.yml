@@ -34,32 +34,31 @@ jobs:
         run: |
           mkdir -p dist-assets
           for entry in \
-            "bun-darwin-arm64:sgit-darwin-arm64" \
-            "bun-darwin-x64:sgit-darwin-x64" \
-            "bun-linux-x64:sgit-linux-x64" \
-            "bun-linux-arm64:sgit-linux-arm64"; do
+            "bun-darwin-arm64:huma-darwin-arm64" \
+            "bun-darwin-x64:huma-darwin-x64" \
+            "bun-linux-x64:huma-linux-x64" \
+            "bun-linux-arm64:huma-linux-arm64"; do
             target="${entry%%:*}"
             artifact="${entry##*:}"
             echo "Building ${artifact} (${target})..."
-            bun build packages/cli/src/index.ts \
-              --compile \
+            bun run scripts/build-binary.ts \
               --target="${target}" \
-              --outfile "dist-assets/${artifact}"
+              --outfile="dist-assets/${artifact}"
             chmod +x "dist-assets/${artifact}"
           done
       - name: Smoke test native linux-x64 binary
-        run: ./dist-assets/sgit-linux-x64 --version
+        run: ./dist-assets/huma-linux-x64 --version
       - name: Generate SHA-256 checksums
         working-directory: dist-assets
         run: |
-          sha256sum sgit-* > checksums.txt
+          sha256sum huma-* > checksums.txt
           cat checksums.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist-assets/sgit-*
+            dist-assets/huma-*
             dist-assets/checksums.txt
             install.sh
 
@@ -79,11 +78,11 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
       - run: bun install --frozen-lockfile || bun install
-      - name: Prepare sgit-cli npm package
+      - name: Prepare huma-git npm package
         env:
-          SGIT_RELEASE_VERSION: ${{ github.ref_name }}
+          HUMA_RELEASE_VERSION: ${{ github.ref_name }}
         run: bun run build:npm
-      - name: Publish sgit-cli to npm
+      - name: Publish huma-git to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |

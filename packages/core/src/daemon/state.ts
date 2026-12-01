@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { SgitPaths } from "../utils/paths.ts";
+import type { HumaPaths } from "../utils/paths.ts";
 
 export interface DaemonSyncSummary {
   at: string;
@@ -56,7 +56,7 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function readDaemonPid(paths: SgitPaths): number | null {
+export function readDaemonPid(paths: HumaPaths): number | null {
   if (!existsSync(paths.daemonPidPath)) {
     return null;
   }
@@ -69,18 +69,18 @@ export function readDaemonPid(paths: SgitPaths): number | null {
   }
 }
 
-export function writeDaemonPid(paths: SgitPaths, pid: number): void {
+export function writeDaemonPid(paths: HumaPaths, pid: number): void {
   mkdirSync(dirname(paths.daemonPidPath), { recursive: true });
   writeFileSync(paths.daemonPidPath, `${pid}\n`, "utf-8");
 }
 
-export function clearDaemonPid(paths: SgitPaths): void {
+export function clearDaemonPid(paths: HumaPaths): void {
   if (existsSync(paths.daemonPidPath)) {
     rmSync(paths.daemonPidPath, { force: true });
   }
 }
 
-export function readDaemonState(paths: SgitPaths): DaemonState | null {
+export function readDaemonState(paths: HumaPaths): DaemonState | null {
   if (!existsSync(paths.daemonStatePath)) {
     return null;
   }
@@ -91,14 +91,14 @@ export function readDaemonState(paths: SgitPaths): DaemonState | null {
   }
 }
 
-export function writeDaemonState(paths: SgitPaths, state: DaemonState): void {
+export function writeDaemonState(paths: HumaPaths, state: DaemonState): void {
   mkdirSync(dirname(paths.daemonStatePath), { recursive: true });
   const tmpPath = `${paths.daemonStatePath}.tmp.${process.pid}`;
   writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, "utf-8");
   renameSync(tmpPath, paths.daemonStatePath);
 }
 
-export function getDaemonStatus(paths: SgitPaths): DaemonStatusReport {
+export function getDaemonStatus(paths: HumaPaths): DaemonStatusReport {
   const pid = readDaemonPid(paths);
   const state = readDaemonState(paths);
   let stalePidCleaned = false;
@@ -136,7 +136,7 @@ export function getDaemonStatus(paths: SgitPaths): DaemonStatusReport {
 }
 
 export async function stopDaemonProcess(
-  paths: SgitPaths,
+  paths: HumaPaths,
   timeoutMs = 5000,
 ): Promise<{ stopped: boolean; wasRunning: boolean; pid: number | null }> {
   const status = getDaemonStatus(paths);

@@ -21,7 +21,7 @@ describe("Canonical IR schemas", () => {
       sourceHarness: "antigravity",
       sourceDevice: "macA",
       createdAt,
-      content: "Design sgit Phase 1",
+      content: "Design huma Phase 1",
     });
     const id2 = computeTurnId({
       sequence: 1,
@@ -29,7 +29,7 @@ describe("Canonical IR schemas", () => {
       sourceHarness: "antigravity",
       sourceDevice: "macA",
       createdAt,
-      content: "Design sgit Phase 1",
+      content: "Design huma Phase 1",
     });
 
     expect(id1).toBe(id2);
@@ -44,7 +44,7 @@ describe("Canonical IR schemas", () => {
       sourceDevice: "macA",
       createdAt,
       model: "gemini-2.5-pro",
-      content: "Design sgit Phase 1",
+      content: "Design huma Phase 1",
       thinking: null,
       usage: { inputTokens: 120, outputTokens: 340, totalTokens: 460 },
     });
@@ -67,11 +67,11 @@ describe("Canonical IR schemas", () => {
   test("round-trips ProjectMeta and SessionMeta through YAML", () => {
     const now = "2026-12-01T02:10:00.000Z";
     const project = ProjectMetaSchema.parse({
-      fingerprint: "sgit-a1b2c3d4e5f6",
-      name: "sgit",
+      fingerprint: "huma-a1b2c3d4e5f6",
+      name: "huma",
       kind: "git",
       gitRootCommit: "1234567890abcdef1234567890abcdef12345678",
-      gitRemoteUrl: "github.com/acme/sgit",
+      gitRemoteUrl: "github.com/acme/huma",
       harnesses: ["antigravity", "claude-code"],
       createdAt: now,
       updatedAt: now,
@@ -107,7 +107,7 @@ describe("Canonical IR schemas", () => {
       originalFilename: "mockup.png",
       storageKey: `blobs/sha256/aa/${validSha}`,
     });
-    expect(pointer.type).toBe("sgit-blob-pointer");
+    expect(pointer.type).toBe("huma-blob-pointer");
 
     expect(() =>
       BlobPointerSchema.parse({

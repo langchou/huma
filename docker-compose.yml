@@ -1,0 +1,15 @@
+services:
+  huma-host:
+    build: .
+    container_name: huma-host
+    restart: unless-stopped
+    ports:
+      - "${HUMA_PORT:-8787}:8787"
+    environment:
+      # Optional: set a fixed admin token, or leave empty to auto-generate one in /data/.admin-token
+      - HUMA_ADMIN_TOKEN=${HUMA_ADMIN_TOKEN:-}
+    volumes:
+      - huma_data:/data
+
+volumes:
+  huma_data:

@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   GLOBAL_PROJECT_FINGERPRINT,
-  SgitNotInitializedError,
-  SgitRepository,
+  HumaNotInitializedError,
+  HumaRepository,
 } from "../src/index.ts";
 
 const tempDirs: string[] = [];
@@ -17,7 +17,7 @@ function createTempDir(prefix: string): string {
 }
 
 async function createFakeCodeRepo(): Promise<string> {
-  const dir = createTempDir("sgit-code-repo-");
+  const dir = createTempDir("huma-code-repo-");
   const run = async (args: string[]) => {
     const proc = Bun.spawn(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" });
     const code = await proc.exited;
@@ -48,18 +48,18 @@ afterEach(() => {
   }
 });
 
-describe("SgitRepository core lifecycle", () => {
-  test("throws SgitNotInitializedError before init", async () => {
-    const sgitHome = createTempDir("sgit-home-uninit-");
-    const repo = new SgitRepository({ sgitHome });
+describe("HumaRepository core lifecycle", () => {
+  test("throws HumaNotInitializedError before init", async () => {
+    const humaHome = createTempDir("huma-home-uninit-");
+    const repo = new HumaRepository({ humaHome });
     expect(repo.isInitialized()).toBe(false);
-    await expect(repo.status()).rejects.toBeInstanceOf(SgitNotInitializedError);
+    await expect(repo.status()).rejects.toBeInstanceOf(HumaNotInitializedError);
   });
 
-  test("initializes ~/.sgit/ cleanly, is idempotent, and never pollutes business repo", async () => {
-    const sgitHome = createTempDir("sgit-home-");
+  test("initializes ~/.huma/ cleanly, is idempotent, and never pollutes business repo", async () => {
+    const humaHome = createTempDir("huma-home-");
     const codeRepo = await createFakeCodeRepo();
-    const repo = new SgitRepository({ sgitHome });
+    const repo = new HumaRepository({ humaHome });
 
     const init1 = await repo.init({
       deviceId: "mac-a",
@@ -183,9 +183,9 @@ describe("SgitRepository core lifecycle", () => {
   });
 
   test("supports checkpoint, branch creation/switching, log, and semantic IR diff", async () => {
-    const sgitHome = createTempDir("sgit-home-branch-");
+    const humaHome = createTempDir("huma-home-branch-");
     const codeRepo = await createFakeCodeRepo();
-    const repo = new SgitRepository({ sgitHome });
+    const repo = new HumaRepository({ humaHome });
     await repo.init({ deviceId: "mac-main" });
 
     const session = await repo.createSession({
@@ -248,7 +248,7 @@ describe("SgitRepository core lifecycle", () => {
     expect(logAll.length).toBeGreaterThanOrEqual(4);
     const cpLogEntry = logAll.find((e) => e.checkpoints.includes("v1-design"));
     expect(cpLogEntry).toBeDefined();
-    expect(cpLogEntry?.trailers["Sgit-Checkpoint"]).toBe("v1-design");
+    expect(cpLogEntry?.trailers["Huma-Checkpoint"]).toBe("v1-design");
 
     // Semantic IR diff between main and exp/r2-direct
     const diff = await repo.diff({ refA: "main", refB: "exp/r2-direct" });
@@ -290,11 +290,11 @@ describe("SgitRepository core lifecycle", () => {
   });
 
   test("handles commit --note shorthand cleanly", async () => {
-    const sgitHome = createTempDir("sgit-home-note-");
-    const workDir = createTempDir("sgit-note-project-");
+    const humaHome = createTempDir("huma-home-note-");
+    const workDir = createTempDir("huma-note-project-");
     mkdirSync(workDir, { recursive: true });
 
-    const repo = new SgitRepository({ sgitHome });
+    const repo = new HumaRepository({ humaHome });
     await repo.init({ deviceId: "mac-note" });
 
     const res = await repo.commit({

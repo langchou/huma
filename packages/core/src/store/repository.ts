@@ -45,8 +45,8 @@ import {
   RepoConfigSchema,
   type SessionMeta,
   SessionMetaSchema,
-  type SgitConfig,
-  SgitConfigSchema,
+  type HumaConfig,
+  HumaConfigSchema,
   stringifyYaml,
   type TokenUsage,
   type ToolCall,
@@ -58,7 +58,7 @@ import {
 } from "../schema/index.ts";
 import { generateDefaultDeviceId, sha256Hex, shortHash, slugify } from "../utils/hash.ts";
 import {
-  createSgitPaths,
+  createHumaPaths,
   DEFAULT_BLOB_THRESHOLD_BYTES,
   getBlobCacheAbsPath,
   getBlobStorageKey,
@@ -71,18 +71,18 @@ import {
   getSessionRelDir,
   getSessionTurnsRelDir,
   GLOBAL_PROJECT_FINGERPRINT,
-  SGIT_SCHEMA_VERSION,
-  type SgitPaths,
+  HUMA_SCHEMA_VERSION,
+  type HumaPaths,
   toRepoAbsPath,
 } from "../utils/paths.ts";
 
-export class SgitNotInitializedError extends Error {
-  readonly sgitHome: string;
+export class HumaNotInitializedError extends Error {
+  readonly humaHome: string;
 
-  constructor(sgitHome: string) {
-    super(`sgit is not initialized at "${sgitHome}". Run "sgit init" first.`);
-    this.name = "SgitNotInitializedError";
-    this.sgitHome = sgitHome;
+  constructor(humaHome: string) {
+    super(`huma is not initialized at "${humaHome}". Run "huma init" first.`);
+    this.name = "HumaNotInitializedError";
+    this.humaHome = humaHome;
   }
 }
 
@@ -98,8 +98,8 @@ export interface InitOptions {
 
 export interface InitResult {
   alreadyInitialized: boolean;
-  paths: SgitPaths;
-  config: SgitConfig;
+  paths: HumaPaths;
+  config: HumaConfig;
   repoConfig: RepoConfig;
   headCommit: string | null;
 }
@@ -215,8 +215,8 @@ export interface PendingChangeSummary {
   otherFiles: GitStatusFile[];
 }
 
-export interface SgitStatusResult {
-  sgitHome: string;
+export interface HumaStatusResult {
+  humaHome: string;
   deviceId: string;
   branch: string | null;
   headCommit: string | null;
@@ -272,7 +272,7 @@ export interface CheckpointResult {
   sessionSlug: string | null;
 }
 
-export interface SgitLogEntry extends GitCommitEntry {
+export interface HumaLogEntry extends GitCommitEntry {
   checkpoints: string[];
   branches: string[];
   trailers: Record<string, string>;
@@ -280,12 +280,12 @@ export interface SgitLogEntry extends GitCommitEntry {
   sessionsTouched: string[];
 }
 
-export class SgitRepository {
-  readonly paths: SgitPaths;
+export class HumaRepository {
+  readonly paths: HumaPaths;
   readonly git: GitEngine;
 
-  constructor(options?: { sgitHome?: string }) {
-    this.paths = createSgitPaths(options?.sgitHome);
+  constructor(options?: { humaHome?: string }) {
+    this.paths = createHumaPaths(options?.humaHome);
     this.git = new GitEngine(this.paths.repoDir);
   }
 
@@ -295,7 +295,7 @@ export class SgitRepository {
 
   ensureInitialized(): void {
     if (!this.isInitialized()) {
-      throw new SgitNotInitializedError(this.paths.home);
+      throw new HumaNotInitializedError(this.paths.home);
     }
   }
 
@@ -311,7 +311,7 @@ export class SgitRepository {
           ...config.harnesses,
           ...options.detectedHarnesses,
         };
-        const updated = SgitConfigSchema.parse({
+        const updated = HumaConfigSchema.parse({
           ...config,
           harnesses: mergedHarnesses,
           updatedAt: now,
@@ -337,8 +337,8 @@ export class SgitRepository {
       authorEmail: options?.authorEmail,
     });
 
-    const config = SgitConfigSchema.parse({
-      schemaVersion: SGIT_SCHEMA_VERSION,
+    const config = HumaConfigSchema.parse({
+      schemaVersion: HUMA_SCHEMA_VERSION,
       deviceId,
       deviceName,
       defaultBranch,
@@ -351,14 +351,14 @@ export class SgitRepository {
 
     if (!existsSync(this.paths.devicePathsPath)) {
       const devicePaths = DevicePathsSchema.parse({
-        schemaVersion: SGIT_SCHEMA_VERSION,
+        schemaVersion: HUMA_SCHEMA_VERSION,
         projects: {},
       });
       this.saveDevicePaths(devicePaths);
     }
 
     const repoConfig = RepoConfigSchema.parse({
-      schemaVersion: SGIT_SCHEMA_VERSION,
+      schemaVersion: HUMA_SCHEMA_VERSION,
       blobThresholdBytes: options?.blobThresholdBytes ?? DEFAULT_BLOB_THRESHOLD_BYTES,
       createdAt: now,
     });
@@ -382,7 +382,7 @@ export class SgitRepository {
     );
 
     const globalMeta = ProjectMetaSchema.parse({
-      schemaVersion: SGIT_SCHEMA_VERSION,
+      schemaVersion: HUMA_SCHEMA_VERSION,
       fingerprint: GLOBAL_PROJECT_FINGERPRINT,
       name: "Global Sessions",
       kind: "global",
@@ -399,7 +399,7 @@ export class SgitRepository {
     let headCommit = await this.git.getHeadCommit();
     if (hasChanges || !headCommit) {
       const committed = await this.git.commit(
-        `sgit: initialize session repository\n\nSgit-Device: ${config.deviceId}`,
+        `huma: initialize session repository\n\nHuma-Device: ${config.deviceId}`,
       );
       headCommit = committed.sha;
     }
@@ -413,14 +413,14 @@ export class SgitRepository {
     };
   }
 
-  loadConfig(): SgitConfig {
+  loadConfig(): HumaConfig {
     this.ensureInitialized();
     const raw = readFileSync(this.paths.configPath, "utf-8");
-    return SgitConfigSchema.parse(JSON.parse(raw));
+    return HumaConfigSchema.parse(JSON.parse(raw));
   }
 
-  saveConfig(config: SgitConfig): void {
-    const validated = SgitConfigSchema.parse(config);
+  saveConfig(config: HumaConfig): void {
+    const validated = HumaConfigSchema.parse(config);
     mkdirSync(dirname(this.paths.configPath), { recursive: true });
     writeFileSync(this.paths.configPath, `${JSON.stringify(validated, null, 2)}\n`, "utf-8");
   }
@@ -433,7 +433,7 @@ export class SgitRepository {
 
   loadDevicePaths(): DevicePaths {
     if (!existsSync(this.paths.devicePathsPath)) {
-      return DevicePathsSchema.parse({ schemaVersion: SGIT_SCHEMA_VERSION, projects: {} });
+      return DevicePathsSchema.parse({ schemaVersion: HUMA_SCHEMA_VERSION, projects: {} });
     }
     const raw = readFileSync(this.paths.devicePathsPath, "utf-8");
     return DevicePathsSchema.parse(JSON.parse(raw));
@@ -513,7 +513,7 @@ export class SgitRepository {
       created = true;
       mkdirSync(sessionsAbs, { recursive: true });
       project = ProjectMetaSchema.parse({
-        schemaVersion: SGIT_SCHEMA_VERSION,
+        schemaVersion: HUMA_SCHEMA_VERSION,
         fingerprint: identity.fingerprint,
         name: identity.name,
         kind: identity.kind,
@@ -641,7 +641,7 @@ export class SgitRepository {
 
     const sessionId = crypto.randomUUID();
     const meta = SessionMetaSchema.parse({
-      schemaVersion: SGIT_SCHEMA_VERSION,
+      schemaVersion: HUMA_SCHEMA_VERSION,
       id: sessionId,
       slug: finalSlug,
       title: input.title,
@@ -811,7 +811,7 @@ export class SgitRepository {
         : detail.turns[detail.turns.length - 1]?.id ?? null;
 
     const turn = TurnSchema.parse({
-      schemaVersion: SGIT_SCHEMA_VERSION,
+      schemaVersion: HUMA_SCHEMA_VERSION,
       id,
       sequence,
       stepIndex: input.stepIndex ?? null,
@@ -880,8 +880,8 @@ export class SgitRepository {
       writeFileSync(cacheAbs, bytes);
 
       const pointer = BlobPointerSchema.parse({
-        schemaVersion: SGIT_SCHEMA_VERSION,
-        type: "sgit-blob-pointer",
+        schemaVersion: HUMA_SCHEMA_VERSION,
+        type: "huma-blob-pointer",
         sha256: digest,
         sizeBytes: bytes.byteLength,
         mimeType: options?.mimeType ?? null,
@@ -889,7 +889,7 @@ export class SgitRepository {
         storageKey,
       });
 
-      const pointerRelPath = posix.join(artifactsRelDir, `${safeRel}.sgit-blob.json`);
+      const pointerRelPath = posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`);
       const pointerAbsPath = toRepoAbsPath(this.paths, pointerRelPath);
       mkdirSync(dirname(pointerAbsPath), { recursive: true });
       writeFileSync(pointerAbsPath, `${JSON.stringify(pointer, null, 2)}\n`, "utf-8");
@@ -947,7 +947,7 @@ export class SgitRepository {
 
     const pointerAbs = toRepoAbsPath(
       this.paths,
-      posix.join(artifactsRelDir, `${safeRel}.sgit-blob.json`),
+      posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`),
     );
     if (existsSync(pointerAbs) && statSync(pointerAbs).isFile()) {
       const pointer = BlobPointerSchema.parse(JSON.parse(readFileSync(pointerAbs, "utf-8")));
@@ -995,7 +995,7 @@ export class SgitRepository {
     return relPath;
   }
 
-  async status(options?: { cwd?: string | null; all?: boolean }): Promise<SgitStatusResult> {
+  async status(options?: { cwd?: string | null; all?: boolean }): Promise<HumaStatusResult> {
     this.ensureInitialized();
     const config = this.loadConfig();
     const [gitStatus, currentProject] = await Promise.all([
@@ -1012,7 +1012,7 @@ export class SgitRepository {
     const pending = summarizePendingFiles(gitStatus.files);
 
     return {
-      sgitHome: this.paths.home,
+      humaHome: this.paths.home,
       deviceId: config.deviceId,
       branch: gitStatus.branch,
       headCommit: gitStatus.headCommit,
@@ -1136,12 +1136,12 @@ export class SgitRepository {
       options?.message?.trim() ||
       buildAutoCommitSubject(stagedFiles, projectFingerprint, sessionSlug);
 
-    const trailers = [`Sgit-Device: ${config.deviceId}`];
+    const trailers = [`Huma-Device: ${config.deviceId}`];
     if (projectFingerprint) {
-      trailers.push(`Sgit-Project: ${projectFingerprint}`);
+      trailers.push(`Huma-Project: ${projectFingerprint}`);
     }
     if (sessionSlug) {
-      trailers.push(`Sgit-Session: ${sessionSlug}`);
+      trailers.push(`Huma-Session: ${sessionSlug}`);
     }
 
     const fullMessage = `${subject}\n\n${trailers.join("\n")}`;
@@ -1207,12 +1207,12 @@ export class SgitRepository {
 
     await this.git.stageAll();
 
-    const trailers = [`Sgit-Device: ${config.deviceId}`, `Sgit-Checkpoint: ${checkpointName}`];
+    const trailers = [`Huma-Device: ${config.deviceId}`, `Huma-Checkpoint: ${checkpointName}`];
     if (projectFingerprint) {
-      trailers.push(`Sgit-Project: ${projectFingerprint}`);
+      trailers.push(`Huma-Project: ${projectFingerprint}`);
     }
     if (sessionSlug) {
-      trailers.push(`Sgit-Session: ${sessionSlug}`);
+      trailers.push(`Huma-Session: ${sessionSlug}`);
     }
 
     const fullCommitMessage = `checkpoint(${checkpointName}): ${message}\n\n${trailers.join("\n")}`;
@@ -1293,7 +1293,7 @@ export class SgitRepository {
     ref?: string;
     all?: boolean;
     projectFingerprint?: string;
-  }): Promise<SgitLogEntry[]> {
+  }): Promise<HumaLogEntry[]> {
     this.ensureInitialized();
     const resolvedRef = options?.ref ? await this.resolveRef(options.ref) : undefined;
     const pathFilter = options?.projectFingerprint
@@ -1572,7 +1572,7 @@ export class SgitRepository {
       }
 
       const turn = TurnSchema.parse({
-        schemaVersion: SGIT_SCHEMA_VERSION,
+        schemaVersion: HUMA_SCHEMA_VERSION,
         id: computedId,
         sequence: seq,
         stepIndex: rawTurn.stepIndex ?? null,
@@ -1703,7 +1703,7 @@ export class SgitRepository {
     }
     const pointerAbs = toRepoAbsPath(
       this.paths,
-      posix.join(artifactsRelDir, `${safeRel}.sgit-blob.json`),
+      posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`),
     );
     if (existsSync(pointerAbs) && statSync(pointerAbs).isFile()) {
       try {
@@ -1786,14 +1786,14 @@ export class SgitRepository {
         }
       } else if (file.startsWith(artifactsPrefix)) {
         const relArtName = file.slice(artifactsPrefix.length);
-        if (relArtName.endsWith(".sgit-blob.json")) {
+        if (relArtName.endsWith(".huma-blob.json")) {
           const raw = await this.git.showFileText(commitSha, file);
           if (!raw) continue;
           const pointer = BlobPointerSchema.parse(JSON.parse(raw));
           const blobAbs = getBlobCacheAbsPath(this.paths, pointer.sha256);
           const hasLocalBlob = existsSync(blobAbs);
           artifacts.push({
-            relativeName: relArtName.slice(0, -".sgit-blob.json".length),
+            relativeName: relArtName.slice(0, -".huma-blob.json".length),
             content: hasLocalBlob ? new Uint8Array(readFileSync(blobAbs)) : null,
             isBlobPointer: true,
             pointer,
@@ -1942,13 +1942,13 @@ function buildAutoCommitSubject(
     details.push(`${stagedFiles.length} file${stagedFiles.length === 1 ? "" : "s"}`);
   }
 
-  return `sgit: snapshot ${scope} (${details.join(", ")})`;
+  return `huma: snapshot ${scope} (${details.join(", ")})`;
 }
 
 function parseTrailers(body: string): Record<string, string> {
   const trailers: Record<string, string> = {};
   for (const line of body.split(/\r?\n/)) {
-    const match = /^(Sgit-[A-Za-z0-9-]+):\s*(.+)$/.exec(line.trim());
+    const match = /^(Huma-[A-Za-z0-9-]+):\s*(.+)$/.exec(line.trim());
     if (match) {
       trailers[match[1]!] = match[2]!.trim();
     }

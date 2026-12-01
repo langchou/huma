@@ -12,7 +12,7 @@ import {
   TurnSchema,
   parseYamlWithSchema,
 } from "../schema/index.ts";
-import { type SgitPaths, toRepoAbsPath } from "../utils/paths.ts";
+import { type HumaPaths, toRepoAbsPath } from "../utils/paths.ts";
 
 export type ChangeKind = "added" | "modified" | "deleted";
 
@@ -81,7 +81,7 @@ export interface SemanticDiffResult {
 
 async function readTextAtTarget(
   git: GitEngine,
-  paths: SgitPaths,
+  paths: HumaPaths,
   ref: string | "WORKTREE",
   repoRelPath: string,
 ): Promise<string | null> {
@@ -101,7 +101,7 @@ async function readTextAtTarget(
 
 async function readByteLengthAtTarget(
   git: GitEngine,
-  paths: SgitPaths,
+  paths: HumaPaths,
   ref: string | "WORKTREE",
   repoRelPath: string,
 ): Promise<number | null> {
@@ -210,7 +210,7 @@ function diffSessionMetaFields(
 
 export async function computeSemanticDiff(
   git: GitEngine,
-  paths: SgitPaths,
+  paths: HumaPaths,
   options?: {
     refA?: string;
     refB?: string;
@@ -361,7 +361,7 @@ export async function computeSemanticDiff(
 
       if (section === "artifacts" && parts.length >= 6) {
         const artifactName = parts.slice(5).join("/");
-        const isBlobPointer = artifactName.endsWith(".sgit-blob.json");
+        const isBlobPointer = artifactName.endsWith(".huma-blob.json");
         let beforeSizeBytes: number | null = null;
         let afterSizeBytes: number | null = null;
 
@@ -401,7 +401,7 @@ export async function computeSemanticDiff(
           projectFingerprint: fp,
           sessionSlug: slug,
           artifactName: isBlobPointer
-            ? artifactName.slice(0, -".sgit-blob.json".length)
+            ? artifactName.slice(0, -".huma-blob.json".length)
             : artifactName,
           path: file.path,
           isBlobPointer,

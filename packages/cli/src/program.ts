@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, resolve } from "node:path";
 import { Command } from "commander";
 import pc from "picocolors";
@@ -9,23 +10,33 @@ import {
   ingestLiveSessions,
   type LiveSessionStatus,
   type RestoreSessionOptions,
-} from "@sgit/adapters";
+} from "@huma/adapters";
 import {
+  deleteRemoteCredential,
+  getRemoteCredential,
   GLOBAL_PROJECT_FINGERPRINT,
   type HarnessType,
   HarnessTypeSchema,
   resolveProjectIdentity,
-  SgitRepository,
+  HumaRepository,
   TurnRoleSchema,
-} from "@sgit/core";
+} from "@huma/core";
+import { startBunHumaServer } from "@huma/server";
 import {
   addRemote,
   createStorageTransport,
   listConfiguredRemotes,
+  pollBrowserDeviceLogin,
+  probeHumaHost,
   removeRemote,
+  resolveRemoteName,
   setRemoteUrl,
+  startBrowserDeviceLogin,
   syncWithRemote,
-} from "@sgit/storage";
+  toHumaRemoteUrl,
+  verifyHumaHostToken,
+} from "@huma/storage";
+import { openBrowserUrl } from "./browser.ts";
 import {
   getDaemonStatus,
   runDaemonForeground,
@@ -46,6 +57,7 @@ import {
   formatStatusOutput,
   formatSyncResultOutput,
 } from "./format.ts";
+import { deployToCloudflareWorkers } from "./host-deploy.ts";
 
 export interface GlobalCliOptions {
   home?: string;
@@ -58,12 +70,12 @@ function getGlobalOptions(cmd: Command): GlobalCliOptions {
   return cmd.optsWithGlobals<GlobalCliOptions>();
 }
 
-function getRepo(opts: GlobalCliOptions): SgitRepository {
-  return new SgitRepository({ sgitHome: opts.home });
+function getRepo(opts: GlobalCliOptions): HumaRepository {
+  return new HumaRepository({ humaHome: opts.home });
 }
 
 function getRegistry(opts: GlobalCliOptions) {
-  const harnessHome = opts.harnessHome ?? process.env.SGIT_HARNESS_HOME;
+  const harnessHome = opts.harnessHome ?? process.env.HUMA_HARNESS_HOME;
   return createDefaultAdapterRegistry({
     homeDir: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
   });
@@ -81,22 +93,129 @@ function emitOutput(data: unknown, text: string, asJson?: boolean): void {
   }
 }
 
+async function authenticateWithHumaHost(options: {
+  httpBaseUrl: string;
+  deviceName: string;
+  explicitToken?: string;
+  openBrowser: boolean;
+  timeoutSeconds?: number;
+  quiet?: boolean;
+}): Promise<{ token: string; tokenId?: string; label?: string; role: "admin" | "device" }> {
+  const health = await probeHumaHost(options.httpBaseUrl);
+  if (!health) {
+    throw new Error(
+      `Could not reach Huma Host at ${options.httpBaseUrl}/api/v1/health. Verify the URL and ensure the server is running.`,
+    );
+  }
+
+  if (options.explicitToken && options.explicitToken.trim().length > 0) {
+    const token = options.explicitToken.trim();
+    const who = await verifyHumaHostToken(options.httpBaseUrl, token);
+    if (!who.ok) {
+      throw new Error(`Authentication failed at ${options.httpBaseUrl}: ${who.error ?? "Invalid token"}`);
+    }
+    return {
+      token,
+      tokenId: who.tokenId,
+      label: who.label ?? options.deviceName,
+      role: who.role ?? "device",
+    };
+  }
+
+  // Browser 1-click Device Approval Flow
+  const started = await startBrowserDeviceLogin(options.httpBaseUrl, options.deviceName);
+  const opened = options.openBrowser ? openBrowserUrl(started.approveUrl) : false;
+
+  if (!options.quiet) {
+    console.error("");
+    console.error(pc.bold("Authorize this device in your browser:"));
+    console.error(`  URL:  ${pc.cyan(started.approveUrl)}`);
+    console.error(`  Code: ${pc.yellow(pc.bold(started.userCode))}`);
+    console.error(
+      pc.dim(
+        opened
+          ? "  Browser opened automatically. Click 'Approve Device' to finish login…"
+          : "  Open the URL above in your browser and click 'Approve Device'…",
+      ),
+    );
+  }
+
+  const deadlineMs = Date.now() + (options.timeoutSeconds ?? 300) * 1000;
+  while (Date.now() < deadlineMs) {
+    await Bun.sleep(1500);
+    const poll = await pollBrowserDeviceLogin(options.httpBaseUrl, started.id, started.pollSecret);
+    if (poll.status === "approved" && poll.token) {
+      return {
+        token: poll.token,
+        tokenId: poll.tokenId,
+        label: poll.label ?? options.deviceName,
+        role: "device",
+      };
+    }
+    if (poll.status === "denied") {
+      throw new Error("Device authorization was denied in the browser.");
+    }
+    if (poll.status === "expired") {
+      throw new Error("Device authorization request expired. Run `huma login` again.");
+    }
+    if (poll.status === "invalid") {
+      throw new Error("Device authorization request became invalid.");
+    }
+  }
+
+  throw new Error("Timed out waiting for browser device approval. Run `huma login` again.");
+}
+
+async function resolveRemoteInputUrl(rawUrl: string, forceHuma?: boolean): Promise<{
+  effectiveUrl: string;
+  detectedHumaBaseUrl: string | null;
+}> {
+  const trimmed = rawUrl.trim();
+  if (forceHuma || trimmed.startsWith("huma://") || trimmed.startsWith("huma+http://")) {
+    const normalized = toHumaRemoteUrl(trimmed);
+    return {
+      effectiveUrl: normalized.remoteUrl,
+      detectedHumaBaseUrl: normalized.httpBaseUrl,
+    };
+  }
+
+  // Auto-detect plain http(s):// Huma Host URLs (skip obvious .git URLs)
+  if (
+    (trimmed.startsWith("https://") || trimmed.startsWith("http://")) &&
+    !trimmed.endsWith(".git")
+  ) {
+    const health = await probeHumaHost(trimmed, 3_000);
+    if (health?.ok) {
+      const normalized = toHumaRemoteUrl(trimmed);
+      return {
+        effectiveUrl: normalized.remoteUrl,
+        detectedHumaBaseUrl: normalized.httpBaseUrl,
+      };
+    }
+  }
+
+  return {
+    effectiveUrl: trimmed,
+    detectedHumaBaseUrl: null,
+  };
+}
+
 export function createProgram(): Command {
   const program = new Command();
 
   program
-    .name("sgit")
-    .description("Git-Native Multi-Harness AI Coding Session Version Control")
-    .version("0.1.1")
-    .option("--home <path>", "Override ~/.sgit home directory (or set SGIT_HOME)")
-    .option("--harness-home <path>", "Override user home for harness discovery (or set SGIT_HARNESS_HOME)")
+    .name("huma")
+    .description("Git-Native Multi-Harness AI Coding Session Version Control & Self-Hostable Hub")
+    .version("0.2.0")
+    .option("--home <path>", "Override ~/.huma home directory (or set HUMA_HOME)")
+    .option("--harness-home <path>", "Override user home for harness discovery (or set HUMA_HARNESS_HOME)")
     .option("--cwd <path>", "Run as if invoked inside the given project directory")
     .option("--json", "Output machine-readable JSON");
 
-  // sgit init
+  // huma init
   program
     .command("init")
-    .description("Initialize ~/.sgit/ session repository and scan installed harnesses")
+    .description("Initialize ~/.huma/ session repository and scan installed harnesses")
     .option("-b, --branch <name>", "Default branch name", "main")
     .option("--device-id <id>", "Explicit device identifier")
     .option("--blob-threshold <bytes>", "Large artifact blob pointer threshold in bytes")
@@ -120,8 +239,8 @@ export function createProgram(): Command {
 
       const lines = [
         initResult.alreadyInitialized
-          ? `${pc.yellow("sgit already initialized")} at ${pc.bold(initResult.paths.home)}`
-          : `${pc.green("Initialized sgit session repository")} at ${pc.bold(initResult.paths.home)}`,
+          ? `${pc.yellow("huma already initialized")} at ${pc.bold(initResult.paths.home)}`
+          : `${pc.green("Initialized huma session repository")} at ${pc.bold(initResult.paths.home)}`,
         `  Repo:      ${initResult.paths.repoDir}`,
         `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
         `  Branch:    ${pc.cyan(initResult.config.defaultBranch)}`,
@@ -134,20 +253,261 @@ export function createProgram(): Command {
       emitOutput({ ...initResult, scannedHarnesses: results }, lines.join("\n"), globals.json);
     });
 
-  // sgit clone
+  // huma login
+  program
+    .command("login")
+    .argument("<hostUrl>", "Huma Host URL (e.g. https://my-huma.workers.dev or http://127.0.0.1:8787)")
+    .description("Authenticate this machine with a Huma Host (opens browser for 1-click approval)")
+    .option("-r, --remote <name>", "Remote name to configure", "origin")
+    .option("-t, --token <token>", "Authenticate directly using an Admin or Device API token (headless/SSH)")
+    .option("--clone", "Immediately pull all synced sessions after logging in")
+    .option("-b, --branch <name>", "Branch name to pull when using --clone", "main")
+    .option("--device-id <id>", "Explicit device identifier")
+    .option("--device-name <name>", "Friendly device label shown in Huma Hub")
+    .option("--no-browser", "Do not automatically open the browser")
+    .option("--timeout <seconds>", "Max seconds to wait for browser approval", "300")
+    .action(async (hostUrl, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const registry = getRegistry(globals);
+      const { results, configEntries } = await registry.detectAll();
+
+      const initResult = await repo.init({
+        defaultBranch: options.branch,
+        deviceId: options.deviceId,
+        detectedHarnesses: configEntries,
+      });
+
+      const { remoteUrl, httpBaseUrl } = toHumaRemoteUrl(hostUrl);
+      const deviceName = options.deviceName?.trim() || initResult.config.deviceName || hostname();
+      const timeoutSeconds = Number.parseInt(options.timeout, 10) || 300;
+
+      const auth = await authenticateWithHumaHost({
+        httpBaseUrl,
+        deviceName,
+        explicitToken: options.token,
+        openBrowser: options.browser !== false,
+        timeoutSeconds,
+        quiet: Boolean(globals.json),
+      });
+
+      const remote = await setRemoteUrl(repo, options.remote, remoteUrl, {
+        humaToken: auth.token,
+        humaTokenId: auth.tokenId,
+        humaLabel: auth.label,
+      });
+
+      let pullResult = null;
+      if (options.clone) {
+        const transport = createStorageTransport(repo, remote.name);
+        pullResult = await transport.pull({ branch: options.branch });
+      }
+
+      const projects = repo.listProjects();
+      const sessions = repo.listSessions({ all: true });
+
+      const lines = [
+        `${pc.green("Signed in to Huma Host")} ${pc.bold(httpBaseUrl)}`,
+        `  Remote:    ${pc.bold(remote.name)} ${pc.green("[huma]")} → ${remote.url}`,
+        `  Role:      ${pc.cyan(auth.role)}${auth.label ? pc.dim(` (${auth.label})`) : ""}`,
+        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
+      ];
+      if (pullResult) {
+        lines.push(
+          `  Pull:      ${pullResult.diverged ? pc.yellow(pullResult.message ?? "Diverged") : pc.green(pullResult.message ?? "Done")}`,
+          `  Synced:    ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
+        );
+      }
+      lines.push(
+        "",
+        pc.bold("Next steps:"),
+        ...(pullResult
+          ? [
+              "  huma list --all                  # Inspect synced sessions",
+              "  huma checkout <session-slug>     # Resume any session locally",
+              "  huma daemon start                # Enable automatic background sync",
+            ]
+          : [
+              "  huma sync                        # Pull & push sessions with your Huma Host",
+              "  huma clone                       # Pull all sessions onto this machine",
+              "  huma daemon start                # Enable automatic background sync",
+            ]),
+      );
+
+      emitOutput(
+        {
+          hostUrl: httpBaseUrl,
+          remote,
+          role: auth.role,
+          tokenId: auth.tokenId ?? null,
+          label: auth.label ?? null,
+          pull: pullResult,
+          projectsCount: projects.length,
+          sessionsCount: sessions.length,
+          scannedHarnesses: results,
+        },
+        lines.join("\n"),
+        globals.json,
+      );
+    });
+
+  // huma logout
+  program
+    .command("logout")
+    .argument("[remote]", "Remote name to clear stored credentials for")
+    .description("Remove stored Huma Host or storage credentials for a remote")
+    .action((remote, _options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const remoteName = resolveRemoteName(repo, remote);
+      const removed = deleteRemoteCredential(repo.paths, remoteName);
+      emitOutput(
+        { remote: remoteName, removed },
+        removed
+          ? `${pc.green("Cleared saved credentials")} for remote ${pc.bold(remoteName)}`
+          : pc.dim(`No saved credentials found for remote "${remoteName}".`),
+        globals.json,
+      );
+    });
+
+  // huma serve
+  program
+    .command("serve")
+    .description("Start a self-hosted Huma Host server + Web Portal on this machine")
+    .option("-p, --port <port>", "Port to listen on", process.env.PORT ?? "8787")
+    .option("-H, --host <hostname>", "Bind hostname (use 0.0.0.0 for LAN/Docker)", process.env.HOST ?? "127.0.0.1")
+    .option("-d, --data-dir <path>", "Directory for persisted bundles, blobs, index, and tokens")
+    .option("--admin-token <token>", "Explicit HUMA_ADMIN_TOKEN (auto-generated & saved if omitted)")
+    .option("--open", "Open the Huma Hub Web Portal in your browser")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const port = Number.parseInt(options.port, 10);
+      if (!Number.isFinite(port) || port < 0 || port > 65535) {
+        throw new Error(`Invalid --port value: "${options.port}"`);
+      }
+
+      const dataDir = options.dataDir ? resolve(options.dataDir) : repo.paths.serverDataDir;
+      const running = startBunHumaServer({
+        port,
+        host: options.host,
+        dataDir,
+        adminToken: options.adminToken ?? process.env.HUMA_ADMIN_TOKEN,
+      });
+
+      const displayUrl =
+        options.host === "0.0.0.0" ? `http://127.0.0.1:${running.port}` : running.url;
+
+      if (options.open) {
+        openBrowserUrl(displayUrl);
+      }
+
+      console.log(`${pc.green(pc.bold("Huma Host listening"))} at ${pc.cyan(running.url)}`);
+      console.log(`  Web Portal:  ${pc.cyan(displayUrl)}`);
+      console.log(`  Data Dir:    ${pc.dim(running.dataDir)}`);
+      if (running.adminTokenGenerated) {
+        console.log(`  Admin Token: ${pc.yellow(pc.bold(running.adminToken))} ${pc.dim("(generated & saved with 0600)")}`);
+      } else {
+        console.log(`  Admin Token: ${pc.dim("(loaded from existing .admin-token or HUMA_ADMIN_TOKEN)")}`);
+      }
+      console.log("");
+      console.log(pc.bold("Connect any computer:"));
+      console.log(`  ${pc.cyan(`huma login ${displayUrl} --clone`)}`);
+      console.log("");
+      console.log(pc.dim("Press Ctrl+C to stop."));
+
+      await new Promise<void>((resolveStop) => {
+        const stop = () => {
+          running.stop();
+          resolveStop();
+        };
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+      });
+    });
+
+  // huma host
+  const hostCmd = program
+    .command("host")
+    .description("Deploy or manage your personal Huma Host (Cloudflare Workers + R2 or local server)");
+
+  hostCmd
+    .command("deploy")
+    .description("1-command deploy Huma Host to Cloudflare Workers + R2 (opens browser for Cloudflare OAuth)")
+    .option("-n, --name <workerName>", "Cloudflare Worker name", "huma-host")
+    .option("--bucket <bucketName>", "Cloudflare R2 bucket name", "huma-storage")
+    .option("--admin-token <token>", "Use an explicit HUMA_ADMIN_TOKEN instead of generating one")
+    .option("--relogin", "Force fresh Cloudflare OAuth login in your browser")
+    .option("-r, --remote <name>", "Local remote name to bind automatically", "origin")
+    .option("--no-bind", "Do not automatically bind local ~/.huma/ remote")
+    .option("--no-open", "Do not open the deployed Web Portal in your browser")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const deployed = await deployToCloudflareWorkers({
+        workerName: options.name,
+        bucketName: options.bucket,
+        adminToken: options.adminToken,
+        relogin: Boolean(options.relogin),
+        openBrowser: options.open !== false && !globals.json,
+        log: globals.json ? () => {} : (line) => console.error(line),
+      });
+
+      let boundRemote = null;
+      if (options.bind !== false) {
+        const repo = getRepo(globals);
+        const registry = getRegistry(globals);
+        const { configEntries } = await registry.detectAll();
+        await repo.init({ detectedHarnesses: configEntries });
+        const { remoteUrl } = toHumaRemoteUrl(deployed.url);
+        boundRemote = await setRemoteUrl(repo, options.remote, remoteUrl, {
+          humaToken: deployed.adminToken,
+          humaLabel: "cloudflare-host-admin",
+        });
+      }
+
+      const lines = [
+        "",
+        `${pc.green(pc.bold("Huma Host deployed to Cloudflare Workers + R2!"))}`,
+        `  Web Portal:  ${pc.cyan(pc.bold(deployed.url))}`,
+        `  Worker:      ${deployed.workerName}`,
+        `  R2 Bucket:   ${deployed.bucketName}`,
+        `  Admin Token: ${pc.yellow(pc.bold(deployed.adminToken))}`,
+        `  Health:      ${deployed.healthVerified ? pc.green("verified") : pc.yellow("propagating")} · Auth: ${deployed.authVerified ? pc.green("verified") : pc.yellow("propagating")}`,
+        ...(boundRemote
+          ? [`  Local CLI:   bound remote ${pc.bold(boundRemote.name)} → ${boundRemote.url}`]
+          : []),
+        "",
+        pc.bold("Save your Admin Token (needed to sign in to the Web Portal), then:"),
+        `  ${pc.cyan("huma sync")}                                       # Push sessions from this machine`,
+        `  ${pc.cyan(`huma login ${deployed.url} --clone`)}   # Connect any other laptop via browser 1-click approval`,
+      ];
+
+      emitOutput(
+        {
+          ...deployed,
+          remote: boundRemote,
+        },
+        lines.join("\n"),
+        globals.json,
+      );
+    });
+
+  // huma clone
   program
     .command("clone")
     .argument(
-      "<url>",
-      "Remote storage URL (webdavs://..., r2://..., s3://..., git@..., rclone://..., or local path)",
+      "[url]",
+      "Huma Host URL or remote storage URL (omit if already logged in via `huma login`)",
     )
-    .description("Initialize ~/.sgit/ on a new machine and pull existing sessions from a remote")
+    .description("Initialize ~/.huma/ on a new machine and pull existing sessions from a Huma Host or storage remote")
     .option("-r, --remote <name>", "Remote name", "origin")
     .option("-b, --branch <name>", "Branch name to pull", "main")
     .option("--device-id <id>", "Explicit device identifier")
+    .option("--huma", "Force treating <url> as a Huma Host server")
+    .option("--no-browser", "Do not automatically open the browser if Huma Host login is required")
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
-    .option("--token <bearer>", "WebDAV Bearer token")
+    .option("--token <bearer>", "Huma Host API token or WebDAV Bearer token")
     .option("--access-key <id>", "S3 / R2 Access Key ID")
     .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
     .option("--session-token <token>", "Optional temporary S3 session token")
@@ -166,40 +526,81 @@ export function createProgram(): Command {
         detectedHarnesses: configEntries,
       });
 
-      const remote = await setRemoteUrl(repo, options.remote, url, {
-        username: options.username,
-        password: options.password,
-        bearerToken: options.token,
-        accessKeyId: options.accessKey,
-        secretAccessKey: options.secretKey,
-        sessionToken: options.sessionToken,
-        endpoint: options.endpoint,
-        region: options.region,
-        accountId: options.accountId,
-      });
+      let remoteName: string;
+      let remoteKind: string;
+      let remoteUrlDisplay: string;
+      let remoteObj = null;
 
-      const transport = createStorageTransport(repo, remote.name);
+      if (url) {
+        const resolved = await resolveRemoteInputUrl(url, Boolean(options.huma));
+        let humaToken = options.token as string | undefined;
+        let humaTokenId: string | undefined;
+        let humaLabel: string | undefined;
+
+        if (resolved.detectedHumaBaseUrl) {
+          const existingCred = getRemoteCredential(repo.paths, options.remote);
+          const hasExistingHumaToken = existingCred?.kind === "huma" && Boolean(existingCred.token);
+          if (!humaToken && !hasExistingHumaToken && !process.env.HUMA_TOKEN) {
+            const auth = await authenticateWithHumaHost({
+              httpBaseUrl: resolved.detectedHumaBaseUrl,
+              deviceName: initResult.config.deviceName || hostname(),
+              openBrowser: options.browser !== false,
+              quiet: Boolean(globals.json),
+            });
+            humaToken = auth.token;
+            humaTokenId = auth.tokenId;
+            humaLabel = auth.label;
+          }
+        }
+
+        const configured = await setRemoteUrl(repo, options.remote, resolved.effectiveUrl, {
+          humaToken,
+          humaTokenId,
+          humaLabel,
+          username: options.username,
+          password: options.password,
+          bearerToken: options.token,
+          accessKeyId: options.accessKey,
+          secretAccessKey: options.secretKey,
+          sessionToken: options.sessionToken,
+          endpoint: options.endpoint,
+          region: options.region,
+          accountId: options.accountId,
+        });
+        remoteObj = configured;
+        remoteName = configured.name;
+        remoteKind = configured.kind;
+        remoteUrlDisplay = configured.url;
+      } else {
+        remoteName = resolveRemoteName(repo, options.remote);
+        const cfg = repo.loadConfig();
+        const entry = cfg.remotes[remoteName]!;
+        remoteKind = entry.kind;
+        remoteUrlDisplay = entry.url;
+      }
+
+      const transport = createStorageTransport(repo, remoteName);
       const pullResult = await transport.pull({ branch: options.branch });
       const projects = repo.listProjects();
       const sessions = repo.listSessions({ all: true });
 
       const lines = [
-        `${pc.green("Cloned sgit sessions")} into ${pc.bold(initResult.paths.home)}`,
-        `  Remote:    ${pc.bold(remote.name)} [${remote.kind}] → ${remote.url}`,
+        `${pc.green("Cloned huma sessions")} into ${pc.bold(initResult.paths.home)}`,
+        `  Remote:    ${pc.bold(remoteName)} [${remoteKind}] → ${remoteUrlDisplay}`,
         `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
         `  Pull:      ${pullResult.diverged ? pc.yellow(pullResult.message ?? "Diverged") : pc.green(pullResult.message ?? "Done")}`,
         `  Synced:    ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
         "",
         pc.bold("Next steps:"),
-        "  sgit list --all                  # Inspect synced sessions",
-        "  sgit checkout <session-slug>     # Resume any session on this machine",
-        "  sgit daemon start                # Enable automatic background sync",
+        "  huma list --all                  # Inspect synced sessions",
+        "  huma checkout <session-slug>     # Resume any session on this machine",
+        "  huma daemon start                # Enable automatic background sync",
       ];
 
       emitOutput(
         {
           init: initResult,
-          remote,
+          remote: remoteObj,
           pull: pullResult,
           projectsCount: projects.length,
           sessionsCount: sessions.length,
@@ -210,7 +611,7 @@ export function createProgram(): Command {
       );
     });
 
-  // sgit status
+  // huma status
   program
     .command("status")
     .description("Show current project fingerprint, branch, pending changes, and live harness deltas")
@@ -238,7 +639,7 @@ export function createProgram(): Command {
       );
     });
 
-  // sgit list
+  // huma list
   program
     .command("list")
     .alias("ls")
@@ -247,7 +648,7 @@ export function createProgram(): Command {
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")
     .option("--harness <harness>", "Filter by harness (antigravity|claude-code|codex|gemini-cli|manual)")
     .option("--live-only", "Show only live harness sessions")
-    .option("--repo-only", "Show only sessions already recorded in ~/.sgit/repo/")
+    .option("--repo-only", "Show only sessions already recorded in ~/.huma/repo/")
     .option("--include-subagents", "Include child/subagent conversations from harnesses")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
@@ -307,10 +708,10 @@ export function createProgram(): Command {
       );
     });
 
-  // sgit commit
+  // huma commit
   program
     .command("commit")
-    .description("Ingest live harness deltas and commit session snapshots to ~/.sgit/repo/")
+    .description("Ingest live harness deltas and commit session snapshots to ~/.huma/repo/")
     .option("-m, --message <message>", "Commit message")
     .option("-p, --project <fingerprint>", "Scope commit to a specific project fingerprint")
     .option("-s, --session <slug>", "Scope commit to a specific session slug")
@@ -378,7 +779,7 @@ export function createProgram(): Command {
       emitOutput({ ...result, ingestion }, lines.join("\n"), globals.json);
     });
 
-  // sgit checkout
+  // huma checkout
   program
     .command("checkout")
     .argument("<target>", "Session slug, <ref>:<slug>, conversation ID, branch, or checkpoint")
@@ -425,7 +826,7 @@ export function createProgram(): Command {
       emitOutput(result, formatCheckoutOutput(result), globals.json);
     });
 
-  // sgit checkpoint
+  // huma checkpoint
   program
     .command("checkpoint")
     .argument("[name]", "Optional milestone name (creates tag checkpoint/<name>)")
@@ -454,7 +855,7 @@ export function createProgram(): Command {
       emitOutput(result, text, globals.json);
     });
 
-  // sgit branch
+  // huma branch
   program
     .command("branch")
     .argument("[name]", "New branch name to create")
@@ -507,7 +908,7 @@ export function createProgram(): Command {
       emitOutput({ branches }, formatBranchesOutput(branches), globals.json);
     });
 
-  // sgit log
+  // huma log
   program
     .command("log")
     .description("Inspect session commit history, branches, and checkpoints")
@@ -552,7 +953,7 @@ export function createProgram(): Command {
       emitOutput({ entries }, formatLogOutput(entries, Boolean(options.oneline)), globals.json);
     });
 
-  // sgit diff
+  // huma diff
   program
     .command("diff")
     .argument("[refA]", "Base ref / branch / checkpoint (defaults to HEAD)")
@@ -580,10 +981,10 @@ export function createProgram(): Command {
       emitOutput(diff, formatDiffOutput(diff, Boolean(options.raw)), globals.json);
     });
 
-  // sgit remote
+  // huma remote
   const remoteCmd = program
     .command("remote")
-    .description("Manage switchable storage backends (Native Git, WebDAV, S3/R2, or rclone://)");
+    .description("Manage switchable storage backends (Huma Host, Native Git, WebDAV, S3/R2, or rclone://)");
 
   remoteCmd
     .command("list", { isDefault: true })
@@ -601,12 +1002,13 @@ export function createProgram(): Command {
     .argument("<name>", "Remote name (e.g. origin)")
     .argument(
       "<url>",
-      "Storage URL (webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
+      "Storage URL (huma://..., webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
     )
-    .description("Add a new storage remote (credentials stored securely in ~/.sgit/credentials.json)")
+    .description("Add a new storage remote (credentials stored securely in ~/.huma/credentials.json)")
+    .option("--huma", "Force treating <url> as a Huma Host server")
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
-    .option("--token <bearer>", "WebDAV Bearer token")
+    .option("--token <bearer>", "Huma Host API token or WebDAV Bearer token")
     .option("--access-key <id>", "S3 / R2 Access Key ID")
     .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
     .option("--session-token <token>", "Optional temporary S3 session token")
@@ -616,7 +1018,9 @@ export function createProgram(): Command {
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const added = await addRemote(repo, name, url, {
+      const resolved = await resolveRemoteInputUrl(url, Boolean(options.huma));
+      const added = await addRemote(repo, name, resolved.effectiveUrl, {
+        humaToken: options.token,
         username: options.username,
         password: options.password,
         bearerToken: options.token,
@@ -639,10 +1043,11 @@ export function createProgram(): Command {
     .command("set-url")
     .argument("<name>", "Remote name")
     .argument("<url>", "New storage backend URL")
-    .description("Switch an existing remote to another Git, WebDAV, S3/R2, or rclone backend")
+    .description("Switch an existing remote to another Huma Host, Git, WebDAV, S3/R2, or rclone backend")
+    .option("--huma", "Force treating <url> as a Huma Host server")
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
-    .option("--token <bearer>", "WebDAV Bearer token")
+    .option("--token <bearer>", "Huma Host API token or WebDAV Bearer token")
     .option("--access-key <id>", "S3 / R2 Access Key ID")
     .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
     .option("--session-token <token>", "Optional temporary S3 session token")
@@ -652,7 +1057,9 @@ export function createProgram(): Command {
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const updated = await setRemoteUrl(repo, name, url, {
+      const resolved = await resolveRemoteInputUrl(url, Boolean(options.huma));
+      const updated = await setRemoteUrl(repo, name, resolved.effectiveUrl, {
+        humaToken: options.token,
         username: options.username,
         password: options.password,
         bearerToken: options.token,
@@ -704,7 +1111,7 @@ export function createProgram(): Command {
       }
     });
 
-  // sgit push
+  // huma push
   program
     .command("push")
     .argument("[remote]", "Remote name (defaults to default remote)")
@@ -724,7 +1131,7 @@ export function createProgram(): Command {
       emitOutput(res, formatSyncResultOutput("Push", res), globals.json);
     });
 
-  // sgit pull
+  // huma pull
   program
     .command("pull")
     .argument("[remote]", "Remote name (defaults to default remote)")
@@ -738,7 +1145,7 @@ export function createProgram(): Command {
       emitOutput(res, formatSyncResultOutput("Pull", res), globals.json);
     });
 
-  // sgit sync
+  // huma sync
   program
     .command("sync")
     .argument("[remote]", "Remote name (defaults to default remote)")
@@ -758,7 +1165,7 @@ export function createProgram(): Command {
           all: true,
           message:
             ingestion.created > 0 || ingestion.updated > 0
-              ? `sgit: sync snapshot (+${ingestion.totalTurnsAdded} turn(s), ${ingestion.totalArtifactsWritten} artifact(s))`
+              ? `huma: sync snapshot (+${ingestion.totalTurnsAdded} turn(s), ${ingestion.totalArtifactsWritten} artifact(s))`
               : undefined,
         });
         commitSummary = { ingestion, commit: commitRes };
@@ -781,14 +1188,14 @@ export function createProgram(): Command {
       emitOutput({ ...syncRes, localSnapshot: commitSummary }, lines.join("\n"), globals.json);
     });
 
-  // sgit daemon
+  // huma daemon
   const daemonCmd = program
     .command("daemon")
     .description("Manage the background auto-snapshot and auto-sync daemon");
 
   daemonCmd
     .command("start")
-    .description("Start the background sgit daemon")
+    .description("Start the background huma daemon")
     .option("-i, --interval <seconds>", "Polling interval in seconds", "30")
     .option("-r, --remote <name>", "Remote name to sync with automatically")
     .option("--no-push", "Only auto-snapshot locally without pushing to remote")
@@ -811,9 +1218,9 @@ export function createProgram(): Command {
         return;
       }
 
-      const harnessHome = globals.harnessHome ?? process.env.SGIT_HARNESS_HOME;
+      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
       const report = await startDetachedDaemon(repo, {
-        sgitHome: repo.paths.home,
+        humaHome: repo.paths.home,
         harnessHome: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
         intervalMs,
         remoteName: options.remote,
@@ -825,20 +1232,20 @@ export function createProgram(): Command {
 
   daemonCmd
     .command("stop")
-    .description("Stop the running background sgit daemon")
+    .description("Stop the running background huma daemon")
     .action(async (_options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
       const res = await stopDaemonProcess(repo.paths);
       const text = res.wasRunning
-        ? `${pc.green("Stopped sgit daemon")} (PID ${res.pid})`
-        : pc.dim("sgit daemon is not running.");
+        ? `${pc.green("Stopped huma daemon")} (PID ${res.pid})`
+        : pc.dim("huma daemon is not running.");
       emitOutput(res, text, globals.json);
     });
 
   daemonCmd
     .command("status")
-    .description("Show background sgit daemon status, PID, and recent sync stats")
+    .description("Show background huma daemon status, PID, and recent sync stats")
     .action((_options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -867,7 +1274,7 @@ export function createProgram(): Command {
       emitOutput(summary, text, globals.json);
     });
 
-  // Hidden internal worker entrypoint for detached `sgit daemon start`
+  // Hidden internal worker entrypoint for detached `huma daemon start`
   daemonCmd
     .command("_run", { hidden: true })
     .option("--interval-ms <ms>", "Polling interval in ms", "30000")
@@ -884,7 +1291,7 @@ export function createProgram(): Command {
       });
     });
 
-  // sgit session (manual IR authoring/inspection utilities)
+  // huma session (manual IR authoring/inspection utilities)
   const sessionCmd = program
     .command("session")
     .description("Create and inspect Canonical IR sessions directly");

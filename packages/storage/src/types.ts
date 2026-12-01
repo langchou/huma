@@ -1,6 +1,12 @@
-import type { RemoteKind } from "@sgit/core";
+import type { RemoteKind } from "@huma/core";
 
 export type ParsedRemoteUrl =
+  | {
+      kind: "huma";
+      rawUrl: string;
+      sanitizedUrl: string;
+      httpBaseUrl: string;
+    }
   | {
       kind: "rclone";
       rawUrl: string;
@@ -44,10 +50,72 @@ export type ParsedRemoteUrl =
       localPath: string;
     };
 
+export function toHumaRemoteUrl(input: string): { remoteUrl: string; httpBaseUrl: string } {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    throw new Error("Huma Host URL cannot be empty.");
+  }
+
+  let scheme: "https" | "http";
+  let rest: string;
+  if (trimmed.startsWith("huma://")) {
+    scheme = "https";
+    rest = trimmed.slice("huma://".length);
+  } else if (trimmed.startsWith("huma+http://")) {
+    scheme = "http";
+    rest = trimmed.slice("huma+http://".length);
+  } else if (trimmed.startsWith("https://")) {
+    scheme = "https";
+    rest = trimmed.slice("https://".length);
+  } else if (trimmed.startsWith("http://")) {
+    scheme = "http";
+    rest = trimmed.slice("http://".length);
+  } else {
+    // Allow shorthand like "my-huma.workers.dev" or "127.0.0.1:8787"
+    const looksLocal =
+      trimmed.startsWith("localhost") ||
+      trimmed.startsWith("127.0.0.1") ||
+      trimmed.startsWith("[::1]");
+    scheme = looksLocal ? "http" : "https";
+    rest = trimmed;
+  }
+
+  if (!rest || rest.startsWith("/")) {
+    throw new Error(`Invalid Huma Host URL "${input}": missing hostname.`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`${scheme}://${rest}`);
+  } catch {
+    throw new Error(`Invalid Huma Host URL "${input}".`);
+  }
+  if (!parsed.hostname) {
+    throw new Error(`Invalid Huma Host URL "${input}": missing hostname.`);
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const hostPort = `${parsed.hostname}${parsed.port ? `:${parsed.port}` : ""}`;
+  const httpBaseUrl = `${scheme}://${hostPort}${cleanPath}`;
+  const remoteUrl = `${scheme === "https" ? "huma" : "huma+http"}://${hostPort}${cleanPath}`;
+  return { remoteUrl, httpBaseUrl };
+}
+
 export function parseRemoteUrl(rawUrl: string): ParsedRemoteUrl {
   const trimmed = rawUrl.trim();
   if (trimmed.length === 0) {
     throw new Error("Remote URL cannot be empty.");
+  }
+
+  // huma:// or huma+http:// (Huma Host Server / Cloudflare Workers)
+  if (trimmed.startsWith("huma://") || trimmed.startsWith("huma+http://")) {
+    const { remoteUrl, httpBaseUrl } = toHumaRemoteUrl(trimmed);
+    return {
+      kind: "huma",
+      rawUrl: trimmed,
+      sanitizedUrl: remoteUrl,
+      httpBaseUrl,
+    };
   }
 
   // rclone://<remote>[/<path>]

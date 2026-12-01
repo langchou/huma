@@ -1,106 +1,83 @@
-# `sgit` — Git-Native Multi-Harness Session Version Control
+# `huma` — Git-Native Multi-Harness Session Version Control & Self-Hostable Hub
 
-> 用完整 Git 语义（`commit` / `branch` / `push` / `pull` / `merge` / `checkout` / `diff` / `log`）跨设备管理与合并多端 AI Coding Session。
->
-> - **存储后端可随意切换**：原生 Git Remote（GitHub / GitLab / SSH / NAS）+ `rclone` 统一传输层（Google Drive / Cloudflare R2 / S3 / OneDrive / Dropbox / WebDAV + `rclone crypt` 端到端加密）。
-> - **多 Harness 按项目指纹聚合**：MVP 优先打通 **Antigravity (Desktop / CLI)**，底层采用可插拔 `HarnessAdapter` 架构，后续扩展 **Claude Code**、**Codex CLI**、**Gemini CLI** 等。
-> - **交互模型**：后台全自动快照与同步，无分叉静默快进，多端并发分叉自动落入设备分支并在冲突时做双层 3-Way 语义 Merge；同时保留完整 Git 命令行精控能力。
+> 用完整 Git 语义（`commit` / `branch` / `push` / `pull` / `merge` / `checkout` / `diff` / `log`）跨设备管理与合并多端 AI Coding Session，并提供可一键部署到 **Cloudflare Workers + R2** 或 **Docker / 本机单进程** 的 **Huma Host** 个人云端 Hub 与 Web 门户。
 
 ---
 
 ## 已敲定的核心技术决策
 
-1. **技术栈**：**TypeScript (Bun / Node)** — 生态丰富、迭代快，后续做 Web/桌面可视化 UI 或 IDE 扩展可直接复用核心包（本机已安装 `bun 1.3.10`、`node v26.11.1`、`pnpm`、`git`、`agy`）。
+1. **技术栈**：**TypeScript (Bun / Hono / Web Standards)** — CLI 与本地 Git 引擎运行在 Bun 上；服务端 `@huma/server` 基于纯 Web Standards + Hono 构建，同一套代码同时部署到 **Cloudflare Workers + R2** 和 **Docker / `huma serve` (Bun + Disk)**。
 2. **MVP 优先适配**：**Antigravity (Desktop / CLI)**，同时预留标准 `HarnessAdapter` 接口对接 Claude Code、Codex CLI、Gemini CLI。
-3. **存储后端方案**：**原生 Git Remote + 内置 `rclone` Bundle Transport**（不依赖第三方 Python `git-remote-rclone`，仅依赖标准 `rclone` CLI；大文件通过类似 Git LFS 的 Blob 指针存到远端网盘）。
-4. **Session 合并策略**：**双层 3-Way Merge** — Layer 1 用 Git 无损合并按轮次拆分的 `turns/` 与 `artifacts/`；Layer 2 以 `merge-base` 为基准调可插拔 LLM（Gemini / Claude / OpenAI / Ollama）做语义整合与冲突裁决（支持 `--no-llm` 回退纯结构合并）。
-5. **交互方式**：默认通过 `sgit daemon` / Harness Hook 自动快照与自动推拉；手动 `commit / checkpoint / push / pull / branch / merge / checkout` 作为高级控制手段。
+3. **双层托管与存储模型**：
+   - **Huma Host（推荐）**：GitHub 风格的个人 Session Hub（Web 门户 + 设备 Token 管理 + 浏览器一键授权 + `/api/v1/objects/*` 原子 CAS 对象同步 + `/api/v1/catalog` 门户只读索引），服务端零 `git` 二进制依赖，完美跑在 Cloudflare Workers 边缘节点。
+   - **Bring Your Own Storage**：原生 Git Remote、零依赖原生 WebDAV（HTTP `ETag`/`If-Match` CAS）、原生 S3 / Cloudflare R2 / MinIO（`Bun.S3Client`）以及可选 `rclone://`，随时 `huma remote set-url` 热切换。
+4. **浏览器优先授权体验**：
+   - `huma host deploy`：调用 `wrangler login` 弹开浏览器完成 Cloudflare OAuth，自动创建 R2 Bucket、生成 `HUMA_ADMIN_TOKEN` Secret、部署 Worker 并绑定本机远端；
+   - `huma login <host-url> --clone`：发起 Device Authorization Flow 弹开 Huma Hub `/approve?id=...`，浏览器一键点击 **Approve Device** 签发可吊销的 per-device API Token 并自动拉取会话。
+5. **Session 合并策略**：**双层 3-Way Merge** — Layer 1 用 Git 无损合并按轮次拆分的 `turns/` 与 `artifacts/`；Layer 2 以 `merge-base` 为基准调可插拔 LLM（Gemini / Claude / OpenAI / Ollama）做语义整合与冲突裁决（支持 `--no-llm` 回退纯结构合并）。
 6. **工作目录隔离**：
-   - `~/.sgit/`：`sgit` 自己的全局托管目录（`config.json`、`device-paths.json`、`repo/` 真 Git 仓库、`cache/`），**零污染业务代码仓库**；
-   - 业务代码目录：在项目目录下运行 `sgit` 自动通过 **Git Root Commit / Remote 指纹** 识别当前项目并聚合该项目的全部 Harness 会话；无关联目录的纯对话归入 `_global/`。
+   - `~/.huma/`：`huma` 自己的全局托管目录（`config.json`、`credentials.json` [0600]、`device-paths.json`、`repo/` 真 Git 仓库、`cache/`、`server-data/`），**零污染业务代码仓库**；
+   - 业务代码目录：在项目目录下运行 `huma` 自动通过 **Git Root Commit / 标准化 Remote URL 指纹** 识别当前项目并聚合全部 Harness 会话；无关联目录的纯对话归入 `_global/`。
 
 ---
 
 ## 1. 总体架构
 
 ```text
-sgit daemon / Hooks (后台自动监听、快照与多端同步)
-sgit CLI            (TypeScript / Bun 命令行)
+huma daemon / Hooks (后台自动监听、快照与多端同步)
+huma CLI            (TypeScript / Bun 命令行，含浏览器 OAuth 部署与设备登录)
         │
         ▼
-packages/core       (Canonical IR Schema、Git 引擎、Project Fingerprint、双层 3-Way Merge 引擎)
+packages/core       (Canonical IR Schema、Git 引擎、Project Fingerprint、语义 Diff)
    ├── packages/adapters  (HarnessAdapter: antigravity [MVP] -> claude-code / codex / gemini-cli)
-   ├── packages/storage   (Native Git Remote + Built-in rclone Bundle Transport + Blob Store)
+   ├── packages/storage   (Huma HTTP Transport + Native Git + WebDAV + S3/R2 + rclone + Blob Store)
+   ├── packages/server    (Hono Dual-Runtime Huma Host: Cloudflare Workers+R2 & Bun/Docker+Disk + Web Portal)
    └── packages/llm       (Pluggable Semantic Merge: Gemini / Anthropic / OpenAI / Ollama)
 ```
 
 ---
 
-## 2. Canonical Session IR 目录结构（`~/.sgit/repo/`）
+## 2. Canonical Session IR 目录结构（`~/.huma/repo/`）
 
 ```text
-~/.sgit/repo/
-├── sgit.json                                # 仓库级配置（大文件阈值、Schema 版本）
+~/.huma/repo/
+├── huma.json                                # 仓库级配置（大文件阈值、Schema 版本）
 └── projects/
     ├── _global/                             # 无关联代码目录的全局纯对话
     └── <project-fingerprint>/               # 按 Git Root Commit SHA + 标准化 Remote URL 生成
         ├── project.yaml                     # 项目名、Git Remote URL、已关联的 Harness 列表
         └── sessions/
             └── <session-slug>/
-                ├── meta.yaml                # 标题、source_harness、来源设备、关联代码 Commit SHA、标签
+                ├── meta.yaml                # 标题、sourceHarness、来源设备、关联代码 Commit SHA、标签
                 ├── turns/                   # 每轮拆成独立 JSON 文件（并发提交 0 文件冲突）
                 │   ├── 0001_macA_a1b2c3.json
                 │   └── 0002_macB_d4e5f6.json
-                ├── artifacts/               # 计划书、Markdown 报告、截图（超阈值大文件存 Blob 指针）
+                ├── artifacts/               # 计划书、Markdown 报告、截图（超阈值大文件存 .huma-blob.json 指针）
                 ├── context.md               # 滚动上下文摘要 & 语义 Merge 产物
                 └── merges/                  # 历次 3-Way Semantic Merge 的冲突裁决记录
 ```
 
-### Antigravity 本机数据源（已实测确认）
-- 对话结构化日志：`~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`（每行含 `step_index`, `source`, `type`, `status`, `created_at`, `model`, `content`, `thinking`, `input_tokens`, `output_tokens`）
-- 会话 Artifacts 与产物：`~/.gemini/antigravity/brain/<conversation-id>/`
-- 元信息只读索引：`~/.gemini/antigravity/conversation_summaries.db`（只读快照读取标题/项目/时间，不直接写入）
-- 还原续聊通道：Antigravity 本地 `ConversationService/CreateConversation` HTTP+JSON API 或 `agy` CLI
+---
+
+## 3. Huma Host 协议与安全边界（`packages/server`）
+
+- **认证机制**：
+  - Web 门户：`HUMA_ADMIN_TOKEN` 恒定时间比对（Web Crypto）→ 签发 HMAC-SHA256 `HttpOnly` Cookie (`huma_session`)；
+  - CLI 设备：`huma_tok_*` 随机令牌经 SHA-256 哈希存入 `auth/tokens.json`，支持按设备独立吊销；
+  - 浏览器设备批准流（Device Auth Flow）：`POST /api/v1/auth/device-flow/start` 生成 5 分钟 TTL 临时请求 → 浏览器访问 `/approve?id=...` 确认 8 位验证码并批准 → CLI 轮询一次性取回 minted device token（取完即销毁明文）。
+- **存储隔离**：
+  - `/api/v1/objects/*` 实施严格路径前缀白名单（仅允许 `manifest.json`、`bundles/*`、`blobs/*`、`locks/*`），阻断一切对 `auth/*` 与 `index/*` 的直接访问以及路径穿越；
+  - 支持原生 `ETag` / `If-Match` / `If-None-Match` 原子条件写入（R2 原生 `onlyIf` + Disk 原子临时文件替换），冲突返回 HTTP `412 Precondition Failed`。
+- **零 `git` 门户索引**：
+  - `HumaHttpStorageTransport.push()` 在推送完 Git Bundle 与大文件 Blob 后，自动同步轻量 JSON 读索引至 `PUT /api/v1/catalog` 和 `PUT /api/v1/sessions/:projectFp/:slug`，确保 Cloudflare Workers 无 `git` 二进制也可秒级渲染完整 Web 门户。
 
 ---
 
-## 3. 核心命令矩阵
+## 4. 实施阶段
 
-| 命令 | 职责 |
-| :--- | :--- |
-| `sgit init` | 初始化 `~/.sgit/repo/`，扫描本机已安装的 Harness |
-| `sgit daemon start / stop / status` | 启停后台自动监听、增量快照与多端同步守护进程 |
-| `sgit remote add / set-url <name> <url>` | 切换存储后端（`rclone://gdrive/sgit`、`rclone://r2/sgit`、`git@github.com:...`、本地路径等） |
-| `sgit list [--all \| --project <p>]` | 按项目一次性列出所有 Harness 聚合后的 Session 与分支状态 |
-| `sgit status` | 查看当前项目各 Harness 未同步增量与分支状态 |
-| `sgit checkpoint [-m "..."]` / `sgit commit` | 打命名里程碑或手动快照 |
-| `sgit branch [name]` | 为当前 Session 开分叉分支 |
-| `sgit push / pull / sync` | 手动推送、拉取或双向同步 |
-| `sgit diff <refA> <refB>` | 对比两个节点/分支的 turns、决策与 Artifacts 差异 |
-| `sgit merge <branch> [--no-llm]` | 双层 3-Way 合并（支持同 Harness 或跨 Harness 合并） |
-| `sgit checkout <ref> [--to <harness>]` | 还原会话到目标 Harness 续聊（跨设备、跨 Harness 通用） |
-| `sgit log` | 查看 Session 提交树、分叉与合并历史 |
-
----
-
-## 4. 仓库目录规划 & 分阶段实施路线
-
-```text
-/Users/jonty/code/sgit/
-├── DESIGN.md
-├── package.json              # Bun workspace root
-├── tsconfig.json
-└── packages/
-    ├── core/                 # Canonical IR (Zod)、Git 引擎、Project Fingerprint、3-Way Merge、Daemon
-    ├── storage/              # Native Git Transport + rclone Bundle Transport + Blob Store
-    ├── adapters/             # HarnessAdapter 接口 + antigravity (MVP) + claude-code / codex (Phase 2)
-    ├── llm/                  # Pluggable LLM providers (Gemini / Anthropic / OpenAI / Ollama)
-    └── cli/                  # `sgit` CLI 入口
-```
-
-### 实施阶段
-- **Phase 1 — 项目骨架与 Core Git IR 引擎**：搭建 Bun TypeScript workspace，实现 Canonical IR Schema、Project Fingerprinting、`~/.sgit/` 与 Git 引擎封装，跑通 `init / status / commit / checkpoint / log / diff / branch` + 单元测试。
-- **Phase 2 — Antigravity Adapter 实测打通**：解析本机真实 `transcript.jsonl` + Artifacts + 只读摘要索引，打通 `list / commit / checkout`（通过 `ConversationService` / Handoff 还原续聊）。
-- **Phase 3 — 可切换存储后端 & 后台 Daemon**：实现 Native Git + `rclone` Bundle Transport（含乐观锁与大文件 Blob 分离）及 `sgit daemon` 自动监听、快照与同步，实测对接 Google Drive。
-- **Phase 4 — 双层 3-Way `sgit merge`**：实现结构合并 + 共同祖先增量提取 + 可插拔 LLM 语义整合与交互式冲突裁决。
-- **Phase 5 — 多 Harness 扩展**：接入 Claude Code（`~/.claude/projects/`）、Codex CLI（`~/.codex/sessions/`）、Gemini CLI，实现单项目多 Harness 一次同步与跨 Harness 合并/迁出。
+- [x] **Phase 1 — Core Git IR 引擎与 CLI**：Canonical IR Schema、Project Fingerprinting、`~/.huma/` 隔离与 Git 引擎封装、`init / status / commit / checkpoint / log / diff / branch`。
+- [x] **Phase 2 — Antigravity Adapter**：只读解析 `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + Artifacts，打通增量 `list / commit / checkout`。
+- [x] **Phase 3 — 可切换存储后端 & 后台 Daemon**：Native Git + 零依赖 Native WebDAV & S3/R2 + 可选 `rclone://` Bundle Transport + 大文件 Blob Store + `huma daemon`。
+- [x] **Phase 3.5 — Huma Host 与浏览器一键授权**：双运行时 Hono 服务端（Cloudflare Workers + R2 & Docker / `huma serve`）、Web 门户、`huma host deploy`（Cloudflare OAuth）与 `huma login --clone`（浏览器设备批准）。
+- [ ] **Phase 4 — 双层 3-Way `huma merge`**：结构合并 + 共同祖先增量提取 + 可插拔 LLM 语义整合与冲突裁决。
+- [ ] **Phase 5 — 多 Harness 扩展**：原生接入 Claude Code（`~/.claude/projects/`）、Codex CLI（`~/.codex/sessions/`）、Gemini CLI。

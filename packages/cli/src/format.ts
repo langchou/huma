@@ -4,19 +4,19 @@ import type {
   DaemonStatusReport,
   SemanticDiffResult,
   SessionSummary,
-  SgitLogEntry,
-  SgitStatusResult,
-} from "@sgit/core";
+  HumaLogEntry,
+  HumaStatusResult,
+} from "@huma/core";
 import type {
   BidirectionalSyncResult,
   ConfiguredRemote,
   StorageSyncResult,
-} from "@sgit/storage";
+} from "@huma/storage";
 import type {
   CheckoutActionResult,
   HarnessDetectionResult,
   LiveSessionStatus,
-} from "@sgit/adapters";
+} from "@huma/adapters";
 
 export function formatBytes(bytes: number | null): string {
   if (bytes === null) {
@@ -41,7 +41,7 @@ export function formatHarnessDetections(results: HarnessDetectionResult[]): stri
 }
 
 export function formatStatusOutput(
-  status: SgitStatusResult,
+  status: HumaStatusResult,
   showAll: boolean,
   liveSessions?: LiveSessionStatus[],
 ): string {
@@ -49,8 +49,8 @@ export function formatStatusOutput(
   const branchLabel = status.branch ? pc.cyan(status.branch) : pc.yellow("(detached HEAD)");
   const headLabel = status.headShortSha ? pc.dim(`@ ${status.headShortSha}`) : pc.dim("(unborn)");
 
-  lines.push(`${pc.bold("sgit")} on branch ${branchLabel} ${headLabel}`);
-  lines.push(pc.dim(`  Home: ${status.sgitHome}  Device: ${status.deviceId}`));
+  lines.push(`${pc.bold("huma")} on branch ${branchLabel} ${headLabel}`);
+  lines.push(pc.dim(`  Home: ${status.humaHome}  Device: ${status.deviceId}`));
   lines.push("");
 
   if (status.currentProject) {
@@ -273,6 +273,8 @@ export function formatCheckoutOutput(result: CheckoutActionResult): string {
 
 function formatTransportKindBadge(kind: ConfiguredRemote["kind"]): string {
   switch (kind) {
+    case "huma":
+      return pc.green("[huma]");
     case "webdav":
       return pc.blue("[webdav]");
     case "s3":
@@ -287,7 +289,7 @@ function formatTransportKindBadge(kind: ConfiguredRemote["kind"]): string {
 export function formatRemotesOutput(remotes: ConfiguredRemote[]): string {
   if (remotes.length === 0) {
     return pc.dim(
-      "No remotes configured. Add one with: sgit remote add origin webdavs://... | s3://... | r2://... | git@... | rclone://...",
+      "No remotes configured. Run `huma login <host-url>` or `huma remote add origin huma://... | webdavs://... | s3://... | r2://... | git@...`",
     );
   }
   return remotes
@@ -331,7 +333,7 @@ export function formatBidirectionalSyncOutput(res: BidirectionalSyncResult): str
   if (res.diverged) {
     lines.push(
       pc.yellow(
-        `Heads diverged — local work is safely backed up on "${res.deviceBranchCreated ?? res.branch}". Run "sgit merge" to reconcile.`,
+        `Heads diverged — local work is safely backed up on "${res.deviceBranchCreated ?? res.branch}". Run "huma merge" to reconcile.`,
       ),
     );
   }
@@ -340,7 +342,7 @@ export function formatBidirectionalSyncOutput(res: BidirectionalSyncResult): str
 
 export function formatDaemonStatusOutput(report: DaemonStatusReport): string {
   const statusBadge = report.running ? pc.green("RUNNING") : pc.dim("STOPPED");
-  const lines = [`${pc.bold("sgit daemon")}: ${statusBadge}`];
+  const lines = [`${pc.bold("huma daemon")}: ${statusBadge}`];
   if (report.pid !== null) {
     lines.push(`  PID:       ${pc.cyan(String(report.pid))}`);
   }
@@ -363,7 +365,7 @@ export function formatDaemonStatusOutput(report: DaemonStatusReport): string {
   return lines.join("\n");
 }
 
-export function formatLogOutput(entries: SgitLogEntry[], oneline: boolean): string {
+export function formatLogOutput(entries: HumaLogEntry[], oneline: boolean): string {
   if (entries.length === 0) {
     return pc.dim("No commits found.");
   }
@@ -382,7 +384,7 @@ export function formatLogOutput(entries: SgitLogEntry[], oneline: boolean): stri
     const badges = formatLogBadges(e);
     const lines: string[] = [];
     lines.push(`${pc.yellow(`commit ${e.sha}`)}${badges}`);
-    const device = e.trailers["Sgit-Device"];
+    const device = e.trailers["Huma-Device"];
     const authorLine = device
       ? `${e.authorName} <${e.authorEmail}> · device: ${device}`
       : `${e.authorName} <${e.authorEmail}>`;
@@ -400,7 +402,7 @@ export function formatLogOutput(entries: SgitLogEntry[], oneline: boolean): stri
   return blocks.join("\n\n");
 }
 
-function formatLogBadges(entry: SgitLogEntry): string {
+function formatLogBadges(entry: HumaLogEntry): string {
   const parts: string[] = [];
   for (const b of entry.branches) {
     parts.push(pc.green(b));

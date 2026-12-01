@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { SgitRepository } from "@sgit/core";
+import type { HumaRepository } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import { LocalDirectoryBlobStore, syncBlobsDown, syncBlobsUp } from "./blobs.ts";
 import {
@@ -15,10 +15,10 @@ export class GitStorageTransport implements StorageTransport {
   readonly kind = "git" as const;
   readonly remoteName: string;
   readonly url: string;
-  private readonly repo: SgitRepository;
+  private readonly repo: HumaRepository;
   private readonly blobStore: BlobStore | null;
 
-  constructor(repo: SgitRepository, remoteName: string, url: string, blobStore?: BlobStore | null) {
+  constructor(repo: HumaRepository, remoteName: string, url: string, blobStore?: BlobStore | null) {
     this.repo = repo;
     this.remoteName = remoteName;
     this.url = url;
@@ -28,7 +28,7 @@ export class GitStorageTransport implements StorageTransport {
     } else {
       const parsed = parseRemoteUrl(url);
       if (parsed.kind === "git-local" && existsSync(parsed.localPath)) {
-        this.blobStore = new LocalDirectoryBlobStore(join(parsed.localPath, "sgit-blobs"));
+        this.blobStore = new LocalDirectoryBlobStore(join(parsed.localPath, "huma-blobs"));
       } else {
         this.blobStore = null;
       }
@@ -316,7 +316,7 @@ export class GitStorageTransport implements StorageTransport {
       remoteCommit,
       diverged: true,
       blobsDownloaded,
-      message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "sgit merge ${this.remoteName}/${branch}".`,
+      message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "huma merge ${this.remoteName}/${branch}".`,
     };
   }
 }

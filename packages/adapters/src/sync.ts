@@ -6,8 +6,8 @@ import {
   type ImportSessionResult,
   type ProjectIdentity,
   resolveProjectIdentity,
-  type SgitRepository,
-} from "@sgit/core";
+  type HumaRepository,
+} from "@huma/core";
 import type { AdapterRegistry } from "./registry.ts";
 import type {
   RawHarnessSessionSummary,
@@ -52,7 +52,7 @@ export interface IngestLiveSessionsResult {
 
 export async function discoverLiveSessions(
   registry: AdapterRegistry,
-  repo: SgitRepository,
+  repo: HumaRepository,
   options?: DiscoverLiveSessionsOptions,
 ): Promise<LiveSessionStatus[]> {
   const targetIdentity =
@@ -132,7 +132,7 @@ export async function discoverLiveSessions(
 
 export async function ingestLiveSessions(
   registry: AdapterRegistry,
-  repo: SgitRepository,
+  repo: HumaRepository,
   options?: IngestLiveSessionsOptions,
 ): Promise<IngestLiveSessionsResult> {
   repo.ensureInitialized();
@@ -258,7 +258,7 @@ function buildGenericLaunchHint(
 }
 
 async function resolveSessionSnapshotAtRef(
-  repo: SgitRepository,
+  repo: HumaRepository,
   ref: string,
   slugOrId: string,
   preferredProjectFingerprint?: string,
@@ -295,7 +295,7 @@ async function resolveSessionSnapshotAtRef(
 
 export async function checkoutRefOrSession(
   registry: AdapterRegistry,
-  repo: SgitRepository,
+  repo: HumaRepository,
   options: CheckoutSessionOptions,
 ): Promise<CheckoutActionResult> {
   repo.ensureInitialized();

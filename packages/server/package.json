@@ -1,0 +1,15 @@
+{
+  "name": "@huma/server",
+  "version": "0.2.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@huma/core": "workspace:*",
+    "hono": "^4.7.4",
+    "zod": "^3.24.2"
+  }
+}

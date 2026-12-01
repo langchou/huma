@@ -1,22 +1,22 @@
 #!/usr/bin/env sh
-# sgit installer — https://github.com/langchou/sgit
+# huma installer — https://github.com/langchou/huma
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/langchou/sgit/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 #
 # Optional environment variables:
-#   SGIT_REPO         GitHub repository (default: langchou/sgit)
-#   SGIT_VERSION      Release tag to install, e.g. v0.1.0 (default: latest)
-#   SGIT_INSTALL_DIR  Destination directory for the `sgit` binary (default: $HOME/.local/bin)
-#   SGIT_FROM_SOURCE  Set to 1 to force building from source with Bun
+#   HUMA_REPO         GitHub repository (default: langchou/huma)
+#   HUMA_VERSION      Release tag to install, e.g. v0.2.0 (default: latest)
+#   HUMA_INSTALL_DIR  Destination directory for the `huma` binary (default: $HOME/.local/bin)
+#   HUMA_FROM_SOURCE  Set to 1 to force building from source with Bun
 
 set -eu
 
-REPO="${SGIT_REPO:-langchou/sgit}"
-VERSION="${SGIT_VERSION:-latest}"
-INSTALL_DIR="${SGIT_INSTALL_DIR:-$HOME/.local/bin}"
-FROM_SOURCE="${SGIT_FROM_SOURCE:-0}"
-BIN_NAME="sgit"
+REPO="${HUMA_REPO:-langchou/huma}"
+VERSION="${HUMA_VERSION:-latest}"
+INSTALL_DIR="${HUMA_INSTALL_DIR:-$HOME/.local/bin}"
+FROM_SOURCE="${HUMA_FROM_SOURCE:-0}"
+BIN_NAME="huma"
 
 say() {
   printf '%s\n' "$*"
@@ -72,7 +72,7 @@ verify_sha256() {
 
 install_from_release() {
   target="$1"
-  asset="sgit-${target}"
+  asset="huma-${target}"
   tmpdir="$2"
 
   if [ "$VERSION" = "latest" ]; then
@@ -108,7 +108,7 @@ install_from_source() {
   need_cmd git
 
   if ! command -v bun >/dev/null 2>&1; then
-    say "Bun is not installed. Installing Bun to build sgit from source..."
+    say "Bun is not installed. Installing Bun to build huma from source..."
     curl -fsSL https://bun.sh/install | bash
     export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
     export PATH="$BUN_INSTALL/bin:$PATH"
@@ -120,7 +120,7 @@ install_from_source() {
   repo_url="https://github.com/${REPO}.git"
   src_dir="${tmpdir}/src"
 
-  say "Building sgit from source (${repo_url})..."
+  say "Building huma from source (${repo_url})..."
   if [ "$VERSION" = "latest" ]; then
     git clone --depth 1 "$repo_url" "$src_dir"
   else
@@ -130,7 +130,7 @@ install_from_source() {
   (
     cd "$src_dir"
     bun install --no-cache
-    bun build packages/cli/src/index.ts --compile --outfile "${tmpdir}/${BIN_NAME}"
+    bun run scripts/build-binary.ts --outfile "${tmpdir}/${BIN_NAME}"
   )
 
   chmod +x "${tmpdir}/${BIN_NAME}"
@@ -158,14 +158,14 @@ main() {
   fi
 
   say ""
-  say "sgit installed successfully to: ${INSTALL_DIR}/${BIN_NAME}"
+  say "huma installed successfully to: ${INSTALL_DIR}/${BIN_NAME}"
 
   case ":$PATH:" in
     *":${INSTALL_DIR}:"*)
       ;;
     *)
       say ""
-      say "Add ${INSTALL_DIR} to your PATH to run 'sgit' directly:"
+      say "Add ${INSTALL_DIR} to your PATH to run 'huma' directly:"
       say "  export PATH=\"${INSTALL_DIR}:\$PATH\""
       say ""
       say "Persist it in your shell profile (~/.zshrc or ~/.bashrc):"
@@ -175,9 +175,9 @@ main() {
 
   say ""
   say "Next steps:"
-  say "  sgit init"
-  say "  sgit status"
-  say "  sgit --help"
+  say "  huma init                        # Initialize local session repository"
+  say "  huma host deploy                 # Deploy personal Huma Host to Cloudflare (browser OAuth)"
+  say "  huma login <host-url> --clone    # Connect a second computer via browser approval"
 }
 
 main "$@"

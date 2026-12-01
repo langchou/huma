@@ -8,7 +8,7 @@ import {
   type TurnRole,
   type TurnStatus,
   type TurnType,
-} from "@sgit/core";
+} from "@huma/core";
 
 export interface RawAntigravityTranscriptEntry {
   step_index?: number;

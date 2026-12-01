@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SgitRepository, shortHash } from "@sgit/core";
+import { HumaRepository, shortHash } from "@huma/core";
 import {
   addRemote,
   createStorageTransport,
@@ -242,10 +242,10 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
   test("Native WebDAV transport handles auth isolation, auto-MKCOL, ETag CAS, large blobs, and divergence auto-fork", async () => {
     const webdav = startMockWebdavServer({ username: "jonty", password: "app-password-99" });
 
-    const homeA = createTempDir("sgit-dav-macA-");
-    const homeB = createTempDir("sgit-dav-macB-");
-    const repoA = new SgitRepository({ sgitHome: homeA });
-    const repoB = new SgitRepository({ sgitHome: homeB });
+    const homeA = createTempDir("huma-dav-macA-");
+    const homeB = createTempDir("huma-dav-macB-");
+    const repoA = new HumaRepository({ humaHome: homeA });
+    const repoB = new HumaRepository({ humaHome: homeB });
     await repoA.init({ deviceId: "mac-a", blobThresholdBytes: 64 });
     await repoB.init({ deviceId: "mac-b", blobThresholdBytes: 64 });
 
@@ -253,22 +253,22 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     const addedA = await addRemote(
       repoA,
       "origin",
-      `webdav://jonty:app-password-99@127.0.0.1:${webdav.port}/dav/sgit`,
+      `webdav://jonty:app-password-99@127.0.0.1:${webdav.port}/dav/huma`,
     );
     expect(addedA.kind).toBe("webdav");
-    expect(addedA.url).toBe(`webdav://127.0.0.1:${webdav.port}/dav/sgit`);
+    expect(addedA.url).toBe(`webdav://127.0.0.1:${webdav.port}/dav/huma`);
     expect(addedA.hasStoredCredentials).toBe(true);
     expect(readFileSync(repoA.paths.configPath, "utf-8")).not.toContain("app-password-99");
     expect(statSync(repoA.paths.credentialsPath).mode & 0o777).toBe(0o600);
 
     // Explicit options auth on Device B
-    await addRemote(repoB, "origin", `webdav://127.0.0.1:${webdav.port}/dav/sgit`, {
+    await addRemote(repoB, "origin", `webdav://127.0.0.1:${webdav.port}/dav/huma`, {
       username: "jonty",
       password: "app-password-99",
     });
 
     // Wrong password must fail verify()
-    await addRemote(repoA, "badauth", `webdav://127.0.0.1:${webdav.port}/dav/sgit`, {
+    await addRemote(repoA, "badauth", `webdav://127.0.0.1:${webdav.port}/dav/huma`, {
       username: "jonty",
       password: "wrong",
     });
@@ -297,8 +297,8 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     expect(pushA1.manifestGeneration).toBe(1);
     expect(pushA1.blobsUploaded).toBe(1);
     // Native ETag conditional write used -> zero advisory lock file created!
-    expect(webdav.files.has("/dav/sgit/locks/sync.lock.json")).toBe(false);
-    expect(webdav.files.has("/dav/sgit/manifest.json")).toBe(true);
+    expect(webdav.files.has("/dav/huma/locks/sync.lock.json")).toBe(false);
+    expect(webdav.files.has("/dav/huma/manifest.json")).toBe(true);
 
     // Mac B joins directly with plain pull() (auto-adopts remote history without manual git reset!)
     const pullB1 = await transportB.pull();
@@ -336,14 +336,14 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     const s3 = startMockS3Server("AKIA_SGIT_TEST");
     const endpoint = `http://127.0.0.1:${s3.port}`;
 
-    const homeA = createTempDir("sgit-s3-macA-");
-    const homeB = createTempDir("sgit-s3-macB-");
-    const repoA = new SgitRepository({ sgitHome: homeA });
-    const repoB = new SgitRepository({ sgitHome: homeB });
+    const homeA = createTempDir("huma-s3-macA-");
+    const homeB = createTempDir("huma-s3-macB-");
+    const repoA = new HumaRepository({ humaHome: homeA });
+    const repoB = new HumaRepository({ humaHome: homeB });
     await repoA.init({ deviceId: "mac-a", blobThresholdBytes: 64 });
     await repoB.init({ deviceId: "mac-b", blobThresholdBytes: 64 });
 
-    const addedA = await addRemote(repoA, "origin", "r2://sgit-sessions/work", {
+    const addedA = await addRemote(repoA, "origin", "r2://huma-sessions/work", {
       accessKeyId: "AKIA_SGIT_TEST",
       secretAccessKey: "super-secret-r2-key",
       endpoint,
@@ -353,7 +353,7 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     expect(addedA.hasStoredCredentials).toBe(true);
     expect(readFileSync(repoA.paths.configPath, "utf-8")).not.toContain("super-secret-r2-key");
 
-    await addRemote(repoB, "origin", "r2://sgit-sessions/work", {
+    await addRemote(repoB, "origin", "r2://huma-sessions/work", {
       accessKeyId: "AKIA_SGIT_TEST",
       secretAccessKey: "super-secret-r2-key",
       endpoint,
@@ -385,8 +385,8 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     expect(pushA.updated).toBe(true);
     expect(pushA.manifestGeneration).toBe(1);
     expect(pushA.blobsUploaded).toBe(1);
-    expect(s3.objects.has("sgit-sessions/work/manifest.json")).toBe(true);
-    expect(s3.objects.has("sgit-sessions/work/locks/sync.lock.json")).toBe(false);
+    expect(s3.objects.has("huma-sessions/work/manifest.json")).toBe(true);
+    expect(s3.objects.has("huma-sessions/work/locks/sync.lock.json")).toBe(false);
 
     // Mac B joins directly with plain pull() (auto-adopts remote R2 history cleanly!)
     const pullB1 = await transportB.pull();

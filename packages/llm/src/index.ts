@@ -1,4 +1,4 @@
-import type { MergeConflictResolution, ProjectMeta, Turn } from "@sgit/core";
+import type { MergeConflictResolution, ProjectMeta, Turn } from "@huma/core";
 
 export type LlmProviderId = "gemini" | "anthropic" | "openai" | "ollama";
 

@@ -8,7 +8,7 @@ import type {
   SessionMeta,
   Turn,
 } from "../schema/index.ts";
-import type { SgitPaths } from "../utils/paths.ts";
+import type { HumaPaths } from "../utils/paths.ts";
 
 export interface HistoricalArtifact {
   relativeName: string;
@@ -65,7 +65,7 @@ export function buildHandoffPrompt(
   lines.push(`# Session Handoff: ${snapshot.meta.title}`);
   lines.push("");
   lines.push(
-    "You are continuing an AI coding session restored via `sgit`. Review the context, recent turns, and materialized artifacts below before continuing the user's work.",
+    "You are continuing an AI coding session restored via `huma`. Review the context, recent turns, and materialized artifacts below before continuing the user's work.",
   );
   lines.push("");
   lines.push("## Session Metadata");
@@ -161,7 +161,7 @@ export function buildHandoffPrompt(
 }
 
 export function materializeHandoffBundle(
-  paths: SgitPaths,
+  paths: HumaPaths,
   snapshot: HistoricalSessionSnapshot,
   options?: HandoffBundleOptions,
 ): HandoffBundleResult {

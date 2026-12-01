@@ -4,10 +4,11 @@ import {
   type RemoteConfigEntry,
   type RemoteKind,
   setRemoteCredential,
-  SgitConfigSchema,
-  type SgitRepository,
-} from "@sgit/core";
+  HumaConfigSchema,
+  type HumaRepository,
+} from "@huma/core";
 import { GitStorageTransport } from "./git-transport.ts";
+import { HumaHttpStorageTransport } from "./huma-store.ts";
 import { RcloneStorageTransport, type RcloneTransportOptions } from "./rclone-transport.ts";
 import { S3StorageTransport } from "./s3-store.ts";
 import {
@@ -32,6 +33,10 @@ export interface ConfiguredRemote {
 }
 
 export interface RemoteConfigureOptions {
+  // Huma Host auth
+  humaToken?: string;
+  humaTokenId?: string;
+  humaLabel?: string;
   // WebDAV auth
   username?: string;
   password?: string;
@@ -64,6 +69,7 @@ function validateRemoteName(name: string): string {
 }
 
 function mapParsedKind(parsed: ParsedRemoteUrl): RemoteKind {
+  if (parsed.kind === "huma") return "huma";
   if (parsed.kind === "rclone") return "rclone";
   if (parsed.kind === "webdav") return "webdav";
   if (parsed.kind === "s3") return "s3";
@@ -71,11 +77,25 @@ function mapParsedKind(parsed: ParsedRemoteUrl): RemoteKind {
 }
 
 function persistCredentialsIfProvided(
-  repo: SgitRepository,
+  repo: HumaRepository,
   name: string,
   parsed: ParsedRemoteUrl,
   options?: RemoteConfigureOptions,
 ): boolean {
+  if (parsed.kind === "huma") {
+    const token = options?.humaToken ?? options?.bearerToken;
+    if (token) {
+      setRemoteCredential(repo.paths, name, {
+        kind: "huma",
+        token,
+        tokenId: options?.humaTokenId,
+        label: options?.humaLabel,
+      });
+      return true;
+    }
+    return false;
+  }
+
   if (parsed.kind === "webdav") {
     const username = options?.username ?? parsed.username;
     const password = options?.password ?? parsed.password;
@@ -114,7 +134,7 @@ function persistCredentialsIfProvided(
 }
 
 export async function addRemote(
-  repo: SgitRepository,
+  repo: HumaRepository,
   rawName: string,
   rawUrl: string,
   options?: RemoteConfigureOptions,
@@ -126,7 +146,7 @@ export async function addRemote(
 
   if (config.remotes[name]) {
     throw new Error(
-      `Remote "${name}" already exists (${config.remotes[name]!.url}). Use "sgit remote set-url ${name} <url>" to switch backends.`,
+      `Remote "${name}" already exists (${config.remotes[name]!.url}). Use "huma remote set-url ${name} <url>" to switch backends.`,
     );
   }
 
@@ -158,7 +178,7 @@ export async function addRemote(
   };
 
   const nextDefault = config.defaultRemote ?? name;
-  const updated = SgitConfigSchema.parse({
+  const updated = HumaConfigSchema.parse({
     ...config,
     defaultRemote: nextDefault,
     remotes: {
@@ -183,7 +203,7 @@ export async function addRemote(
 }
 
 export async function setRemoteUrl(
-  repo: SgitRepository,
+  repo: HumaRepository,
   rawName: string,
   rawUrl: string,
   options?: RemoteConfigureOptions,
@@ -231,7 +251,7 @@ export async function setRemoteUrl(
     updatedAt: now,
   };
 
-  const updated = SgitConfigSchema.parse({
+  const updated = HumaConfigSchema.parse({
     ...config,
     remotes: {
       ...config.remotes,
@@ -254,7 +274,7 @@ export async function setRemoteUrl(
   };
 }
 
-export async function removeRemote(repo: SgitRepository, rawName: string): Promise<void> {
+export async function removeRemote(repo: HumaRepository, rawName: string): Promise<void> {
   repo.ensureInitialized();
   const name = validateRemoteName(rawName);
   const config = repo.loadConfig();
@@ -275,7 +295,7 @@ export async function removeRemote(repo: SgitRepository, rawName: string): Promi
   const nextDefault =
     config.defaultRemote === name ? (remainingNames[0] ?? null) : config.defaultRemote;
 
-  const updated = SgitConfigSchema.parse({
+  const updated = HumaConfigSchema.parse({
     ...config,
     defaultRemote: nextDefault,
     remotes: nextRemotes,
@@ -284,7 +304,7 @@ export async function removeRemote(repo: SgitRepository, rawName: string): Promi
   repo.saveConfig(updated);
 }
 
-export function listConfiguredRemotes(repo: SgitRepository): ConfiguredRemote[] {
+export function listConfiguredRemotes(repo: HumaRepository): ConfiguredRemote[] {
   repo.ensureInitialized();
   const config = repo.loadConfig();
   return Object.entries(config.remotes)
@@ -302,13 +322,13 @@ export function listConfiguredRemotes(repo: SgitRepository): ConfiguredRemote[] 
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
-export function resolveRemoteName(repo: SgitRepository, explicitName?: string): string {
+export function resolveRemoteName(repo: HumaRepository, explicitName?: string): string {
   repo.ensureInitialized();
   const config = repo.loadConfig();
   if (explicitName) {
     if (!config.remotes[explicitName]) {
       throw new Error(
-        `Remote "${explicitName}" not found. Configure one with "sgit remote add ${explicitName} <url>".`,
+        `Remote "${explicitName}" not found. Configure one with "huma remote add ${explicitName} <url>".`,
       );
     }
     return explicitName;
@@ -324,12 +344,12 @@ export function resolveRemoteName(repo: SgitRepository, explicitName?: string): 
     return names[0];
   }
   throw new Error(
-    `No storage remote configured. Run "sgit remote add origin <url>" (supports webdavs://, s3://, r2://, git@..., or rclone://).`,
+    `No storage remote configured. Run "huma login <host-url>" or "huma remote add origin <url>" (supports huma://, webdavs://, s3://, r2://, git@..., or rclone://).`,
   );
 }
 
 export function createStorageTransport(
-  repo: SgitRepository,
+  repo: HumaRepository,
   explicitRemoteName?: string,
   rcloneOptions?: RcloneTransportOptions,
 ): StorageTransport {
@@ -337,6 +357,15 @@ export function createStorageTransport(
   const config = repo.loadConfig();
   const entry = config.remotes[remoteName]!;
   const cred = getRemoteCredential(repo.paths, remoteName);
+
+  if (entry.kind === "huma") {
+    return new HumaHttpStorageTransport(
+      repo,
+      remoteName,
+      entry.url,
+      cred?.kind === "huma" ? cred : null,
+    );
+  }
 
   if (entry.kind === "webdav") {
     return new WebdavStorageTransport(
@@ -369,7 +398,7 @@ export function createStorageTransport(
 }
 
 export async function syncWithRemote(
-  repo: SgitRepository,
+  repo: HumaRepository,
   options?: StorageSyncOptions & {
     remoteName?: string;
     rcloneOptions?: RcloneTransportOptions;

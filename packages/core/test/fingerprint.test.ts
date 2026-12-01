@@ -38,10 +38,10 @@ afterEach(() => {
 
 describe("Project fingerprinting", () => {
   test("normalizes SSH, HTTPS, credentialed, and port remote URLs consistently", () => {
-    expect(normalizeGitRemoteUrl("git@github.com:Acme/SGIT.git")).toBe("github.com/acme/sgit");
-    expect(normalizeGitRemoteUrl("https://github.com/Acme/SGIT.git/")).toBe("github.com/acme/sgit");
-    expect(normalizeGitRemoteUrl("https://token123@github.com/Acme/SGIT")).toBe(
-      "github.com/acme/sgit",
+    expect(normalizeGitRemoteUrl("git@github.com:Acme/HUMA.git")).toBe("github.com/acme/huma");
+    expect(normalizeGitRemoteUrl("https://github.com/Acme/HUMA.git/")).toBe("github.com/acme/huma");
+    expect(normalizeGitRemoteUrl("https://token123@github.com/Acme/HUMA")).toBe(
+      "github.com/acme/huma",
     );
     expect(normalizeGitRemoteUrl("ssh://git@gitlab.com:22/Group/Sub/Repo.git")).toBe(
       "gitlab.com/group/sub/repo",
@@ -49,7 +49,7 @@ describe("Project fingerprinting", () => {
     expect(normalizeGitRemoteUrl("ssh://git@git.example.com:2222/Team/App.git")).toBe(
       "git.example.com:2222/team/app",
     );
-    expect(normalizeGitRemoteUrl("file:///srv/git/sgit.git")).toBe("file:///srv/git/sgit");
+    expect(normalizeGitRemoteUrl("file:///srv/git/huma.git")).toBe("file:///srv/git/huma");
     expect(normalizeGitRemoteUrl("")).toBeNull();
     expect(normalizeGitRemoteUrl(null)).toBeNull();
   });
@@ -57,31 +57,31 @@ describe("Project fingerprinting", () => {
   test("produces identical fingerprint for SSH vs HTTPS clones of the same repository", async () => {
     const rootCommit = "1111111111111111111111111111111111111111";
     const fpSsh = computeProjectFingerprint({
-      name: "sgit",
+      name: "huma",
       gitRootCommit: rootCommit,
-      gitRemoteUrl: "git@github.com:Jonty/sgit.git",
+      gitRemoteUrl: "git@github.com:Jonty/huma.git",
     });
     const fpHttps = computeProjectFingerprint({
-      name: "sgit",
+      name: "huma",
       gitRootCommit: rootCommit,
-      gitRemoteUrl: "https://github.com/jonty/sgit",
+      gitRemoteUrl: "https://github.com/jonty/huma",
     });
     const fpFork = computeProjectFingerprint({
-      name: "sgit",
+      name: "huma",
       gitRootCommit: rootCommit,
-      gitRemoteUrl: "https://github.com/other-user/sgit.git",
+      gitRemoteUrl: "https://github.com/other-user/huma.git",
     });
 
     expect(fpSsh).toBe(fpHttps);
-    expect(fpSsh).toMatch(/^sgit-[a-f0-9]{12}$/);
+    expect(fpSsh).toMatch(/^huma-[a-f0-9]{12}$/);
     expect(fpSsh).not.toBe(fpFork);
   });
 
   test("resolves identical project identity across two local clones in different directories", async () => {
-    const originBare = createTempDir("sgit-fp-origin-");
+    const originBare = createTempDir("huma-fp-origin-");
     await runGit(originBare, ["init", "--bare", "-b", "main"]);
 
-    const machineA = createTempDir("sgit-fp-macA-");
+    const machineA = createTempDir("huma-fp-macA-");
     const repoA = join(machineA, "workspace-a");
     mkdirSync(repoA);
     await runGit(repoA, ["init", "-b", "main"]);
@@ -94,7 +94,7 @@ describe("Project fingerprinting", () => {
     await runGit(repoA, ["push", "-u", "origin", "main"]);
 
     // Clone into machine B under a totally different folder name
-    const machineB = createTempDir("sgit-fp-macB-");
+    const machineB = createTempDir("huma-fp-macB-");
     const repoB = join(machineB, "different-folder-name");
     await runGit(machineB, ["clone", originBare, repoB]);
 
@@ -121,7 +121,7 @@ describe("Project fingerprinting", () => {
   });
 
   test("resolves non-git directory and global project identities", async () => {
-    const plainDir = createTempDir("sgit-fp-plain-");
+    const plainDir = createTempDir("huma-fp-plain-");
     const dirId = await resolveProjectIdentity(plainDir);
     expect(dirId.kind).toBe("directory");
     expect(dirId.gitRootCommit).toBeNull();

@@ -4,8 +4,8 @@ import {
   type BlobPointer,
   BlobPointerSchema,
   getBlobCacheAbsPath,
-  type SgitRepository,
-} from "@sgit/core";
+  type HumaRepository,
+} from "@huma/core";
 import type { BlobStore } from "./types.ts";
 
 export interface ReferencedBlob {
@@ -14,7 +14,7 @@ export interface ReferencedBlob {
 }
 
 export async function collectBlobPointersAtRef(
-  repo: SgitRepository,
+  repo: HumaRepository,
   ref: string,
 ): Promise<ReferencedBlob[]> {
   const treeFiles = await repo.git.listTreeFiles(ref, "projects");
@@ -22,7 +22,7 @@ export async function collectBlobPointersAtRef(
   const seenSha = new Set<string>();
 
   for (const file of treeFiles) {
-    if (!file.endsWith(".sgit-blob.json")) {
+    if (!file.endsWith(".huma-blob.json")) {
       continue;
     }
     const raw = await repo.git.showFileText(ref, file);
@@ -42,7 +42,7 @@ export async function collectBlobPointersAtRef(
 }
 
 export async function syncBlobsUp(
-  repo: SgitRepository,
+  repo: HumaRepository,
   ref: string,
   blobStore: BlobStore,
 ): Promise<{ uploaded: number; missingLocal: string[] }> {
@@ -69,7 +69,7 @@ export async function syncBlobsUp(
 }
 
 export async function syncBlobsDown(
-  repo: SgitRepository,
+  repo: HumaRepository,
   ref: string,
   blobStore: BlobStore,
 ): Promise<{ downloaded: number; missingRemote: string[] }> {

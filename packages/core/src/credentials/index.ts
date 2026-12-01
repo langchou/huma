@@ -6,12 +6,12 @@ import {
   type RemoteCredential,
   RemoteCredentialSchema,
 } from "../schema/index.ts";
-import { SGIT_SCHEMA_VERSION, type SgitPaths } from "../utils/paths.ts";
+import { HUMA_SCHEMA_VERSION, type HumaPaths } from "../utils/paths.ts";
 
-export function loadCredentials(paths: SgitPaths): CredentialsFile {
+export function loadCredentials(paths: HumaPaths): CredentialsFile {
   if (!existsSync(paths.credentialsPath)) {
     return CredentialsFileSchema.parse({
-      schemaVersion: SGIT_SCHEMA_VERSION,
+      schemaVersion: HUMA_SCHEMA_VERSION,
       remotes: {},
       updatedAt: new Date().toISOString(),
     });
@@ -20,7 +20,7 @@ export function loadCredentials(paths: SgitPaths): CredentialsFile {
   return CredentialsFileSchema.parse(JSON.parse(raw));
 }
 
-export function saveCredentials(paths: SgitPaths, creds: CredentialsFile): void {
+export function saveCredentials(paths: HumaPaths, creds: CredentialsFile): void {
   const validated = CredentialsFileSchema.parse({
     ...creds,
     updatedAt: new Date().toISOString(),
@@ -38,7 +38,7 @@ export function saveCredentials(paths: SgitPaths, creds: CredentialsFile): void 
 }
 
 export function getRemoteCredential(
-  paths: SgitPaths,
+  paths: HumaPaths,
   remoteName: string,
 ): RemoteCredential | null {
   const file = loadCredentials(paths);
@@ -46,7 +46,7 @@ export function getRemoteCredential(
 }
 
 export function setRemoteCredential(
-  paths: SgitPaths,
+  paths: HumaPaths,
   remoteName: string,
   credential: RemoteCredential,
 ): void {
@@ -61,13 +61,13 @@ export function setRemoteCredential(
   });
 }
 
-export function deleteRemoteCredential(paths: SgitPaths, remoteName: string): void {
+export function deleteRemoteCredential(paths: HumaPaths, remoteName: string): boolean {
   if (!existsSync(paths.credentialsPath)) {
-    return;
+    return false;
   }
   const file = loadCredentials(paths);
   if (!(remoteName in file.remotes)) {
-    return;
+    return false;
   }
   const nextRemotes = { ...file.remotes };
   delete nextRemotes[remoteName];
@@ -75,4 +75,5 @@ export function deleteRemoteCredential(paths: SgitPaths, remoteName: string): vo
     ...file,
     remotes: nextRemotes,
   });
+  return true;
 }

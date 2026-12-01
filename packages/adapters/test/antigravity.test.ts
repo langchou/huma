@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { SgitRepository } from "@sgit/core";
+import { HumaRepository } from "@huma/core";
 import {
   AdapterRegistry,
   AntigravityAdapter,
@@ -22,7 +22,7 @@ function createTempDir(prefix: string): string {
 }
 
 async function createFakeGitProject(name: string): Promise<string> {
-  const root = join(createTempDir("sgit-agy-proj-"), name);
+  const root = join(createTempDir("huma-agy-proj-"), name);
   mkdirSync(root, { recursive: true });
   const run = async (args: string[]) => {
     const proc = Bun.spawn(["git", "-C", root, ...args], { stdout: "pipe", stderr: "pipe" });
@@ -48,7 +48,7 @@ function createFakeAntigravityHome(projectPath: string): {
   subagentConvId: string;
   transcriptPath: string;
 } {
-  const homeDir = createTempDir("sgit-agy-home-");
+  const homeDir = createTempDir("huma-agy-home-");
   const antigravityDir = join(homeDir, ".gemini", "antigravity");
   const brainDir = join(antigravityDir, "brain");
   mkdirSync(brainDir, { recursive: true });
@@ -136,7 +136,7 @@ function createFakeAntigravityHome(projectPath: string): {
       status: "DONE",
       created_at: "2026-12-01T02:45:00Z",
       content:
-        "<USER_REQUEST>\nImplement the Antigravity adapter for sgit.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time: 2026-12-01\n</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>\nImplement the Antigravity adapter for huma.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nLocal time: 2026-12-01\n</ADDITIONAL_METADATA>",
     },
     {
       step_index: 1,
@@ -291,7 +291,7 @@ describe("AntigravityAdapter", () => {
     // 6 raw entries minus 1 GENERIC = 5 canonical turns
     expect(exported.turns).toHaveLength(5);
     expect(exported.turns[0]!.role).toBe("user");
-    expect(exported.turns[0]!.content).toBe("Implement the Antigravity adapter for sgit.");
+    expect(exported.turns[0]!.content).toBe("Implement the Antigravity adapter for huma.");
 
     // Tool-call planner response preserved with parsed tool args & token usage
     expect(exported.turns[1]!.role).toBe("assistant");
@@ -323,9 +323,9 @@ describe("AntigravityAdapter", () => {
   test("performs incremental idempotent sync and supports historical checkout via ConversationService and Handoff", async () => {
     const projectPath = await createFakeGitProject("sync-app");
     const fixture = createFakeAntigravityHome(projectPath);
-    const sgitHome = createTempDir("sgit-agy-sgit-");
+    const humaHome = createTempDir("huma-agy-huma-");
 
-    const repo = new SgitRepository({ sgitHome });
+    const repo = new HumaRepository({ humaHome });
     await repo.init({ deviceId: "mac-dev" });
 
     // Capture mocked ConversationService HTTP call
@@ -424,7 +424,7 @@ describe("AntigravityAdapter", () => {
       expect(capturedHeaders["Connect-Protocol-Version"]).toBe("1");
       expect(capturedHeaders["x-antigravity-csrf-token"]).toBe("secret-csrf-token");
       expect(capturedBody.projectId).toBe("proj-uuid-123");
-      expect(capturedBody.title).toBe("[sgit] Build Antigravity Adapter");
+      expect(capturedBody.title).toBe("[huma] Build Antigravity Adapter");
     }
 
     // 6. Cross-harness checkout to claude-code produces portable Handoff bundle
