@@ -26,6 +26,22 @@ describe("Storage remote URL parser", () => {
       remoteUrl: "huma+http://127.0.0.1:8787",
       httpBaseUrl: "http://127.0.0.1:8787",
     });
+
+    expect(parseRemoteUrl("cf-r2://huma-storage")).toEqual({
+      kind: "cf-r2",
+      rawUrl: "cf-r2://huma-storage",
+      sanitizedUrl: "cf-r2://huma-storage",
+      bucket: "huma-storage",
+      prefix: "",
+    });
+
+    expect(parseRemoteUrl("cf-r2://huma-storage/team/prod/")).toEqual({
+      kind: "cf-r2",
+      rawUrl: "cf-r2://huma-storage/team/prod/",
+      sanitizedUrl: "cf-r2://huma-storage/team/prod",
+      bucket: "huma-storage",
+      prefix: "team/prod",
+    });
   });
 
   test("parses rclone:// URLs", () => {
@@ -137,6 +153,7 @@ describe("Storage remote URL parser", () => {
   test("rejects empty or invalid URLs", () => {
     expect(() => parseRemoteUrl("   ")).toThrow();
     expect(() => parseRemoteUrl("huma:///no-host")).toThrow();
+    expect(() => parseRemoteUrl("cf-r2:///no-bucket")).toThrow();
     expect(() => parseRemoteUrl("rclone:///")).toThrow();
     expect(() => parseRemoteUrl("webdavs:///no-host")).toThrow();
     expect(() => parseRemoteUrl("s3:///no-bucket")).toThrow();

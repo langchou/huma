@@ -8,6 +8,13 @@ export type ParsedRemoteUrl =
       httpBaseUrl: string;
     }
   | {
+      kind: "cf-r2";
+      rawUrl: string;
+      sanitizedUrl: string;
+      bucket: string;
+      prefix: string;
+    }
+  | {
       kind: "rclone";
       rawUrl: string;
       sanitizedUrl: string;
@@ -115,6 +122,33 @@ export function parseRemoteUrl(rawUrl: string): ParsedRemoteUrl {
       rawUrl: trimmed,
       sanitizedUrl: remoteUrl,
       httpBaseUrl,
+    };
+  }
+
+  // cf-r2://<bucket>[/<prefix>] (Zero-server Cloudflare R2 via browser OAuth / Wrangler)
+  if (trimmed.startsWith("cf-r2://")) {
+    const afterScheme = trimmed.slice("cf-r2://".length);
+    if (!afterScheme || afterScheme.startsWith("/")) {
+      throw new Error(`Invalid cf-r2 URL "${rawUrl}": missing bucket name.`);
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(`https://${afterScheme}`);
+    } catch {
+      throw new Error(`Invalid cf-r2 URL "${rawUrl}".`);
+    }
+    const bucket = parsed.hostname.trim();
+    if (!bucket) {
+      throw new Error(`Invalid cf-r2 URL "${rawUrl}": missing bucket name.`);
+    }
+    const prefix = parsed.pathname.replace(/^\/+|\/+$/g, "");
+    const sanitizedUrl = prefix ? `cf-r2://${bucket}/${prefix}` : `cf-r2://${bucket}`;
+    return {
+      kind: "cf-r2",
+      rawUrl: trimmed,
+      sanitizedUrl,
+      bucket,
+      prefix,
     };
   }
 

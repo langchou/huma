@@ -3,9 +3,23 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import pc from "picocolors";
-import { probeHumaHost, verifyHumaHostToken } from "@huma/storage";
+import { probeHumaHost, resolveWranglerCommand, verifyHumaHostToken } from "@huma/storage";
 import { openBrowserUrl } from "./browser.ts";
 import { EMBEDDED_WORKER_BUNDLE } from "./embedded-worker.ts";
+
+export interface CloudflareMountOptions {
+  bucketName: string;
+  relogin?: boolean;
+  openBrowser?: boolean;
+  quiet?: boolean;
+  log?: (line: string) => void;
+}
+
+export interface CloudflareMountResult {
+  bucketName: string;
+  bucketCreated: boolean;
+  authenticatedViaBrowser: boolean;
+}
 
 export interface CloudflareDeployOptions {
   workerName: string;
@@ -13,6 +27,7 @@ export interface CloudflareDeployOptions {
   adminToken?: string;
   relogin?: boolean;
   openBrowser?: boolean;
+  quiet?: boolean;
   log?: (line: string) => void;
 }
 
@@ -29,21 +44,6 @@ interface ExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
-}
-
-function resolveWranglerCommand(): string[] {
-  if (Bun.which("wrangler")) {
-    return ["wrangler"];
-  }
-  if (Bun.which("bunx")) {
-    return ["bunx", "wrangler"];
-  }
-  if (Bun.which("npx")) {
-    return ["npx", "--yes", "wrangler"];
-  }
-  throw new Error(
-    "Cloudflare Wrangler CLI not found. Install it with `bun add -g wrangler` or `npm install -g wrangler` and re-run `huma host deploy`.",
-  );
 }
 
 async function execCapture(
@@ -66,13 +66,26 @@ async function execCapture(
   return { exitCode, stdout, stderr };
 }
 
-async function execInteractive(cmd: string[], cwd?: string): Promise<number> {
+async function execInteractive(cmd: string[], cwd?: string, quiet?: boolean): Promise<number> {
   const proc = Bun.spawn(cmd, {
     cwd,
     stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
+    // Keep stdout clean for `--json` callers by routing wrangler login output to stderr
+    stdout: quiet ? "ignore" : "pipe",
+    stderr: quiet ? "ignore" : "inherit",
   });
+
+  if (!quiet && proc.stdout) {
+    const reader = proc.stdout.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        process.stderr.write(value);
+      }
+    }
+  }
+
   return proc.exited;
 }
 
@@ -139,9 +152,9 @@ function generateAdminToken(): string {
   return `huma_adm_${randomBytes(24).toString("hex")}`;
 }
 
-export async function deployToCloudflareWorkers(
-  options: CloudflareDeployOptions,
-): Promise<CloudflareDeployResult> {
+export async function prepareCloudflareR2Bucket(
+  options: CloudflareMountOptions,
+): Promise<CloudflareMountResult> {
   const log = options.log ?? ((line: string) => console.error(line));
   const wrangler = resolveWranglerCommand();
 
@@ -159,17 +172,20 @@ export async function deployToCloudflareWorkers(
     }
   }
 
+  let authenticatedViaBrowser = false;
   if (needsLogin) {
     log(pc.cyan("Opening your browser to authorize Cloudflare via OAuth (`wrangler login`)…"));
-    const loginExit = await execInteractive([...wrangler, "login"]);
+    const loginExit = await execInteractive([...wrangler, "login"], undefined, options.quiet);
     if (loginExit !== 0) {
       throw new Error("Cloudflare browser authorization (`wrangler login`) was cancelled or failed.");
     }
+    authenticatedViaBrowser = true;
   }
 
-  // Step 2: Ensure R2 storage bucket exists
+  // Step 2: Ensure R2 storage bucket exists (creates on 1st device, reuses on 2nd+ devices)
   log(pc.dim(`Ensuring Cloudflare R2 bucket "${options.bucketName}" exists…`));
   const bucketRes = await execCapture([...wrangler, "r2", "bucket", "create", options.bucketName]);
+  let bucketCreated = false;
   if (bucketRes.exitCode !== 0) {
     const combined = `${bucketRes.stdout}\n${bucketRes.stderr}`;
     if (/already exists|10004/i.test(combined)) {
@@ -180,7 +196,7 @@ export async function deployToCloudflareWorkers(
         openBrowserUrl(r2DashUrl);
       }
       throw new Error(
-        `Cloudflare R2 is not activated on your account yet.\nOpen ${r2DashUrl} (free tier includes 10 GB/month) to enable R2 with one click, then re-run \`huma host deploy\`.`,
+        `Cloudflare R2 is not activated on your account yet.\nOpen ${r2DashUrl} (free tier includes 10 GB/month) to enable R2 with one click, then re-run.`,
       );
     } else {
       throw new Error(
@@ -188,8 +204,30 @@ export async function deployToCloudflareWorkers(
       );
     }
   } else {
+    bucketCreated = true;
     log(pc.green(`Created R2 bucket "${options.bucketName}".`));
   }
+
+  return {
+    bucketName: options.bucketName,
+    bucketCreated,
+    authenticatedViaBrowser,
+  };
+}
+
+export async function deployToCloudflareWorkers(
+  options: CloudflareDeployOptions,
+): Promise<CloudflareDeployResult> {
+  const log = options.log ?? ((line: string) => console.error(line));
+  const wrangler = resolveWranglerCommand();
+
+  await prepareCloudflareR2Bucket({
+    bucketName: options.bucketName,
+    relogin: options.relogin,
+    openBrowser: options.openBrowser,
+    quiet: options.quiet,
+    log,
+  });
 
   // Step 3: Stage self-contained Worker JS + wrangler.jsonc in an isolated temp dir
   const stageDir = mkdtempSync(join(tmpdir(), "huma-cf-deploy-"));

@@ -80,7 +80,7 @@ export const HarnessConfigEntrySchema = z.object({
 });
 export type HarnessConfigEntry = z.infer<typeof HarnessConfigEntrySchema>;
 
-export const RemoteKindSchema = z.enum(["huma", "git", "rclone", "webdav", "s3"]);
+export const RemoteKindSchema = z.enum(["huma", "cf-r2", "git", "rclone", "webdav", "s3"]);
 export type RemoteKind = z.infer<typeof RemoteKindSchema>;
 
 export const RemoteConfigEntrySchema = z.object({

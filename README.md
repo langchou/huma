@@ -19,23 +19,26 @@ Branch, checkpoint, diff, sync, browse, and hand off AI coding conversations acr
 ---
 
 ```bash
-# 1. Deploy your own Huma Host + Web Portal to Cloudflare Workers & R2
-#    (opens your browser for Cloudflare OAuth — zero manual API key setup)
-$ huma host deploy
-Huma Host deployed to Cloudflare Workers + R2!
-  Web Portal:  https://huma-host.you.workers.dev
-  R2 Bucket:   huma-storage
-  Local CLI:   bound remote origin → huma://huma-host.you.workers.dev
+# Laptop A — 1 command opens your browser to authorize Cloudflare R2 (zero server, zero API keys!)
+$ huma mount cloudflare
+Mounted Cloudflare R2 via browser OAuth!
+  Remote:    origin [cf-r2] → cf-r2://huma-storage
+  Bucket:    huma-storage (newly created)
 
-# 2. Snapshot & sync your AI coding sessions
 $ huma sync
 Committed [main 1803161] huma: sync snapshot (+41 turn(s), 2 artifact(s))
-Push [huma] origin/main — Pushed bundle + Web Portal index
+Push [cf-r2] origin/main — Pushed bundle for main (1803161)
 
-# 3. On any other laptop: 1 command opens your browser for 1-click approval & clones everything
-$ huma login https://huma-host.you.workers.dev --clone
+# Laptop B — same single command! Opens browser → click Allow → auto-clones every session!
+$ huma mount cloudflare
+Mounted Cloudflare R2 via browser OAuth!
+  Pull:      Joined remote repository: adopted origin/main (1803161)
+  Sessions:  3 project(s), 12 session(s)
+
 $ huma checkout refactor-auth-pipeline --to claude-code
 ```
+
+> Want a GitHub-like **Web Portal** on top of the exact same R2 bucket (browse sessions from any phone/browser & mint per-device tokens)? Run **`huma host deploy`** anytime — zero data migration.
 
 ---
 
@@ -160,6 +163,7 @@ Prefer direct cloud storage without running a host server? Huma keeps all zero-d
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
+| **Cloudflare R2 (Browser OAuth, Zero Server)** | `cf-r2://huma-storage` | `wrangler` (auto via `huma mount cloudflare`) | **1-click browser login**, zero keys, zero server, auto-clone on new laptops |
 | **Huma Host** (Cloudflare Workers / Docker / `huma serve`) | `https://...` / `huma://...` | **None** | Web Portal + Device OAuth + HTTP `ETag` CAS + Blob Store |
 | **Native Git** (GitHub / GitLab / SSH / NAS) | `git@github.com:...` / `https://...git` | `git` only | Git fast-forward + device branch auto-fork |
 | **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist) | `webdavs://...` / `webdav://...` | **None** | Auto `MKCOL` + HTTP `ETag`/`If-Match` CAS + Blob Store |
@@ -251,7 +255,8 @@ huma checkout my-session-slug --to codex
 
 | Command | Description |
 | :--- | :--- |
-| `huma host deploy` | 1-command Cloudflare Workers + R2 deployment with browser OAuth |
+| `huma mount cloudflare [--bucket <name>]` | **Zero-server** browser Cloudflare OAuth mount (`cf-r2://`) + auto-pull existing sessions |
+| `huma host deploy` | Optional: 1-command Cloudflare Workers + R2 Web Portal deployment with browser OAuth |
 | `huma serve` | Start local / self-hosted Huma Host server + Web Portal |
 | `huma login <hostUrl> [--clone] [--token <tok>]` | Authenticate with Huma Host (1-click browser approval or device token) |
 | `huma logout [remote]` | Clear stored credentials for a remote |

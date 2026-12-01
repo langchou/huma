@@ -57,7 +57,7 @@ import {
   formatStatusOutput,
   formatSyncResultOutput,
 } from "./format.ts";
-import { deployToCloudflareWorkers } from "./host-deploy.ts";
+import { deployToCloudflareWorkers, prepareCloudflareR2Bucket } from "./host-deploy.ts";
 
 export interface GlobalCliOptions {
   home?: string;
@@ -251,6 +251,107 @@ export function createProgram(): Command {
       ];
 
       emitOutput({ ...initResult, scannedHarnesses: results }, lines.join("\n"), globals.json);
+    });
+
+  // huma mount (Zero-server 1-click browser OAuth cloud disk mount, e.g. `huma mount cloudflare`)
+  program
+    .command("mount")
+    .alias("connect")
+    .argument("[provider]", "Cloud provider to authorize via browser (default: cloudflare)", "cloudflare")
+    .description("Mount Cloudflare R2 directly via browser OAuth (zero server, zero manual API keys)")
+    .option("--bucket <name>", "Cloudflare R2 bucket name", "huma-storage")
+    .option("--prefix <path>", "Optional object key prefix inside the bucket")
+    .option("-r, --remote <name>", "Remote name to bind", "origin")
+    .option("-b, --branch <name>", "Branch name to pull if sessions already exist", "main")
+    .option("--device-id <id>", "Explicit device identifier")
+    .option("--relogin", "Force opening browser for a fresh Cloudflare OAuth login")
+    .option("--no-pull", "Skip pulling existing sessions from the bucket after mounting")
+    .option("--no-open", "Do not automatically open browser helper links")
+    .action(async (provider, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const normalizedProvider = String(provider || "cloudflare").trim().toLowerCase();
+      if (!["cloudflare", "cf", "r2", "cloudflare-r2"].includes(normalizedProvider)) {
+        throw new Error(
+          `Unsupported browser-mount provider "${provider}". Currently supported: cloudflare (alias: r2). For WebDAV/S3/Git, use \`huma remote add origin <url>\`.`,
+        );
+      }
+
+      const repo = getRepo(globals);
+      const registry = getRegistry(globals);
+      const { results, configEntries } = await registry.detectAll();
+
+      const initResult = await repo.init({
+        defaultBranch: options.branch,
+        deviceId: options.deviceId,
+        detectedHarnesses: configEntries,
+      });
+
+      const prepared = await prepareCloudflareR2Bucket({
+        bucketName: options.bucket,
+        relogin: Boolean(options.relogin),
+        openBrowser: options.open !== false && !globals.json,
+        quiet: Boolean(globals.json),
+        log: globals.json ? () => {} : (line) => console.error(line),
+      });
+
+      const cleanPrefix = options.prefix ? String(options.prefix).replace(/^\/+|\/+$/g, "") : "";
+      const cfUrl = cleanPrefix
+        ? `cf-r2://${prepared.bucketName}/${cleanPrefix}`
+        : `cf-r2://${prepared.bucketName}`;
+
+      const remote = await setRemoteUrl(repo, options.remote, cfUrl);
+
+      let pullResult = null;
+      if (options.pull !== false) {
+        const transport = createStorageTransport(repo, remote.name);
+        pullResult = await transport.pull({ branch: options.branch });
+      }
+
+      const projects = repo.listProjects();
+      const sessions = repo.listSessions({ all: true });
+
+      const lines = [
+        "",
+        `${pc.green(pc.bold("Mounted Cloudflare R2 via browser OAuth!"))}`,
+        `  Remote:    ${pc.bold(remote.name)} ${pc.yellow("[cf-r2]")} → ${remote.url}`,
+        `  Bucket:    ${prepared.bucketName}${prepared.bucketCreated ? pc.green(" (newly created)") : pc.dim(" (existing)")}`,
+        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
+        ...(pullResult
+          ? [
+              `  Pull:      ${pullResult.updated ? pc.green(pullResult.message ?? "Synced") : pc.dim(pullResult.message ?? "Ready")}`,
+              `  Sessions:  ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
+            ]
+          : []),
+        "",
+        pc.bold("Next steps:"),
+        ...(sessions.length > 0
+          ? [
+              "  huma list --all                  # Inspect synced sessions",
+              "  huma checkout <session-slug>     # Resume any session locally",
+              "  huma daemon start                # Enable automatic background sync",
+            ]
+          : [
+              "  huma sync                        # Push local sessions to Cloudflare R2",
+              "  huma daemon start                # Enable automatic background sync",
+              "  # On any other computer, simply run: `huma mount cloudflare`",
+            ]),
+      ];
+
+      emitOutput(
+        {
+          provider: "cloudflare",
+          bucket: prepared.bucketName,
+          bucketCreated: prepared.bucketCreated,
+          authenticatedViaBrowser: prepared.authenticatedViaBrowser,
+          remote,
+          pull: pullResult,
+          projectsCount: projects.length,
+          sessionsCount: sessions.length,
+          scannedHarnesses: results,
+        },
+        lines.join("\n"),
+        globals.json,
+      );
     });
 
   // huma login
@@ -449,6 +550,7 @@ export function createProgram(): Command {
         adminToken: options.adminToken,
         relogin: Boolean(options.relogin),
         openBrowser: options.open !== false && !globals.json,
+        quiet: Boolean(globals.json),
         log: globals.json ? () => {} : (line) => console.error(line),
       });
 

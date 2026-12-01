@@ -7,6 +7,7 @@ import {
   HumaConfigSchema,
   type HumaRepository,
 } from "@huma/core";
+import { CfR2StorageTransport, type CfR2TransportOptions } from "./cf-r2-store.ts";
 import { GitStorageTransport } from "./git-transport.ts";
 import { HumaHttpStorageTransport } from "./huma-store.ts";
 import { RcloneStorageTransport, type RcloneTransportOptions } from "./rclone-transport.ts";
@@ -70,6 +71,7 @@ function validateRemoteName(name: string): string {
 
 function mapParsedKind(parsed: ParsedRemoteUrl): RemoteKind {
   if (parsed.kind === "huma") return "huma";
+  if (parsed.kind === "cf-r2") return "cf-r2";
   if (parsed.kind === "rclone") return "rclone";
   if (parsed.kind === "webdav") return "webdav";
   if (parsed.kind === "s3") return "s3";
@@ -352,6 +354,7 @@ export function createStorageTransport(
   repo: HumaRepository,
   explicitRemoteName?: string,
   rcloneOptions?: RcloneTransportOptions,
+  cfR2Options?: CfR2TransportOptions,
 ): StorageTransport {
   const remoteName = resolveRemoteName(repo, explicitRemoteName);
   const config = repo.loadConfig();
@@ -365,6 +368,10 @@ export function createStorageTransport(
       entry.url,
       cred?.kind === "huma" ? cred : null,
     );
+  }
+
+  if (entry.kind === "cf-r2") {
+    return new CfR2StorageTransport(repo, remoteName, entry.url, cfR2Options);
   }
 
   if (entry.kind === "webdav") {

@@ -12,8 +12,8 @@
    - **Huma Host（推荐）**：GitHub 风格的个人 Session Hub（Web 门户 + 设备 Token 管理 + 浏览器一键授权 + `/api/v1/objects/*` 原子 CAS 对象同步 + `/api/v1/catalog` 门户只读索引），服务端零 `git` 二进制依赖，完美跑在 Cloudflare Workers 边缘节点。
    - **Bring Your Own Storage**：原生 Git Remote、零依赖原生 WebDAV（HTTP `ETag`/`If-Match` CAS）、原生 S3 / Cloudflare R2 / MinIO（`Bun.S3Client`）以及可选 `rclone://`，随时 `huma remote set-url` 热切换。
 4. **浏览器优先授权体验**：
-   - `huma host deploy`：调用 `wrangler login` 弹开浏览器完成 Cloudflare OAuth，自动创建 R2 Bucket、生成 `HUMA_ADMIN_TOKEN` Secret、部署 Worker 并绑定本机远端；
-   - `huma login <host-url> --clone`：发起 Device Authorization Flow 弹开 Huma Hub `/approve?id=...`，浏览器一键点击 **Approve Device** 签发可吊销的 per-device API Token 并自动拉取会话。
+   - `huma mount cloudflare`（**零 Server 默认推荐**）：弹开浏览器通过 Cloudflare OAuth（`wrangler login`）点一下授权 → 自动建/复用 `huma-storage` R2 桶 → 绑定 `cf-r2://huma-storage` → 若桶内已有历史会话自动拉取（新电脑零密钥、零记 URL）；
+   - `huma host deploy`（**可选 Web 门户升级**）：在同一个 R2 桶之上零迁移套一层 135KB Cloudflare Worker 门户，支持浏览器随时查看会话与 `huma login <host-url> --clone` 单设备可吊销 Token 授权。
 5. **Session 合并策略**：**双层 3-Way Merge** — Layer 1 用 Git 无损合并按轮次拆分的 `turns/` 与 `artifacts/`；Layer 2 以 `merge-base` 为基准调可插拔 LLM（Gemini / Claude / OpenAI / Ollama）做语义整合与冲突裁决（支持 `--no-llm` 回退纯结构合并）。
 6. **工作目录隔离**：
    - `~/.huma/`：`huma` 自己的全局托管目录（`config.json`、`credentials.json` [0600]、`device-paths.json`、`repo/` 真 Git 仓库、`cache/`、`server-data/`），**零污染业务代码仓库**；

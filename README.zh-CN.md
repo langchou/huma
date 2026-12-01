@@ -19,23 +19,26 @@
 ---
 
 ```bash
-# 1. 一键部署个人 Huma Host + Web 门户到 Cloudflare Workers + R2
-#    （自动弹开浏览器完成 Cloudflare OAuth 授权，无需手找 API Key）
-$ huma host deploy
-Huma Host deployed to Cloudflare Workers + R2!
-  Web Portal:  https://huma-host.you.workers.dev
-  R2 Bucket:   huma-storage
-  Local CLI:   bound remote origin → huma://huma-host.you.workers.dev
+# 电脑 A — 一行命令自动弹开浏览器登录 Cloudflare 点一下授权即可挂载 R2（零 Server、零手动配密钥！）
+$ huma mount cloudflare
+Mounted Cloudflare R2 via browser OAuth!
+  Remote:    origin [cf-r2] → cf-r2://huma-storage
+  Bucket:    huma-storage (newly created)
 
-# 2. 增量快照并推送会话与 Web 门户索引
 $ huma sync
 Committed [main 1803161] huma: sync snapshot (+41 turn(s), 2 artifact(s))
-Push [huma] origin/main — Pushed bundle + Web Portal index
+Push [cf-r2] origin/main — Pushed bundle for main (1803161)
 
-# 3. 在另一台电脑：一行命令弹开浏览器一键批准设备，自动拉取全部会话
-$ huma login https://huma-host.you.workers.dev --clone
+# 电脑 B — 同样只敲这一行！浏览器点一下 Cloudflare 授权，自动发现已有存储桶并拉取全部会话！
+$ huma mount cloudflare
+Mounted Cloudflare R2 via browser OAuth!
+  Pull:      Joined remote repository: adopted origin/main (1803161)
+  Sessions:  3 project(s), 12 session(s)
+
 $ huma checkout refactor-auth-pipeline --to claude-code
 ```
+
+> 如果想给同一个 R2 桶再套一层类似 GitHub 的 **Web 网页门户**（手机/任意浏览器查看会话、按设备吊销 Token），随时执行 **`huma host deploy`** 即可，底层存储 100% 互通、数据零迁移。
 
 ---
 
@@ -169,6 +172,7 @@ huma daemon start
 
 | 后端 | URL 格式 | 外部依赖 | 特性与并发控制 |
 | :--- | :--- | :--- | :--- |
+| **Cloudflare R2（浏览器 OAuth 直连，零 Server）** | `cf-r2://huma-storage` | `wrangler`（`huma mount cloudflare` 自动调用） | **浏览器点一下授权即挂载**，零密钥、零服务端，新电脑自动拉取全部会话 |
 | **Huma Host**（Cloudflare Workers / Docker / `huma serve`） | `https://...` / `huma://...` | **无** | 内置 Web 门户 + 浏览器设备授权 + HTTP `ETag` CAS + Blob Store |
 | **原生 Git**（GitHub / GitLab / SSH / NAS） | `git@github.com:...` / `https://...git` | 仅 `git` | Git 快进 + 分叉自动建设备分支 |
 | **原生 WebDAV**（坚果云 / Nextcloud / 群晖 NAS / Alist） | `webdavs://...` / `webdav://...` | **无** | 自动 `MKCOL` + HTTP `ETag`/`If-Match` 原子锁 + Blob Store |
@@ -260,7 +264,8 @@ huma checkout my-session-slug --to codex
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `huma host deploy` | 浏览器 OAuth 一键部署 Huma Host 到 Cloudflare Workers + R2 |
+| `huma mount cloudflare [--bucket <name>]` | **零 Server**：弹开浏览器 Cloudflare OAuth 一键挂载 R2 并自动拉取已有会话 |
+| `huma host deploy` | 可选：浏览器 OAuth 一键部署 Cloudflare Workers + R2 Web 门户 |
 | `huma serve` | 本机/服务器启动 Huma Host 服务端与 Web 门户 |
 | `huma login <hostUrl> [--clone] [--token <tok>]` | 连接 Huma Host（浏览器一键批准或设备 Token） |
 | `huma logout [remote]` | 清除指定远端保存的本机凭据 |
