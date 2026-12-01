@@ -3,11 +3,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,6 +40,7 @@ import {
 } from "../src/format.ts";
 import {
   compileMenubarBinary,
+  getCachedMenubarBinaryPath,
   getMenubarStatus,
   MENUBAR_SWIFT_SOURCE,
   resolveSwiftcPath,
@@ -740,5 +743,103 @@ describe("Native macOS Menu Bar companion (Swift compilation, caching, CLI statu
     const status = getMenubarStatus(paths);
     expect(status.binaryCached).toBe(true);
     expect(status.binaryPath).toBe(first.binaryPath);
+  }, 30_000);
+
+  test("rejects symlinked binDir, refuses symlink cache hits without clobbering target, and enforces shell/AppleScript/URL safety in Swift helpers", () => {
+    // Structural checks on Swift source (cross-platform)
+    expect(MENUBAR_SWIFT_SOURCE).toContain("DispatchGroup()");
+    expect(MENUBAR_SWIFT_SOURCE).toContain("readPidFromFile(config.pidFile) == myPid");
+
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const swiftc = resolveSwiftcPath();
+    if (!swiftc) {
+      return;
+    }
+
+    // 1. Symlinked binDir must be rejected
+    const symlinkHome = createTempDir("huma-bar-symlink-dir-");
+    const realTargetDir = createTempDir("huma-bar-real-target-");
+    const symlinkPaths = createHumaPaths(symlinkHome);
+    symlinkSync(realTargetDir, symlinkPaths.binDir);
+    expect(() =>
+      compileMenubarBinary({ paths: symlinkPaths, swiftcBin: swiftc }),
+    ).toThrow(/not a regular directory/i);
+
+    // 2. Planted symlink at binaryPath must NOT be treated as cache hit and must NOT overwrite target
+    const homeWithSymlinkBin = createTempDir("huma-bar-symlink-bin-");
+    const symBinPaths = createHumaPaths(homeWithSymlinkBin);
+    mkdirSync(symBinPaths.binDir, { recursive: true });
+    const sentinelTarget = join(createTempDir("huma-bar-sentinel-"), "sentinel.txt");
+    writeFileSync(sentinelTarget, "DO_NOT_OVERWRITE", "utf-8");
+    chmodSync(sentinelTarget, 0o755);
+
+    const cachedPath = getCachedMenubarBinaryPath(symBinPaths);
+    symlinkSync(sentinelTarget, cachedPath);
+
+    expect(getMenubarStatus(symBinPaths).binaryCached).toBe(false);
+
+    const compiled = compileMenubarBinary({ paths: symBinPaths, swiftcBin: swiftc });
+    expect(compiled.cached).toBe(false);
+    expect(readFileSync(sentinelTarget, "utf-8")).toBe("DO_NOT_OVERWRITE");
+    const replacedStat = lstatSync(cachedPath);
+    expect(replacedStat.isSymbolicLink()).toBe(false);
+    expect(replacedStat.isFile()).toBe(true);
+
+    // 3. Extract and execute the exact Swift security helper block to verify quoting, AppleScript escaping, and HTTPS URL checks
+    const helpersStart = MENUBAR_SWIFT_SOURCE.indexOf("// MARK: - Helpers");
+    const controllerStart = MENUBAR_SWIFT_SOURCE.indexOf("// MARK: - Menu Bar Controller");
+    expect(helpersStart).toBeGreaterThan(0);
+    expect(controllerStart).toBeGreaterThan(helpersStart);
+
+    const helperSlice = MENUBAR_SWIFT_SOURCE.slice(helpersStart, controllerStart);
+    const harnessDir = createTempDir("huma-bar-swift-helpers-");
+    const harnessSrc = join(harnessDir, "main.swift");
+    const harnessBin = join(harnessDir, "check-helpers");
+    writeFileSync(
+      harnessSrc,
+      `import Foundation
+import Darwin
+
+${helperSlice}
+
+func assertEq(_ actual: String?, _ expected: String?, _ label: String) {
+    if actual != expected {
+        fputs("FAIL \\(label): expected \\(String(describing: expected)), got \\(String(describing: actual))\\n", stderr)
+        exit(1)
+    }
+}
+
+assertEq(buildSafeCheckoutCommand(slug: "my-session_1.0", sourceHarness: "codex"), "huma checkout my-session_1.0", "safe bare slug")
+assertEq(buildSafeCheckoutCommand(slug: "my-session_1.0", sourceHarness: "antigravity"), "huma checkout my-session_1.0 --mode native", "safe antigravity slug")
+assertEq(buildSafeCheckoutCommand(slug: "bad$(id)\\nwhoami", sourceHarness: "codex"), "huma checkout 'bad$(id)whoami'", "metachar + newline")
+assertEq(buildSafeCheckoutCommand(slug: "a'b; rm -rf /", sourceHarness: "codex"), "huma checkout 'a'\\\\''b; rm -rf /'", "single quote + semicolon")
+assertEq(buildSafeCheckoutCommand(slug: "-evil", sourceHarness: "codex"), "huma checkout -- '-evil'", "leading dash codex")
+assertEq(buildSafeCheckoutCommand(slug: "--force-flag", sourceHarness: "antigravity"), "huma checkout --mode native -- '--force-flag'", "leading dash antigravity")
+assertEq(buildSafeCheckoutCommand(slug: "\\r\\n\\t", sourceHarness: "codex"), nil, "control-only slug rejected")
+
+let escapedApple = appleScriptStringEscape("foo\\"bar\\\\baz\\nrm -rf /\\r")
+assertEq(escapedApple, "foo\\\\\\"bar\\\\\\\\bazrm -rf /", "applescript escape strips CR/LF")
+
+assertEq(safeHttpsReleaseUrl("https://github.com/langchou/huma/releases/tag/v0.3.0")?.absoluteString, "https://github.com/langchou/huma/releases/tag/v0.3.0", "valid https")
+assertEq(safeHttpsReleaseUrl("file:///etc/passwd")?.absoluteString, nil, "reject file://")
+assertEq(safeHttpsReleaseUrl("http://example.com/update")?.absoluteString, nil, "reject http://")
+assertEq(safeHttpsReleaseUrl("javascript:alert(1)")?.absoluteString, nil, "reject javascript:")
+assertEq(safeHttpsReleaseUrl("https://")?.absoluteString, nil, "reject empty host")
+print("ALL_SWIFT_HELPERS_OK")
+`,
+      "utf-8",
+    );
+
+    const buildRes = Bun.spawnSync([swiftc, "-swift-version", "6", harnessSrc, "-o", harnessBin], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(buildRes.exitCode).toBe(0);
+
+    const runRes = Bun.spawnSync([harnessBin], { stdout: "pipe", stderr: "pipe" });
+    expect(runRes.exitCode).toBe(0);
+    expect(runRes.stdout.toString().trim()).toBe("ALL_SWIFT_HELPERS_OK");
   }, 30_000);
 });

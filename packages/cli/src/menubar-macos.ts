@@ -1,11 +1,14 @@
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -413,14 +416,82 @@ func isVersionNewer(_ candidate: String, than current: String) -> Bool {
     return c.2 > cur.2
 }
 
+func stripControlCharacters(_ str: String) -> String {
+    return String(str.unicodeScalars.filter { scalar in
+        scalar.value >= 0x20 && scalar.value != 0x7F
+    })
+}
+
 func shellSingleQuote(_ str: String) -> String {
     return "'" + str.replacingOccurrences(of: "'", with: "'\\\\''") + "'"
 }
 
+func isStrictlySafeShellSlug(_ slug: String) -> Bool {
+    guard let first = slug.unicodeScalars.first else { return false }
+    let isAsciiAlphaNum: (UnicodeScalar) -> Bool = { s in
+        (s.value >= 0x30 && s.value <= 0x39)
+            || (s.value >= 0x41 && s.value <= 0x5A)
+            || (s.value >= 0x61 && s.value <= 0x7A)
+    }
+    guard isAsciiAlphaNum(first) else { return false }
+    return slug.unicodeScalars.allSatisfy { s in
+        isAsciiAlphaNum(s) || s == "." || s == "_" || s == "-"
+    }
+}
+
+func buildSafeCheckoutCommand(slug rawSlug: String, sourceHarness: String) -> String? {
+    let cleaned = stripControlCharacters(rawSlug).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return nil }
+    let isAntigravity = sourceHarness == "antigravity"
+    if isStrictlySafeShellSlug(cleaned) {
+        return isAntigravity
+            ? "huma checkout \\(cleaned) --mode native"
+            : "huma checkout \\(cleaned)"
+    }
+    let quoted = shellSingleQuote(cleaned)
+    if cleaned.hasPrefix("-") {
+        return isAntigravity
+            ? "huma checkout --mode native -- \\(quoted)"
+            : "huma checkout -- \\(quoted)"
+    }
+    return isAntigravity
+        ? "huma checkout \\(quoted) --mode native"
+        : "huma checkout \\(quoted)"
+}
+
 func appleScriptStringEscape(_ str: String) -> String {
-    return str
+    return stripControlCharacters(str)
         .replacingOccurrences(of: "\\\\", with: "\\\\\\\\")
         .replacingOccurrences(of: "\\"", with: "\\\\\\"")
+}
+
+func safeHttpsReleaseUrl(_ raw: String?) -> URL? {
+    guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty,
+          let url = URL(string: raw),
+          url.scheme?.lowercased() == "https",
+          let host = url.host,
+          !host.isEmpty else {
+        return nil
+    }
+    return url
+}
+
+private final class LockedData: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+
+    func set(_ data: Data) {
+        lock.lock()
+        storage = data
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
 }
 
 func runProcessInBackground(
@@ -442,11 +513,28 @@ func runProcessInBackground(
 
         do {
             try proc.run()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let outBox = LockedData()
+            let errBox = LockedData()
+            let drainGroup = DispatchGroup()
+            let outHandle = outPipe.fileHandleForReading
+            let errHandle = errPipe.fileHandleForReading
+
+            drainGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                outBox.set(outHandle.readDataToEndOfFile())
+                drainGroup.leave()
+            }
+
+            drainGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                errBox.set(errHandle.readDataToEndOfFile())
+                drainGroup.leave()
+            }
+
+            drainGroup.wait()
             proc.waitUntilExit()
-            let stdout = String(data: outData, encoding: .utf8) ?? ""
-            let stderr = String(data: errData, encoding: .utf8) ?? ""
+            let stdout = String(data: outBox.get(), encoding: .utf8) ?? ""
+            let stderr = String(data: errBox.get(), encoding: .utf8) ?? ""
             completion(proc.terminationStatus, stdout, stderr)
         } catch {
             completion(-1, "", error.localizedDescription)
@@ -535,7 +623,10 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     private func removePidFile() {
-        try? FileManager.default.removeItem(atPath: config.pidFile)
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        if readPidFromFile(config.pidFile) == myPid {
+            try? FileManager.default.removeItem(atPath: config.pidFile)
+        }
     }
 
     private func installSignalHandlers() {
@@ -728,10 +819,17 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             sessionsSubmenu.addItem(emptyItem)
         } else {
             for session in recentSessions.prefix(12) {
-                let rawTitle = session.meta.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawTitle = stripControlCharacters(session.meta.title).trimmingCharacters(in: .whitespacesAndNewlines)
                 let clipped = rawTitle.count > 38 ? String(rawTitle.prefix(38)) + "…" : rawTitle
                 let turnsSuffix = session.turnCount.map { " · \\($0)t" } ?? ""
                 let label = "\\(clipped) [\\(session.meta.sourceHarness)]\\(turnsSuffix)"
+
+                guard let checkoutCmd = buildSafeCheckoutCommand(
+                    slug: session.meta.slug,
+                    sourceHarness: session.meta.sourceHarness
+                ) else {
+                    continue
+                }
 
                 let sItem = NSMenuItem(
                     title: label,
@@ -739,9 +837,6 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     keyEquivalent: ""
                 )
                 sItem.target = self
-                let checkoutCmd = session.meta.sourceHarness == "antigravity"
-                    ? "huma checkout \\(session.meta.slug) --mode native"
-                    : "huma checkout \\(session.meta.slug)"
                 sItem.representedObject = checkoutCmd
                 sItem.toolTip = checkoutCmd
                 sessionsSubmenu.addItem(sItem)
@@ -914,14 +1009,26 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func handleRunUpdate() {
-        var parts: [String] = [shellSingleQuote(config.humaBin)]
-        for arg in config.humaArguments(["update"]) {
-            parts.append(shellSingleQuote(arg))
+        let safeUrl = safeHttpsReleaseUrl(updateCache?.releaseUrl)
+        var rawParts: [String] = [config.humaBin]
+        rawParts.append(contentsOf: config.humaArguments(["update"]))
+
+        // Refuse AppleScript Terminal invocation if any path/arg contains control chars (e.g. CR/LF)
+        let hasControlChars = rawParts.contains { part in
+            part.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
         }
-        let shellCmd = parts.joined(separator: " ")
+        if hasControlChars {
+            if let url = safeUrl {
+                NSWorkspace.shared.open(url)
+            } else {
+                runHumaAction(["update"])
+            }
+            return
+        }
+
+        let shellCmd = rawParts.map { shellSingleQuote($0) }.joined(separator: " ")
         let escapedCmd = appleScriptStringEscape(shellCmd)
         let script = "tell application \\"Terminal\\"\\nactivate\\ndo script \\"\\(escapedCmd)\\"\\nend tell"
-        let releaseUrl = updateCache?.releaseUrl
 
         runProcessInBackground(
             executablePath: "/usr/bin/osascript",
@@ -931,7 +1038,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             if code != 0 {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        if let urlStr = releaseUrl, let url = URL(string: urlStr) {
+                        if let url = safeUrl {
                             NSWorkspace.shared.open(url)
                         } else {
                             self?.runHumaAction(["update"])
@@ -1005,6 +1112,33 @@ export function resolveSwiftcPath(override?: string): string | null {
   return Bun.which("swiftc");
 }
 
+function isRegularCachedBinary(binaryPath: string): boolean {
+  try {
+    const st = lstatSync(binaryPath);
+    return !st.isSymbolicLink() && st.isFile() && (st.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+}
+
+function ensureSafeBinDir(binDir: string): void {
+  try {
+    const st = lstatSync(binDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(
+        `Refusing to write Menu Bar binary: "${binDir}" is not a regular directory (symlink or non-directory detected).`,
+      );
+    }
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT") {
+      mkdirSync(binDir, { recursive: true, mode: 0o755 });
+      return;
+    }
+    throw err;
+  }
+}
+
 function pruneStaleMenubarBinaries(binDir: string, keepBasename: string): void {
   if (!existsSync(binDir)) return;
   try {
@@ -1033,10 +1167,12 @@ export function compileMenubarBinary(options: MenubarCompileOptions): MenubarCom
     );
   }
 
+  ensureSafeBinDir(options.paths.binDir);
+
   const sourceHash = getMenubarSourceHash();
   const binaryPath = getCachedMenubarBinaryPath(options.paths);
 
-  if (!options.force && existsSync(binaryPath)) {
+  if (!options.force && isRegularCachedBinary(binaryPath)) {
     return {
       binaryPath,
       sourceHash,
@@ -1045,16 +1181,21 @@ export function compileMenubarBinary(options: MenubarCompileOptions): MenubarCom
     };
   }
 
-  mkdirSync(options.paths.binDir, { recursive: true });
   const buildDir = mkdtempSync(join(tmpdir(), "huma-menubar-build-"));
   const swiftFile = join(buildDir, "main.swift");
-  const tmpOutput = join(options.paths.binDir, `.huma-menubar-${sourceHash}.tmp.${process.pid}`);
+  const builtBinary = join(buildDir, "huma-menubar");
+  const nonce = randomBytes(8).toString("hex");
+  const stagedBinary = join(
+    options.paths.binDir,
+    `.huma-menubar-${sourceHash}.tmp.${process.pid}.${nonce}`,
+  );
+  let stagedCreated = false;
 
   try {
     writeFileSync(swiftFile, MENUBAR_SWIFT_SOURCE, "utf-8");
 
     const proc = Bun.spawnSync(
-      [swiftcPath, "-O", "-framework", "AppKit", swiftFile, "-o", tmpOutput],
+      [swiftcPath, "-O", "-framework", "AppKit", swiftFile, "-o", builtBinary],
       {
         stdin: "ignore",
         stdout: "pipe",
@@ -1069,8 +1210,14 @@ export function compileMenubarBinary(options: MenubarCompileOptions): MenubarCom
       );
     }
 
-    chmodSync(tmpOutput, 0o755);
-    renameSync(tmpOutput, binaryPath);
+    const compiledBytes = readFileSync(builtBinary);
+    writeFileSync(stagedBinary, compiledBytes, { flag: "wx", mode: 0o755 });
+    stagedCreated = true;
+    chmodSync(stagedBinary, 0o755);
+
+    // Atomic rename onto binaryPath replaces any stale file or symlink without following symlink target
+    renameSync(stagedBinary, binaryPath);
+    stagedCreated = false;
     pruneStaleMenubarBinaries(options.paths.binDir, `huma-menubar-${sourceHash}`);
 
     return {
@@ -1080,7 +1227,9 @@ export function compileMenubarBinary(options: MenubarCompileOptions): MenubarCom
       swiftcPath,
     };
   } finally {
-    rmSync(tmpOutput, { force: true });
+    if (stagedCreated) {
+      rmSync(stagedBinary, { force: true });
+    }
     rmSync(buildDir, { recursive: true, force: true });
   }
 }
@@ -1091,7 +1240,7 @@ export function getMenubarStatus(
 ): MenubarStatusReport {
   const sourceHash = getMenubarSourceHash();
   const binaryPath = getCachedMenubarBinaryPath(paths);
-  const binaryCached = existsSync(binaryPath);
+  const binaryCached = isRegularCachedBinary(binaryPath);
   const supported = platform === "darwin";
   const pid = readPidFile(paths.menubarPidPath);
   let stalePidCleaned = false;
@@ -1287,13 +1436,19 @@ export async function stopMenubarProcess(
   let wasRunning = false;
   let targetPid: number | null = null;
 
+  const clearIfOwned = (pid: number) => {
+    if (readPidFile(paths.menubarPidPath) === pid) {
+      clearPidFile(paths.menubarPidPath);
+    }
+  };
+
   if (status.running && status.pid !== null) {
     wasRunning = true;
     targetPid = status.pid;
     try {
       process.kill(targetPid, "SIGTERM");
     } catch {
-      clearPidFile(paths.menubarPidPath);
+      clearIfOwned(targetPid);
       wasRunning = false;
     }
 
@@ -1301,7 +1456,7 @@ export async function stopMenubarProcess(
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (!isProcessAlive(targetPid)) {
-          clearPidFile(paths.menubarPidPath);
+          clearIfOwned(targetPid);
           break;
         }
         await Bun.sleep(50);
@@ -1313,7 +1468,7 @@ export async function stopMenubarProcess(
         } catch {
           // ignore
         }
-        clearPidFile(paths.menubarPidPath);
+        clearIfOwned(targetPid);
       }
     }
   }
