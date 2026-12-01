@@ -158,9 +158,17 @@ function writeFileAtomic(targetPath: string, content: string): void {
   renameSync(tmpPath, targetPath);
 }
 
-function sanitizeSessionId(rawId: string): string {
+const SAFE_KIMI_SESSION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export function sanitizeKimiSessionId(rawId: string): string {
   const trimmed = rawId.trim();
-  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !SAFE_KIMI_SESSION_ID_REGEX.test(trimmed)
+  ) {
     throw new Error(`Invalid Kimi session ID: "${rawId}"`);
   }
   return trimmed;
@@ -1345,10 +1353,11 @@ export class KimiAdapter implements HarnessAdapter {
 
     const canReuseId =
       snapshot.meta.sourceHarness === "kimi" &&
-      snapshot.meta.sourceConversationId &&
-      snapshot.meta.sourceConversationId.trim().length > 0;
-    const sessionId = sanitizeSessionId(
-      canReuseId ? snapshot.meta.sourceConversationId! : randomUUID(),
+      typeof snapshot.meta.sourceConversationId === "string" &&
+      SAFE_KIMI_SESSION_ID_REGEX.test(snapshot.meta.sourceConversationId.trim()) &&
+      !snapshot.meta.sourceConversationId.includes("..");
+    const sessionId = sanitizeKimiSessionId(
+      canReuseId ? snapshot.meta.sourceConversationId!.trim() : randomUUID(),
     );
 
     const workDirHash = encodeKimiWorkDirHash(targetCwd);

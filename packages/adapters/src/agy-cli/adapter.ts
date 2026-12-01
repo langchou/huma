@@ -114,9 +114,17 @@ function writeFileAtomic(targetPath: string, bytes: Uint8Array | string): void {
   renameSync(tmpPath, targetPath);
 }
 
-function sanitizeConversationId(rawId: string): string {
+const SAFE_CONVERSATION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export function sanitizeConversationId(rawId: string): string {
   const trimmed = rawId.trim();
-  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    !SAFE_CONVERSATION_ID_REGEX.test(trimmed)
+  ) {
     throw new Error(`Invalid Antigravity CLI conversation ID: "${rawId}"`);
   }
   return trimmed;
@@ -572,10 +580,11 @@ export function buildAgyCliResumeCommand(
   conversationId: string,
   targetProjectPath?: string | null,
 ): string {
+  const safeId = sanitizeConversationId(conversationId);
   if (targetProjectPath) {
-    return `cd ${JSON.stringify(resolve(targetProjectPath))} && agy --resume ${conversationId}`;
+    return `cd ${JSON.stringify(resolve(targetProjectPath))} && agy --resume ${safeId}`;
   }
-  return `agy --resume ${conversationId}`;
+  return `agy --resume ${safeId}`;
 }
 
 export function buildAgyCliPromptCommand(
@@ -912,14 +921,20 @@ export class AgyCliAdapter implements HarnessAdapter {
       }
     }
 
+    const safeSavedId =
+      typeof savedSummary?.conversationId === "string" &&
+      SAFE_CONVERSATION_ID_REGEX.test(savedSummary.conversationId.trim()) &&
+      !savedSummary.conversationId.includes("..")
+        ? savedSummary.conversationId.trim()
+        : null;
     const canReuseSourceId =
       (snapshot.meta.sourceHarness === "agy-cli" ||
         snapshot.meta.sourceHarness === "antigravity") &&
-      snapshot.meta.sourceConversationId &&
-      snapshot.meta.sourceConversationId.trim().length > 0;
+      typeof snapshot.meta.sourceConversationId === "string" &&
+      SAFE_CONVERSATION_ID_REGEX.test(snapshot.meta.sourceConversationId.trim()) &&
+      !snapshot.meta.sourceConversationId.includes("..");
     const rawConvId =
-      savedSummary?.conversationId ??
-      (canReuseSourceId ? snapshot.meta.sourceConversationId! : randomUUID());
+      safeSavedId ?? (canReuseSourceId ? snapshot.meta.sourceConversationId!.trim() : randomUUID());
     const conversationId = sanitizeConversationId(rawConvId);
 
     const pbPath = join(this.conversationsDir, `${conversationId}.pb`);

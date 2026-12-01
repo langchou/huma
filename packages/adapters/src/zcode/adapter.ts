@@ -187,11 +187,13 @@ export function encodeZcodeProjectId(projectPath: string): string {
   return `proj_${normalized || "default"}`;
 }
 
+const SAFE_ZCODE_REST_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 export function normalizeZcodeSessionId(rawId: string | null | undefined): string {
   const cleaned = rawId?.trim() ?? "";
   if (cleaned.startsWith("sess_")) {
     const rest = cleaned.slice("sess_".length);
-    if (rest && !rest.includes("/") && !rest.includes("\\") && !rest.includes("..")) {
+    if (rest && !rest.includes("..") && SAFE_ZCODE_REST_REGEX.test(rest)) {
       return cleaned;
     }
   }

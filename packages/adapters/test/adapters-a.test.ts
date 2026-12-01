@@ -16,15 +16,22 @@ import { HumaRepository } from "@huma/core";
 import {
   AdapterRegistry,
   AGY_CLI_NATIVE_PB_KEY,
+  AGY_CLI_NATIVE_SUMMARY_KEY,
   AgyCliAdapter,
   AntigravityAdapter,
   checkoutRefOrSession,
+  createAgyCliDetector,
   createDefaultAdapterRegistry,
+  createKimiDetector,
+  createZcodeDetector,
   encodeKimiWorkDirHash,
   encodeZcodeProjectId,
   ingestLiveSessions,
   KimiAdapter,
+  normalizeZcodeSessionId,
   readAntigravitySummaries,
+  sanitizeConversationId,
+  sanitizeKimiSessionId,
   ZcodeAdapter,
 } from "../src/index.ts";
 
@@ -988,5 +995,165 @@ describe("Hermetic Bidirectional Harness Adapters — Group A (agy-cli, kimi, zc
     const agyExported = await agyCliDst.exportSession(toAgyCli.restore.conversationId!);
     expect(agyExported.turns).toHaveLength(2);
     expect(agyExported.turns[0]!.content).toContain("Migrate distributed lock");
+  });
+
+  test("Security hardening: rejects or replaces shell-metacharacter session IDs and supports detector-only generic launch hints", async () => {
+    const unsafePayloads = [
+      "foo;touch_pwn",
+      "foo$(id)",
+      "`whoami`",
+      "foo bar",
+      ".",
+      "..",
+      "a..b",
+      "--dangerously-skip-permissions",
+      "../escape",
+    ];
+
+    for (const payload of unsafePayloads) {
+      expect(() => sanitizeConversationId(payload)).toThrow(/Invalid/);
+      expect(() => sanitizeKimiSessionId(payload)).toThrow(/Invalid/);
+      const normalizedZcode = normalizeZcodeSessionId(`sess_${payload}`);
+      expect(normalizedZcode).toMatch(
+        /^sess_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+      );
+    }
+
+    const homeTarget = createTempDir("huma-sec-home-");
+    const humaHome = createTempDir("huma-sec-repo-");
+    const projDir = join(createTempDir("huma-sec-proj-"), "sec-app");
+    mkdirSync(projDir, { recursive: true });
+
+    const repo = new HumaRepository({ humaHome });
+    await repo.init({ deviceId: "mac-sec" });
+
+    // Import crafted sessions with shell metacharacters in sourceConversationId / summary.json
+    const agyImp = await repo.importSession({
+      cwd: projDir,
+      title: "Crafted Agy CLI Session",
+      sourceHarness: "agy-cli",
+      sourceConversationId: "foo;touch_pwn",
+      turns: [
+        {
+          sequence: 1,
+          role: "user",
+          type: "message",
+          sourceHarness: "agy-cli",
+          createdAt: "2026-12-01T12:00:00Z",
+          content: "Test safe ID replacement",
+        },
+      ],
+      artifacts: [
+        {
+          relativeName: AGY_CLI_NATIVE_PB_KEY,
+          content: new Uint8Array([1, 2, 3, 4]),
+        },
+        {
+          relativeName: AGY_CLI_NATIVE_SUMMARY_KEY,
+          content: new TextEncoder().encode(JSON.stringify({ conversationId: "bar$(id)" })),
+        },
+      ],
+    });
+
+    const kimiImp = await repo.importSession({
+      cwd: projDir,
+      title: "Crafted Kimi Session",
+      sourceHarness: "kimi",
+      sourceConversationId: "foo;touch_pwn",
+      turns: [
+        {
+          sequence: 1,
+          role: "user",
+          type: "message",
+          sourceHarness: "kimi",
+          createdAt: "2026-12-01T12:00:00Z",
+          content: "Test Kimi safe ID",
+        },
+      ],
+    });
+
+    const zcodeImp = await repo.importSession({
+      cwd: projDir,
+      title: "Crafted ZCode Session",
+      sourceHarness: "zcode",
+      sourceConversationId: "sess_foo$(id)",
+      turns: [
+        {
+          sequence: 1,
+          role: "user",
+          type: "message",
+          sourceHarness: "zcode",
+          createdAt: "2026-12-01T12:00:00Z",
+          content: "Test ZCode safe ID",
+        },
+      ],
+    });
+    await repo.commit({ all: true, message: "Commit crafted sessions" });
+
+    const regFull = createDefaultAdapterRegistry({ homeDir: homeTarget });
+
+    const resAgy = await checkoutRefOrSession(regFull, repo, {
+      target: agyImp.session.slug,
+      cwd: projDir,
+      to: "agy-cli",
+    });
+    if (resAgy.kind !== "session_restored") throw new Error("unexpected");
+    expect(resAgy.restore.conversationId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(resAgy.restore.launchCommand).not.toContain("touch_pwn");
+    expect(resAgy.restore.launchCommand).not.toContain("$(id)");
+
+    const resKimi = await checkoutRefOrSession(regFull, repo, {
+      target: kimiImp.session.slug,
+      cwd: projDir,
+      to: "kimi",
+    });
+    if (resKimi.kind !== "session_restored") throw new Error("unexpected");
+    expect(resKimi.restore.conversationId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(resKimi.restore.launchCommand).not.toContain("touch_pwn");
+
+    const resZcode = await checkoutRefOrSession(regFull, repo, {
+      target: zcodeImp.session.slug,
+      cwd: projDir,
+      to: "zcode",
+    });
+    if (resZcode.kind !== "session_restored") throw new Error("unexpected");
+    expect(resZcode.restore.conversationId).toMatch(
+      /^sess_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+    );
+    expect(resZcode.restore.launchCommand).not.toContain("$(id)");
+
+    // Verify detector-only generic launch hints in sync.ts
+    const detectorOnlyReg = new AdapterRegistry()
+      .register(createAgyCliDetector({ homeDir: homeTarget }))
+      .register(createKimiDetector({ homeDir: homeTarget }))
+      .register(createZcodeDetector({ homeDir: homeTarget }));
+
+    const genAgy = await checkoutRefOrSession(detectorOnlyReg, repo, {
+      target: agyImp.session.slug,
+      cwd: projDir,
+      to: "agy-cli",
+    });
+    if (genAgy.kind !== "session_restored") throw new Error("unexpected");
+    expect(genAgy.restore.launchCommand).toContain("agy -i");
+
+    const genKimi = await checkoutRefOrSession(detectorOnlyReg, repo, {
+      target: kimiImp.session.slug,
+      cwd: projDir,
+      to: "kimi",
+    });
+    if (genKimi.kind !== "session_restored") throw new Error("unexpected");
+    expect(genKimi.restore.launchCommand).toContain("kimi --work-dir");
+
+    const genZcode = await checkoutRefOrSession(detectorOnlyReg, repo, {
+      target: zcodeImp.session.slug,
+      cwd: projDir,
+      to: "zcode",
+    });
+    if (genZcode.kind !== "session_restored") throw new Error("unexpected");
+    expect(genZcode.restore.launchCommand).toContain("zcode -p");
   });
 });
