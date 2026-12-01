@@ -97,13 +97,14 @@ huma mount cloudflare
 ```
 
 <details>
-<summary>Custom bucket, prefix, or remote options</summary>
+<summary>Custom bucket, prefix, or client-side AES-256-GCM encryption options</summary>
 
 ```bash
 huma mount cloudflare \
   --bucket my-huma-storage \
   --prefix work \
-  --remote origin
+  --remote origin \
+  --passphrase "your-secret-passphrase"
 ```
 
 </details>
@@ -138,6 +139,9 @@ huma daemon start
 ## Bring Your Own Storage
 
 Every backend speaks huma's Git-native bundle + content-addressed blob protocol with zero server required — hot-switch anytime with `huma remote set-url origin <url>`. Secrets stay isolated in `~/.huma/credentials.json` (`0600`).
+
+- **Built-in lossless compression**: Git bundles and large blobs (`>1 MiB`, such as `.pb` snapshots or JSON transcripts) are automatically gzip-compressed (`HUMACMP1`) before upload, with transparent backward compatibility for uncompressed objects.
+- **Optional client-side E2E encryption (`AES-256-GCM`)**: Pass `--passphrase <secret>` (on `mount`, `clone`, `remote add/set-url`, or one-off `push`/`pull`/`sync`) or set `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY` to encrypt bundles and blobs (`HUMAENC1` with `scrypt` key derivation + authenticated GCM headers) before anything leaves your machine.
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
@@ -232,9 +236,9 @@ huma checkout v1-spec:my-session-slug --handoff-only
 
 | Command | Description |
 | :--- | :--- |
-| `huma mount cloudflare [--bucket <name>]` | **Zero-server** browser Cloudflare OAuth mount (`cf-r2://`) + auto-pull existing sessions |
-| `huma clone [url]` | Initialize `~/.huma/` and pull sessions from a storage remote |
-| `huma logout [remote]` | Clear saved credentials for a storage remote |
+| `huma mount cloudflare [--bucket <name>] [--passphrase <secret>]` | **Zero-server** browser Cloudflare OAuth mount (`cf-r2://`) + optional E2E encryption + auto-pull |
+| `huma clone [url] [--passphrase <secret>]` | Initialize `~/.huma/` and pull sessions from a storage remote |
+| `huma logout [remote]` | Clear saved credentials and encryption passphrase for a storage remote |
 | `huma init` | Initialize `~/.huma/` and detect installed local AI harnesses |
 | `huma status [--all] [--no-live]` | Show project fingerprint, pending repo changes, and live harness deltas |
 | `huma list [--all \| --project <fp>]` | List tracked and live sessions aggregated by project |
@@ -245,8 +249,8 @@ huma checkout v1-spec:my-session-slug --handoff-only
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
 | `huma checkout <target> [--to <harness>] [--exec]` | Restore a session into Antigravity sidebar / terminal (`--exec`) or switch branches |
-| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone |
-| `huma push / pull / sync` | Push, pull, or bidirectionally sync commits, tags, and content-addressed blobs |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
+| `huma push / pull / sync [--passphrase <secret>]` | Push, pull, or bidirectionally sync compressed/encrypted commits, tags, and blobs |
 | `huma daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
 
 All commands support `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`.

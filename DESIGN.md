@@ -58,15 +58,18 @@ packages/core       (Canonical IR Schema、Git 引擎、Project Fingerprint、�
 
 ---
 
-## 3. 零服务端对象同步协议（`packages/storage`）
+## 3. 零服务端对象同步协议与端到端加密（`packages/storage`）
 
 - **统一 Bundle + Blob 布局**（适用于 `cf-r2://`、`webdav://` / `webdavs://`、`s3://` / `r2://`、`rclone://`）：
-  - `manifest.json`：记录各分支最新 Commit SHA、代数（`generation`）、最近更新设备与对应 Git Bundle 路径；
+  - `manifest.json`：记录各分支最新 Commit SHA、代数（`generation`）、最近更新设备、对应 Git Bundle 路径以及加密标志（`encrypted` + 加盐 `keyHint` 指纹）；
   - `bundles/<branch>/<sha>.bundle`：增量/全量 Git Bundle，完整保留 Commit 历史与 `checkpoint/*` 注释标签；
   - `blobs/sha256/<prefix>/<sha256>`：内容寻址大文件对象池，按需去重上传与拉取。
+- **内置无损压缩与可选端到端加密（`crypto-codec.ts`）**：
+  - **自动无损压缩（`HUMACMP1`）**：上传前默认对 Git Bundle 与大文件 Blob（`>1 MiB`）执行 gzip 压缩帧封装；读取时若不带魔数头则透明回退原始字节，100% 向后兼容存量桶；
+  - **客户端端到端加密（`HUMAENC1`）**：通过 `--passphrase <secret>`、`HUMA_PASSPHRASE` 或 `HUMA_ENCRYPTION_KEY` 启用 `AES-256-GCM`（`scrypt` KDF 派生 256-bit 密钥 + 每帧独立随机 16B Salt & 12B IV + 16B GCM Tag），并在上传前校验 `manifest.keyHint`，防止误推明文或口令错配。
 - **凭据与安全边界**：
   - `cf-r2://` 复用官方 Wrangler CLI 的浏览器 OAuth 会话，`huma` 无需托管任何云端服务端；
-  - WebDAV / S3 密钥仅保存在本机 `~/.huma/credentials.json`（`0600` 权限），绝不写入 `config.json` 或 Git 历史。
+  - WebDAV / S3 密钥与远端加密口令仅保存在本机 `~/.huma/credentials.json`（`0600` 权限），绝不写入 `config.json` 或 Git 历史。
 
 ---
 

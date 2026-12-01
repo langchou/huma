@@ -340,9 +340,10 @@ export function formatRemotesOutput(remotes: ConfiguredRemote[]): string {
     .map((r) => {
       const def = r.isDefault ? pc.green("*") : " ";
       const kindBadge = formatTransportKindBadge(r.kind);
+      const encNote = r.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
       const authNote = r.hasStoredCredentials ? pc.dim(" (auth saved)") : "";
       const epNote = r.endpoint ? pc.dim(` endpoint=${r.endpoint}`) : "";
-      return `${def} ${pc.bold(r.name.padEnd(14))} ${kindBadge} ${r.url}${epNote}${authNote}`;
+      return `${def} ${pc.bold(r.name.padEnd(14))} ${kindBadge} ${r.url}${epNote}${encNote}${authNote}`;
     })
     .join("\n");
 }
@@ -360,6 +361,7 @@ export function formatSyncResultOutput(
     lines.push(`  Device branch: ${pc.yellow(res.deviceBranchCreated)}`);
   }
   const extras: string[] = [];
+  if (res.encrypted) extras.push("encrypted");
   if (res.blobsUploaded && res.blobsUploaded > 0) extras.push(`blobs up: ${res.blobsUploaded}`);
   if (res.blobsDownloaded && res.blobsDownloaded > 0) extras.push(`blobs down: ${res.blobsDownloaded}`);
   if (res.manifestGeneration !== undefined) extras.push(`manifest gen: ${res.manifestGeneration}`);

@@ -102,13 +102,14 @@ CLI 会自动：
 3. 自动绑定本机 `origin` 远端（`cf-r2://huma-storage`），并在存储桶已有数据时自动拉取全部历史会话。
 
 <details>
-<summary>自定义存储桶名称、前缀或远端别名</summary>
+<summary>自定义存储桶名称、前缀或端到端加密（AES-256-GCM）</summary>
 
 ```bash
 huma mount cloudflare \
   --bucket my-huma-storage \
   --prefix work \
-  --remote origin
+  --remote origin \
+  --passphrase "your-secret-passphrase"
 ```
 
 </details>
@@ -143,6 +144,9 @@ huma daemon start
 ## 自由选择存储后端
 
 所有存储后端均为零服务端架构，直接基于 Git Bundle + 内容寻址大文件 Blob 同步；随时通过 `huma remote set-url origin <url>` 无缝切换。凭据严格保存在本机 `~/.huma/credentials.json`（权限 `0600`），绝不入库。
+
+- **内置无损压缩**：上传前默认对 Git Bundle 与大文件 Blob（`>1 MiB`，如 `.pb` 状态镜像或长 JSON 日志）执行自动 gzip 帧压缩（`HUMACMP1`），读取时完全向后兼容未压缩旧对象。
+- **可选客户端端到端加密（`AES-256-GCM`）**：在 `mount`、`clone`、`remote add/set-url` 或单次 `push`/`pull`/`sync` 时传入 `--passphrase <secret>`（或设置环境变量 `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY`），即可在本机完成 `scrypt` 密钥派生与 `HUMAENC1` 认证加密后再上传云端。
 
 | 后端 | URL 格式 | 外部依赖 | 特性与并发控制 |
 | :--- | :--- | :--- | :--- |
@@ -237,9 +241,9 @@ huma checkout v1-spec:my-session-slug --handoff-only
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `huma mount cloudflare [--bucket <name>]` | **零 Server**：弹开浏览器 Cloudflare OAuth 一键挂载 R2 并自动拉取已有会话 |
-| `huma clone [url]` | 新电脑初始化 `~/.huma/` 并从存储远端拉取云端会话 |
-| `huma logout [remote]` | 清除指定远端保存的本机凭据 |
+| `huma mount cloudflare [--bucket <name>] [--passphrase <secret>]` | **零 Server**：弹开浏览器 Cloudflare OAuth 一键挂载 R2（支持端到端加密）并自动拉取已有会话 |
+| `huma clone [url] [--passphrase <secret>]` | 新电脑初始化 `~/.huma/` 并从存储远端拉取云端会话 |
+| `huma logout [remote]` | 清除指定远端保存的本机凭据与加密口令 |
 | `huma init` | 初始化 `~/.huma/` 并自动探测本机 AI Harness |
 | `huma status [--all] [--no-live]` | 查看项目指纹、待提交更改与实时 Harness 增量 |
 | `huma list [--all \| --project <fp>]` | 按项目聚合列出已追踪与实时会话 |
@@ -250,8 +254,8 @@ huma checkout v1-spec:my-session-slug --handoff-only
 | `huma log [--graph] [--all] [--project] [--oneline]` | 查看提交历史与里程碑 |
 | `huma setup antigravity` | 安装内置 Antigravity Skill（`~/.gemini/config/skills/huma/`），在 Antigravity 内一句话直接把会话恢复到左侧栏 |
 | `huma checkout <target> [--to <harness>] [--exec]` | 还原会话到 Antigravity 左侧栏 / 终端直接续聊（`--exec`），或切换分支 |
-| `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Git / WebDAV / S3 / R2 / rclone 后端 |
-| `huma push / pull / sync` | 推送、拉取或双向同步（含大文件 Blob 去重传输） |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Git / WebDAV / S3 / R2 / rclone 后端（支持 `--passphrase`） |
+| `huma push / pull / sync [--passphrase <secret>]` | 推送、拉取或双向同步（内置自动压缩与可选端到端加密） |
 | `huma daemon [start \| stop \| status \| tick]` | 启停后台守护进程或执行单次 Hook 同步 |
 
 所有命令均支持 `--json`、`--home <dir>`（或 `HUMA_HOME`）和 `--cwd <dir>`。

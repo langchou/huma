@@ -22,6 +22,7 @@ import {
 import {
   addRemote,
   createStorageTransport,
+  deleteRemoteEncryptionPassphrase,
   listConfiguredRemotes,
   removeRemote,
   resolveRemoteName,
@@ -149,6 +150,10 @@ export function createProgram(): Command {
     .option("-r, --remote <name>", "Remote name to bind", "origin")
     .option("-b, --branch <name>", "Branch name to pull if sessions already exist", "main")
     .option("--device-id <id>", "Explicit device identifier")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (saved to 0600 credentials.json)",
+    )
     .option("--relogin", "Force opening browser for a fresh Cloudflare OAuth login")
     .option("--no-pull", "Skip pulling existing sessions from the bucket after mounting")
     .option("--no-open", "Do not automatically open browser helper links")
@@ -184,21 +189,29 @@ export function createProgram(): Command {
         ? `cf-r2://${prepared.bucketName}/${cleanPrefix}`
         : `cf-r2://${prepared.bucketName}`;
 
-      const remote = await setRemoteUrl(repo, options.remote, cfUrl);
+      const remote = await setRemoteUrl(repo, options.remote, cfUrl, {
+        passphrase: options.passphrase,
+      });
 
       let pullResult = null;
       if (options.pull !== false) {
-        const transport = createStorageTransport(repo, remote.name);
-        pullResult = await transport.pull({ branch: options.branch });
+        const transport = createStorageTransport(repo, remote.name, undefined, undefined, {
+          passphrase: options.passphrase,
+        });
+        pullResult = await transport.pull({
+          branch: options.branch,
+          passphrase: options.passphrase,
+        });
       }
 
       const projects = repo.listProjects();
       const sessions = repo.listSessions({ all: true });
+      const encSuffix = remote.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
 
       const lines = [
         "",
         `${pc.green(pc.bold("Mounted Cloudflare R2 via browser OAuth!"))}`,
-        `  Remote:    ${pc.bold(remote.name)} ${pc.yellow("[cf-r2]")} → ${remote.url}`,
+        `  Remote:    ${pc.bold(remote.name)} ${pc.yellow("[cf-r2]")} → ${remote.url}${encSuffix}`,
         `  Bucket:    ${prepared.bucketName}${prepared.bucketCreated ? pc.green(" (newly created)") : pc.dim(" (existing)")}`,
         `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
         ...(pullResult
@@ -218,7 +231,9 @@ export function createProgram(): Command {
           : [
               "  huma sync                        # Push local sessions to Cloudflare R2",
               "  huma daemon start                # Enable automatic background sync",
-              "  # On any other computer, simply run: `huma mount cloudflare`",
+              remote.hasEncryptionPassphrase
+                ? "  # On any other computer, run: `huma mount cloudflare --passphrase <secret>`"
+                : "  # On any other computer, simply run: `huma mount cloudflare`",
             ]),
       ];
 
@@ -243,14 +258,21 @@ export function createProgram(): Command {
   program
     .command("logout")
     .argument("[remote]", "Remote name to clear stored credentials for")
-    .description("Remove stored credentials for a storage remote")
+    .description("Remove stored credentials and encryption passphrase for a storage remote")
     .action((remote, _options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
       const remoteName = resolveRemoteName(repo, remote);
-      const removed = deleteRemoteCredential(repo.paths, remoteName);
+      const removedCred = deleteRemoteCredential(repo.paths, remoteName);
+      const removedPassphrase = deleteRemoteEncryptionPassphrase(repo.paths, remoteName);
+      const removed = removedCred || removedPassphrase;
       emitOutput(
-        { remote: remoteName, removed },
+        {
+          remote: remoteName,
+          removed,
+          removedCredentials: removedCred,
+          removedPassphrase,
+        },
         removed
           ? `${pc.green("Cleared saved credentials")} for remote ${pc.bold(remoteName)}`
           : pc.dim(`No saved credentials found for remote "${remoteName}".`),
@@ -269,6 +291,10 @@ export function createProgram(): Command {
     .option("-r, --remote <name>", "Remote name", "origin")
     .option("-b, --branch <name>", "Branch name to pull", "main")
     .option("--device-id <id>", "Explicit device identifier")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (saved when <url> is given)",
+    )
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
     .option("--token <bearer>", "WebDAV Bearer token")
@@ -306,6 +332,7 @@ export function createProgram(): Command {
           endpoint: options.endpoint,
           region: options.region,
           accountId: options.accountId,
+          passphrase: options.passphrase,
         });
         remoteObj = configured;
         remoteName = configured.name;
@@ -319,8 +346,13 @@ export function createProgram(): Command {
         remoteUrlDisplay = entry.url;
       }
 
-      const transport = createStorageTransport(repo, remoteName);
-      const pullResult = await transport.pull({ branch: options.branch });
+      const transport = createStorageTransport(repo, remoteName, undefined, undefined, {
+        passphrase: options.passphrase,
+      });
+      const pullResult = await transport.pull({
+        branch: options.branch,
+        passphrase: options.passphrase,
+      });
       const projects = repo.listProjects();
       const sessions = repo.listSessions({ all: true });
 
@@ -809,6 +841,10 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Custom S3-compatible endpoint (MinIO, OSS, R2, B2)")
     .option("--region <region>", "S3 region (defaults to 'auto' for R2, 'us-east-1' for S3)")
     .option("--account-id <id>", "Cloudflare Account ID for r2:// remotes")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (saved to 0600 credentials.json)",
+    )
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -822,11 +858,13 @@ export function createProgram(): Command {
         endpoint: options.endpoint,
         region: options.region,
         accountId: options.accountId,
+        passphrase: options.passphrase,
       });
+      const encNote = added.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
       const authNote = added.hasStoredCredentials ? pc.dim(" (credentials saved to credentials.json)") : "";
       emitOutput(
         added,
-        `${pc.green("Added remote")} ${pc.bold(added.name)} [${added.kind}] → ${added.url}${authNote}`,
+        `${pc.green("Added remote")} ${pc.bold(added.name)} [${added.kind}] → ${added.url}${encNote}${authNote}`,
         globals.json,
       );
     });
@@ -845,6 +883,10 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Custom S3-compatible endpoint (MinIO, OSS, R2, B2)")
     .option("--region <region>", "S3 region")
     .option("--account-id <id>", "Cloudflare Account ID for r2:// remotes")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (saved to 0600 credentials.json)",
+    )
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -858,11 +900,13 @@ export function createProgram(): Command {
         endpoint: options.endpoint,
         region: options.region,
         accountId: options.accountId,
+        passphrase: options.passphrase,
       });
+      const encNote = updated.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
       const authNote = updated.hasStoredCredentials ? pc.dim(" (credentials saved)") : "";
       emitOutput(
         updated,
-        `${pc.green("Updated remote")} ${pc.bold(updated.name)} [${updated.kind}] → ${updated.url}${authNote}`,
+        `${pc.green("Updated remote")} ${pc.bold(updated.name)} [${updated.kind}] → ${updated.url}${encNote}${authNote}`,
         globals.json,
       );
     });
@@ -908,14 +952,21 @@ export function createProgram(): Command {
     .description("Push session commits, tags, and large blobs to the configured storage backend")
     .option("-f, --force", "Force update remote branch")
     .option("--no-fork", "Fail instead of auto-forking to device/<id>/<branch> on divergence")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
+    )
     .action(async (remote, branch, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const transport = createStorageTransport(repo, remote);
+      const transport = createStorageTransport(repo, remote, undefined, undefined, {
+        passphrase: options.passphrase,
+      });
       const res = await transport.push({
         branch,
         force: Boolean(options.force),
         autoForkOnDiverge: options.fork !== false,
+        passphrase: options.passphrase,
       });
       emitOutput(res, formatSyncResultOutput("Push", res), globals.json);
     });
@@ -926,11 +977,20 @@ export function createProgram(): Command {
     .argument("[remote]", "Remote name (defaults to default remote)")
     .argument("[branch]", "Branch name (defaults to current branch)")
     .description("Pull session commits, tags, and blobs from the configured storage backend")
-    .action(async (remote, branch, _options, cmd) => {
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
+    )
+    .action(async (remote, branch, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const transport = createStorageTransport(repo, remote);
-      const res = await transport.pull({ branch });
+      const transport = createStorageTransport(repo, remote, undefined, undefined, {
+        passphrase: options.passphrase,
+      });
+      const res = await transport.pull({
+        branch,
+        passphrase: options.passphrase,
+      });
       emitOutput(res, formatSyncResultOutput("Pull", res), globals.json);
     });
 
@@ -942,6 +1002,10 @@ export function createProgram(): Command {
     .option("-b, --branch <branch>", "Branch name")
     .option("--no-commit", "Skip ingesting and committing live harness sessions before syncing")
     .option("--no-fork", "Fail instead of auto-forking on divergence")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
+    )
     .action(async (remote, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -964,6 +1028,7 @@ export function createProgram(): Command {
         remoteName: remote,
         branch: options.branch,
         autoForkOnDiverge: options.fork !== false,
+        passphrase: options.passphrase,
       });
 
       const lines: string[] = [];
