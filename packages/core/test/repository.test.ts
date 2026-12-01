@@ -1,0 +1,313 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  GLOBAL_PROJECT_FINGERPRINT,
+  SgitNotInitializedError,
+  SgitRepository,
+} from "../src/index.ts";
+
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function createFakeCodeRepo(): Promise<string> {
+  const dir = createTempDir("sgit-code-repo-");
+  const run = async (args: string[]) => {
+    const proc = Bun.spawn(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" });
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new Error(await new Response(proc.stderr).text());
+    }
+  };
+  await run(["init", "-b", "main"]);
+  await run(["config", "user.name", "Dev"]);
+  await run(["config", "user.email", "dev@example.com"]);
+  writeFileSync(join(dir, "index.ts"), "export const answer = 42;\n");
+  await run(["add", "."]);
+  await run(["commit", "-m", "init code repo"]);
+  await run(["remote", "add", "origin", "git@github.com:acme/cool-project.git"]);
+  return dir;
+}
+
+async function getGitPorcelain(dir: string): Promise<string> {
+  const proc = Bun.spawn(["git", "-C", dir, "status", "--porcelain"], { stdout: "pipe" });
+  await proc.exited;
+  return (await new Response(proc.stdout).text()).trim();
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("SgitRepository core lifecycle", () => {
+  test("throws SgitNotInitializedError before init", async () => {
+    const sgitHome = createTempDir("sgit-home-uninit-");
+    const repo = new SgitRepository({ sgitHome });
+    expect(repo.isInitialized()).toBe(false);
+    await expect(repo.status()).rejects.toBeInstanceOf(SgitNotInitializedError);
+  });
+
+  test("initializes ~/.sgit/ cleanly, is idempotent, and never pollutes business repo", async () => {
+    const sgitHome = createTempDir("sgit-home-");
+    const codeRepo = await createFakeCodeRepo();
+    const repo = new SgitRepository({ sgitHome });
+
+    const init1 = await repo.init({
+      deviceId: "mac-a",
+      deviceName: "MacBook-A",
+      blobThresholdBytes: 128,
+      detectedHarnesses: {
+        antigravity: { detected: true, enabled: true, dataDir: "/fake/.gemini/antigravity" },
+      },
+    });
+    expect(init1.alreadyInitialized).toBe(false);
+    expect(init1.headCommit).toBeTruthy();
+    expect(existsSync(repo.paths.configPath)).toBe(true);
+    expect(existsSync(repo.paths.devicePathsPath)).toBe(true);
+    expect(existsSync(repo.paths.repoConfigPath)).toBe(true);
+
+    // Re-init should preserve deviceId and update harnesses safely
+    const init2 = await repo.init({
+      deviceId: "should-not-overwrite",
+      detectedHarnesses: {
+        "claude-code": { detected: true, enabled: true, dataDir: "/fake/.claude" },
+      },
+    });
+    expect(init2.alreadyInitialized).toBe(true);
+    expect(init2.config.deviceId).toBe("mac-a");
+    expect(init2.config.harnesses.antigravity?.detected).toBe(true);
+    expect(init2.config.harnesses["claude-code"]?.detected).toBe(true);
+
+    // Create session, turns, inline + blob artifacts, commit, and verify business repo untouched
+    const session = await repo.createSession({
+      cwd: codeRepo,
+      title: "Implement Auth Flow",
+      sourceHarness: "antigravity",
+      tags: ["auth", "phase1"],
+    });
+    expect(session.slug).toBe("implement-auth-flow");
+    expect(session.codeBranch).toBe("main");
+    expect(session.codeCommitSha).toBeTruthy();
+
+    const projects = repo.listProjects();
+    const codeProject = projects.find((p) => p.meta.fingerprint !== GLOBAL_PROJECT_FINGERPRINT)!;
+    expect(codeProject.meta.name).toBe("cool-project");
+    expect(codeProject.meta.harnesses).toContain("antigravity");
+    expect(codeProject.localPaths).toHaveLength(1);
+
+    const turn1 = await repo.appendTurn(codeProject.meta.fingerprint, session.slug, {
+      role: "user",
+      content: "Let's design JWT token refresh.",
+      model: "gemini-2.5-pro",
+    });
+    const turn2 = await repo.appendTurn(codeProject.meta.fingerprint, session.slug, {
+      role: "assistant",
+      sourceDevice: "mac-b",
+      content: "We should rotate refresh tokens on every use.",
+      thinking: "Consider replay attack detection.",
+      model: "gemini-2.5-pro",
+      usage: { inputTokens: 80, outputTokens: 150, totalTokens: 230 },
+    });
+
+    expect(turn1.filename).toMatch(/^0001_mac-a_[a-f0-9]{6}\.json$/);
+    expect(turn2.filename).toMatch(/^0002_mac-b_[a-f0-9]{6}\.json$/);
+    expect(turn2.turn.parentTurnId).toBe(turn1.turn.id);
+
+    // Small artifact stored inline
+    const smallArt = await repo.writeArtifact(
+      codeProject.meta.fingerprint,
+      session.slug,
+      "plan.md",
+      "# Auth Plan\nStep 1: Issue JWT\n",
+    );
+    expect(smallArt.storedAsBlobPointer).toBe(false);
+
+    // Large artifact (> 128 bytes threshold configured above) stored as blob pointer + cache
+    const largePayload = new TextEncoder().encode("X".repeat(512));
+    const largeArt = await repo.writeArtifact(
+      codeProject.meta.fingerprint,
+      session.slug,
+      "diagrams/architecture.png",
+      largePayload,
+      { mimeType: "image/png" },
+    );
+    expect(largeArt.storedAsBlobPointer).toBe(true);
+    expect(largeArt.pointer?.sizeBytes).toBe(512);
+
+    const readBack = repo.readArtifact(
+      codeProject.meta.fingerprint,
+      session.slug,
+      "diagrams/architecture.png",
+    );
+    expect(readBack?.isBlobPointer).toBe(true);
+    expect(readBack?.content.byteLength).toBe(512);
+
+    // Path traversal must be rejected
+    await expect(
+      repo.writeArtifact(codeProject.meta.fingerprint, session.slug, "../../evil.txt", "nope"),
+    ).rejects.toThrow(/Invalid artifact relative path/);
+
+    // Check status before commit
+    const dirtyStatus = await repo.status({ cwd: codeRepo });
+    expect(dirtyStatus.isClean).toBe(false);
+    expect(dirtyStatus.pending.byProject[codeProject.meta.fingerprint]?.turns).toBe(2);
+    expect(dirtyStatus.pending.byProject[codeProject.meta.fingerprint]?.artifacts).toBe(2);
+
+    // Commit
+    const commitRes = await repo.commit({
+      cwd: codeRepo,
+      message: "Capture auth planning session",
+    });
+    expect(commitRes.committed).toBe(true);
+    expect(commitRes.filesCommitted).toBeGreaterThanOrEqual(5);
+
+    const cleanStatus = await repo.status({ cwd: codeRepo });
+    expect(cleanStatus.isClean).toBe(true);
+
+    // Nothing-to-commit returns cleanly
+    const noopCommit = await repo.commit({ cwd: codeRepo });
+    expect(noopCommit.committed).toBe(false);
+    expect(noopCommit.reason).toBe("nothing_to_commit");
+
+    // Verify business code repository was NEVER polluted
+    expect(await getGitPorcelain(codeRepo)).toBe("");
+  });
+
+  test("supports checkpoint, branch creation/switching, log, and semantic IR diff", async () => {
+    const sgitHome = createTempDir("sgit-home-branch-");
+    const codeRepo = await createFakeCodeRepo();
+    const repo = new SgitRepository({ sgitHome });
+    await repo.init({ deviceId: "mac-main" });
+
+    const session = await repo.createSession({
+      cwd: codeRepo,
+      title: "Storage Backend Design",
+      slug: "storage-design",
+      sourceHarness: "antigravity",
+    });
+
+    const fp = (await repo.status({ cwd: codeRepo })).currentProject!.fingerprint;
+    await repo.appendTurn(fp, session.slug, {
+      role: "user",
+      content: "Should we use Git bundles over rclone?",
+    });
+    await repo.commit({ cwd: codeRepo, message: "Initial storage discussion" });
+
+    // Create a named checkpoint milestone
+    const cp = await repo.checkpoint({
+      name: "v1-design",
+      message: "Baseline storage architecture",
+      cwd: codeRepo,
+      sessionSlug: session.slug,
+    });
+    expect(cp.checkpointName).toBe("v1-design");
+    expect(cp.tagName).toBe("checkpoint/v1-design");
+
+    // Branch off the checkpoint using shorthand name
+    const expBranch = await repo.createBranch("exp/r2-direct", {
+      fromRef: "v1-design",
+      checkout: true,
+    });
+    expect(expBranch.isCurrent).toBe(true);
+    expect(expBranch.name).toBe("exp/r2-direct");
+
+    // Add branch-specific turn, artifact, and context update
+    await repo.appendTurn(fp, session.slug, {
+      role: "assistant",
+      model: "claude-sonnet-4",
+      content: "We can push git bundles + blob objects directly to Cloudflare R2 via rclone.",
+    });
+    await repo.writeArtifact(fp, session.slug, "r2-notes.md", "# R2 Notes\nUse ETag optimistic locking.\n");
+    await repo.updateContext(fp, session.slug, "# Storage Design\n\nDecided: R2 via rclone bundles.\n");
+    await repo.commit({ cwd: codeRepo, message: "Explore R2 direct transport" });
+
+    // Switch back to main and add a different turn to create true divergence
+    await repo.switchBranch("main");
+    await repo.appendTurn(fp, session.slug, {
+      role: "assistant",
+      model: "gemini-2.5-pro",
+      content: "Let's also support native GitHub SSH remotes alongside rclone.",
+    });
+    await repo.commit({ cwd: codeRepo, message: "Add native GitHub SSH requirement" });
+
+    // Inspect branches
+    const branches = await repo.listBranches();
+    expect(branches.map((b) => b.name).sort()).toEqual(["exp/r2-direct", "main"]);
+
+    // Inspect log across all branches
+    const logAll = await repo.log({ all: true, projectFingerprint: fp });
+    expect(logAll.length).toBeGreaterThanOrEqual(4);
+    const cpLogEntry = logAll.find((e) => e.checkpoints.includes("v1-design"));
+    expect(cpLogEntry).toBeDefined();
+    expect(cpLogEntry?.trailers["Sgit-Checkpoint"]).toBe("v1-design");
+
+    // Semantic IR diff between main and exp/r2-direct
+    const diff = await repo.diff({ refA: "main", refB: "exp/r2-direct" });
+    expect(diff.hasChanges).toBe(true);
+    expect(diff.mergeBase).toBe(cp.sha);
+    expect(diff.projects).toHaveLength(1);
+
+    const sessDiff = diff.projects[0]!.sessions[0]!;
+    expect(sessDiff.sessionSlug).toBe("storage-design");
+    expect(sessDiff.contextChanged).toBe(true);
+    expect(sessDiff.artifacts.some((a) => a.artifactName === "r2-notes.md" && a.kind === "added")).toBe(
+      true,
+    );
+    // One turn deleted (main's divergent turn) and one added (exp's turn)
+    expect(sessDiff.turns.some((t) => t.kind === "added" && t.contentPreview.includes("Cloudflare R2"))).toBe(
+      true,
+    );
+    expect(sessDiff.turns.some((t) => t.kind === "deleted" && t.contentPreview.includes("GitHub SSH"))).toBe(
+      true,
+    );
+
+    // Diff working tree (untracked turn before commit)
+    await repo.appendTurn(fp, session.slug, {
+      role: "user",
+      content: "Uncommitted follow-up question",
+    });
+    const wtDiff = await repo.diff();
+    expect(wtDiff.hasChanges).toBe(true);
+    expect(
+      wtDiff.projects[0]!.sessions[0]!.turns.some(
+        (t) => t.kind === "added" && t.contentPreview.includes("Uncommitted follow-up"),
+      ),
+    ).toBe(true);
+
+    // Delete feature branch (force since unmerged)
+    await repo.deleteBranch("exp/r2-direct", true);
+    const remaining = await repo.listBranches();
+    expect(remaining.map((b) => b.name)).toEqual(["main"]);
+  });
+
+  test("handles commit --note shorthand cleanly", async () => {
+    const sgitHome = createTempDir("sgit-home-note-");
+    const workDir = createTempDir("sgit-note-project-");
+    mkdirSync(workDir, { recursive: true });
+
+    const repo = new SgitRepository({ sgitHome });
+    await repo.init({ deviceId: "mac-note" });
+
+    const res = await repo.commit({
+      cwd: workDir,
+      note: "Decided on Bun workspace monorepo structure",
+      message: "Record architecture decision",
+    });
+
+    expect(res.committed).toBe(true);
+    expect(res.sessionSlug).toBe("notes");
+
+    const sessions = repo.listSessions({ projectFingerprint: res.projectFingerprint! });
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]!.turnCount).toBe(1);
+  });
+});

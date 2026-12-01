@@ -1,0 +1,142 @@
+import { describe, expect, test } from "bun:test";
+import {
+  BlobPointerSchema,
+  computeTurnId,
+  formatTurnFilename,
+  MergeRecordSchema,
+  parseTurnFilename,
+  parseYamlWithSchema,
+  ProjectMetaSchema,
+  SessionMetaSchema,
+  stringifyYaml,
+  TurnSchema,
+} from "../src/schema/index.ts";
+
+describe("Canonical IR schemas", () => {
+  test("validates TurnSchema and produces deterministic turn IDs & filenames", () => {
+    const createdAt = "2026-12-01T02:00:00.000Z";
+    const id1 = computeTurnId({
+      sequence: 1,
+      role: "user",
+      sourceHarness: "antigravity",
+      sourceDevice: "macA",
+      createdAt,
+      content: "Design sgit Phase 1",
+    });
+    const id2 = computeTurnId({
+      sequence: 1,
+      role: "user",
+      sourceHarness: "antigravity",
+      sourceDevice: "macA",
+      createdAt,
+      content: "Design sgit Phase 1",
+    });
+
+    expect(id1).toBe(id2);
+    expect(id1).toHaveLength(16);
+
+    const turn = TurnSchema.parse({
+      id: id1,
+      sequence: 1,
+      stepIndex: 4,
+      role: "user",
+      sourceHarness: "antigravity",
+      sourceDevice: "macA",
+      createdAt,
+      model: "gemini-2.5-pro",
+      content: "Design sgit Phase 1",
+      thinking: null,
+      usage: { inputTokens: 120, outputTokens: 340, totalTokens: 460 },
+    });
+
+    expect(turn.schemaVersion).toBe(1);
+    expect(turn.type).toBe("message");
+    expect(turn.status).toBe("completed");
+
+    const filename = formatTurnFilename(turn.sequence, "MacBook Pro.local", turn.id);
+    expect(filename).toBe(`0001_macbook-pro_${turn.id.slice(0, 6)}.json`);
+
+    const parsed = parseTurnFilename(filename);
+    expect(parsed).toEqual({
+      sequence: 1,
+      deviceId: "macbook-pro",
+      shortId: turn.id.slice(0, 6),
+    });
+  });
+
+  test("round-trips ProjectMeta and SessionMeta through YAML", () => {
+    const now = "2026-12-01T02:10:00.000Z";
+    const project = ProjectMetaSchema.parse({
+      fingerprint: "sgit-a1b2c3d4e5f6",
+      name: "sgit",
+      kind: "git",
+      gitRootCommit: "1234567890abcdef1234567890abcdef12345678",
+      gitRemoteUrl: "github.com/acme/sgit",
+      harnesses: ["antigravity", "claude-code"],
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const projectYaml = stringifyYaml(project);
+    expect(parseYamlWithSchema(projectYaml, ProjectMetaSchema)).toEqual(project);
+
+    const session = SessionMetaSchema.parse({
+      id: "550e8400-e29b-41d4-a716-446655440000",
+      slug: "phase-1-core-engine",
+      title: "Phase 1 Core Engine",
+      sourceHarness: "antigravity",
+      sourceConversationId: "conv-123",
+      sourceDevice: "mac-a",
+      codeCommitSha: "abcdef123456",
+      codeBranch: "main",
+      tags: ["mvp", "core"],
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const sessionYaml = stringifyYaml(session);
+    expect(parseYamlWithSchema(sessionYaml, SessionMetaSchema)).toEqual(session);
+  });
+
+  test("validates BlobPointerSchema and MergeRecordSchema and rejects invalid inputs", () => {
+    const validSha = "a".repeat(64);
+    const pointer = BlobPointerSchema.parse({
+      sha256: validSha,
+      sizeBytes: 2_500_000,
+      mimeType: "image/png",
+      originalFilename: "mockup.png",
+      storageKey: `blobs/sha256/aa/${validSha}`,
+    });
+    expect(pointer.type).toBe("sgit-blob-pointer");
+
+    expect(() =>
+      BlobPointerSchema.parse({
+        sha256: "not-a-sha256",
+        sizeBytes: 100,
+        originalFilename: "x.bin",
+        storageKey: "blobs/x",
+      }),
+    ).toThrow();
+
+    const mergeRecord = MergeRecordSchema.parse({
+      id: "merge-001",
+      mergedAt: "2026-12-01T03:00:00.000Z",
+      baseCommit: "1111111",
+      oursBranch: "main",
+      oursCommit: "2222222",
+      theirsBranch: "device/macB",
+      theirsCommit: "3333333",
+      strategy: "semantic-llm",
+      llmProvider: "gemini",
+      conflictsResolved: [
+        {
+          topic: "CLI parser choice",
+          resolution: "Use commander for subcommand clarity",
+          chosenSide: "ours",
+        },
+      ],
+      summary: "Merged macB storage transport design with main CLI structure.",
+    });
+    expect(mergeRecord.conflictsResolved).toHaveLength(1);
+  });
+});

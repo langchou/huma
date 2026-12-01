@@ -1,0 +1,102 @@
+import type {
+  AppendTurnInput,
+  HandoffBundleResult,
+  HarnessConfigEntry,
+  HarnessType,
+  HistoricalSessionSnapshot,
+  SessionMeta,
+  SgitPaths,
+} from "@sgit/core";
+
+export interface HarnessDetectionResult {
+  harness: HarnessType;
+  displayName: string;
+  detected: boolean;
+  dataDir: string | null;
+  details?: string;
+}
+
+export interface RawHarnessSessionSummary {
+  harness: HarnessType;
+  conversationId: string;
+  title: string;
+  projectPath: string | null;
+  workspacePaths: string[];
+  updatedAt: string;
+  stepCount?: number;
+  status?: string;
+  harnessProjectId?: string | null;
+  parentConversationId?: string | null;
+  hasTranscript: boolean;
+}
+
+export interface ExportedArtifact {
+  relativeName: string;
+  content: Uint8Array;
+  mimeType?: string;
+  summary?: string;
+}
+
+export interface ExportedHarnessSession {
+  meta: Omit<SessionMeta, "schemaVersion" | "id" | "slug" | "sourceDevice">;
+  projectPath: string | null;
+  turns: AppendTurnInput[];
+  artifacts: ExportedArtifact[];
+  contextMarkdown?: string;
+}
+
+export interface ListSessionsFilter {
+  projectPath?: string | null;
+  includeSubagents?: boolean;
+  limit?: number;
+}
+
+export interface ExportSessionOptions {
+  includeToolResults?: boolean;
+  includeSystemMessages?: boolean;
+}
+
+export interface RestoreSessionOptions {
+  paths: SgitPaths;
+  targetProjectPath?: string | null;
+  mode?: "auto" | "conversation-service" | "handoff" | "agy-cli";
+  model?: string;
+  projectId?: string;
+  outDir?: string;
+  dryRun?: boolean;
+  noPrompt?: boolean;
+}
+
+export interface RestoreSessionResult {
+  harness: HarnessType | "handoff";
+  mode: "conversation-service" | "handoff" | "agy-cli";
+  conversationId?: string;
+  handoffBundle: HandoffBundleResult;
+  launchCommand?: string;
+  instructions: string;
+  apiResponse?: unknown;
+}
+
+export interface HarnessAdapter {
+  readonly id: HarnessType;
+  readonly displayName: string;
+  detect(): Promise<HarnessDetectionResult>;
+  listSessions?(filter?: ListSessionsFilter): Promise<RawHarnessSessionSummary[]>;
+  exportSession?(
+    conversationId: string,
+    options?: ExportSessionOptions,
+  ): Promise<ExportedHarnessSession>;
+  restoreSession?(
+    snapshot: HistoricalSessionSnapshot,
+    options: RestoreSessionOptions,
+  ): Promise<RestoreSessionResult>;
+}
+
+export function detectionToConfigEntry(result: HarnessDetectionResult): HarnessConfigEntry {
+  return {
+    detected: result.detected,
+    enabled: result.detected,
+    dataDir: result.dataDir,
+    detectedAt: new Date().toISOString(),
+  };
+}

@@ -1,0 +1,20 @@
+{
+  "name": "@sgit/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "sgit": "./src/index.ts"
+  },
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@sgit/adapters": "workspace:*",
+    "@sgit/core": "workspace:*",
+    "@sgit/storage": "workspace:*",
+    "commander": "^13.1.0",
+    "picocolors": "^1.1.1"
+  }
+}

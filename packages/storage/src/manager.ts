@@ -1,0 +1,399 @@
+import {
+  deleteRemoteCredential,
+  getRemoteCredential,
+  type RemoteConfigEntry,
+  type RemoteKind,
+  setRemoteCredential,
+  SgitConfigSchema,
+  type SgitRepository,
+} from "@sgit/core";
+import { GitStorageTransport } from "./git-transport.ts";
+import { RcloneStorageTransport, type RcloneTransportOptions } from "./rclone-transport.ts";
+import { S3StorageTransport } from "./s3-store.ts";
+import {
+  type ParsedRemoteUrl,
+  parseRemoteUrl,
+  type StorageSyncOptions,
+  type StorageSyncResult,
+  type StorageTransport,
+} from "./types.ts";
+import { WebdavStorageTransport } from "./webdav-store.ts";
+
+export interface ConfiguredRemote {
+  name: string;
+  url: string;
+  kind: RemoteKind;
+  endpoint?: string;
+  region?: string;
+  accountId?: string;
+  hasStoredCredentials: boolean;
+  isDefault: boolean;
+  updatedAt: string;
+}
+
+export interface RemoteConfigureOptions {
+  // WebDAV auth
+  username?: string;
+  password?: string;
+  bearerToken?: string;
+  // S3 / R2 / MinIO auth & routing
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  endpoint?: string;
+  region?: string;
+  accountId?: string;
+}
+
+export interface BidirectionalSyncResult {
+  remoteName: string;
+  transportKind: RemoteKind;
+  branch: string;
+  pull: StorageSyncResult;
+  push: StorageSyncResult;
+  diverged: boolean;
+  deviceBranchCreated?: string;
+}
+
+function validateRemoteName(name: string): string {
+  const trimmed = name.trim();
+  if (!/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
+    throw new Error(`Invalid remote name "${name}". Use alphanumeric, '.', '_', or '-'.`);
+  }
+  return trimmed;
+}
+
+function mapParsedKind(parsed: ParsedRemoteUrl): RemoteKind {
+  if (parsed.kind === "rclone") return "rclone";
+  if (parsed.kind === "webdav") return "webdav";
+  if (parsed.kind === "s3") return "s3";
+  return "git";
+}
+
+function persistCredentialsIfProvided(
+  repo: SgitRepository,
+  name: string,
+  parsed: ParsedRemoteUrl,
+  options?: RemoteConfigureOptions,
+): boolean {
+  if (parsed.kind === "webdav") {
+    const username = options?.username ?? parsed.username;
+    const password = options?.password ?? parsed.password;
+    const bearerToken = options?.bearerToken;
+    if (username !== undefined || password !== undefined || bearerToken !== undefined) {
+      setRemoteCredential(repo.paths, name, {
+        kind: "webdav",
+        username,
+        password,
+        bearerToken,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  if (parsed.kind === "s3") {
+    const accessKeyId = options?.accessKeyId;
+    const secretAccessKey = options?.secretAccessKey;
+    if (accessKeyId && secretAccessKey) {
+      setRemoteCredential(repo.paths, name, {
+        kind: "s3",
+        accessKeyId,
+        secretAccessKey,
+        sessionToken: options?.sessionToken,
+        endpoint: options?.endpoint ?? parsed.endpoint,
+        region: options?.region ?? parsed.region,
+        accountId: options?.accountId ?? parsed.accountId,
+      });
+      return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
+export async function addRemote(
+  repo: SgitRepository,
+  rawName: string,
+  rawUrl: string,
+  options?: RemoteConfigureOptions,
+): Promise<ConfiguredRemote> {
+  repo.ensureInitialized();
+  const name = validateRemoteName(rawName);
+  const parsed = parseRemoteUrl(rawUrl);
+  const config = repo.loadConfig();
+
+  if (config.remotes[name]) {
+    throw new Error(
+      `Remote "${name}" already exists (${config.remotes[name]!.url}). Use "sgit remote set-url ${name} <url>" to switch backends.`,
+    );
+  }
+
+  const kind = mapParsedKind(parsed);
+  const now = new Date().toISOString();
+
+  if (kind === "git") {
+    const existingGit = (await repo.git.listRemotes()).find((r) => r.name === name);
+    if (existingGit) {
+      await repo.git.setRemoteUrl(name, parsed.sanitizedUrl);
+    } else {
+      await repo.git.addRemote(name, parsed.sanitizedUrl);
+    }
+  }
+
+  const savedCreds = persistCredentialsIfProvided(repo, name, parsed, options);
+
+  const entry: RemoteConfigEntry = {
+    url: parsed.sanitizedUrl,
+    kind,
+    ...(parsed.kind === "s3"
+      ? {
+          endpoint: options?.endpoint ?? parsed.endpoint,
+          region: options?.region ?? parsed.region,
+          accountId: options?.accountId ?? parsed.accountId,
+        }
+      : {}),
+    updatedAt: now,
+  };
+
+  const nextDefault = config.defaultRemote ?? name;
+  const updated = SgitConfigSchema.parse({
+    ...config,
+    defaultRemote: nextDefault,
+    remotes: {
+      ...config.remotes,
+      [name]: entry,
+    },
+    updatedAt: now,
+  });
+  repo.saveConfig(updated);
+
+  return {
+    name,
+    url: entry.url,
+    kind: entry.kind,
+    endpoint: entry.endpoint,
+    region: entry.region,
+    accountId: entry.accountId,
+    hasStoredCredentials: savedCreds || getRemoteCredential(repo.paths, name) !== null,
+    isDefault: nextDefault === name,
+    updatedAt: now,
+  };
+}
+
+export async function setRemoteUrl(
+  repo: SgitRepository,
+  rawName: string,
+  rawUrl: string,
+  options?: RemoteConfigureOptions,
+): Promise<ConfiguredRemote> {
+  repo.ensureInitialized();
+  const name = validateRemoteName(rawName);
+  const parsed = parseRemoteUrl(rawUrl);
+  const config = repo.loadConfig();
+
+  if (!config.remotes[name]) {
+    return addRemote(repo, name, rawUrl, options);
+  }
+
+  const prevKind = config.remotes[name]!.kind;
+  const kind = mapParsedKind(parsed);
+  const now = new Date().toISOString();
+  const existingGit = (await repo.git.listRemotes()).find((r) => r.name === name);
+
+  if (kind === "git") {
+    if (existingGit) {
+      await repo.git.setRemoteUrl(name, parsed.sanitizedUrl);
+    } else {
+      await repo.git.addRemote(name, parsed.sanitizedUrl);
+    }
+  } else if (existingGit) {
+    await repo.git.removeRemote(name);
+  }
+
+  // Clear old mismatched credentials when switching transport kinds
+  if (prevKind !== kind) {
+    deleteRemoteCredential(repo.paths, name);
+  }
+  const savedCreds = persistCredentialsIfProvided(repo, name, parsed, options);
+
+  const entry: RemoteConfigEntry = {
+    url: parsed.sanitizedUrl,
+    kind,
+    ...(parsed.kind === "s3"
+      ? {
+          endpoint: options?.endpoint ?? parsed.endpoint,
+          region: options?.region ?? parsed.region,
+          accountId: options?.accountId ?? parsed.accountId,
+        }
+      : {}),
+    updatedAt: now,
+  };
+
+  const updated = SgitConfigSchema.parse({
+    ...config,
+    remotes: {
+      ...config.remotes,
+      [name]: entry,
+    },
+    updatedAt: now,
+  });
+  repo.saveConfig(updated);
+
+  return {
+    name,
+    url: entry.url,
+    kind: entry.kind,
+    endpoint: entry.endpoint,
+    region: entry.region,
+    accountId: entry.accountId,
+    hasStoredCredentials: savedCreds || getRemoteCredential(repo.paths, name) !== null,
+    isDefault: updated.defaultRemote === name,
+    updatedAt: now,
+  };
+}
+
+export async function removeRemote(repo: SgitRepository, rawName: string): Promise<void> {
+  repo.ensureInitialized();
+  const name = validateRemoteName(rawName);
+  const config = repo.loadConfig();
+
+  if (!config.remotes[name]) {
+    throw new Error(`Remote "${name}" is not configured.`);
+  }
+
+  const existingGit = (await repo.git.listRemotes()).find((r) => r.name === name);
+  if (existingGit) {
+    await repo.git.removeRemote(name);
+  }
+  deleteRemoteCredential(repo.paths, name);
+
+  const nextRemotes = { ...config.remotes };
+  delete nextRemotes[name];
+  const remainingNames = Object.keys(nextRemotes).sort();
+  const nextDefault =
+    config.defaultRemote === name ? (remainingNames[0] ?? null) : config.defaultRemote;
+
+  const updated = SgitConfigSchema.parse({
+    ...config,
+    defaultRemote: nextDefault,
+    remotes: nextRemotes,
+    updatedAt: new Date().toISOString(),
+  });
+  repo.saveConfig(updated);
+}
+
+export function listConfiguredRemotes(repo: SgitRepository): ConfiguredRemote[] {
+  repo.ensureInitialized();
+  const config = repo.loadConfig();
+  return Object.entries(config.remotes)
+    .map(([name, entry]) => ({
+      name,
+      url: entry.url,
+      kind: entry.kind,
+      endpoint: entry.endpoint,
+      region: entry.region,
+      accountId: entry.accountId,
+      hasStoredCredentials: getRemoteCredential(repo.paths, name) !== null,
+      isDefault: config.defaultRemote === name,
+      updatedAt: entry.updatedAt,
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function resolveRemoteName(repo: SgitRepository, explicitName?: string): string {
+  repo.ensureInitialized();
+  const config = repo.loadConfig();
+  if (explicitName) {
+    if (!config.remotes[explicitName]) {
+      throw new Error(
+        `Remote "${explicitName}" not found. Configure one with "sgit remote add ${explicitName} <url>".`,
+      );
+    }
+    return explicitName;
+  }
+  if (config.defaultRemote && config.remotes[config.defaultRemote]) {
+    return config.defaultRemote;
+  }
+  if (config.remotes.origin) {
+    return "origin";
+  }
+  const names = Object.keys(config.remotes).sort();
+  if (names[0]) {
+    return names[0];
+  }
+  throw new Error(
+    `No storage remote configured. Run "sgit remote add origin <url>" (supports webdavs://, s3://, r2://, git@..., or rclone://).`,
+  );
+}
+
+export function createStorageTransport(
+  repo: SgitRepository,
+  explicitRemoteName?: string,
+  rcloneOptions?: RcloneTransportOptions,
+): StorageTransport {
+  const remoteName = resolveRemoteName(repo, explicitRemoteName);
+  const config = repo.loadConfig();
+  const entry = config.remotes[remoteName]!;
+  const cred = getRemoteCredential(repo.paths, remoteName);
+
+  if (entry.kind === "webdav") {
+    return new WebdavStorageTransport(
+      repo,
+      remoteName,
+      entry.url,
+      cred?.kind === "webdav" ? cred : null,
+    );
+  }
+
+  if (entry.kind === "s3") {
+    return new S3StorageTransport(
+      repo,
+      remoteName,
+      entry.url,
+      cred?.kind === "s3" ? cred : null,
+      {
+        endpoint: entry.endpoint,
+        region: entry.region,
+        accountId: entry.accountId,
+      },
+    );
+  }
+
+  if (entry.kind === "rclone") {
+    return new RcloneStorageTransport(repo, remoteName, entry.url, rcloneOptions);
+  }
+
+  return new GitStorageTransport(repo, remoteName, entry.url);
+}
+
+export async function syncWithRemote(
+  repo: SgitRepository,
+  options?: StorageSyncOptions & {
+    remoteName?: string;
+    rcloneOptions?: RcloneTransportOptions;
+  },
+): Promise<BidirectionalSyncResult> {
+  const transport = createStorageTransport(repo, options?.remoteName, options?.rcloneOptions);
+
+  const pull = await transport.pull({
+    branch: options?.branch,
+  });
+
+  const push = await transport.push({
+    branch: options?.branch,
+    force: options?.force,
+    autoForkOnDiverge: options?.autoForkOnDiverge ?? true,
+  });
+
+  return {
+    remoteName: transport.remoteName,
+    transportKind: transport.kind,
+    branch: push.branch,
+    pull,
+    push,
+    diverged: pull.diverged || push.diverged,
+    deviceBranchCreated: push.deviceBranchCreated,
+  };
+}

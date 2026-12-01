@@ -1,0 +1,21 @@
+{
+  "name": "sgit-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Git-Native Multi-Harness Session Version Control",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "sgit": "bun run packages/cli/src/index.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build": "bun build packages/cli/src/index.ts --outdir dist --target bun",
+    "build:binary": "bun build packages/cli/src/index.ts --compile --outfile dist/sgit",
+    "build:npm": "bun run scripts/prepare-npm.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.2"
+  }
+}

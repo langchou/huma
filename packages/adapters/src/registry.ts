@@ -1,0 +1,50 @@
+import type { HarnessConfigEntry, HarnessType } from "@sgit/core";
+import { createAntigravityAdapter } from "./antigravity/adapter.ts";
+import {
+  createClaudeCodeDetector,
+  createCodexDetector,
+  createGeminiCliDetector,
+  type DetectorOptions,
+} from "./detectors.ts";
+import {
+  detectionToConfigEntry,
+  type HarnessAdapter,
+  type HarnessDetectionResult,
+} from "./types.ts";
+
+export class AdapterRegistry {
+  private readonly adapters = new Map<HarnessType, HarnessAdapter>();
+
+  register(adapter: HarnessAdapter): this {
+    this.adapters.set(adapter.id, adapter);
+    return this;
+  }
+
+  get(id: HarnessType): HarnessAdapter | undefined {
+    return this.adapters.get(id);
+  }
+
+  list(): HarnessAdapter[] {
+    return Array.from(this.adapters.values());
+  }
+
+  async detectAll(): Promise<{
+    results: HarnessDetectionResult[];
+    configEntries: Partial<Record<HarnessType, HarnessConfigEntry>>;
+  }> {
+    const results = await Promise.all(this.list().map((adapter) => adapter.detect()));
+    const configEntries: Partial<Record<HarnessType, HarnessConfigEntry>> = {};
+    for (const result of results) {
+      configEntries[result.harness] = detectionToConfigEntry(result);
+    }
+    return { results, configEntries };
+  }
+}
+
+export function createDefaultAdapterRegistry(options?: DetectorOptions): AdapterRegistry {
+  return new AdapterRegistry()
+    .register(createAntigravityAdapter({ homeDir: options?.homeDir }))
+    .register(createClaudeCodeDetector(options))
+    .register(createCodexDetector(options))
+    .register(createGeminiCliDetector(options));
+}

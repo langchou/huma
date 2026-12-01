@@ -1,0 +1,35 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDefaultAdapterRegistry } from "../src/index.ts";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("AdapterRegistry harness detection", () => {
+  test("detects installed harnesses inside configured home directory", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "sgit-fake-home-"));
+    tempDirs.push(fakeHome);
+
+    mkdirSync(join(fakeHome, ".gemini", "antigravity", "brain"), { recursive: true });
+    mkdirSync(join(fakeHome, ".claude", "projects"), { recursive: true });
+
+    const registry = createDefaultAdapterRegistry({ homeDir: fakeHome });
+    const { results, configEntries } = await registry.detectAll();
+
+    expect(results).toHaveLength(4);
+    expect(configEntries.antigravity?.detected).toBe(true);
+    expect(configEntries.antigravity?.dataDir).toBe(
+      join(fakeHome, ".gemini", "antigravity", "brain"),
+    );
+    expect(configEntries["claude-code"]?.detected).toBe(true);
+    expect(configEntries.codex?.detected).toBe(false);
+    expect(configEntries["gemini-cli"]?.detected).toBe(false);
+  });
+});
