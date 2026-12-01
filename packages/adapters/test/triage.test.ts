@@ -452,4 +452,160 @@ describe("Content Triage & Fast-Path Sync Filtering", () => {
       ".DS_Store",
     ]);
   });
+
+  test("fast-skip does NOT skip v0.2.2 summary.json-only sessions upgrading to .db, HUMA_SYNC_FULL_TRANSCRIPT=1 env opt-in, or edited brain artifacts", async () => {
+    const savedFullEnv = process.env.HUMA_SYNC_FULL_TRANSCRIPT;
+    try {
+      // 1. Regression: v0.2.2 tracked session already has `.huma-native/antigravity/summary.json`
+      //    and `transcript.jsonl`, while `conversations/<id>.db` exists on disk -> MUST re-export!
+      const homeDir = createTempDir("huma-agy-upgrade-home-");
+      const humaHome = createTempDir("huma-agy-upgrade-repo-");
+      const agyDir = join(homeDir, ".gemini", "antigravity");
+      const convId = "88888888-1111-2222-3333-444444444444";
+      const brainConvDir = join(agyDir, "brain", convId);
+      mkdirSync(join(agyDir, "conversations"), { recursive: true });
+      mkdirSync(join(brainConvDir, ".system_generated", "logs"), { recursive: true });
+
+      const dbPath = join(agyDir, "conversations", `${convId}.db`);
+      writeFileSync(dbPath, new TextEncoder().encode("SQLite format 3\0mock-db-bytes"));
+      writeFileSync(join(brainConvDir, "design.md"), "# Design v1\n");
+
+      const repo = new HumaRepository({ humaHome });
+      await repo.init({ deviceId: "mac-upgrade", blobThresholdBytes: 1024 * 1024 });
+
+      const fixedTimestamp = "2026-01-12T08:00:00.000Z";
+      let exportCalls = 0;
+      let emitDbArtifact = false;
+
+      const upgradeAdapter = {
+        id: "antigravity" as const,
+        displayName: "Mock Antigravity Upgrade",
+        antigravityDir: agyDir,
+        async detect() {
+          return {
+            harness: "antigravity" as const,
+            displayName: "Mock Antigravity Upgrade",
+            detected: true,
+            dataDir: agyDir,
+          };
+        },
+        async listSessions() {
+          return [
+            {
+              harness: "antigravity" as const,
+              conversationId: convId,
+              title: "v0.2.2 Upgrade Session",
+              projectPath: null,
+              workspacePaths: [],
+              updatedAt: fixedTimestamp,
+              hasTranscript: true,
+            },
+          ];
+        },
+        async exportSession() {
+          exportCalls += 1;
+          const artifacts = [
+            {
+              relativeName: "design.md",
+              content: new Uint8Array(
+                await Bun.file(join(brainConvDir, "design.md")).arrayBuffer(),
+              ),
+            },
+            {
+              relativeName: ".huma-native/antigravity/summary.json",
+              content: new TextEncoder().encode('{"title":"v0.2.2 Upgrade Session"}\n'),
+            },
+            {
+              relativeName: ".huma-native/antigravity/transcript.jsonl",
+              content: new TextEncoder().encode('{"step_index":0}\n'),
+            },
+            {
+              relativeName: ".huma-native/antigravity/transcript_full.jsonl",
+              content: new Uint8Array(600 * 1024).fill(0x7a),
+            },
+          ];
+          if (emitDbArtifact) {
+            artifacts.push({
+              relativeName: ".huma-native/antigravity/conversation.db",
+              content: new TextEncoder().encode("SQLite format 3\0mock-db-bytes"),
+            });
+          }
+          return {
+            meta: {
+              title: "v0.2.2 Upgrade Session",
+              sourceHarness: "antigravity" as const,
+              sourceConversationId: convId,
+              codeCommitSha: null,
+              codeBranch: null,
+              tags: ["antigravity"],
+              createdAt: fixedTimestamp,
+              updatedAt: fixedTimestamp,
+            },
+            projectPath: null,
+            turns: [
+              {
+                sequence: 1,
+                stepIndex: 0,
+                role: "user" as const,
+                content: "Initial v0.2.2 turn",
+                createdAt: fixedTimestamp,
+              },
+            ],
+            artifacts,
+          };
+        },
+      };
+
+      const registry = new AdapterRegistry().register(upgradeAdapter);
+
+      // Step A: Initial ingest simulates v0.2.2 (tracks summary.json + transcript.jsonl, NO conversation.db!)
+      const ingestV022 = await ingestLiveSessions(registry, repo, { all: true });
+      expect(exportCalls).toBe(1);
+      expect(ingestV022.created).toBe(1);
+      const slug = ingestV022.imported[0]!.session.slug;
+      expect(repo.getSession("_global", slug)!.artifacts).not.toContain(
+        ".huma-native/antigravity/conversation.db",
+      );
+
+      // Step B: Upgrade to v0.2.3 (now adapter emits conversation.db) — even though summary.json is already
+      // under `.huma-native/` and `updatedAt` is identical, fast-skip MUST NOT fire because `conversation.db` is missing!
+      emitDbArtifact = true;
+      const ingestUpgrade = await ingestLiveSessions(registry, repo, { all: true });
+      expect(exportCalls).toBe(2);
+      expect(ingestUpgrade.updated).toBe(1);
+      expect(repo.getSession("_global", slug)!.artifacts).toContain(
+        ".huma-native/antigravity/conversation.db",
+      );
+
+      // Step C: Now that conversation.db IS tracked and nothing changed on disk, fast-skip fires cleanly!
+      const ingestFastSkipped = await ingestLiveSessions(registry, repo, { all: true });
+      expect(exportCalls).toBe(2);
+      expect(ingestFastSkipped.unchanged).toBe(1);
+
+      // Step D: Editing user brain artifact `design.md` without touching `updatedAt` bypasses fast-skip!
+      await Bun.sleep(25);
+      writeFileSync(join(brainConvDir, "design.md"), "# Design v2 — updated in-place\n");
+      const ingestBrainEdit = await ingestLiveSessions(registry, repo, { all: true });
+      expect(exportCalls).toBe(3);
+      expect(ingestBrainEdit.updated).toBe(1);
+      expect(
+        new TextDecoder().decode(repo.readArtifact("_global", slug, "design.md")!.content),
+      ).toContain("Design v2");
+
+      // Step E: Setting `HUMA_SYNC_FULL_TRANSCRIPT=1` bypasses fast-skip and ingests previously skipped 600 KiB full transcript!
+      process.env.HUMA_SYNC_FULL_TRANSCRIPT = "1";
+      const ingestEnvOptIn = await ingestLiveSessions(registry, repo, { all: true });
+      expect(exportCalls).toBe(4);
+      expect(ingestEnvOptIn.updated).toBe(1);
+      expect(repo.getSession("_global", slug)!.artifacts).toContain(
+        ".huma-native/antigravity/transcript_full.jsonl",
+      );
+    } finally {
+      if (savedFullEnv === undefined) {
+        delete process.env.HUMA_SYNC_FULL_TRANSCRIPT;
+      } else {
+        process.env.HUMA_SYNC_FULL_TRANSCRIPT = savedFullEnv;
+      }
+    }
+  });
 });
