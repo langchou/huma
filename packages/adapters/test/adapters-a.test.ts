@@ -1,12 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,9 +18,11 @@ import { pathToFileURL } from "node:url";
 import { HumaRepository } from "@huma/core";
 import {
   AdapterRegistry,
+  AGY_CLI_NATIVE_DB_KEY,
   AGY_CLI_NATIVE_PB_KEY,
   AGY_CLI_NATIVE_SUMMARY_KEY,
   AgyCliAdapter,
+  ANTIGRAVITY_NATIVE_DB_KEY,
   AntigravityAdapter,
   checkoutRefOrSession,
   createAgyCliDetector,
@@ -27,6 +32,7 @@ import {
   encodeKimiWorkDirHash,
   encodeZcodeProjectId,
   ingestLiveSessions,
+  isValidSqliteBytes,
   KimiAdapter,
   normalizeZcodeSessionId,
   readAntigravitySummaries,
@@ -1155,5 +1161,242 @@ describe("Hermetic Bidirectional Harness Adapters — Group A (agy-cli, kimi, zc
     });
     if (genZcode.kind !== "session_restored") throw new Error("unexpected");
     expect(genZcode.restore.launchCommand).toContain("zcode -p");
+  });
+
+  test("agy-cli (.db WAL) & Cross-Surface Portability: captures WAL .db, cleans stale -wal/-shm, and cross-restores .db bidirectionally between agy-cli and antigravity", async () => {
+    const homeA = createTempDir("huma-agycli-wal-a-");
+    const homeB = createTempDir("huma-agycli-wal-b-");
+    const humaHome = createTempDir("huma-agycli-wal-repo-");
+    const projDirA = join(createTempDir("huma-agycli-wal-proj-a-"), "mesh-proxy");
+    const projDirB = join(createTempDir("huma-agycli-wal-proj-b-"), "mesh-proxy");
+    mkdirSync(projDirA, { recursive: true });
+    mkdirSync(projDirB, { recursive: true });
+
+    const cliConvId = "dddddddd-4444-4444-8444-444444444444";
+    const deskConvId = "eeeeeeee-5555-4555-8555-555555555555";
+    const agyCliDirA = join(homeA, ".gemini", "antigravity-cli");
+    const agyDeskDirA = join(homeA, ".gemini", "antigravity");
+    const agyCliDirB = join(homeB, ".gemini", "antigravity-cli");
+    const agyDeskDirB = join(homeB, ".gemini", "antigravity");
+
+    mkdirSync(join(agyCliDirA, "conversations"), { recursive: true });
+    mkdirSync(join(agyCliDirA, "brain", cliConvId, ".system_generated", "logs"), {
+      recursive: true,
+    });
+    mkdirSync(join(agyDeskDirA, "conversations"), { recursive: true });
+    mkdirSync(join(agyDeskDirA, "brain", deskConvId, ".system_generated", "logs"), {
+      recursive: true,
+    });
+    mkdirSync(agyCliDirB, { recursive: true });
+    mkdirSync(agyDeskDirB, { recursive: true });
+
+    const createWalConvDb = (dbFile: string, tag: string): Database => {
+      const db = new Database(dbFile);
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA wal_autocheckpoint = 0;");
+      db.exec("CREATE TABLE steps (idx integer PRIMARY KEY, label text NOT NULL);");
+      db.query("INSERT INTO steps (idx, label) VALUES (0, ?)").run(`${tag}-base`);
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      db.query("INSERT INTO steps (idx, label) VALUES (1, ?)").run(`${tag}-wal-only`);
+      return db;
+    };
+
+    const cliWriter = createWalConvDb(join(agyCliDirA, "conversations", `${cliConvId}.db`), "cli");
+    const deskWriter = createWalConvDb(
+      join(agyDeskDirA, "conversations", `${deskConvId}.db`),
+      "desktop",
+    );
+    expect(statSync(join(agyCliDirA, "conversations", `${cliConvId}.db-wal`)).size).toBeGreaterThan(0);
+    expect(statSync(join(agyDeskDirA, "conversations", `${deskConvId}.db-wal`)).size).toBeGreaterThan(0);
+
+    const seedSummariesAndTranscript = (baseDir: string, convId: string, title: string, prompt: string) => {
+      writeFileSync(
+        join(baseDir, "brain", convId, ".system_generated", "logs", "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            created_at: "2026-12-01T15:00:00Z",
+            content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            created_at: "2026-12-01T15:01:00Z",
+            model: "gemini-4-neon",
+            content: `Completed ${title}.`,
+          }),
+        ].join("\n") + "\n",
+      );
+      writeFileSync(join(baseDir, "brain", convId, "spec.md"), `# ${title}\n`);
+      const db = new Database(join(baseDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text NOT NULL DEFAULT "",
+          preview text NOT NULL DEFAULT "",
+          step_count integer NOT NULL DEFAULT 0,
+          last_modified_time datetime NOT NULL,
+          workspace_uris text NOT NULL,
+          status text NOT NULL DEFAULT "",
+          project_id text NOT NULL DEFAULT "",
+          parent_conversation_id text NOT NULL DEFAULT "",
+          nesting_depth integer NOT NULL DEFAULT 0,
+          last_user_input_time datetime NOT NULL
+        );
+      `);
+      db.query(
+        `INSERT INTO conversation_summaries VALUES (?, ?, ?, 2, '2026-12-01 15:01:00+00:00', ?, 'CASCADE_RUN_STATUS_IDLE', 'proj-1', '', 0, '2026-12-01 15:00:00+00:00')`,
+      ).run(convId, title, prompt, JSON.stringify([pathToFileURL(projDirA).toString()]));
+      db.close();
+    };
+
+    seedSummariesAndTranscript(agyCliDirA, cliConvId, "CLI WAL Session", "Tune mesh proxy keepalive");
+    seedSummariesAndTranscript(
+      agyDeskDirA,
+      deskConvId,
+      "Desktop WAL Session",
+      "Trace desktop cascade graph",
+    );
+
+    const repo = new HumaRepository({ humaHome });
+    await repo.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+    const regA = new AdapterRegistry()
+      .register(new AgyCliAdapter({ homeDir: homeA }))
+      .register(new AntigravityAdapter({ homeDir: homeA }));
+
+    const ingest = await ingestLiveSessions(regA, repo, { all: true });
+    cliWriter.close();
+    deskWriter.close();
+    expect(ingest.created).toBe(2);
+    await repo.commit({ all: true, message: "Capture agy-cli & desktop WAL DB mirrors" });
+
+    const cliImp = ingest.imported.find((i) => i.session.sourceHarness === "agy-cli")!;
+    const deskImp = ingest.imported.find((i) => i.session.sourceHarness === "antigravity")!;
+
+    const cliSnap = await repo.getSessionAtRef("HEAD", cliImp.projectFingerprint, cliImp.session.slug);
+    const deskSnap = await repo.getSessionAtRef("HEAD", deskImp.projectFingerprint, deskImp.session.slug);
+    expect(
+      isValidSqliteBytes(
+        cliSnap!.artifacts.find((a) => a.relativeName === AGY_CLI_NATIVE_DB_KEY)!.content!,
+      ),
+    ).toBe(true);
+    expect(
+      isValidSqliteBytes(
+        deskSnap!.artifacts.find((a) => a.relativeName === ANTIGRAVITY_NATIVE_DB_KEY)!.content!,
+      ),
+    ).toBe(true);
+
+    const regB = new AdapterRegistry()
+      .register(new AgyCliAdapter({ homeDir: homeB }))
+      .register(new AntigravityAdapter({ homeDir: homeB }));
+
+    // 1. agy-cli -> agy-cli native .db restore + stale -wal/-shm cleanup + --force backup
+    const cliRestored = await checkoutRefOrSession(regB, repo, {
+      target: cliImp.session.slug,
+      cwd: projDirB,
+      to: "agy-cli",
+    });
+    expect(cliRestored.kind).toBe("session_restored");
+    if (cliRestored.kind !== "session_restored") throw new Error("unexpected");
+    const dstCliDb = join(agyCliDirB, "conversations", `${cliConvId}.db`);
+    expect(cliRestored.restore.nativePath).toBe(dstCliDb);
+    expect(cliRestored.restore.launchCommand).toContain(`agy --resume ${cliConvId}`);
+
+    const checkSteps = (dbFile: string) => {
+      const db = new Database(dbFile, { readonly: true });
+      try {
+        return db
+          .query<{ label: string }, []>("SELECT label FROM steps ORDER BY idx ASC")
+          .all()
+          .map((r) => r.label);
+      } finally {
+        db.close();
+      }
+    };
+    expect(checkSteps(dstCliDb)).toEqual(["cli-base", "cli-wal-only"]);
+
+    // Plant stale diverged -wal/-shm on Machine B agy-cli DB
+    const staleTmp = createTempDir("huma-agycli-stale-");
+    const staleFile = join(staleTmp, "stale.db");
+    copyFileSync(dstCliDb, staleFile);
+    const sw = new Database(staleFile);
+    sw.exec("PRAGMA journal_mode = WAL;");
+    sw.exec("PRAGMA wal_autocheckpoint = 0;");
+    sw.query("INSERT INTO steps (idx, label) VALUES (42, 'stale-cli-wal')").run();
+    copyFileSync(staleFile, dstCliDb);
+    copyFileSync(`${staleFile}-wal`, `${dstCliDb}-wal`);
+    copyFileSync(`${staleFile}-shm`, `${dstCliDb}-shm`);
+    sw.close();
+
+    await expect(
+      checkoutRefOrSession(regB, repo, {
+        target: cliImp.session.slug,
+        cwd: projDirB,
+        to: "agy-cli",
+      }),
+    ).rejects.toThrow(/--force/);
+
+    await checkoutRefOrSession(regB, repo, {
+      target: cliImp.session.slug,
+      cwd: projDirB,
+      to: "agy-cli",
+      force: true,
+    });
+    expect(existsSync(`${dstCliDb}-wal`)).toBe(false);
+    expect(existsSync(`${dstCliDb}-shm`)).toBe(false);
+    expect(checkSteps(dstCliDb)).toEqual(["cli-base", "cli-wal-only"]);
+    expect(
+      readdirSync(join(agyCliDirB, ".huma-backups")).some(
+        (f) => f.startsWith(`conversation-${cliConvId}.`) && f.endsWith(".db"),
+      ),
+    ).toBe(true);
+
+    // 2. Cross-surface: agy-cli .db snapshot restored into Desktop antigravity (--mode native)
+    const cliToDesk = await checkoutRefOrSession(regB, repo, {
+      target: cliImp.session.slug,
+      cwd: projDirB,
+      to: "antigravity",
+      mode: "native",
+    });
+    expect(cliToDesk.kind).toBe("session_restored");
+    if (cliToDesk.kind !== "session_restored") throw new Error("unexpected");
+    const crossDeskDb = join(agyDeskDirB, "conversations", `${cliConvId}.db`);
+    expect(cliToDesk.restore.nativePath).toBe(crossDeskDb);
+    expect(checkSteps(crossDeskDb)).toEqual(["cli-base", "cli-wal-only"]);
+    expect(readFileSync(join(agyDeskDirB, "brain", cliConvId, "spec.md"), "utf-8")).toContain(
+      "CLI WAL Session",
+    );
+    expect(
+      existsSync(join(agyDeskDirB, "brain", cliConvId, ".system_generated", "logs", "transcript.jsonl")),
+    ).toBe(true);
+    const deskSummariesB = readAntigravitySummaries(agyDeskDirB);
+    expect(deskSummariesB.find((r) => r.conversationId === cliConvId)?.workspacePaths).toEqual([
+      projDirB,
+    ]);
+
+    // 3. Cross-surface: Desktop antigravity .db snapshot restored into agy-cli
+    const deskToCli = await checkoutRefOrSession(regB, repo, {
+      target: deskImp.session.slug,
+      cwd: projDirB,
+      to: "agy-cli",
+    });
+    expect(deskToCli.kind).toBe("session_restored");
+    if (deskToCli.kind !== "session_restored") throw new Error("unexpected");
+    const crossCliDb = join(agyCliDirB, "conversations", `${deskConvId}.db`);
+    expect(deskToCli.restore.nativePath).toBe(crossCliDb);
+    expect(deskToCli.restore.launchCommand).toContain(`agy --resume ${deskConvId}`);
+    expect(checkSteps(crossCliDb)).toEqual(["desktop-base", "desktop-wal-only"]);
+    expect(readFileSync(join(agyCliDirB, "brain", deskConvId, "spec.md"), "utf-8")).toContain(
+      "Desktop WAL Session",
+    );
+    const lastConvsB = JSON.parse(
+      readFileSync(join(agyCliDirB, "cache", "last_conversations.json"), "utf-8"),
+    ) as Record<string, string>;
+    expect(lastConvsB[projDirB]).toBe(deskConvId);
   });
 });

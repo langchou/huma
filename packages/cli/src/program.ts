@@ -110,7 +110,7 @@ export function createProgram(): Command {
   program
     .name("huma")
     .description(t("cli.description"))
-    .version(CURRENT_VERSION)
+    .version(CURRENT_VERSION, "-v, --version", "output the version number")
     .option("--home <path>", t("cli.opt.home"))
     .option("--harness-home <path>", t("cli.opt.harnessHome"))
     .option("--cwd <path>", t("cli.opt.cwd"))
@@ -654,7 +654,7 @@ export function createProgram(): Command {
     .option("--project-id <id>", "Antigravity projectId override for ConversationService")
     .option("--out-dir <dir>", "Custom output directory for materialized handoff bundle")
     .option("--no-prompt", "Create empty conversation without submitting the initial handoff prompt")
-    .option("-f, --force", "Overwrite existing native session files (.pb / .jsonl / .sqlite) if present")
+    .option("-f, --force", "Overwrite existing native session files (.db / .pb / .jsonl / .sqlite) if present")
     .option("--exec", "Immediately execute the launch command in this terminal after checkout")
     .option("--dry-run", "Materialize handoff bundle locally without calling external APIs")
     .action(async (target, options, cmd) => {
@@ -1475,14 +1475,20 @@ export function createProgram(): Command {
     .option("--reset", "Clear saved language preference and return to auto-detection")
     .action(handleLangAction);
 
-  // Allow `huma update --version <tag>` (and `upgrade`) without root `-V, --version` intercepting it,
-  // while keeping `huma --version` and global flags after subcommands (`--json`, `--home`, etc.) intact.
+  // Support `-V` alongside `-v, --version` at the root level, AND allow
+  // `huma update --version <tag>` (and `upgrade`) without root `--version` intercepting it,
+  // while keeping `huma -v` / `-V` / `--version` and global flags after subcommands intact.
   const originalParseOptions = program.parseOptions.bind(program);
   program.parseOptions = (argv: string[]) => {
     let subcmdIndex = -1;
-    for (let i = 0; i < argv.length; i += 1) {
-      const token = argv[i]!;
+    const normalizedArgv = [...argv];
+    for (let i = 0; i < normalizedArgv.length; i += 1) {
+      const token = normalizedArgv[i]!;
       if (token === "--") break;
+      if (token === "-V") {
+        normalizedArgv[i] = "--version";
+        continue;
+      }
       if (token.startsWith("-") && token.length > 1) {
         if (!token.includes("=")) {
           const matched = program.options.find((opt) => opt.short === token || opt.long === token);
@@ -1496,15 +1502,15 @@ export function createProgram(): Command {
       break;
     }
 
-    const subcmd = subcmdIndex >= 0 ? argv[subcmdIndex] : undefined;
+    const subcmd = subcmdIndex >= 0 ? normalizedArgv[subcmdIndex] : undefined;
     if (subcmd !== "update" && subcmd !== "upgrade") {
-      return originalParseOptions(argv);
+      return originalParseOptions(normalizedArgv);
     }
 
     const SENTINEL = "--__huma_subcmd_version__";
     let rewrittenAny = false;
     let pastLiteral = false;
-    const rewritten = argv.map((token, idx) => {
+    const rewritten = normalizedArgv.map((token, idx) => {
       if (idx <= subcmdIndex || pastLiteral) return token;
       if (token === "--") {
         pastLiteral = true;
@@ -1522,7 +1528,7 @@ export function createProgram(): Command {
     });
 
     if (!rewrittenAny) {
-      return originalParseOptions(argv);
+      return originalParseOptions(normalizedArgv);
     }
 
     const parsed = originalParseOptions(rewritten);

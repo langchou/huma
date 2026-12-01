@@ -25,10 +25,16 @@ import {
 } from "@huma/core";
 import { collectAntigravityArtifacts } from "../antigravity/artifacts.ts";
 import {
+  ANTIGRAVITY_NATIVE_DB_KEY,
   ANTIGRAVITY_NATIVE_PB_KEY,
   ANTIGRAVITY_NATIVE_SUMMARY_KEY,
   ANTIGRAVITY_NATIVE_TRANSCRIPT_FULL_KEY,
   ANTIGRAVITY_NATIVE_TRANSCRIPT_KEY,
+  backupFileWithSidecars,
+  isValidSqliteBytes,
+  removeSqliteSidecars,
+  sqliteDbContentEquals,
+  trySnapshotSqliteConversationDb,
 } from "../antigravity/native-mirror.ts";
 import {
   type AntigravitySummaryRow,
@@ -50,6 +56,7 @@ import type {
 } from "../types.ts";
 
 export const AGY_CLI_NATIVE_PREFIX = ".huma-native/agy-cli";
+export const AGY_CLI_NATIVE_DB_KEY = `${AGY_CLI_NATIVE_PREFIX}/conversation.db`;
 export const AGY_CLI_NATIVE_PB_KEY = `${AGY_CLI_NATIVE_PREFIX}/conversation.pb`;
 export const AGY_CLI_NATIVE_SUMMARY_KEY = `${AGY_CLI_NATIVE_PREFIX}/summary.json`;
 export const AGY_CLI_NATIVE_TRANSCRIPT_KEY = `${AGY_CLI_NATIVE_PREFIX}/transcript.jsonl`;
@@ -106,12 +113,17 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 function writeFileAtomic(targetPath: string, bytes: Uint8Array | string): void {
   mkdirSync(dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.huma-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  if (typeof bytes === "string") {
-    writeFileSync(tmpPath, bytes, "utf-8");
-  } else {
-    writeFileSync(tmpPath, bytes);
+  try {
+    if (typeof bytes === "string") {
+      writeFileSync(tmpPath, bytes, "utf-8");
+    } else {
+      writeFileSync(tmpPath, bytes);
+    }
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
   }
-  renameSync(tmpPath, targetPath);
 }
 
 const SAFE_CONVERSATION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -366,9 +378,25 @@ function collectAgyCliNativeMirror(
   conversationId: string,
   dbRow?: AntigravitySummaryRow,
 ): ExportedArtifact[] {
+  const safeId = sanitizeConversationId(conversationId);
   const mirrorArtifacts: ExportedArtifact[] = [];
-  const pbPath = join(agyCliDir, "conversations", `${conversationId}.pb`);
-  if (existsSync(pbPath)) {
+  const dbPath = join(agyCliDir, "conversations", `${safeId}.db`);
+  const pbPath = join(agyCliDir, "conversations", `${safeId}.pb`);
+
+  let capturedPrimary = false;
+  if (existsSync(dbPath)) {
+    const cleanDbBytes = trySnapshotSqliteConversationDb(dbPath);
+    if (cleanDbBytes) {
+      mirrorArtifacts.push({
+        relativeName: AGY_CLI_NATIVE_DB_KEY,
+        content: cleanDbBytes,
+        mimeType: "application/vnd.sqlite3",
+      });
+      capturedPrimary = true;
+    }
+  }
+
+  if (!capturedPrimary && existsSync(pbPath)) {
     mirrorArtifacts.push({
       relativeName: AGY_CLI_NATIVE_PB_KEY,
       content: new Uint8Array(readFileSync(pbPath)),
@@ -384,7 +412,7 @@ function collectAgyCliNativeMirror(
     });
   }
 
-  const logsDir = join(agyCliDir, "brain", conversationId, ".system_generated", "logs");
+  const logsDir = join(agyCliDir, "brain", safeId, ".system_generated", "logs");
   const transcriptPath = join(logsDir, "transcript.jsonl");
   if (existsSync(transcriptPath)) {
     mirrorArtifacts.push({
@@ -484,21 +512,7 @@ function serializeTurnsToAntigravityJsonl(turns: Turn[]): string {
 }
 
 function backupSummariesDb(agyCliDir: string, dbPath: string): string | undefined {
-  if (!existsSync(dbPath)) {
-    return undefined;
-  }
-  const backupsDir = join(agyCliDir, ".huma-backups");
-  mkdirSync(backupsDir, { recursive: true });
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const backupPath = join(backupsDir, `conversation_summaries.${stamp}.db`);
-  copyFileSync(dbPath, backupPath);
-  for (const suffix of ["-wal", "-shm"]) {
-    const sidecar = `${dbPath}${suffix}`;
-    if (existsSync(sidecar)) {
-      copyFileSync(sidecar, `${backupPath}${suffix}`);
-    }
-  }
-  return backupPath;
+  return backupFileWithSidecars(agyCliDir, dbPath, "conversation_summaries", ".db");
 }
 
 function upsertAgyCliSummaryRow(
@@ -679,16 +693,19 @@ export class AgyCliAdapter implements HarnessAdapter {
     const lastConvWorkspaces = readLastConversationsById(this.agyCliDir);
     const convMetadata = readConversationMetadataMap(this.agyCliDir);
 
-    const pbIds = new Set<string>();
+    const convFileIds = new Set<string>();
     if (existsSync(this.conversationsDir)) {
       for (const entry of readdirSync(this.conversationsDir, { withFileTypes: true })) {
-        if (entry.isFile() && entry.name.endsWith(".pb")) {
-          pbIds.add(basename(entry.name, ".pb"));
+        if (!entry.isFile()) continue;
+        if (entry.name.endsWith(".db")) {
+          convFileIds.add(basename(entry.name, ".db"));
+        } else if (entry.name.endsWith(".pb")) {
+          convFileIds.add(basename(entry.name, ".pb"));
         }
       }
     }
 
-    const allIds = new Set<string>([...dbMap.keys(), ...brainMap.keys(), ...pbIds]);
+    const allIds = new Set<string>([...dbMap.keys(), ...brainMap.keys(), ...convFileIds]);
     const summaries: RawHarnessSessionSummary[] = [];
 
     for (const convId of allIds) {
@@ -730,8 +747,20 @@ export class AgyCliAdapter implements HarnessAdapter {
       }
 
       const title = deriveAgyCliTitle(dbRow, fallbackPrompt, convId);
+      const convDbPath = join(this.conversationsDir, `${convId}.db`);
+      const convDbWalPath = `${convDbPath}-wal`;
       const pbPath = join(this.conversationsDir, `${convId}.pb`);
-      const pbMtimeIso = existsSync(pbPath) ? statSync(pbPath).mtime.toISOString() : null;
+      let convFileMtimeMs: number | null = null;
+      for (const candidate of [convDbPath, convDbWalPath, pbPath]) {
+        if (existsSync(candidate)) {
+          const m = statSync(candidate).mtimeMs;
+          if (convFileMtimeMs === null || m > convFileMtimeMs) {
+            convFileMtimeMs = m;
+          }
+        }
+      }
+      const convFileMtimeIso =
+        convFileMtimeMs !== null ? new Date(convFileMtimeMs).toISOString() : null;
 
       summaries.push({
         harness: "agy-cli",
@@ -743,7 +772,7 @@ export class AgyCliAdapter implements HarnessAdapter {
           dbRow?.lastModifiedTime ??
           metaEntry?.lastModifiedTime ??
           brainInfo?.mtimeIso ??
-          pbMtimeIso ??
+          convFileMtimeIso ??
           new Date().toISOString(),
         stepCount: dbRow?.stepCount,
         status: dbRow?.status,
@@ -770,12 +799,13 @@ export class AgyCliAdapter implements HarnessAdapter {
     options?: ExportSessionOptions,
   ): Promise<ExportedHarnessSession> {
     const brainConvDir = join(this.brainDir, conversationId);
+    const convDbPath = join(this.conversationsDir, `${conversationId}.db`);
     const pbPath = join(this.conversationsDir, `${conversationId}.pb`);
     const dbRows = readAgyCliSummaries(this.agyCliDir);
     const dbRow = dbRows.find((r) => r.conversationId === conversationId);
     const lastConvWorkspaces = readLastConversationsById(this.agyCliDir);
 
-    if (!existsSync(brainConvDir) && !dbRow && !existsSync(pbPath)) {
+    if (!existsSync(brainConvDir) && !dbRow && !existsSync(convDbPath) && !existsSync(pbPath)) {
       throw new Error(
         `Antigravity CLI conversation "${conversationId}" not found under ${this.agyCliDir}.`,
       );
@@ -895,22 +925,30 @@ export class AgyCliAdapter implements HarnessAdapter {
       };
     }
 
-    const pbArtifact = snapshot.artifacts.find(
-      (a) =>
-        a.relativeName === AGY_CLI_NATIVE_PB_KEY || a.relativeName === ANTIGRAVITY_NATIVE_PB_KEY,
-    );
-    if (pbArtifact && (pbArtifact.content === null || pbArtifact.missingBlob)) {
+    const dbArtifact =
+      snapshot.artifacts.find((a) => a.relativeName === AGY_CLI_NATIVE_DB_KEY) ??
+      snapshot.artifacts.find((a) => a.relativeName === ANTIGRAVITY_NATIVE_DB_KEY);
+    const pbArtifact =
+      snapshot.artifacts.find((a) => a.relativeName === AGY_CLI_NATIVE_PB_KEY) ??
+      snapshot.artifacts.find((a) => a.relativeName === ANTIGRAVITY_NATIVE_PB_KEY);
+    const nativeArtifact = dbArtifact ?? pbArtifact;
+    const nativeKind: "db" | "pb" = dbArtifact ? "db" : "pb";
+
+    if (nativeArtifact && (nativeArtifact.content === null || nativeArtifact.missingBlob)) {
       throw new Error(
-        `Native Antigravity CLI .pb blob for "${snapshot.meta.slug}" is not cached locally yet. Run "huma pull" first.`,
+        `Native Antigravity CLI .${nativeKind} blob for "${snapshot.meta.slug}" is not cached locally yet. Run "huma pull" first.`,
+      );
+    }
+    if (nativeArtifact?.content && nativeKind === "db" && !isValidSqliteBytes(nativeArtifact.content)) {
+      throw new Error(
+        `Native Antigravity CLI .db mirror for "${snapshot.meta.slug}" is not a valid SQLite database.`,
       );
     }
 
     let savedSummary: Partial<AntigravitySummaryRow> | null = null;
-    const summaryArtifact = snapshot.artifacts.find(
-      (a) =>
-        a.relativeName === AGY_CLI_NATIVE_SUMMARY_KEY ||
-        a.relativeName === ANTIGRAVITY_NATIVE_SUMMARY_KEY,
-    );
+    const summaryArtifact =
+      snapshot.artifacts.find((a) => a.relativeName === AGY_CLI_NATIVE_SUMMARY_KEY) ??
+      snapshot.artifacts.find((a) => a.relativeName === ANTIGRAVITY_NATIVE_SUMMARY_KEY);
     if (summaryArtifact?.content) {
       try {
         savedSummary = JSON.parse(
@@ -937,17 +975,20 @@ export class AgyCliAdapter implements HarnessAdapter {
       safeSavedId ?? (canReuseSourceId ? snapshot.meta.sourceConversationId!.trim() : randomUUID());
     const conversationId = sanitizeConversationId(rawConvId);
 
-    const pbPath = join(this.conversationsDir, `${conversationId}.pb`);
+    const targetConvPath = join(this.conversationsDir, `${conversationId}.${nativeKind}`);
     const brainConvDir = join(this.brainDir, conversationId);
     const logsDir = join(brainConvDir, ".system_generated", "logs");
     const transcriptPath = join(logsDir, "transcript.jsonl");
 
-    if (pbArtifact?.content) {
-      if (existsSync(pbPath) && !options.force) {
-        const existingBytes = new Uint8Array(readFileSync(pbPath));
-        if (!bytesEqual(existingBytes, pbArtifact.content)) {
+    if (nativeArtifact?.content) {
+      if (existsSync(targetConvPath) && !options.force) {
+        const matchesExisting =
+          nativeKind === "db"
+            ? sqliteDbContentEquals(targetConvPath, nativeArtifact.content)
+            : bytesEqual(new Uint8Array(readFileSync(targetConvPath)), nativeArtifact.content);
+        if (!matchesExisting) {
           throw new Error(
-            `Antigravity CLI conversation file "${pbPath}" already exists with different content. Pass --force to overwrite it safely.`,
+            `Antigravity CLI conversation file "${targetConvPath}" already exists with different content. Pass --force to overwrite it safely.`,
           );
         }
       }
@@ -957,11 +998,23 @@ export class AgyCliAdapter implements HarnessAdapter {
       );
     }
 
-    const dbPath = join(this.agyCliDir, "conversation_summaries.db");
-    const backupPath = backupSummariesDb(this.agyCliDir, dbPath);
+    const summariesDbPath = join(this.agyCliDir, "conversation_summaries.db");
+    const summariesBackupPath = backupSummariesDb(this.agyCliDir, summariesDbPath);
+    const convBackupPath = nativeArtifact?.content
+      ? backupFileWithSidecars(
+          this.agyCliDir,
+          targetConvPath,
+          `conversation-${conversationId}`,
+          `.${nativeKind}`,
+        )
+      : undefined;
+    const backupPath = summariesBackupPath ?? convBackupPath;
 
-    if (pbArtifact?.content) {
-      writeFileAtomic(pbPath, pbArtifact.content);
+    if (nativeArtifact?.content) {
+      writeFileAtomic(targetConvPath, nativeArtifact.content);
+      if (nativeKind === "db") {
+        removeSqliteSidecars(targetConvPath);
+      }
     }
 
     mkdirSync(brainConvDir, { recursive: true });
@@ -969,8 +1022,10 @@ export class AgyCliAdapter implements HarnessAdapter {
 
     for (const art of snapshot.artifacts) {
       if (art.content === null || art.missingBlob) continue;
-      const safeRel = posix.normalize(art.relativeName.replace(/\\/g, "/")).replace(/^\/+/, "");
-      if (!safeRel || safeRel === ".." || safeRel.startsWith("../")) continue;
+      const safeRel = posix.normalize(art.relativeName.replace(/\\/g, "/").replace(/^\/+/, ""));
+      if (!safeRel || safeRel === "." || safeRel === ".." || safeRel.startsWith("../") || safeRel.includes("\0")) {
+        continue;
+      }
 
       if (
         safeRel === AGY_CLI_NATIVE_TRANSCRIPT_KEY ||
@@ -1004,7 +1059,7 @@ export class AgyCliAdapter implements HarnessAdapter {
       savedSummary?.preview ||
       (firstUserTurn ? firstUserTurn.content.replace(/\s+/g, " ").trim().slice(0, 140) : "");
 
-    upsertAgyCliSummaryRow(dbPath, {
+    upsertAgyCliSummaryRow(summariesDbPath, {
       conversationId,
       title: savedSummary?.title || snapshot.meta.title,
       preview,
@@ -1019,11 +1074,11 @@ export class AgyCliAdapter implements HarnessAdapter {
 
     updateLastConversationsCache(this.agyCliDir, targetCwd, conversationId);
 
-    const hasNativePb = Boolean(pbArtifact?.content);
-    const launchCommand = hasNativePb
+    const hasNativeMirror = Boolean(nativeArtifact?.content);
+    const launchCommand = hasNativeMirror
       ? buildAgyCliResumeCommand(conversationId, targetCwd)
       : promptLaunch;
-    const nativePath = hasNativePb ? pbPath : transcriptPath;
+    const nativePath = hasNativeMirror ? targetConvPath : transcriptPath;
 
     return {
       harness: "agy-cli",
@@ -1036,7 +1091,8 @@ export class AgyCliAdapter implements HarnessAdapter {
       instructions: [
         `Restored Antigravity CLI session "${snapshot.meta.title}" (${conversationId}) to ${this.agyCliDir}`,
         `  Native Path: ${nativePath}`,
-        ...(backupPath ? [`  DB Backup:   ${backupPath}`] : []),
+        ...(summariesBackupPath ? [`  DB Backup:   ${summariesBackupPath}`] : []),
+        ...(convBackupPath ? [`  Conv Backup: ${convBackupPath}`] : []),
         `  Resume CLI:  ${launchCommand}`,
       ].join("\n"),
     };

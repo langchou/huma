@@ -187,10 +187,12 @@ export class AntigravityAdapter implements HarnessAdapter {
     options?: ExportSessionOptions,
   ): Promise<ExportedHarnessSession> {
     const brainConvDir = join(this.brainDir, conversationId);
+    const convDbPath = join(this.antigravityDir, "conversations", `${conversationId}.db`);
+    const convPbPath = join(this.antigravityDir, "conversations", `${conversationId}.pb`);
     const dbRows = readAntigravitySummaries(this.antigravityDir);
     const dbRow = dbRows.find((r) => r.conversationId === conversationId);
 
-    if (!existsSync(brainConvDir) && !dbRow) {
+    if (!existsSync(brainConvDir) && !dbRow && !existsSync(convDbPath) && !existsSync(convPbPath)) {
       throw new Error(`Antigravity conversation "${conversationId}" not found.`);
     }
 

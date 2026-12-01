@@ -1405,6 +1405,23 @@ export class HumaRepository {
     return this.getSession(projectFingerprint, match.meta.slug);
   }
 
+  findSessionBySourceAcrossProjects(
+    sourceHarness: HarnessType,
+    sourceConversationId: string,
+  ): SessionDetail | null {
+    this.ensureInitialized();
+    const sessions = this.listSessions({ all: true });
+    const match = sessions.find(
+      (s) =>
+        s.meta.sourceHarness === sourceHarness &&
+        s.meta.sourceConversationId === sourceConversationId,
+    );
+    if (!match) {
+      return null;
+    }
+    return this.getSession(match.projectFingerprint, match.meta.slug);
+  }
+
   findSessionAcrossProjects(
     slugOrConversationId: string,
     preferredProjectFingerprint?: string,
@@ -1446,25 +1463,44 @@ export class HumaRepository {
     this.ensureInitialized();
     const config = this.loadConfig();
 
-    const ensured = input.projectFingerprint
+    // If the live session's recorded project path no longer exists on disk (e.g. directory renamed),
+    // reuse an already-tracked project for this exact (sourceHarness, sourceConversationId) instead
+    // of creating a duplicate directory-hash project.
+    let targetProjectFingerprint = input.projectFingerprint;
+    if (
+      !targetProjectFingerprint &&
+      input.sourceConversationId &&
+      input.cwd &&
+      !existsSync(input.cwd)
+    ) {
+      const relocated = this.findSessionBySourceAcrossProjects(
+        input.sourceHarness,
+        input.sourceConversationId,
+      );
+      if (relocated) {
+        targetProjectFingerprint = relocated.projectFingerprint;
+      }
+    }
+
+    const ensured = targetProjectFingerprint
       ? await this.ensureProject(
-          this.getProject(input.projectFingerprint)
+          this.getProject(targetProjectFingerprint)
             ? {
-                fingerprint: input.projectFingerprint,
-                name: this.getProject(input.projectFingerprint)!.name,
-                kind: this.getProject(input.projectFingerprint)!.kind,
+                fingerprint: targetProjectFingerprint,
+                name: this.getProject(targetProjectFingerprint)!.name,
+                kind: this.getProject(targetProjectFingerprint)!.kind,
                 rootPath: null,
-                gitRootCommit: this.getProject(input.projectFingerprint)!.gitRootCommit,
-                gitRemoteUrl: this.getProject(input.projectFingerprint)!.gitRemoteUrl,
-                rawGitRemoteUrl: this.getProject(input.projectFingerprint)!.gitRemoteUrl,
+                gitRootCommit: this.getProject(targetProjectFingerprint)!.gitRootCommit,
+                gitRemoteUrl: this.getProject(targetProjectFingerprint)!.gitRemoteUrl,
+                rawGitRemoteUrl: this.getProject(targetProjectFingerprint)!.gitRemoteUrl,
                 codeCommitSha: null,
                 codeBranch: null,
               }
             : {
-                fingerprint: input.projectFingerprint,
-                name: input.projectFingerprint,
+                fingerprint: targetProjectFingerprint,
+                name: targetProjectFingerprint,
                 kind:
-                  input.projectFingerprint === GLOBAL_PROJECT_FINGERPRINT ? "global" : "directory",
+                  targetProjectFingerprint === GLOBAL_PROJECT_FINGERPRINT ? "global" : "directory",
                 rootPath: null,
                 gitRootCommit: null,
                 gitRemoteUrl: null,

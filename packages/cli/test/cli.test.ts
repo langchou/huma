@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { CURRENT_VERSION } from "../src/update.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/index.ts");
 const tempDirs: string[] = [];
@@ -188,4 +189,21 @@ describe("huma CLI Phase 1 end-to-end", () => {
     await gitStatusProc.exited;
     expect((await new Response(gitStatusProc.stdout).text()).trim()).toBe("");
   }, 15_000);
+
+  test("supports -v, -V, and --version flags cleanly", async () => {
+    const humaHome = createTempDir("huma-cli-ver-home-");
+    const harnessHome = createTempDir("huma-cli-ver-harness-");
+    const cwd = createTempDir("huma-cli-ver-cwd-");
+    const ctx = { humaHome, harnessHome, cwd };
+
+    for (const args of [["-v"], ["-V"], ["--version"], ["--home", humaHome, "-V"]]) {
+      const res = await runHuma(args, ctx);
+      expect(res.exitCode).toBe(0);
+      expect(res.stdout.trim()).toBe(CURRENT_VERSION);
+    }
+
+    const helpRes = await runHuma(["--help"], ctx);
+    expect(helpRes.exitCode).toBe(0);
+    expect(helpRes.stdout).toContain("-v, --version");
+  });
 });

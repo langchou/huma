@@ -82,8 +82,8 @@ export function parseWorkspaceUris(raw: string | null | undefined): string[] {
   return Array.from(new Set(paths));
 }
 
-function querySummariesFromFile(dbPath: string): AntigravitySummaryRow[] {
-  const db = new Database(dbPath, { readonly: true });
+function querySummariesFromFile(dbPath: string, readonly = true): AntigravitySummaryRow[] {
+  const db = new Database(dbPath, readonly ? { readonly: true } : undefined);
   try {
     db.exec("PRAGMA busy_timeout = 2000;");
     const rows = db
@@ -145,7 +145,7 @@ export function readAntigravitySummaries(antigravityDir: string): AntigravitySum
           copyFileSync(srcSidecar, `${dstDb}${suffix}`);
         }
       }
-      return querySummariesFromFile(dstDb);
+      return querySummariesFromFile(dstDb, false);
     } catch {
       return [];
     } finally {
