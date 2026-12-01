@@ -1,0 +1,1140 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  compareSemver,
+  computeSha256,
+  configureUpdateI18n,
+  detectInstallMethod,
+  detectTargetAsset,
+  extractLocalizedReleaseNotes,
+  extractReleaseHighlights,
+  fetchReleaseInfo,
+  formatReleaseNotesForTerminal,
+  getUpdateCheckCachePath,
+  maybeNotifyUpdate,
+  parseChecksumsFile,
+  parseSemver,
+  performSelfUpdate,
+  readUpdateCheckCache,
+  resolveUpdateLocale,
+  SOURCE_UPDATE_COMMAND,
+  validateReleaseUrl,
+  validateRepoSlug,
+  writeUpdateCheckCache,
+} from "../src/update.ts";
+
+const CLI_ENTRY = resolve(import.meta.dir, "../src/index.ts");
+const tempDirs: string[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const BILINGUAL_RELEASE_BODY = `<!-- lang:en -->
+### Features
+- Added \`huma update\` self-updater with **SHA-256** verification
+- Added non-intrusive 24h update reminder banner with changelog highlights
+- Added bilingual CLI localization (\`en\` and \`zh-CN\`)
+- Fourth extra bullet that should be trimmed in 3-bullet banner summaries
+
+\`\`\`sh
+- not-a-bullet-inside-code-block
+\`\`\`
+<!-- /lang:en -->
+
+<!-- lang:zh-CN -->
+### 新功能
+- 新增 \`huma update\` 自更新命令，支持 **SHA-256** 完整性校验
+- 新增无打扰 24 小时新版本提醒横幅，展示核心更新亮点
+- 新增中英双语 CLI 界面（\`en\` 与 \`zh-CN\`）
+- 第四条更新说明，不会出现在三条摘要横幅中
+<!-- /lang:zh-CN -->`;
+
+interface MockServerState {
+  latestTag: string;
+  latestBody: string;
+  latestAssetsMode:
+    | "valid"
+    | "bad-checksum"
+    | "missing-checksum-entry"
+    | "empty-binary"
+    | "no-checksums"
+    | "insecure-asset-url"
+    | "redirect-insecure"
+    | "redirect-loopback";
+  latestHtmlUrl: string | null;
+  apiStatus: number;
+  apiDelayMs: number;
+  latestRequestCount: number;
+  downloadRequestCount: number;
+  binaryPayload: Uint8Array;
+  v022Body: string;
+}
+
+const { assetName: CURRENT_PLATFORM_ASSET } = detectTargetAsset();
+
+const mockState: MockServerState = {
+  latestTag: "v0.3.0",
+  latestBody: BILINGUAL_RELEASE_BODY,
+  latestAssetsMode: "valid",
+  latestHtmlUrl: null,
+  apiStatus: 200,
+  apiDelayMs: 0,
+  latestRequestCount: 0,
+  downloadRequestCount: 0,
+  binaryPayload: new TextEncoder().encode("#!/bin/sh\necho 'huma-v0.3.0-mock-binary'\n"),
+  v022Body: `<!-- lang:en -->
+- Targeted v0.2.2 hotfix release
+<!-- /lang:en -->
+<!-- lang:zh-CN -->
+- 定向 v0.2.2 修复版本
+<!-- /lang:zh-CN -->`,
+};
+
+let server: ReturnType<typeof Bun.serve>;
+let serverBaseUrl = "";
+
+function resetMockState(): void {
+  mockState.latestTag = "v0.3.0";
+  mockState.latestBody = BILINGUAL_RELEASE_BODY;
+  mockState.latestAssetsMode = "valid";
+  mockState.latestHtmlUrl = null;
+  mockState.apiStatus = 200;
+  mockState.apiDelayMs = 0;
+  mockState.latestRequestCount = 0;
+  mockState.downloadRequestCount = 0;
+  mockState.binaryPayload = new TextEncoder().encode("#!/bin/sh\necho 'huma-v0.3.0-mock-binary'\n");
+}
+
+function buildMockReleaseJson(tag: string, body: string, baseUrl: string) {
+  const binaryUrl =
+    mockState.latestAssetsMode === "insecure-asset-url"
+      ? `http://evil.example/downloads/${tag}/${CURRENT_PLATFORM_ASSET}`
+      : `${baseUrl}/downloads/${tag}/${CURRENT_PLATFORM_ASSET}`;
+
+  const assets: Array<{
+    name: string;
+    browser_download_url: string;
+    size: number;
+    content_type: string;
+  }> = [
+    {
+      name: CURRENT_PLATFORM_ASSET,
+      browser_download_url: binaryUrl,
+      size: mockState.binaryPayload.byteLength,
+      content_type: "application/octet-stream",
+    },
+  ];
+
+  if (mockState.latestAssetsMode !== "no-checksums") {
+    assets.push({
+      name: "checksums.txt",
+      browser_download_url: `${baseUrl}/downloads/${tag}/checksums.txt`,
+      size: 96,
+      content_type: "text/plain",
+    });
+  }
+
+  return {
+    tag_name: tag,
+    name: `huma ${tag}`,
+    body,
+    published_at: "2026-04-15T10:30:00Z",
+    html_url: mockState.latestHtmlUrl ?? `https://github.com/langchou/huma/releases/tag/${tag}`,
+    prerelease: tag.includes("-"),
+    assets,
+  };
+}
+
+beforeAll(() => {
+  server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      const path = url.pathname;
+
+      if (path === "/repos/langchou/huma/releases/latest") {
+        mockState.latestRequestCount += 1;
+        if (mockState.apiDelayMs > 0) {
+          await Bun.sleep(mockState.apiDelayMs);
+        }
+        if (mockState.apiStatus !== 200) {
+          return Response.json(
+            { message: `Simulated error ${mockState.apiStatus}` },
+            { status: mockState.apiStatus },
+          );
+        }
+        return Response.json(
+          buildMockReleaseJson(mockState.latestTag, mockState.latestBody, serverBaseUrl),
+        );
+      }
+
+      if (path === "/repos/langchou/huma/releases/tags/v0.2.2") {
+        return Response.json(buildMockReleaseJson("v0.2.2", mockState.v022Body, serverBaseUrl));
+      }
+
+      if (path.startsWith("/repos/langchou/huma/releases/tags/")) {
+        return Response.json({ message: "Not Found" }, { status: 404 });
+      }
+
+      if (path.startsWith("/alt-downloads/")) {
+        const fileName = path.slice("/alt-downloads/".length);
+        if (fileName === CURRENT_PLATFORM_ASSET) {
+          mockState.downloadRequestCount += 1;
+          return new Response(mockState.binaryPayload, { status: 200 });
+        }
+        if (fileName === "checksums.txt") {
+          const realHash = computeSha256(mockState.binaryPayload);
+          return new Response(`${realHash}  ${CURRENT_PLATFORM_ASSET}\n`, { status: 200 });
+        }
+      }
+
+      if (path.endsWith(`/${CURRENT_PLATFORM_ASSET}`)) {
+        mockState.downloadRequestCount += 1;
+        if (mockState.latestAssetsMode === "redirect-insecure") {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `http://evil.example/${CURRENT_PLATFORM_ASSET}` },
+          });
+        }
+        if (mockState.latestAssetsMode === "redirect-loopback") {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `/alt-downloads/${CURRENT_PLATFORM_ASSET}` },
+          });
+        }
+        if (mockState.latestAssetsMode === "empty-binary") {
+          return new Response(new Uint8Array(0), { status: 200 });
+        }
+        return new Response(mockState.binaryPayload, {
+          status: 200,
+          headers: { "Content-Type": "application/octet-stream" },
+        });
+      }
+
+      if (path.endsWith("/checksums.txt")) {
+        const realHash = computeSha256(mockState.binaryPayload);
+        if (mockState.latestAssetsMode === "bad-checksum") {
+          const fakeHash = "0".repeat(64);
+          return new Response(`${fakeHash}  ${CURRENT_PLATFORM_ASSET}\n`, { status: 200 });
+        }
+        if (mockState.latestAssetsMode === "missing-checksum-entry") {
+          return new Response(`${realHash}  huma-other-arch\n`, { status: 200 });
+        }
+        return new Response(`${realHash}  ${CURRENT_PLATFORM_ASSET}\n`, { status: 200 });
+      }
+
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  serverBaseUrl = `http://127.0.0.1:${server.port}`;
+});
+
+afterAll(() => {
+  server.stop(true);
+});
+
+afterEach(() => {
+  resetMockState();
+  configureUpdateI18n(null);
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function runHuma(
+  args: string[],
+  options: {
+    humaHome: string;
+    harnessHome?: string;
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+  },
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const env: Record<string, string | undefined> = {
+    ...process.env,
+    HUMA_HOME: options.humaHome,
+    HUMA_HARNESS_HOME: options.harnessHome ?? options.humaHome,
+    HUMA_RELEASES_API_URL: serverBaseUrl,
+    NO_COLOR: "1",
+    // Isolate from any ambient CI or update-check env vars
+    CI: undefined,
+    HUMA_NO_UPDATE_CHECK: undefined,
+    HUMA_FORCE_UPDATE_CHECK: undefined,
+    HUMA_LANG: "en",
+    ...options.env,
+  };
+
+  // Remove undefined keys so Bun.spawn does not pass literal "undefined"
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined) {
+      cleanEnv[k] = v;
+    }
+  }
+
+  const proc = Bun.spawn(["bun", "run", CLI_ENTRY, ...args], {
+    cwd: options.cwd ?? options.humaHome,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: cleanEnv,
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+describe("compareSemver and semver parsing", () => {
+  test("handles leading v, major/minor/patch numeric ordering, and build metadata", () => {
+    expect(compareSemver("v0.2.1", "0.2.1")).toBe(0);
+    expect(compareSemver("V1.2.3", "v1.2.3")).toBe(0);
+    expect(compareSemver("0.2.1", "0.2.2")).toBe(-1);
+    expect(compareSemver("0.2.2", "0.2.1")).toBe(1);
+    expect(compareSemver("0.2.0", "0.10.0")).toBe(-1);
+    expect(compareSemver("0.10.0", "0.2.9")).toBe(1);
+    expect(compareSemver("1.0.0", "0.99.99")).toBe(1);
+    expect(compareSemver("1.0.0+build.1", "1.0.0+build.2")).toBe(0);
+    expect(parseSemver("v1.2.3-rc.1+sha.abc").normalized).toBe("1.2.3-rc.1+sha.abc");
+  });
+
+  test("handles SemVer 2.0.0 prerelease precedence rules", () => {
+    const ordered = [
+      "1.0.0-alpha",
+      "1.0.0-alpha.1",
+      "1.0.0-alpha.beta",
+      "1.0.0-beta",
+      "1.0.0-beta.2",
+      "1.0.0-beta.11",
+      "1.0.0-rc.1",
+      "1.0.0",
+    ];
+    for (let i = 0; i < ordered.length; i += 1) {
+      expect(compareSemver(ordered[i]!, ordered[i]!)).toBe(0);
+      for (let j = i + 1; j < ordered.length; j += 1) {
+        expect(compareSemver(ordered[i]!, ordered[j]!)).toBe(-1);
+        expect(compareSemver(ordered[j]!, ordered[i]!)).toBe(1);
+      }
+    }
+    // Numeric identifier always has lower precedence than non-numeric
+    expect(compareSemver("1.0.0-1", "1.0.0-alpha")).toBe(-1);
+    expect(compareSemver("v0.2.2-rc.1", "v0.2.2")).toBe(-1);
+  });
+
+  test("rejects malformed semver strings", () => {
+    expect(() => compareSemver("latest", "0.2.1")).toThrow(/Invalid semver/);
+    expect(() => compareSemver("0.2", "0.2.1")).toThrow(/Invalid semver/);
+    expect(() => compareSemver("v01.2.3", "1.2.3")).toThrow(/Invalid semver/);
+    expect(() => compareSemver("", "0.2.1")).toThrow(/Invalid semver/);
+  });
+});
+
+describe("release notes localization, highlight extraction, and formatting", () => {
+  test("extracts bilingual comment blocks for en and zh-CN", () => {
+    const enNotes = extractLocalizedReleaseNotes(BILINGUAL_RELEASE_BODY, "en");
+    expect(enNotes).toContain("Added `huma update` self-updater");
+    expect(enNotes).not.toContain("新增");
+    expect(enNotes).not.toContain("<!-- lang:en -->");
+
+    const zhNotes = extractLocalizedReleaseNotes(BILINGUAL_RELEASE_BODY, "zh-CN");
+    expect(zhNotes).toContain("新增 `huma update` 自更新命令");
+    expect(zhNotes).not.toContain("Added `huma update`");
+    expect(zhNotes).not.toContain("<!-- lang:zh-CN -->");
+  });
+
+  test("extracts bilingual heading sections and falls back cleanly on monolingual notes", () => {
+    const headingBilingual = `## What's New
+- English bullet one
+
+## 中文更新说明
+- 中文要点一`;
+
+    expect(extractLocalizedReleaseNotes(headingBilingual, "en")).toContain("English bullet one");
+    expect(extractLocalizedReleaseNotes(headingBilingual, "en")).not.toContain("中文要点一");
+    expect(extractLocalizedReleaseNotes(headingBilingual, "zh-CN")).toContain("中文要点一");
+    expect(extractLocalizedReleaseNotes(headingBilingual, "zh-CN")).not.toContain("English bullet one");
+
+    const monolingual = "## Changes\n- Plain single-language release note";
+    expect(extractLocalizedReleaseNotes(monolingual, "zh-CN")).toContain("Plain single-language release note");
+  });
+
+  test("extracts concise 1-3 highlights per locale while ignoring code blocks", () => {
+    const enHighlights = extractReleaseHighlights(BILINGUAL_RELEASE_BODY, 3, "en");
+    expect(enHighlights).toHaveLength(3);
+    expect(enHighlights[0]).toBe("Added huma update self-updater with SHA-256 verification");
+    expect(enHighlights.join("\n")).not.toContain("not-a-bullet-inside-code-block");
+    expect(enHighlights.join("\n")).not.toContain("Fourth extra bullet");
+
+    const zhHighlights = extractReleaseHighlights(BILINGUAL_RELEASE_BODY, 2, "zh-CN");
+    expect(zhHighlights).toHaveLength(2);
+    expect(zhHighlights[0]).toBe("新增 huma update 自更新命令，支持 SHA-256 校验".replace("校验", "完整性校验"));
+
+    const paragraphOnly = "Performance improvements for large session repositories.\nReduced memory footprint.";
+    expect(extractReleaseHighlights(paragraphOnly, 2, "en")).toEqual([
+      "Performance improvements for large session repositories.",
+      "Reduced memory footprint.",
+    ]);
+  });
+
+  test("formats terminal release notes cleanly for both non-empty and empty bodies", () => {
+    const formatted = formatReleaseNotesForTerminal(BILINGUAL_RELEASE_BODY, { locale: "en" });
+    expect(formatted).toContain("Features");
+    expect(formatted).toContain("huma update");
+    expect(formatReleaseNotesForTerminal("", { locale: "zh-CN" })).toContain("此版本未提供更新说明");
+  });
+});
+
+describe("install method, target asset, checksums, and locale detection", () => {
+  test("detects standalone-binary, bun, npm, and source installations", () => {
+    expect(
+      detectInstallMethod({
+        execPath: "/Users/dev/.local/bin/huma",
+        argv1: "/$bunfs/root/huma",
+        env: {},
+      }).method,
+    ).toBe("standalone-binary");
+
+    expect(
+      detectInstallMethod({
+        execPath: "C:\\huma\\huma.exe",
+        argv1: "B:/~BUN/root/huma.exe",
+        env: {},
+      }).method,
+    ).toBe("standalone-binary");
+
+    expect(
+      detectInstallMethod({
+        execPath: "/Users/dev/.bun/bin/bun",
+        argv1: "/Users/dev/.bun/install/global/node_modules/huma-git/dist/index.js",
+        env: {},
+      }).method,
+    ).toBe("bun");
+
+    expect(
+      detectInstallMethod({
+        execPath: "/usr/local/bin/node",
+        argv1: "/usr/local/lib/node_modules/huma-git/bin/huma.mjs",
+        env: {},
+      }).method,
+    ).toBe("npm");
+
+    expect(
+      detectInstallMethod({
+        execPath: "/Users/dev/.bun/bin/bun",
+        argv1: "/Users/dev/code/huma/packages/cli/src/index.ts",
+        env: {},
+      }).method,
+    ).toBe("source");
+
+    // Symlink in ~/.bun/bin/huma pointing to node_modules/huma-git/bin/huma.mjs
+    const fakeRoot = createTempDir("huma-symlink-detect-");
+    const pkgBin = join(fakeRoot, ".bun", "install", "global", "node_modules", "huma-git", "bin", "huma.mjs");
+    const shimLink = join(fakeRoot, ".bun", "bin", "huma");
+    mkdirSync(join(fakeRoot, ".bun", "install", "global", "node_modules", "huma-git", "bin"), { recursive: true });
+    mkdirSync(join(fakeRoot, ".bun", "bin"), { recursive: true });
+    writeFileSync(pkgBin, "#!/usr/bin/env node\n");
+    symlinkSync(pkgBin, shimLink);
+    expect(
+      detectInstallMethod({
+        execPath: "/Users/dev/.bun/bin/bun",
+        argv1: shimLink,
+        env: {},
+      }).method,
+    ).toBe("bun");
+  });
+
+  test("detects supported target assets and rejects unsupported platforms", () => {
+    expect(detectTargetAsset("darwin", "arm64")).toEqual({
+      target: "darwin-arm64",
+      assetName: "huma-darwin-arm64",
+    });
+    expect(detectTargetAsset("darwin", "x64")).toEqual({
+      target: "darwin-x64",
+      assetName: "huma-darwin-x64",
+    });
+    expect(detectTargetAsset("linux", "x64")).toEqual({
+      target: "linux-x64",
+      assetName: "huma-linux-x64",
+    });
+    expect(detectTargetAsset("linux", "arm64")).toEqual({
+      target: "linux-arm64",
+      assetName: "huma-linux-arm64",
+    });
+    expect(() => detectTargetAsset("win32", "x64")).toThrow(/Unsupported operating system/);
+    expect(() => detectTargetAsset("linux", "s390x")).toThrow(/Unsupported CPU architecture/);
+  });
+
+  test("parses standard sha256sum and shasum checksum formats", () => {
+    const h1 = "a".repeat(64);
+    const h2 = "b".repeat(64);
+    const map = parseChecksumsFile(`# comment\n${h1}  huma-darwin-arm64\n${h2} *./dist/huma-linux-x64\n`);
+    expect(map.get("huma-darwin-arm64")).toBe(h1);
+    expect(map.get("huma-linux-x64")).toBe(h2);
+  });
+
+  test("resolves locale from explicit flag, HUMA_LANG, config.json, system env, and adapter", () => {
+    const humaHome = createTempDir("huma-locale-");
+    writeFileSync(join(humaHome, "config.json"), JSON.stringify({ language: "zh-CN" }));
+
+    expect(resolveUpdateLocale({ locale: "en", humaHome, env: { HUMA_LANG: "zh-CN" } })).toBe("en");
+    expect(resolveUpdateLocale({ humaHome, env: { HUMA_LANG: "zh_CN.UTF-8" } })).toBe("zh-CN");
+    expect(resolveUpdateLocale({ humaHome, env: {} })).toBe("zh-CN");
+    expect(resolveUpdateLocale({ humaHome: createTempDir("empty-"), env: { LANG: "zh_CN.UTF-8" } })).toBe("zh-CN");
+    expect(resolveUpdateLocale({ humaHome: createTempDir("empty-"), env: { LANG: "en_US.UTF-8" } })).toBe("en");
+
+    configureUpdateI18n({ getLocale: () => "zh-CN" });
+    expect(resolveUpdateLocale({ humaHome: createTempDir("empty-"), env: {} })).toBe("zh-CN");
+  });
+});
+
+describe("huma update CLI and self-update engine", () => {
+  test("huma update --check displays newer version and bilingual What's New notes (en & zh-CN)", async () => {
+    const humaHome = createTempDir("huma-check-");
+
+    const enRes = await runHuma(["update", "--check"], {
+      humaHome,
+      env: { HUMA_LANG: "en", HUMA_CURRENT_VERSION: "0.2.1" },
+    });
+    expect(enRes.exitCode).toBe(0);
+    expect(enRes.stdout).toContain("Update available: v0.2.1 -> v0.3.0");
+    expect(enRes.stdout).toContain("What's New in v0.3.0:");
+    expect(enRes.stdout).toContain("SHA-256 verification");
+    expect(enRes.stdout).not.toContain("自更新命令");
+
+    const zhRes = await runHuma(["upgrade", "--check"], {
+      humaHome,
+      env: { HUMA_LANG: "zh-CN", HUMA_CURRENT_VERSION: "0.2.1" },
+    });
+    expect(zhRes.exitCode).toBe(0);
+    expect(zhRes.stdout).toContain("发现新版本: v0.2.1 -> v0.3.0");
+    expect(zhRes.stdout).toContain("v0.3.0 更新内容:");
+    expect(zhRes.stdout).toContain("自更新命令");
+    expect(zhRes.stdout).not.toContain("Added huma update");
+
+    // Specific tag via --version + --json
+    const tagRes = await runHuma(["update", "--version", "v0.2.2", "--check", "--json"], {
+      humaHome,
+      env: { HUMA_LANG: "en", HUMA_CURRENT_VERSION: "0.2.1" },
+    });
+    expect(tagRes.exitCode).toBe(0);
+    const parsed = JSON.parse(tagRes.stdout);
+    expect(parsed.tagName).toBe("v0.2.2");
+    expect(parsed.targetVersion).toBe("0.2.2");
+    expect(parsed.updateAvailable).toBe(true);
+    expect(parsed.localizedReleaseNotes).toContain("Targeted v0.2.2 hotfix release");
+
+    // Global option before subcommand + `--version=v0.2.2` syntax + root `--version` still works
+    const eqTagRes = await runHuma(["--home", humaHome, "upgrade", "--version=v0.2.2", "--check", "--json"], {
+      humaHome,
+      env: { HUMA_LANG: "zh-CN", HUMA_CURRENT_VERSION: "0.2.1" },
+    });
+    expect(eqTagRes.exitCode).toBe(0);
+    const parsedEq = JSON.parse(eqTagRes.stdout);
+    expect(parsedEq.tagName).toBe("v0.2.2");
+    expect(parsedEq.localizedReleaseNotes).toContain("定向 v0.2.2 修复版本");
+
+    const rootVerRes = await runHuma(["--version"], { humaHome });
+    expect(rootVerRes.exitCode).toBe(0);
+    expect(rootVerRes.stdout.trim()).toBe("0.2.1");
+  });
+
+  test("supports HUMA_RELEASES_DOWNLOAD_BASE override for asset URLs", async () => {
+    const release = await fetchReleaseInfo({
+      apiBase: serverBaseUrl,
+      downloadBase: `${serverBaseUrl}/alt-downloads`,
+    });
+    const asset = release.assets.find((a) => a.name === CURRENT_PLATFORM_ASSET);
+    expect(asset?.browserDownloadUrl).toBe(`${serverBaseUrl}/alt-downloads/${CURRENT_PLATFORM_ASSET}`);
+  });
+
+  test("full standalone binary self-update downloads, verifies SHA-256, atomically replaces binary with 0755, and displays release notes", async () => {
+    const humaHome = createTempDir("huma-selfupd-home-");
+    const binDir = createTempDir("huma-selfupd-bin-");
+    const dummyBinary = join(binDir, "huma");
+    const oldContent = "#!/bin/sh\necho 'old-v0.2.1'\n";
+    writeFileSync(dummyBinary, oldContent);
+    chmodSync(dummyBinary, 0o755);
+
+    // Dry-run first: verifies download & checksum without modifying target binary
+    const dryRes = await runHuma(["update", "--dry-run"], {
+      humaHome,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_INSTALL_METHOD: "standalone-binary",
+        HUMA_BINARY_PATH: dummyBinary,
+        HUMA_LANG: "en",
+      },
+    });
+    expect(dryRes.exitCode).toBe(0);
+    expect(dryRes.stdout).toContain("Dry run: ready to update huma v0.2.1 -> v0.3.0");
+    expect(dryRes.stdout).toContain("verified");
+    expect(dryRes.stdout).toContain("What's New in v0.3.0:");
+    expect(readFileSync(dummyBinary, "utf-8")).toBe(oldContent);
+
+    // Real self-update: atomically replaces binary and preserves 0o755
+    const updRes = await runHuma(["update"], {
+      humaHome,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_INSTALL_METHOD: "standalone-binary",
+        HUMA_BINARY_PATH: dummyBinary,
+        HUMA_RELEASES_DOWNLOAD_BASE: `${serverBaseUrl}/alt-downloads`,
+        HUMA_LANG: "en",
+      },
+    });
+    expect(updRes.exitCode).toBe(0);
+    expect(updRes.stdout).toContain("Updated huma: v0.2.1 -> v0.3.0");
+    expect(updRes.stdout).toContain("verified");
+    expect(updRes.stdout).toContain("What's New in v0.3.0:");
+    expect(updRes.stdout).toContain("SHA-256 verification");
+
+    expect(readFileSync(dummyBinary, "utf-8")).toBe(new TextDecoder().decode(mockState.binaryPayload));
+    expect(statSync(dummyBinary).mode & 0o777).toBe(0o755);
+    // Ensure no leftover .tmp files
+    expect(readdirSync(binDir)).toEqual(["huma"]);
+  });
+
+  test("rejects SHA-256 checksum mismatch and leaves original binary untouched", async () => {
+    const humaHome = createTempDir("huma-badsha-home-");
+    const binDir = createTempDir("huma-badsha-bin-");
+    const dummyBinary = join(binDir, "huma");
+    const originalContent = "#!/bin/sh\necho 'untouched-original'\n";
+    writeFileSync(dummyBinary, originalContent);
+    chmodSync(dummyBinary, 0o755);
+
+    mockState.latestAssetsMode = "bad-checksum";
+
+    const res = await runHuma(["update"], {
+      humaHome,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_INSTALL_METHOD: "standalone-binary",
+        HUMA_BINARY_PATH: dummyBinary,
+      },
+    });
+
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toMatch(/SHA-256 checksum mismatch/i);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe(originalContent);
+    expect(readdirSync(binDir)).toEqual(["huma"]);
+  });
+
+  test("fails closed on missing checksums.txt, empty binary download, or missing checksum entry", async () => {
+    const humaHome = createTempDir("huma-failclosed-home-");
+    const binDir = createTempDir("huma-failclosed-bin-");
+    const dummyBinary = join(binDir, "huma");
+    writeFileSync(dummyBinary, "original");
+    chmodSync(dummyBinary, 0o755);
+
+    // Missing checksums.txt asset MUST refuse update without touching binary or downloading asset
+    mockState.latestAssetsMode = "no-checksums";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/checksums\.txt/i);
+    expect(mockState.downloadRequestCount).toBe(0);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original");
+
+    mockState.latestAssetsMode = "empty-binary";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/empty/i);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original");
+
+    mockState.latestAssetsMode = "missing-checksum-entry";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/not found in checksums\.txt/i);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original");
+  });
+
+  test("enforces HTTPS URL validation, blocks insecure redirects/downgrades, validates repo/--version, and rejects directory targets", async () => {
+    const humaHome = createTempDir("huma-sec-home-");
+    const binDir = createTempDir("huma-sec-bin-");
+    const dummyBinary = join(binDir, "huma");
+    writeFileSync(dummyBinary, "original-binary");
+    chmodSync(dummyBinary, 0o755);
+
+    // 1. URL validator allows https and loopback http, rejects remote http / non-http schemes
+    expect(validateReleaseUrl("https://api.github.com/repos/langchou/huma", "api").protocol).toBe("https:");
+    expect(validateReleaseUrl("http://127.0.0.1:8080/test", "api").hostname).toBe("127.0.0.1");
+    expect(validateReleaseUrl("http://localhost:8080/test", "api").hostname).toBe("localhost");
+    expect(validateReleaseUrl("http://[::1]:8080/test", "api").protocol).toBe("http:");
+    expect(() => validateReleaseUrl("http://api.github.com", "api")).toThrow(/Refusing insecure/);
+    expect(() => validateReleaseUrl("file:///etc/passwd", "api")).toThrow(/Refusing insecure/);
+    expect(() => validateReleaseUrl("javascript:alert(1)", "api")).toThrow(/Refusing insecure/);
+
+    // 2. Repo slug validator rejects path traversal and malformed inputs before making any request
+    expect(validateRepoSlug("langchou/huma")).toBe("langchou/huma");
+    expect(validateRepoSlug("my-org/huma.cli_2")).toBe("my-org/huma.cli_2");
+    for (const badRepo of ["a/b/../../user", "../evil", "owner/..", "./repo", "owner/repo?x=1", "just-one"]) {
+      await expect(
+        fetchReleaseInfo({
+          apiBase: serverBaseUrl,
+          repo: badRepo,
+        }),
+      ).rejects.toThrow(/Invalid GitHub repository/);
+    }
+    expect(mockState.latestRequestCount).toBe(0);
+
+    // 3. Invalid --version rejected before making any API request
+    for (const badVersion of ["../latest", "latest", "0.2.2; rm -rf /", "0.2"]) {
+      await expect(
+        fetchReleaseInfo({
+          apiBase: serverBaseUrl,
+          version: badVersion,
+        }),
+      ).rejects.toThrow(/Invalid release version/);
+    }
+    expect(mockState.latestRequestCount).toBe(0);
+
+    // 4. Non-HTTPS apiBase and downloadBase rejected; GITHUB_TOKEN never sent over HTTP
+    let fetchCalled = false;
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "http://api.github.com",
+        env: { GITHUB_TOKEN: "ghp_secret_must_not_leak" },
+        fetchImpl: (async () => {
+          fetchCalled = true;
+          return new Response("{}");
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Refusing insecure/);
+    expect(fetchCalled).toBe(false);
+
+    await expect(
+      fetchReleaseInfo({
+        apiBase: serverBaseUrl,
+        downloadBase: "http://evil.example/downloads",
+      }),
+    ).rejects.toThrow(/Refusing insecure/);
+
+    // 5. Malicious html_url in payload falls back safely to https://github.com/...
+    mockState.latestHtmlUrl = "javascript:alert(1)";
+    const safeHtmlRelease = await fetchReleaseInfo({ apiBase: serverBaseUrl });
+    expect(safeHtmlRelease.htmlUrl).toBe("https://github.com/langchou/huma/releases/tag/v0.3.0");
+    mockState.latestHtmlUrl = null;
+
+    // 6. Untrusted non-HTTPS browser_download_url rejected before download
+    mockState.latestAssetsMode = "insecure-asset-url";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/Refusing insecure asset download URL/);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original-binary");
+
+    // 7. HTTP 302 redirect to remote non-HTTPS host rejected without contacting remote host
+    mockState.latestAssetsMode = "redirect-insecure";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/Refusing insecure redirected asset download URL/);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original-binary");
+
+    // 8. HTTPS -> HTTP protocol downgrade (even to loopback) rejected on both Location and response.url
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "https://api.github.com",
+        fetchImpl: (async () =>
+          new Response(null, {
+            status: 302,
+            headers: { Location: "http://127.0.0.1:9999/downgrade" },
+          })) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Refusing protocol downgrade/);
+
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "https://api.github.com",
+        fetchImpl: (async () => {
+          const res = new Response(JSON.stringify({ tag_name: "v0.3.0" }), { status: 200 });
+          Object.defineProperty(res, "url", { value: "http://127.0.0.1:9999/downgraded" });
+          return res;
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Refusing protocol downgrade/);
+
+    // 9. Safe loopback redirect succeeds end-to-end
+    mockState.latestAssetsMode = "redirect-loopback";
+    const redirOk = await performSelfUpdate({
+      humaHome,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      installMethod: "standalone-binary",
+      binaryPath: dummyBinary,
+    });
+    expect(redirOk.updated).toBe(true);
+    expect(redirOk.checksumVerified).toBe(true);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe(new TextDecoder().decode(mockState.binaryPayload));
+
+    // 10. Directory target path fails cleanly BEFORE downloading any assets
+    mockState.latestAssetsMode = "valid";
+    mockState.downloadRequestCount = 0;
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: binDir,
+      }),
+    ).rejects.toThrow(/not a regular file/i);
+    expect(mockState.downloadRequestCount).toBe(0);
+  });
+
+  test("skips reinstall when already up to date and reinstalls when --force is passed", async () => {
+    const humaHome = createTempDir("huma-uptodate-home-");
+    const binDir = createTempDir("huma-uptodate-bin-");
+    const dummyBinary = join(binDir, "huma");
+    writeFileSync(dummyBinary, "existing-v0.3.0");
+    chmodSync(dummyBinary, 0o755);
+
+    const noForceRes = await runHuma(["update"], {
+      humaHome,
+      env: {
+        HUMA_CURRENT_VERSION: "0.3.0",
+        HUMA_INSTALL_METHOD: "standalone-binary",
+        HUMA_BINARY_PATH: dummyBinary,
+      },
+    });
+    expect(noForceRes.exitCode).toBe(0);
+    expect(noForceRes.stdout).toContain("Already up to date: huma v0.3.0");
+    expect(noForceRes.stdout).toContain("--force");
+    expect(mockState.downloadRequestCount).toBe(0);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("existing-v0.3.0");
+
+    const forceRes = await runHuma(["update", "--force"], {
+      humaHome,
+      env: {
+        HUMA_CURRENT_VERSION: "0.3.0",
+        HUMA_INSTALL_METHOD: "standalone-binary",
+        HUMA_BINARY_PATH: dummyBinary,
+      },
+    });
+    expect(forceRes.exitCode).toBe(0);
+    expect(forceRes.stdout).toContain("Updated huma: v0.3.0 -> v0.3.0");
+    expect(forceRes.stdout).toContain("What's New in v0.3.0:");
+    expect(mockState.downloadRequestCount).toBe(1);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe(new TextDecoder().decode(mockState.binaryPayload));
+  });
+
+  test("handles npm, bun, and source install methods cleanly", async () => {
+    const humaHome = createTempDir("huma-methods-");
+
+    // Source install returns clear manual instructions
+    const sourceResult = await performSelfUpdate({
+      humaHome,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      installMethod: "source",
+      binaryPath: "/repo/packages/cli/src/index.ts",
+    });
+    expect(sourceResult.status).toBe("manual-required");
+    expect(sourceResult.updated).toBe(false);
+    expect(sourceResult.command).toBe(SOURCE_UPDATE_COMMAND);
+
+    // bun dry-run returns exact command without spawning
+    let spawned = false;
+    const bunDry = await performSelfUpdate({
+      humaHome,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      installMethod: "bun",
+      dryRun: true,
+      spawnImpl: () => {
+        spawned = true;
+        return { exitCode: 0 };
+      },
+    });
+    expect(bunDry.status).toBe("dry-run");
+    expect(bunDry.command).toBe("bun install -g huma-git@0.3.0");
+    expect(spawned).toBe(false);
+
+    // npm execution invokes npm install -g huma-git@0.3.0
+    let executedCmd: string[] = [];
+    const npmExec = await performSelfUpdate({
+      humaHome,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      installMethod: "npm",
+      spawnImpl: (cmd) => {
+        executedCmd = cmd;
+        return { exitCode: 0 };
+      },
+    });
+    expect(npmExec.status).toBe("updated");
+    expect(npmExec.updated).toBe(true);
+    expect(executedCmd).toEqual(["npm", "install", "-g", "huma-git@0.3.0"]);
+  });
+});
+
+describe("non-intrusive cached update reminder notifier", () => {
+  test("populates 24h cache, prints bilingual highlights on stderr, and avoids repeat network calls within TTL", async () => {
+    const humaHome = createTempDir("huma-notify-home-");
+    const bizDir = createTempDir("huma-notify-cwd-");
+
+    // Initialize huma silently first (with update check disabled)
+    const initRes = await runHuma(["init", "--device-id", "notify-dev", "--json"], {
+      humaHome,
+      cwd: bizDir,
+    });
+    expect(initRes.exitCode).toBe(0);
+    expect(mockState.latestRequestCount).toBe(0);
+
+    // 1. First status command with TTY forced -> fetches once, writes cache, prints EN banner on stderr
+    const st1 = await runHuma(["status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+        HUMA_LANG: "en",
+      },
+    });
+    expect(st1.exitCode).toBe(0);
+    expect(st1.stdout).toContain("huma");
+    expect(st1.stdout).not.toContain("Update available:");
+    expect(st1.stderr).toContain("Update available: v0.2.1 -> v0.3.0");
+    expect(st1.stderr).toContain("Added huma update self-updater with SHA-256 verification");
+    expect(st1.stderr).toContain('Run "huma update" to upgrade');
+    expect(mockState.latestRequestCount).toBe(1);
+
+    // Verify cache file schema
+    const cachePath = getUpdateCheckCachePath(humaHome);
+    expect(existsSync(cachePath)).toBe(true);
+    const cache = readUpdateCheckCache(humaHome);
+    expect(cache).not.toBeNull();
+    expect(cache!.latestVersion).toBe("0.3.0");
+    expect(cache!.tagName).toBe("v0.3.0");
+    expect(cache!.releaseUrl).toContain("/releases/tag/v0.3.0");
+    expect(cache!.releaseNotes).toContain("<!-- lang:zh-CN -->");
+    expect(cache!.highlights.length).toBe(3);
+    expect(cache!.publishedAt).toBe("2026-04-15T10:30:00Z");
+
+    // 2. Second status command within 24h TTL switched to zh-CN -> ZERO network calls, renders Chinese highlights!
+    const st2 = await runHuma(["status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+        HUMA_LANG: "zh-CN",
+      },
+    });
+    expect(st2.exitCode).toBe(0);
+    expect(mockState.latestRequestCount).toBe(1); // Still 1! Served synchronously from cache!
+    expect(st2.stderr).toContain("发现新版本: v0.2.1 -> v0.3.0");
+    expect(st2.stderr).toContain("新增 huma update 自更新命令");
+    expect(st2.stderr).toContain('运行 "huma update" 更新');
+
+    // 3. Suppressed when --json is passed
+    const stJson = await runHuma(["status", "--json"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+      },
+    });
+    expect(stJson.exitCode).toBe(0);
+    expect(() => JSON.parse(stJson.stdout)).not.toThrow();
+    expect(stJson.stderr).toBe("");
+
+    // 4. Suppressed when HUMA_NO_UPDATE_CHECK=1
+    const stMuted = await runHuma(["status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+        HUMA_NO_UPDATE_CHECK: "1",
+      },
+    });
+    expect(stMuted.exitCode).toBe(0);
+    expect(stMuted.stderr).toBe("");
+
+    // 5. Suppressed when CI=true
+    const stCi = await runHuma(["status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+        CI: "true",
+      },
+    });
+    expect(stCi.exitCode).toBe(0);
+    expect(stCi.stderr).toBe("");
+
+    // 6. Suppressed on non-TTY by default (piped stderr without HUMA_FORCE_UPDATE_CHECK)
+    const stNonTty = await runHuma(["status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+      },
+    });
+    expect(stNonTty.exitCode).toBe(0);
+    expect(stNonTty.stderr).toBe("");
+  });
+
+  test("refreshes stale cache past 24h TTL and skips update/upgrade/daemon _run commands", async () => {
+    const humaHome = createTempDir("huma-stale-");
+    const staleDate = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    writeUpdateCheckCache(
+      {
+        checkedAt: staleDate,
+        latestVersion: "0.2.2",
+        tagName: "v0.2.2",
+        releaseUrl: "https://github.com/langchou/huma/releases/tag/v0.2.2",
+        releaseNotes: "- Old cached note",
+        highlights: ["Old cached note"],
+        publishedAt: null,
+      },
+      humaHome,
+    );
+
+    const skippedUpdate = await maybeNotifyUpdate({
+      humaHome,
+      commandName: "update",
+      isTTY: true,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+    });
+    expect(skippedUpdate.notified).toBe(false);
+    expect(skippedUpdate.skippedReason).toBe("command");
+
+    const skippedDaemon = await maybeNotifyUpdate({
+      humaHome,
+      commandName: "daemon _run",
+      isTTY: true,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+    });
+    expect(skippedDaemon.notified).toBe(false);
+    expect(skippedDaemon.skippedReason).toBe("command");
+    expect(mockState.latestRequestCount).toBe(0);
+
+    let stderrOut = "";
+    const refreshed = await maybeNotifyUpdate({
+      humaHome,
+      commandName: "status",
+      isTTY: true,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      locale: "en",
+      env: {},
+      writeStderr: (chunk) => {
+        stderrOut += chunk;
+      },
+    });
+    expect(refreshed.notified).toBe(true);
+    expect(refreshed.refreshed).toBe(true);
+    expect(refreshed.cache?.latestVersion).toBe("0.3.0");
+    expect(mockState.latestRequestCount).toBe(1);
+    expect(stderrOut).toContain("v0.2.1 -> v0.3.0");
+  });
+
+  test("is completely resilient to HTTP 500, offline errors, and timeouts without failing CLI commands", async () => {
+    const humaHome = createTempDir("huma-offline-home-");
+    const bizDir = createTempDir("huma-offline-cwd-");
+
+    await runHuma(["init", "--device-id", "offline-dev", "--json"], { humaHome, cwd: bizDir });
+
+    // HTTP 500 from API
+    mockState.apiStatus = 500;
+    const res500 = await runHuma(["status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+      },
+    });
+    expect(res500.exitCode).toBe(0);
+    expect(res500.stderr).toBe("");
+
+    // Timeout resilience via direct maybeNotifyUpdate
+    mockState.apiStatus = 200;
+    mockState.apiDelayMs = 400;
+    let stderrCaptured = "";
+    const timedOut = await maybeNotifyUpdate({
+      humaHome: createTempDir("huma-timeout-"),
+      commandName: "status",
+      isTTY: true,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      timeoutMs: 50,
+      env: {},
+      writeStderr: (text) => {
+        stderrCaptured += text;
+      },
+    });
+    expect(timedOut.notified).toBe(false);
+    expect(timedOut.skippedReason).toBe("fetch-failed");
+    expect(stderrCaptured).toBe("");
+
+    // Unreachable endpoint resilience
+    const offline = await maybeNotifyUpdate({
+      humaHome: createTempDir("huma-unreach-"),
+      commandName: "status",
+      isTTY: true,
+      apiBase: "http://127.0.0.1:1",
+      currentVersion: "0.2.1",
+      timeoutMs: 300,
+      env: {},
+      writeStderr: (text) => {
+        stderrCaptured += text;
+      },
+    });
+    expect(offline.notified).toBe(false);
+    expect(offline.skippedReason).toBe("fetch-failed");
+    expect(stderrCaptured).toBe("");
+  });
+});
