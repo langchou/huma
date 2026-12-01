@@ -1286,8 +1286,6 @@ describe("non-intrusive cached update reminder notifier", () => {
         installMethod: "standalone-binary",
         binaryPath: targetBin,
         humaHome,
-        platform: "darwin",
-        arch: "arm64",
         restartServices: true,
         restartServicesImpl: async ({ executablePath }) => {
           restartHookCalledWith = executablePath;
