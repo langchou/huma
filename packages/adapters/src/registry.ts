@@ -1,4 +1,5 @@
 import type { HarnessConfigEntry, HarnessType } from "@huma/core";
+import { createAgyCliAdapter } from "./agy-cli/adapter.ts";
 import { createAntigravityAdapter } from "./antigravity/adapter.ts";
 import { createClaudeCodeAdapter } from "./claude-code/adapter.ts";
 import { createCodexAdapter } from "./codex/adapter.ts";
@@ -6,11 +7,13 @@ import {
   createGeminiCliDetector,
   type DetectorOptions,
 } from "./detectors.ts";
+import { createKimiAdapter } from "./kimi/adapter.ts";
 import {
   detectionToConfigEntry,
   type HarnessAdapter,
   type HarnessDetectionResult,
 } from "./types.ts";
+import { createZcodeAdapter } from "./zcode/adapter.ts";
 
 export class AdapterRegistry {
   private readonly adapters = new Map<HarnessType, HarnessAdapter>();
@@ -44,7 +47,10 @@ export class AdapterRegistry {
 export function createDefaultAdapterRegistry(options?: DetectorOptions): AdapterRegistry {
   return new AdapterRegistry()
     .register(createAntigravityAdapter({ homeDir: options?.homeDir }))
+    .register(createAgyCliAdapter({ homeDir: options?.homeDir }))
     .register(createClaudeCodeAdapter({ homeDir: options?.homeDir }))
     .register(createCodexAdapter({ homeDir: options?.homeDir }))
-    .register(createGeminiCliDetector(options));
+    .register(createGeminiCliDetector(options))
+    .register(createKimiAdapter({ homeDir: options?.homeDir }))
+    .register(createZcodeAdapter({ homeDir: options?.homeDir }));
 }

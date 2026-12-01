@@ -5,9 +5,12 @@ import { DEFAULT_BLOB_THRESHOLD_BYTES, HUMA_SCHEMA_VERSION } from "../utils/path
 
 export const HarnessTypeSchema = z.enum([
   "antigravity",
+  "agy-cli",
   "claude-code",
   "codex",
   "gemini-cli",
+  "kimi",
+  "zcode",
   "manual",
 ]);
 export type HarnessType = z.infer<typeof HarnessTypeSchema>;

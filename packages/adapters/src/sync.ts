@@ -252,7 +252,16 @@ function buildGenericLaunchHint(
     case "gemini-cli":
       return `${cdPrefix}gemini -i "Read ${handoffPath} and continue the restored session."`;
     case "antigravity":
+    case "agy-cli":
       return `${cdPrefix}agy -i "$(cat ${quoted})"`;
+    case "kimi": {
+      const workDirFlag = targetProjectPath
+        ? ` --work-dir ${JSON.stringify(targetProjectPath)}`
+        : "";
+      return `${cdPrefix}kimi${workDirFlag} --prompt "Read ${handoffPath} and continue the restored session."`;
+    }
+    case "zcode":
+      return `${cdPrefix}zcode -p "Read ${handoffPath} and continue the restored session."`;
     default:
       return `Open ${handoffPath} in your AI coding harness to continue.`;
   }
