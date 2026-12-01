@@ -122,6 +122,7 @@ async function runCli(args: string[], env: Record<string, string>) {
     env: {
       ...cleanEnv,
       HUMA_NO_BROWSER: "1",
+      HUMA_LANG: "en",
       NO_COLOR: "1",
       ...env,
     },

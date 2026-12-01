@@ -3,6 +3,8 @@ import {
   BlobPointerSchema,
   computeTurnId,
   formatTurnFilename,
+  HumaConfigSchema,
+  LocaleSchema,
   MergeRecordSchema,
   parseTurnFilename,
   parseYamlWithSchema,
@@ -138,5 +140,28 @@ describe("Canonical IR schemas", () => {
       summary: "Merged macB storage transport design with main CLI structure.",
     });
     expect(mergeRecord.conflictsResolved).toHaveLength(1);
+  });
+
+  test("supports optional language field on HumaConfigSchema with backward compatibility", () => {
+    const now = "2026-12-01T04:00:00.000Z";
+    const legacyConfig = HumaConfigSchema.parse({
+      deviceId: "mac-a",
+      deviceName: "MacBook Pro",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(legacyConfig.language).toBeUndefined();
+
+    const zhConfig = HumaConfigSchema.parse({
+      deviceId: "mac-a",
+      deviceName: "MacBook Pro",
+      language: "zh-CN",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(zhConfig.language).toBe("zh-CN");
+    expect(LocaleSchema.parse("en")).toBe("en");
+    expect(LocaleSchema.parse("zh-CN")).toBe("zh-CN");
+    expect(() => LocaleSchema.parse("fr-FR")).toThrow();
   });
 });

@@ -24,6 +24,7 @@ async function runHuma(
       ...process.env,
       HUMA_HOME: options.humaHome,
       HUMA_HARNESS_HOME: options.harnessHome,
+      HUMA_LANG: "en",
       NO_COLOR: "1",
     },
   });

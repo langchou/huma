@@ -1,6 +1,7 @@
 import pc from "picocolors";
 import { resolveWranglerCommand } from "@huma/storage";
 import { openBrowserUrl } from "./browser.ts";
+import { t } from "./i18n.ts";
 
 export interface CloudflareMountOptions {
   bucketName: string;
@@ -74,7 +75,7 @@ export async function prepareCloudflareR2Bucket(
   // Step 1: Check Cloudflare OAuth session; open browser login if needed
   let needsLogin = Boolean(options.relogin);
   if (!needsLogin) {
-    log(pc.dim("Checking Cloudflare authentication…"));
+    log(pc.dim(t("mount.cf.checkingAuth")));
     const who = await execCapture([...wrangler, "whoami"]);
     const combined = `${who.stdout}\n${who.stderr}`;
     if (
@@ -87,38 +88,39 @@ export async function prepareCloudflareR2Bucket(
 
   let authenticatedViaBrowser = false;
   if (needsLogin) {
-    log(pc.cyan("Opening your browser to authorize Cloudflare via OAuth (`wrangler login`)…"));
+    log(pc.cyan(t("mount.cf.openingBrowser")));
     const loginExit = await execInteractive([...wrangler, "login"], undefined, options.quiet);
     if (loginExit !== 0) {
-      throw new Error("Cloudflare browser authorization (`wrangler login`) was cancelled or failed.");
+      throw new Error(t("mount.cf.loginFailed"));
     }
     authenticatedViaBrowser = true;
   }
 
   // Step 2: Ensure R2 storage bucket exists (creates on 1st device, reuses on 2nd+ devices)
-  log(pc.dim(`Ensuring Cloudflare R2 bucket "${options.bucketName}" exists…`));
+  log(pc.dim(t("mount.cf.ensuringBucket", { bucket: options.bucketName })));
   const bucketRes = await execCapture([...wrangler, "r2", "bucket", "create", options.bucketName]);
   let bucketCreated = false;
   if (bucketRes.exitCode !== 0) {
     const combined = `${bucketRes.stdout}\n${bucketRes.stderr}`;
     if (/already exists|10004/i.test(combined)) {
-      log(pc.dim(`Using existing R2 bucket "${options.bucketName}".`));
+      log(pc.dim(t("mount.cf.usingExistingBucket", { bucket: options.bucketName })));
     } else if (/10042|enable r2|not enabled/i.test(combined)) {
       const r2DashUrl = "https://dash.cloudflare.com/?to=/:account/r2/overview";
       if (options.openBrowser !== false) {
         openBrowserUrl(r2DashUrl);
       }
-      throw new Error(
-        `Cloudflare R2 is not activated on your account yet.\nOpen ${r2DashUrl} (free tier includes 10 GB/month) to enable R2 with one click, then re-run.`,
-      );
+      throw new Error(t("mount.cf.r2NotEnabled", { url: r2DashUrl }));
     } else {
       throw new Error(
-        `Failed to create R2 bucket "${options.bucketName}":\n${bucketRes.stderr || bucketRes.stdout}`,
+        t("mount.cf.createBucketFailed", {
+          bucket: options.bucketName,
+          details: bucketRes.stderr || bucketRes.stdout,
+        }),
       );
     }
   } else {
     bucketCreated = true;
-    log(pc.green(`Created R2 bucket "${options.bucketName}".`));
+    log(pc.green(t("mount.cf.createdBucket", { bucket: options.bucketName })));
   }
 
   return {

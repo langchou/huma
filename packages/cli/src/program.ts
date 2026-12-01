@@ -50,12 +50,23 @@ import {
   formatStatusOutput,
   formatSyncResultOutput,
 } from "./format.ts";
+import {
+  type MessageKey,
+  normalizeLocale,
+  readConfigLanguage,
+  resolveLocale,
+  resolveLocaleWithSource,
+  setLocale,
+  SUPPORTED_LOCALES,
+  t,
+} from "./i18n.ts";
 import { installAntigravitySkill, uninstallAntigravitySkill } from "./setup.ts";
 
 export interface GlobalCliOptions {
   home?: string;
   harnessHome?: string;
   cwd?: string;
+  lang?: string;
   json?: boolean;
 }
 
@@ -91,17 +102,31 @@ export function createProgram(): Command {
 
   program
     .name("huma")
-    .description("Git-Native Zero-Server Multi-Harness AI Coding Session Version Control")
+    .description(t("cli.description"))
     .version("0.2.1")
-    .option("--home <path>", "Override ~/.huma home directory (or set HUMA_HOME)")
-    .option("--harness-home <path>", "Override user home for harness discovery (or set HUMA_HARNESS_HOME)")
-    .option("--cwd <path>", "Run as if invoked inside the given project directory")
-    .option("--json", "Output machine-readable JSON");
+    .option("--home <path>", t("cli.opt.home"))
+    .option("--harness-home <path>", t("cli.opt.harnessHome"))
+    .option("--cwd <path>", t("cli.opt.cwd"))
+    .option("--lang <locale>", t("cli.opt.lang"))
+    .option("--json", t("cli.opt.json"));
+
+  program.hook("preAction", (_thisCommand, actionCommand) => {
+    const globals = getGlobalOptions(actionCommand);
+    const configLang = readConfigLanguage(globals.home);
+    if (globals.lang !== undefined) {
+      const normalized = normalizeLocale(globals.lang);
+      if (!normalized) {
+        setLocale(resolveLocale({ configLang }));
+        throw new Error(t("common.unsupportedLanguage", { value: globals.lang }));
+      }
+    }
+    setLocale(resolveLocale({ flag: globals.lang, configLang }));
+  });
 
   // huma init
   program
     .command("init")
-    .description("Initialize ~/.huma/ session repository and scan installed harnesses")
+    .description(t("cmd.init.desc"))
     .option("-b, --branch <name>", "Default branch name", "main")
     .option("--device-id <id>", "Explicit device identifier")
     .option("--blob-threshold <bytes>", "Large artifact blob pointer threshold in bytes")
@@ -113,7 +138,12 @@ export function createProgram(): Command {
 
       const threshold = options.blobThreshold ? Number.parseInt(options.blobThreshold, 10) : undefined;
       if (threshold !== undefined && (!Number.isFinite(threshold) || threshold <= 0)) {
-        throw new Error(`Invalid --blob-threshold value: "${options.blobThreshold}"`);
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--blob-threshold",
+            value: String(options.blobThreshold),
+          }),
+        );
       }
 
       const initResult = await repo.init({
@@ -125,14 +155,14 @@ export function createProgram(): Command {
 
       const lines = [
         initResult.alreadyInitialized
-          ? `${pc.yellow("huma already initialized")} at ${pc.bold(initResult.paths.home)}`
-          : `${pc.green("Initialized huma session repository")} at ${pc.bold(initResult.paths.home)}`,
-        `  Repo:      ${initResult.paths.repoDir}`,
-        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
-        `  Branch:    ${pc.cyan(initResult.config.defaultBranch)}`,
-        `  HEAD:      ${pc.yellow(initResult.headCommit?.slice(0, 7) ?? "(none)")}`,
+          ? `${pc.yellow(t("init.alreadyInitialized"))} ${t("init.at")} ${pc.bold(initResult.paths.home)}`
+          : `${pc.green(t("init.initialized"))} ${t("init.at")} ${pc.bold(initResult.paths.home)}`,
+        t("init.repo", { path: initResult.paths.repoDir }),
+        `${t("init.deviceId")}${pc.cyan(initResult.config.deviceId)}`,
+        `${t("init.branch")}${pc.cyan(initResult.config.defaultBranch)}`,
+        `${t("init.head")}${pc.yellow(initResult.headCommit?.slice(0, 7) ?? t("common.none"))}`,
         "",
-        pc.bold("Scanned Harnesses:"),
+        pc.bold(t("init.scannedHarnesses")),
         ...formatHarnessDetections(results),
       ];
 
@@ -144,7 +174,7 @@ export function createProgram(): Command {
     .command("mount")
     .alias("connect")
     .argument("[provider]", "Cloud provider to authorize via browser (default: cloudflare)", "cloudflare")
-    .description("Mount Cloudflare R2 directly via browser OAuth (zero server, zero manual API keys)")
+    .description(t("cmd.mount.desc"))
     .option("--bucket <name>", "Cloudflare R2 bucket name", "huma-storage")
     .option("--prefix <path>", "Optional object key prefix inside the bucket")
     .option("-r, --remote <name>", "Remote name to bind", "origin")
@@ -161,9 +191,7 @@ export function createProgram(): Command {
       const globals = getGlobalOptions(cmd);
       const normalizedProvider = String(provider || "cloudflare").trim().toLowerCase();
       if (!["cloudflare", "cf", "r2", "cloudflare-r2"].includes(normalizedProvider)) {
-        throw new Error(
-          `Unsupported browser-mount provider "${provider}". Currently supported: cloudflare (alias: r2). For WebDAV/S3/Git, use \`huma remote add origin <url>\`.`,
-        );
+        throw new Error(t("mount.unsupportedProvider", { provider: String(provider) }));
       }
 
       const repo = getRepo(globals);
@@ -206,34 +234,36 @@ export function createProgram(): Command {
 
       const projects = repo.listProjects();
       const sessions = repo.listSessions({ all: true });
-      const encSuffix = remote.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
+      const encSuffix = remote.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
 
       const lines = [
         "",
-        `${pc.green(pc.bold("Mounted Cloudflare R2 via browser OAuth!"))}`,
-        `  Remote:    ${pc.bold(remote.name)} ${pc.yellow("[cf-r2]")} → ${remote.url}${encSuffix}`,
-        `  Bucket:    ${prepared.bucketName}${prepared.bucketCreated ? pc.green(" (newly created)") : pc.dim(" (existing)")}`,
-        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
+        `${pc.green(pc.bold(t("mount.success")))}`,
+        `${t("mount.remote")}${pc.bold(remote.name)} ${pc.yellow("[cf-r2]")} → ${remote.url}${encSuffix}`,
+        `${t("mount.bucket")}${prepared.bucketName}${prepared.bucketCreated ? pc.green(t("mount.bucketNewlyCreated")) : pc.dim(t("mount.bucketExisting"))}`,
+        `${t("mount.deviceId")}${pc.cyan(initResult.config.deviceId)}`,
         ...(pullResult
           ? [
-              `  Pull:      ${pullResult.updated ? pc.green(pullResult.message ?? "Synced") : pc.dim(pullResult.message ?? "Ready")}`,
-              `  Sessions:  ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
+              `${t("mount.pull")}${pullResult.updated ? pc.green(pullResult.message ?? t("mount.pullSynced")) : pc.dim(pullResult.message ?? t("mount.pullReady"))}`,
+              t("mount.sessions", {
+                projects: projects.length,
+                sessions: sessions.length,
+                blobs: pullResult.blobsDownloaded
+                  ? t("mount.blobsFetched", { count: pullResult.blobsDownloaded })
+                  : "",
+              }),
             ]
           : []),
         "",
-        pc.bold("Next steps:"),
+        pc.bold(t("common.nextSteps")),
         ...(sessions.length > 0
-          ? [
-              "  huma list --all                  # Inspect synced sessions",
-              "  huma checkout <session-slug>     # Resume any session locally",
-              "  huma daemon start                # Enable automatic background sync",
-            ]
+          ? [t("mount.next.list"), t("mount.next.checkout"), t("mount.next.daemon")]
           : [
-              "  huma sync                        # Push local sessions to Cloudflare R2",
-              "  huma daemon start                # Enable automatic background sync",
+              t("mount.next.sync"),
+              t("mount.next.daemon"),
               remote.hasEncryptionPassphrase
-                ? "  # On any other computer, run: `huma mount cloudflare --passphrase <secret>`"
-                : "  # On any other computer, simply run: `huma mount cloudflare`",
+                ? t("mount.next.otherDeviceEncrypted")
+                : t("mount.next.otherDevice"),
             ]),
       ];
 
@@ -258,7 +288,7 @@ export function createProgram(): Command {
   program
     .command("logout")
     .argument("[remote]", "Remote name to clear stored credentials for")
-    .description("Remove stored credentials and encryption passphrase for a storage remote")
+    .description(t("cmd.logout.desc"))
     .action((remote, _options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -274,8 +304,8 @@ export function createProgram(): Command {
           removedPassphrase,
         },
         removed
-          ? `${pc.green("Cleared saved credentials")} for remote ${pc.bold(remoteName)}`
-          : pc.dim(`No saved credentials found for remote "${remoteName}".`),
+          ? `${pc.green(t("logout.cleared"))} ${t("logout.forRemote")} ${pc.bold(remoteName)}`
+          : pc.dim(t("logout.none", { remote: remoteName })),
         globals.json,
       );
     });
@@ -287,7 +317,7 @@ export function createProgram(): Command {
       "[url]",
       "Remote storage URL (omit if a remote is already configured)",
     )
-    .description("Initialize ~/.huma/ on a new machine and pull existing sessions from a storage remote")
+    .description(t("cmd.clone.desc"))
     .option("-r, --remote <name>", "Remote name", "origin")
     .option("-b, --branch <name>", "Branch name to pull", "main")
     .option("--device-id <id>", "Explicit device identifier")
@@ -357,16 +387,22 @@ export function createProgram(): Command {
       const sessions = repo.listSessions({ all: true });
 
       const lines = [
-        `${pc.green("Cloned huma sessions")} into ${pc.bold(initResult.paths.home)}`,
-        `  Remote:    ${pc.bold(remoteName)} [${remoteKind}] → ${remoteUrlDisplay}`,
-        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
-        `  Pull:      ${pullResult.diverged ? pc.yellow(pullResult.message ?? "Diverged") : pc.green(pullResult.message ?? "Done")}`,
-        `  Synced:    ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
+        `${pc.green(t("clone.success"))} ${t("clone.into")} ${pc.bold(initResult.paths.home)}`,
+        `${t("clone.remote")}${pc.bold(remoteName)} [${remoteKind}] → ${remoteUrlDisplay}`,
+        `${t("clone.deviceId")}${pc.cyan(initResult.config.deviceId)}`,
+        `${t("clone.pull")}${pullResult.diverged ? pc.yellow(pullResult.message ?? t("sync.status.diverged")) : pc.green(pullResult.message ?? t("clone.done"))}`,
+        t("clone.synced", {
+          projects: projects.length,
+          sessions: sessions.length,
+          blobs: pullResult.blobsDownloaded
+            ? t("mount.blobsFetched", { count: pullResult.blobsDownloaded })
+            : "",
+        }),
         "",
-        pc.bold("Next steps:"),
-        "  huma list --all                  # Inspect synced sessions",
-        "  huma checkout <session-slug>     # Resume any session on this machine",
-        "  huma daemon start                # Enable automatic background sync",
+        pc.bold(t("common.nextSteps")),
+        t("mount.next.list"),
+        t("clone.next.checkout"),
+        t("mount.next.daemon"),
       ];
 
       emitOutput(
@@ -386,7 +422,7 @@ export function createProgram(): Command {
   // huma status
   program
     .command("status")
-    .description("Show current project fingerprint, branch, pending changes, and live harness deltas")
+    .description(t("cmd.status.desc"))
     .option("-a, --all", "Show pending changes and live sessions across all projects")
     .option("--no-live", "Skip live harness session discovery")
     .action(async (options, cmd) => {
@@ -415,7 +451,7 @@ export function createProgram(): Command {
   program
     .command("list")
     .alias("ls")
-    .description("List sessions aggregated across tracked repo and live harnesses")
+    .description(t("cmd.list.desc"))
     .option("-a, --all", "List sessions across all projects")
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")
     .option(
@@ -486,7 +522,7 @@ export function createProgram(): Command {
   // huma commit
   program
     .command("commit")
-    .description("Ingest live harness deltas and commit session snapshots to ~/.huma/repo/")
+    .description(t("cmd.commit.desc"))
     .option("-m, --message <message>", "Commit message")
     .option("-p, --project <fingerprint>", "Scope commit to a specific project fingerprint")
     .option("-s, --session <slug>", "Scope commit to a specific session slug")
@@ -540,7 +576,12 @@ export function createProgram(): Command {
       if (ingestion && (ingestion.created > 0 || ingestion.updated > 0)) {
         lines.push(
           pc.cyan(
-            `Ingested live sessions: ${ingestion.created} new, ${ingestion.updated} updated (+${ingestion.totalTurnsAdded} turn(s), ${ingestion.totalArtifactsWritten} artifact(s))`,
+            t("commit.ingested", {
+              created: ingestion.created,
+              updated: ingestion.updated,
+              turns: ingestion.totalTurnsAdded,
+              artifacts: ingestion.totalArtifactsWritten,
+            }),
           ),
         );
       }
@@ -549,9 +590,9 @@ export function createProgram(): Command {
         lines.push(
           `[${pc.cyan(result.branch ?? "HEAD")} ${pc.yellow(result.shortSha ?? "")}] ${result.message}`,
         );
-        lines.push(`  ${pc.dim(`${result.filesCommitted} file(s) committed`)}`);
+        lines.push(`  ${pc.dim(t("commit.filesCommitted", { count: result.filesCommitted }))}`);
       } else {
-        lines.push(pc.dim("Nothing to commit (working tree and live harness sessions up to date)."));
+        lines.push(pc.dim(t("commit.nothingToCommit")));
       }
 
       emitOutput({ ...result, ingestion }, lines.join("\n"), globals.json);
@@ -560,13 +601,11 @@ export function createProgram(): Command {
   // huma setup
   const setupCmd = program
     .command("setup")
-    .description("Install local AI harness integrations (e.g. Antigravity sidebar restore skill)");
+    .description(t("cmd.setup.desc"));
 
   setupCmd
     .command("antigravity")
-    .description(
-      "Install the huma Skill into ~/.gemini/config/skills/huma/ so Antigravity can pull and restore sessions straight into your sidebar",
-    )
+    .description(t("cmd.setup.antigravity.desc"))
     .option("--uninstall", "Remove the installed huma Antigravity Skill")
     .action((options, cmd) => {
       const globals = getGlobalOptions(cmd);
@@ -578,15 +617,15 @@ export function createProgram(): Command {
       const text =
         res.action === "installed"
           ? [
-              `${pc.green("Installed huma Antigravity Skill")} at ${pc.bold(res.skillPath)}`,
+              `${pc.green(t("setup.antigravity.installed"))} ${t("setup.antigravity.at")} ${pc.bold(res.skillPath)}`,
               "",
-              pc.bold("Now inside Antigravity you can simply say:"),
-              `  ${pc.cyan('"Pull and restore my latest huma session into the sidebar"')}`,
-              `  ${pc.cyan('"Run huma checkout <slug>"')}`,
+              pc.bold(t("setup.antigravity.trySaying")),
+              `  ${pc.cyan(t("setup.antigravity.example1"))}`,
+              `  ${pc.cyan(t("setup.antigravity.example2"))}`,
             ].join("\n")
           : res.action === "uninstalled"
-            ? `${pc.red("Removed huma Antigravity Skill")} (${res.skillPath})`
-            : pc.dim(`huma Antigravity Skill is not installed at ${res.skillPath}.`);
+            ? `${pc.red(t("setup.antigravity.removed"))} (${res.skillPath})`
+            : pc.dim(t("setup.antigravity.notInstalled", { path: res.skillPath }));
 
       emitOutput(res, text, globals.json);
     });
@@ -595,7 +634,7 @@ export function createProgram(): Command {
   program
     .command("checkout")
     .argument("<target>", "Session slug, <ref>:<slug>, conversation ID, branch, or checkpoint")
-    .description("Restore a session into a target harness (or switch session branches)")
+    .description(t("cmd.checkout.desc"))
     .option(
       "--to <harness>",
       "Target harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|handoff)",
@@ -666,7 +705,7 @@ export function createProgram(): Command {
   program
     .command("checkpoint")
     .argument("[name]", "Optional milestone name (creates tag checkpoint/<name>)")
-    .description("Create a named milestone commit and annotated tag")
+    .description(t("cmd.checkpoint.desc"))
     .option("-m, --message <message>", "Milestone description")
     .option("-p, --project <fingerprint>", "Associate checkpoint with project fingerprint")
     .option("-s, --session <slug>", "Also record a checkpoint turn in this session")
@@ -683,9 +722,9 @@ export function createProgram(): Command {
       });
 
       const text = [
-        `${pc.magenta("Checkpoint created:")} ${pc.bold(result.checkpointName)} ${pc.dim(`(${result.tagName})`)}`,
-        `  Commit:  ${pc.yellow(result.shortSha)} on ${pc.cyan(result.branch ?? "HEAD")}`,
-        `  Message: ${result.message}`,
+        `${pc.magenta(t("checkpoint.created"))} ${pc.bold(result.checkpointName)} ${pc.dim(`(${result.tagName})`)}`,
+        `${t("checkpoint.commit")}${pc.yellow(result.shortSha)} ${t("checkpoint.on")} ${pc.cyan(result.branch ?? "HEAD")}`,
+        t("checkpoint.message", { message: result.message }),
       ].join("\n");
 
       emitOutput(result, text, globals.json);
@@ -696,7 +735,7 @@ export function createProgram(): Command {
     .command("branch")
     .argument("[name]", "New branch name to create")
     .argument("[fromRef]", "Starting commit, branch, or checkpoint name")
-    .description("List, create, switch, or delete session branches")
+    .description(t("cmd.branch.desc"))
     .option("-c, --checkout", "Create branch and immediately switch to it")
     .option("-s, --switch <branch>", "Switch to an existing branch")
     .option("-d, --delete <branch>", "Delete a branch")
@@ -710,7 +749,7 @@ export function createProgram(): Command {
         await repo.deleteBranch(target, Boolean(options.forceDelete));
         emitOutput(
           { action: "delete", branch: target, forced: Boolean(options.forceDelete) },
-          `${pc.red("Deleted branch")} ${pc.bold(target)}`,
+          `${pc.red(t("branch.deleted"))} ${pc.bold(target)}`,
           globals.json,
         );
         return;
@@ -720,7 +759,7 @@ export function createProgram(): Command {
         const branch = await repo.switchBranch(options.switch);
         emitOutput(
           { action: "switch", branch },
-          `Switched to branch ${pc.green(pc.bold(branch.name))} ${pc.dim(`(${branch.shortSha})`)}`,
+          `${t("branch.switched")} ${pc.green(pc.bold(branch.name))} ${pc.dim(`(${branch.shortSha})`)}`,
           globals.json,
         );
         return;
@@ -731,7 +770,7 @@ export function createProgram(): Command {
           fromRef,
           checkout: Boolean(options.checkout),
         });
-        const verb = options.checkout ? "Created and switched to branch" : "Created branch";
+        const verb = options.checkout ? t("branch.createdAndSwitched") : t("branch.created");
         emitOutput(
           { action: "create", checkedOut: Boolean(options.checkout), branch },
           `${pc.green(verb)} ${pc.bold(branch.name)} ${pc.dim(`@ ${branch.shortSha}`)}`,
@@ -747,7 +786,7 @@ export function createProgram(): Command {
   // huma log
   program
     .command("log")
-    .description("Inspect session commit history, branches, and checkpoints")
+    .description(t("cmd.log.desc"))
     .option("-n, --limit <count>", "Maximum number of commits to show", "20")
     .option("--all", "Show commits across all branches")
     .option("--project", "Filter commits touching only the current project")
@@ -760,7 +799,12 @@ export function createProgram(): Command {
 
       const limit = Number.parseInt(options.limit, 10);
       if (!Number.isFinite(limit) || limit <= 0) {
-        throw new Error(`Invalid --limit value: "${options.limit}"`);
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--limit",
+            value: String(options.limit),
+          }),
+        );
       }
 
       let projectFingerprint: string | undefined;
@@ -775,7 +819,7 @@ export function createProgram(): Command {
           all: Boolean(options.all),
           projectFingerprint,
         });
-        console.log(graphText || pc.dim("No commits found."));
+        console.log(graphText || pc.dim(t("log.empty")));
         return;
       }
 
@@ -794,7 +838,7 @@ export function createProgram(): Command {
     .command("diff")
     .argument("[refA]", "Base ref / branch / checkpoint (defaults to HEAD)")
     .argument("[refB]", "Target ref / branch / checkpoint (defaults to working tree)")
-    .description("Show semantic diff of sessions, turns, artifacts, and context")
+    .description(t("cmd.diff.desc"))
     .option("--raw", "Show raw unified git diff instead of semantic IR diff")
     .option("--project", "Filter diff to the current project only")
     .action(async (refA, refB, options, cmd) => {
@@ -820,12 +864,12 @@ export function createProgram(): Command {
   // huma remote
   const remoteCmd = program
     .command("remote")
-    .description("Manage switchable storage backends (Cloudflare R2, Native Git, WebDAV, S3/R2, or rclone://)");
+    .description(t("cmd.remote.desc"));
 
   remoteCmd
     .command("list", { isDefault: true })
     .alias("ls")
-    .description("List configured storage remotes")
+    .description(t("cmd.remote.list.desc"))
     .action((_options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -840,7 +884,7 @@ export function createProgram(): Command {
       "<url>",
       "Storage URL (cf-r2://..., webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
     )
-    .description("Add a new storage remote (credentials stored securely in ~/.huma/credentials.json)")
+    .description(t("cmd.remote.add.desc"))
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
     .option("--token <bearer>", "WebDAV Bearer token")
@@ -869,11 +913,13 @@ export function createProgram(): Command {
         accountId: options.accountId,
         passphrase: options.passphrase,
       });
-      const encNote = added.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
-      const authNote = added.hasStoredCredentials ? pc.dim(" (credentials saved to credentials.json)") : "";
+      const encNote = added.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
+      const authNote = added.hasStoredCredentials
+        ? pc.dim(t("remotes.credentialsSavedFull"))
+        : "";
       emitOutput(
         added,
-        `${pc.green("Added remote")} ${pc.bold(added.name)} [${added.kind}] → ${added.url}${encNote}${authNote}`,
+        `${pc.green(t("remotes.added"))} ${pc.bold(added.name)} [${added.kind}] → ${added.url}${encNote}${authNote}`,
         globals.json,
       );
     });
@@ -882,7 +928,7 @@ export function createProgram(): Command {
     .command("set-url")
     .argument("<name>", "Remote name")
     .argument("<url>", "New storage backend URL")
-    .description("Switch an existing remote to another Cloudflare R2, Git, WebDAV, S3/R2, or rclone backend")
+    .description(t("cmd.remote.setUrl.desc"))
     .option("--username <user>", "WebDAV Basic Auth username")
     .option("--password <pass>", "WebDAV Basic Auth password / app password")
     .option("--token <bearer>", "WebDAV Bearer token")
@@ -911,11 +957,13 @@ export function createProgram(): Command {
         accountId: options.accountId,
         passphrase: options.passphrase,
       });
-      const encNote = updated.hasEncryptionPassphrase ? pc.green(" (encrypted)") : "";
-      const authNote = updated.hasStoredCredentials ? pc.dim(" (credentials saved)") : "";
+      const encNote = updated.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
+      const authNote = updated.hasStoredCredentials
+        ? pc.dim(t("remotes.credentialsSaved"))
+        : "";
       emitOutput(
         updated,
-        `${pc.green("Updated remote")} ${pc.bold(updated.name)} [${updated.kind}] → ${updated.url}${encNote}${authNote}`,
+        `${pc.green(t("remotes.updated"))} ${pc.bold(updated.name)} [${updated.kind}] → ${updated.url}${encNote}${authNote}`,
         globals.json,
       );
     });
@@ -924,18 +972,22 @@ export function createProgram(): Command {
     .command("remove")
     .alias("rm")
     .argument("<name>", "Remote name to remove")
-    .description("Remove a configured storage remote")
+    .description(t("cmd.remote.remove.desc"))
     .action(async (name, _options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
       await removeRemote(repo, name);
-      emitOutput({ removed: name }, `${pc.red("Removed remote")} ${pc.bold(name)}`, globals.json);
+      emitOutput(
+        { removed: name },
+        `${pc.red(t("remotes.removed"))} ${pc.bold(name)}`,
+        globals.json,
+      );
     });
 
   remoteCmd
     .command("verify")
     .argument("[name]", "Remote name (defaults to default remote)")
-    .description("Verify connectivity to the configured storage remote")
+    .description(t("cmd.remote.verify.desc"))
     .action(async (name, _options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -944,8 +996,8 @@ export function createProgram(): Command {
       emitOutput(
         { remote: transport.remoteName, kind: transport.kind, url: transport.url, ...result },
         result.ok
-          ? `${pc.green("OK:")} ${result.message ?? transport.url}`
-          : `${pc.red("FAILED:")} ${result.message ?? transport.url}`,
+          ? `${pc.green(t("common.ok"))} ${result.message ?? transport.url}`
+          : `${pc.red(t("common.failed"))} ${result.message ?? transport.url}`,
         globals.json,
       );
       if (!result.ok) {
@@ -958,7 +1010,7 @@ export function createProgram(): Command {
     .command("push")
     .argument("[remote]", "Remote name (defaults to default remote)")
     .argument("[branch]", "Branch name (defaults to current branch)")
-    .description("Push session commits, tags, and large blobs to the configured storage backend")
+    .description(t("cmd.push.desc"))
     .option("-f, --force", "Force update remote branch")
     .option("--no-fork", "Fail instead of auto-forking to device/<id>/<branch> on divergence")
     .option(
@@ -985,7 +1037,7 @@ export function createProgram(): Command {
     .command("pull")
     .argument("[remote]", "Remote name (defaults to default remote)")
     .argument("[branch]", "Branch name (defaults to current branch)")
-    .description("Pull session commits, tags, and blobs from the configured storage backend")
+    .description(t("cmd.pull.desc"))
     .option(
       "--passphrase <secret>",
       "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
@@ -1007,7 +1059,7 @@ export function createProgram(): Command {
   program
     .command("sync")
     .argument("[remote]", "Remote name (defaults to default remote)")
-    .description("Ingest live harness deltas, commit, pull, and push bidirectionally")
+    .description(t("cmd.sync.desc"))
     .option("-b, --branch <branch>", "Branch name")
     .option("--no-commit", "Skip ingesting and committing live harness sessions before syncing")
     .option("--no-fork", "Fail instead of auto-forking on divergence")
@@ -1043,7 +1095,7 @@ export function createProgram(): Command {
       const lines: string[] = [];
       if (commitSummary?.commit.committed) {
         lines.push(
-          `${pc.green("Committed")} [${pc.cyan(commitSummary.commit.branch ?? "HEAD")} ${pc.yellow(commitSummary.commit.shortSha ?? "")}] ${commitSummary.commit.message}`,
+          `${pc.green(t("sync.committed"))} [${pc.cyan(commitSummary.commit.branch ?? "HEAD")} ${pc.yellow(commitSummary.commit.shortSha ?? "")}] ${commitSummary.commit.message}`,
         );
       }
       lines.push(formatBidirectionalSyncOutput(syncRes));
@@ -1054,11 +1106,11 @@ export function createProgram(): Command {
   // huma daemon
   const daemonCmd = program
     .command("daemon")
-    .description("Manage the background auto-snapshot and auto-sync daemon");
+    .description(t("cmd.daemon.desc"));
 
   daemonCmd
     .command("start")
-    .description("Start the background huma daemon")
+    .description(t("cmd.daemon.start.desc"))
     .option("-i, --interval <seconds>", "Polling interval in seconds", "30")
     .option("-r, --remote <name>", "Remote name to sync with automatically")
     .option("--no-push", "Only auto-snapshot locally without pushing to remote")
@@ -1068,7 +1120,12 @@ export function createProgram(): Command {
       const repo = getRepo(globals);
       const seconds = Number.parseFloat(options.interval);
       if (!Number.isFinite(seconds) || seconds <= 0) {
-        throw new Error(`Invalid --interval value: "${options.interval}"`);
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--interval",
+            value: String(options.interval),
+          }),
+        );
       }
       const intervalMs = Math.round(seconds * 1000);
 
@@ -1095,20 +1152,20 @@ export function createProgram(): Command {
 
   daemonCmd
     .command("stop")
-    .description("Stop the running background huma daemon")
+    .description(t("cmd.daemon.stop.desc"))
     .action(async (_options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
       const res = await stopDaemonProcess(repo.paths);
       const text = res.wasRunning
-        ? `${pc.green("Stopped huma daemon")} (PID ${res.pid})`
-        : pc.dim("huma daemon is not running.");
+        ? `${pc.green(t("daemon.stoppedOk"))} ${t("daemon.stoppedPid", { pid: String(res.pid ?? "") })}`
+        : pc.dim(t("daemon.notRunning"));
       emitOutput(res, text, globals.json);
     });
 
   daemonCmd
     .command("status")
-    .description("Show background huma daemon status, PID, and recent sync stats")
+    .description(t("cmd.daemon.status.desc"))
     .action((_options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -1118,7 +1175,7 @@ export function createProgram(): Command {
 
   daemonCmd
     .command("tick")
-    .description("Execute a single auto-snapshot and sync cycle immediately (useful for hooks/cron)")
+    .description(t("cmd.daemon.tick.desc"))
     .option("-r, --remote <name>", "Remote name to sync with")
     .option("--no-push", "Only ingest and commit locally")
     .action(async (options, cmd) => {
@@ -1129,10 +1186,22 @@ export function createProgram(): Command {
         autoPush: options.push !== false,
       });
       const text = [
-        `${pc.bold("Daemon tick completed")} (${summary.at})`,
-        `  Ingested: ${summary.ingestedCreated} new, ${summary.ingestedUpdated} updated (+${summary.turnsAdded} turn(s), ${summary.artifactsWritten} artifact(s))`,
-        `  Commit:   ${summary.committed ? pc.green(summary.commitSha?.slice(0, 7) ?? "ok") : pc.dim("no changes")}`,
-        `  Sync:     remote=${summary.remoteName ?? "(none)"} pulled=${summary.pulled} pushed=${summary.pushed}${summary.deviceBranchCreated ? ` forked=${summary.deviceBranchCreated}` : ""}`,
+        `${pc.bold(t("daemon.tickCompleted"))} (${summary.at})`,
+        t("daemon.tickIngested", {
+          created: summary.ingestedCreated,
+          updated: summary.ingestedUpdated,
+          turns: summary.turnsAdded,
+          artifacts: summary.artifactsWritten,
+        }),
+        `${t("daemon.tickCommitLabel")}${summary.committed ? pc.green(summary.commitSha?.slice(0, 7) ?? "ok") : pc.dim(t("daemon.tickNoChanges"))}`,
+        t("daemon.tickSync", {
+          remote: summary.remoteName ?? t("common.none"),
+          pulled: String(summary.pulled),
+          pushed: String(summary.pushed),
+          forked: summary.deviceBranchCreated
+            ? t("daemon.tickForked", { branch: summary.deviceBranchCreated })
+            : "",
+        }),
       ].join("\n");
       emitOutput(summary, text, globals.json);
     });
@@ -1157,12 +1226,12 @@ export function createProgram(): Command {
   // huma session (manual IR authoring/inspection utilities)
   const sessionCmd = program
     .command("session")
-    .description("Create and inspect Canonical IR sessions directly");
+    .description(t("cmd.session.desc"));
 
   sessionCmd
     .command("new")
     .argument("<title>", "Session title")
-    .description("Create a new Canonical IR session for the current project")
+    .description(t("cmd.session.new.desc"))
     .option("--slug <slug>", "Custom session directory slug")
     .option("--harness <harness>", "Source harness identifier", "manual")
     .option("--tag <tags...>", "Tags to attach to the session")
@@ -1181,7 +1250,7 @@ export function createProgram(): Command {
         tags: options.tag ?? [],
       });
 
-      const text = `${pc.green("Created session")} ${pc.bold(meta.slug)} (${meta.title}) ${pc.dim(`[${meta.sourceHarness}]`)}`;
+      const text = `${pc.green(t("session.created"))} ${pc.bold(meta.slug)} (${meta.title}) ${pc.dim(`[${meta.sourceHarness}]`)}`;
       emitOutput(meta, text, globals.json);
     });
 
@@ -1189,7 +1258,7 @@ export function createProgram(): Command {
     .command("turn")
     .argument("<sessionSlug>", "Session slug")
     .argument("<content>", "Turn content text")
-    .description("Append a turn to a session")
+    .description(t("cmd.session.turn.desc"))
     .option("--role <role>", "Turn role (user|assistant|system|tool)", "user")
     .option("--model <model>", "Model identifier")
     .option("--thinking <text>", "Optional reasoning/thinking trace")
@@ -1210,7 +1279,7 @@ export function createProgram(): Command {
         thinking: options.thinking ?? null,
       });
 
-      const text = `${pc.green("Appended turn")} #${String(added.turn.sequence).padStart(4, "0")} [${added.turn.role}] → ${pc.dim(added.filename)}`;
+      const text = `${pc.green(t("session.appendedTurn"))} #${String(added.turn.sequence).padStart(4, "0")} [${added.turn.role}] → ${pc.dim(added.filename)}`;
       emitOutput(added, text, globals.json);
     });
 
@@ -1218,7 +1287,7 @@ export function createProgram(): Command {
     .command("artifact")
     .argument("<sessionSlug>", "Session slug")
     .argument("<filePath>", "Local file to attach as an artifact")
-    .description("Attach a file to a session (large files automatically become blob pointers)")
+    .description(t("cmd.session.artifact.desc"))
     .option("--name <relativeName>", "Relative filename inside artifacts/")
     .option("--global", "Target session under _global")
     .action(async (sessionSlug, filePath, options, cmd) => {
@@ -1233,15 +1302,17 @@ export function createProgram(): Command {
       const relativeName = options.name ?? basename(absSource);
 
       const res = await repo.writeArtifact(projectFingerprint, sessionSlug, relativeName, content);
-      const modeLabel = res.storedAsBlobPointer ? pc.magenta("blob pointer") : pc.green("inline");
-      const text = `Attached artifact ${pc.bold(res.relativeName)} (${modeLabel}, ${res.sizeBytes} B) → ${pc.dim(res.repoRelPath)}`;
+      const modeLabel = res.storedAsBlobPointer
+        ? pc.magenta(t("session.blobPointer"))
+        : pc.green(t("session.inline"));
+      const text = `${t("session.attachedArtifact")} ${pc.bold(res.relativeName)} (${modeLabel}, ${res.sizeBytes} B) → ${pc.dim(res.repoRelPath)}`;
       emitOutput(res, text, globals.json);
     });
 
   sessionCmd
     .command("show")
     .argument("<sessionSlug>", "Session slug")
-    .description("Show detailed session metadata, turns, and artifacts")
+    .description(t("cmd.session.show.desc"))
     .option("--global", "Look up session under _global")
     .action(async (sessionSlug, options, cmd) => {
       const globals = getGlobalOptions(cmd);
@@ -1252,24 +1323,34 @@ export function createProgram(): Command {
 
       const detail = repo.getSession(projectFingerprint, sessionSlug);
       if (!detail) {
-        throw new Error(`Session "${sessionSlug}" not found in project "${projectFingerprint}".`);
+        throw new Error(
+          t("session.notFound", { slug: sessionSlug, project: projectFingerprint }),
+        );
       }
 
       const lines = [
         `${pc.bold(detail.meta.title)} ${pc.dim(`[${detail.meta.slug}]`)}`,
-        `  Project: ${detail.projectFingerprint} · Harness: ${pc.cyan(detail.meta.sourceHarness)} · Device: ${detail.meta.sourceDevice}`,
-        `  Turns: ${detail.turns.length} · Artifacts: ${detail.artifacts.length} · Merges: ${detail.merges.length}`,
+        t("session.show.meta", {
+          project: detail.projectFingerprint,
+          harness: pc.cyan(detail.meta.sourceHarness),
+          device: detail.meta.sourceDevice,
+        }),
+        t("session.show.counts", {
+          turns: detail.turns.length,
+          artifacts: detail.artifacts.length,
+          merges: detail.merges.length,
+        }),
       ];
       if (detail.turns.length > 0) {
-        lines.push("", pc.bold("Turns:"));
-        for (const t of detail.turns) {
+        lines.push("", pc.bold(t("session.show.turnsHeading")));
+        for (const turn of detail.turns) {
           lines.push(
-            `  ${pc.cyan(`#${String(t.sequence).padStart(4, "0")}`)} [${t.role}/${t.type}] ${t.content}`,
+            `  ${pc.cyan(`#${String(turn.sequence).padStart(4, "0")}`)} [${turn.role}/${turn.type}] ${turn.content}`,
           );
         }
       }
       if (detail.artifacts.length > 0) {
-        lines.push("", pc.bold("Artifacts:"));
+        lines.push("", pc.bold(t("session.show.artifactsHeading")));
         for (const a of detail.artifacts) {
           lines.push(`  - ${a}`);
         }
@@ -1277,6 +1358,115 @@ export function createProgram(): Command {
 
       emitOutput(detail, lines.join("\n"), globals.json);
     });
+
+  // huma lang & huma config lang
+  const handleLangAction = (
+    localeArg: string | undefined,
+    options: { reset?: boolean },
+    cmd: Command,
+  ) => {
+    const globals = getGlobalOptions(cmd);
+    const repo = getRepo(globals);
+    const isReset =
+      Boolean(options.reset) ||
+      (localeArg !== undefined &&
+        ["auto", "reset", "unset", "default"].includes(localeArg.trim().toLowerCase()));
+
+    if (isReset) {
+      const config = repo.loadConfig();
+      const { language: _removed, ...rest } = config;
+      repo.saveConfig({
+        ...rest,
+        updatedAt: new Date().toISOString(),
+      });
+      const effective = resolveLocaleWithSource({ flag: globals.lang, configLang: undefined });
+      setLocale(effective.locale);
+      emitOutput(
+        {
+          action: "reset",
+          locale: effective.locale,
+          source: effective.source,
+          savedLanguage: null,
+          supported: [...SUPPORTED_LOCALES],
+        },
+        pc.green(t("lang.resetSuccess", { locale: effective.locale })),
+        globals.json,
+      );
+      return;
+    }
+
+    if (localeArg !== undefined) {
+      const normalized = normalizeLocale(localeArg);
+      if (!normalized) {
+        throw new Error(t("common.unsupportedLanguage", { value: localeArg }));
+      }
+      const config = repo.loadConfig();
+      repo.saveConfig({
+        ...config,
+        language: normalized,
+        updatedAt: new Date().toISOString(),
+      });
+      const effective = resolveLocaleWithSource({ flag: globals.lang, configLang: normalized });
+      setLocale(effective.locale);
+      emitOutput(
+        {
+          action: "set",
+          locale: effective.locale,
+          source: effective.source,
+          savedLanguage: normalized,
+          supported: [...SUPPORTED_LOCALES],
+        },
+        pc.green(t("lang.setSuccess", { locale: normalized })),
+        globals.json,
+      );
+      return;
+    }
+
+    const savedLanguage = readConfigLanguage(globals.home) ?? null;
+    const resolved = resolveLocaleWithSource({
+      flag: globals.lang,
+      configLang: savedLanguage,
+    });
+    const sourceKey = `lang.source.${resolved.source}` as MessageKey;
+    const lines = [
+      t("lang.current", {
+        locale: pc.cyan(pc.bold(resolved.locale)),
+        source: t(sourceKey),
+      }),
+      t("lang.savedConfig", {
+        value: savedLanguage ? pc.bold(savedLanguage) : pc.dim(t("lang.savedConfigAuto")),
+      }),
+      t("lang.supported", { locales: SUPPORTED_LOCALES.join(", ") }),
+    ];
+    emitOutput(
+      {
+        locale: resolved.locale,
+        source: resolved.source,
+        savedLanguage,
+        supported: [...SUPPORTED_LOCALES],
+      },
+      lines.join("\n"),
+      globals.json,
+    );
+  };
+
+  program
+    .command("lang")
+    .argument("[locale]", "Language to persist (en|zh-CN|auto)")
+    .description(t("cmd.lang.desc"))
+    .option("--reset", "Clear saved language preference and return to auto-detection")
+    .action(handleLangAction);
+
+  const configCmd = program
+    .command("config")
+    .description(t("cmd.config.desc"));
+
+  configCmd
+    .command("lang")
+    .argument("[locale]", "Language to persist (en|zh-CN|auto)")
+    .description(t("cmd.lang.desc"))
+    .option("--reset", "Clear saved language preference and return to auto-detection")
+    .action(handleLangAction);
 
   return program;
 }
