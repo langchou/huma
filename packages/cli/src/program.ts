@@ -11,6 +11,7 @@ import {
   type RestoreSessionOptions,
 } from "@huma/adapters";
 import {
+  DEFAULT_DAEMON_IDLE_SECONDS,
   deleteRemoteCredential,
   GLOBAL_PROJECT_FINGERPRINT,
   type HarnessType,
@@ -29,15 +30,24 @@ import {
   setRemoteUrl,
   syncWithRemote,
 } from "@huma/storage";
+import {
+  getLaunchAgentAutostartStatus,
+  installLaunchAgentAutostart,
+  uninstallLaunchAgentAutostart,
+} from "./autostart.ts";
 import { prepareCloudflareR2Bucket } from "./cf-mount.ts";
 import {
   getDaemonStatus,
+  pauseDaemon,
+  resumeDaemon,
   runDaemonForeground,
   runDaemonTick,
   startDetachedDaemon,
   stopDaemonProcess,
+  triggerDaemonSyncNow,
 } from "./daemon.ts";
 import {
+  formatAutostartStatusOutput,
   formatBidirectionalSyncOutput,
   formatBranchesOutput,
   formatCheckoutOutput,
@@ -45,11 +55,18 @@ import {
   formatDiffOutput,
   formatHarnessDetections,
   formatLogOutput,
+  formatMenubarStatusOutput,
   formatRemotesOutput,
   formatSessionsOutput,
   formatStatusOutput,
   formatSyncResultOutput,
 } from "./format.ts";
+import {
+  getMenubarStatus,
+  runMenubarForeground,
+  startDetachedMenubar,
+  stopMenubarProcess,
+} from "./menubar-macos.ts";
 import {
   getLocale,
   type MessageKey,
@@ -1111,6 +1128,24 @@ export function createProgram(): Command {
     });
 
   // huma daemon
+  const parseIdleSecondsOption = (rawValue: string | undefined, intervalSec: number): number => {
+    if (rawValue !== undefined) {
+      const parsed = Number.parseFloat(rawValue);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--idle-seconds",
+            value: String(rawValue),
+          }),
+        );
+      }
+      return parsed;
+    }
+    // Preserve backward-compatible immediate upload for sub-5s fast polling loops (e.g. --interval 1)
+    // when --idle-seconds is not explicitly provided; normal runs default to 60s idle auto-upload.
+    return intervalSec < 5 ? 0 : DEFAULT_DAEMON_IDLE_SECONDS;
+  };
+
   const daemonCmd = program
     .command("daemon")
     .description(t("cmd.daemon.desc"));
@@ -1119,9 +1154,14 @@ export function createProgram(): Command {
     .command("start")
     .description(t("cmd.daemon.start.desc"))
     .option("-i, --interval <seconds>", "Polling interval in seconds", "30")
+    .option(
+      "--idle-seconds <seconds>",
+      "Idle wait threshold in seconds before auto-uploading to remote (default: 60; 0 disables idle deferral)",
+    )
     .option("-r, --remote <name>", "Remote name to sync with automatically")
     .option("--no-push", "Only auto-snapshot locally without pushing to remote")
     .option("--foreground", "Run daemon in the foreground instead of detaching")
+    .option("--menubar", "Also launch the native macOS Menu Bar companion app")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -1135,24 +1175,51 @@ export function createProgram(): Command {
         );
       }
       const intervalMs = Math.round(seconds * 1000);
+      const idleSeconds = parseIdleSecondsOption(options.idleSeconds, seconds);
+      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
+      const resolvedHarnessHome =
+        harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined;
 
       if (options.foreground) {
+        if (options.menubar) {
+          await startDetachedMenubar(repo, {
+            humaHome: repo.paths.home,
+            harnessHome: resolvedHarnessHome,
+            withDaemon: false,
+          });
+        }
         await runDaemonForeground(repo, getRegistry(globals), {
           intervalMs,
+          idleSeconds,
           remoteName: options.remote,
           autoPush: options.push !== false,
         });
         return;
       }
 
-      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
       const report = await startDetachedDaemon(repo, {
         humaHome: repo.paths.home,
-        harnessHome: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
+        harnessHome: resolvedHarnessHome,
         intervalMs,
+        idleSeconds,
         remoteName: options.remote,
         autoPush: options.push !== false,
       });
+
+      if (options.menubar) {
+        const barRes = await startDetachedMenubar(repo, {
+          humaHome: repo.paths.home,
+          harnessHome: resolvedHarnessHome,
+          withDaemon: false,
+        });
+        const text = [
+          formatDaemonStatusOutput(report),
+          "",
+          formatMenubarStatusOutput(barRes.menubar, undefined, { compiled: barRes.compiled }),
+        ].join("\n");
+        emitOutput({ ...report, menubar: barRes.menubar }, text, globals.json);
+        return;
+      }
 
       emitOutput(report, formatDaemonStatusOutput(report), globals.json);
     });
@@ -1178,6 +1245,83 @@ export function createProgram(): Command {
       const repo = getRepo(globals);
       const report = getDaemonStatus(repo.paths);
       emitOutput(report, formatDaemonStatusOutput(report), globals.json);
+    });
+
+  daemonCmd
+    .command("pause")
+    .description(t("cmd.daemon.pause.desc"))
+    .action(async (_options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const res = await pauseDaemon(repo.paths);
+      const text = res.running
+        ? `${pc.yellow(t("daemon.pausedOk"))} ${t("daemon.stoppedPid", { pid: String(res.pid ?? "") })}`
+        : pc.yellow(t("daemon.pausedOk"));
+      emitOutput(res, text, globals.json);
+    });
+
+  daemonCmd
+    .command("resume")
+    .description(t("cmd.daemon.resume.desc"))
+    .action(async (_options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const res = await resumeDaemon(repo.paths);
+      const text = res.running
+        ? `${pc.green(t("daemon.resumedOk"))} ${t("daemon.stoppedPid", { pid: String(res.pid ?? "") })}`
+        : pc.green(t("daemon.resumedOk"));
+      emitOutput(res, text, globals.json);
+    });
+
+  daemonCmd
+    .command("sync-now")
+    .description(t("cmd.daemon.syncNow.desc"))
+    .option("-r, --remote <name>", "Remote name to sync with (when running direct tick)")
+    .option("--no-push", "Only ingest and commit locally (when running direct tick)")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const res = await triggerDaemonSyncNow(repo, getRegistry(globals), {
+        remoteName: options.remote,
+        autoPush: options.push !== false,
+      });
+
+      const lines: string[] = [];
+      if (res.mode === "daemon") {
+        lines.push(
+          res.completed
+            ? pc.green(t("daemon.syncNowCompleted", { pid: String(res.pid ?? "") }))
+            : pc.cyan(t("daemon.syncNowQueued", { pid: String(res.pid ?? "") })),
+        );
+      } else {
+        lines.push(pc.green(t("daemon.syncNowDirect")));
+      }
+
+      if (res.summary) {
+        lines.push(
+          t("daemon.tickIngested", {
+            created: res.summary.ingestedCreated,
+            updated: res.summary.ingestedUpdated,
+            turns: res.summary.turnsAdded,
+            artifacts: res.summary.artifactsWritten,
+          }),
+        );
+        lines.push(
+          `${t("daemon.tickCommitLabel")}${res.summary.committed ? pc.green(res.summary.commitSha?.slice(0, 7) ?? "ok") : pc.dim(t("daemon.tickNoChanges"))}`,
+        );
+        lines.push(
+          t("daemon.tickSync", {
+            remote: res.summary.remoteName ?? t("common.none"),
+            pulled: String(res.summary.pulled),
+            pushed: String(res.summary.pushed),
+            forked: res.summary.deviceBranchCreated
+              ? t("daemon.tickForked", { branch: res.summary.deviceBranchCreated })
+              : "",
+          }),
+        );
+      }
+
+      emitOutput(res, lines.join("\n"), globals.json);
     });
 
   daemonCmd
@@ -1213,21 +1357,232 @@ export function createProgram(): Command {
       emitOutput(summary, text, globals.json);
     });
 
-  // Hidden internal worker entrypoint for detached `huma daemon start`
+  // huma daemon autostart
+  const autostartCmd = daemonCmd
+    .command("autostart")
+    .description(t("cmd.daemon.autostart.desc"));
+
+  autostartCmd
+    .command("install")
+    .description(t("cmd.daemon.autostart.install.desc"))
+    .option("--menubar", "Also install Login Autostart LaunchAgent for the macOS Menu Bar app")
+    .option("-i, --interval <seconds>", "Polling interval in seconds", "30")
+    .option(
+      "--idle-seconds <seconds>",
+      "Idle wait threshold in seconds before auto-uploading to remote",
+      String(DEFAULT_DAEMON_IDLE_SECONDS),
+    )
+    .option("-r, --remote <name>", "Remote name to sync with automatically")
+    .option("--no-push", "Only auto-snapshot locally without pushing to remote")
+    .option("--dry-run", "Generate plist XML without writing files or calling launchctl")
+    .action((options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const seconds = Number.parseFloat(options.interval);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--interval",
+            value: String(options.interval),
+          }),
+        );
+      }
+      const idleSeconds = Number.parseFloat(options.idleSeconds);
+      if (!Number.isFinite(idleSeconds) || idleSeconds < 0) {
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--idle-seconds",
+            value: String(options.idleSeconds),
+          }),
+        );
+      }
+
+      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
+      const result = installLaunchAgentAutostart({
+        humaHome: repo.paths.home,
+        harnessHome: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
+        menubar: Boolean(options.menubar),
+        intervalMs: Math.round(seconds * 1000),
+        idleSeconds,
+        remoteName: options.remote,
+        autoPush: options.push !== false,
+        dryRun: Boolean(options.dryRun),
+      });
+
+      const lines = [
+        result.dryRun
+          ? pc.cyan(pc.bold(t("autostart.dryRun")))
+          : pc.green(pc.bold(t("autostart.installed"))),
+        `${t("autostart.daemonLabel")}${result.daemon.plistPath}`,
+      ];
+      if (result.menubar) {
+        lines.push(`${t("autostart.menubarLabel")}${result.menubar.plistPath}`);
+      }
+      emitOutput(result, lines.join("\n"), globals.json);
+    });
+
+  autostartCmd
+    .command("uninstall")
+    .description(t("cmd.daemon.autostart.uninstall.desc"))
+    .option("--dry-run", "Inspect what would be removed without touching files or launchctl")
+    .action((options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const result = uninstallLaunchAgentAutostart({
+        dryRun: Boolean(options.dryRun),
+      });
+      const anyFound = result.daemon.existed || result.menubar.existed;
+      const lines: string[] = [];
+      if (!anyFound) {
+        lines.push(pc.dim(t("autostart.noneInstalled")));
+      } else {
+        lines.push(pc.green(t("autostart.uninstalled")));
+        if (result.daemon.existed) {
+          lines.push(`${t("autostart.daemonLabel")}${pc.dim(result.daemon.plistPath)}`);
+        }
+        if (result.menubar.existed) {
+          lines.push(`${t("autostart.menubarLabel")}${pc.dim(result.menubar.plistPath)}`);
+        }
+      }
+      emitOutput(result, lines.join("\n"), globals.json);
+    });
+
+  autostartCmd
+    .command("status", { isDefault: true })
+    .description(t("cmd.daemon.autostart.status.desc"))
+    .action((_options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const status = getLaunchAgentAutostartStatus();
+      emitOutput(status, formatAutostartStatusOutput(status), globals.json);
+    });
+
+  // Hidden internal worker entrypoint for detached `huma daemon start` and LaunchAgent
   daemonCmd
     .command("_run", { hidden: true })
     .option("--interval-ms <ms>", "Polling interval in ms", "30000")
+    .option("--idle-seconds <seconds>", "Idle wait threshold in seconds")
     .option("-r, --remote <name>", "Remote name")
     .option("--no-push", "Disable remote sync")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
       const intervalMs = Number.parseInt(options.intervalMs, 10) || 30_000;
+      const parsedIdle =
+        options.idleSeconds !== undefined ? Number.parseFloat(options.idleSeconds) : undefined;
+      const idleSeconds =
+        parsedIdle !== undefined && Number.isFinite(parsedIdle) && parsedIdle >= 0
+          ? parsedIdle
+          : DEFAULT_DAEMON_IDLE_SECONDS;
       await runDaemonForeground(repo, getRegistry(globals), {
         intervalMs,
+        idleSeconds,
         remoteName: options.remote,
         autoPush: options.push !== false,
       });
+    });
+
+  // huma bar (alias: menubar) — Native macOS Menu Bar companion app
+  const barCmd = program
+    .command("bar")
+    .alias("menubar")
+    .description(t("cmd.bar.desc"));
+
+  barCmd
+    .command("start", { isDefault: true })
+    .description(t("cmd.bar.start.desc"))
+    .option("--with-daemon", "Also start the background huma daemon if not running", true)
+    .option("--no-daemon", "Start only the menu bar icon without starting the background daemon")
+    .option("-i, --interval <seconds>", "Daemon polling interval in seconds (if starting daemon)", "30")
+    .option(
+      "--idle-seconds <seconds>",
+      "Daemon idle upload threshold in seconds (if starting daemon)",
+    )
+    .option("-r, --remote <name>", "Remote name (if starting daemon)")
+    .option("--no-push", "Disable remote auto-push (if starting daemon)")
+    .option("--rebuild", "Force recompiling the cached native Swift Menu Bar binary")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const seconds = Number.parseFloat(options.interval);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "--interval",
+            value: String(options.interval),
+          }),
+        );
+      }
+      const idleSeconds = parseIdleSecondsOption(options.idleSeconds, seconds);
+      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
+      const resolvedHarnessHome =
+        harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined;
+      const withDaemon = options.daemon !== false && options.withDaemon !== false;
+
+      const res = await startDetachedMenubar(repo, {
+        humaHome: repo.paths.home,
+        harnessHome: resolvedHarnessHome,
+        withDaemon,
+        intervalMs: Math.round(seconds * 1000),
+        idleSeconds,
+        remoteName: options.remote,
+        autoPush: options.push !== false,
+        forceRebuild: Boolean(options.rebuild),
+      });
+
+      const blocks = [
+        formatMenubarStatusOutput(res.menubar, undefined, { compiled: res.compiled }),
+      ];
+      if (res.daemon) {
+        blocks.push("", formatDaemonStatusOutput(res.daemon));
+      }
+      emitOutput(res, blocks.join("\n"), globals.json);
+    });
+
+  barCmd
+    .command("stop")
+    .description(t("cmd.bar.stop.desc"))
+    .option("--with-daemon", "Also stop the background huma daemon")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const res = await stopMenubarProcess(repo.paths, {
+        withDaemon: Boolean(options.withDaemon),
+      });
+      const text = res.wasRunning
+        ? `${pc.green(t("bar.stoppedOk"))} ${t("daemon.stoppedPid", { pid: String(res.pid ?? "") })}`
+        : pc.dim(t("bar.notRunning"));
+      emitOutput(res, text, globals.json);
+    });
+
+  barCmd
+    .command("status")
+    .description(t("cmd.bar.status.desc"))
+    .action((_options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const menubar = getMenubarStatus(repo.paths);
+      const daemon = getDaemonStatus(repo.paths);
+      const text = [
+        formatMenubarStatusOutput(menubar),
+        "",
+        formatDaemonStatusOutput(daemon),
+      ].join("\n");
+      emitOutput({ ...menubar, daemon }, text, globals.json);
+    });
+
+  barCmd
+    .command("_run", { hidden: true })
+    .option("--rebuild", "Force recompiling cached Swift binary")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
+      const code = await runMenubarForeground(repo.paths, {
+        harnessHome: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
+        forceRebuild: Boolean(options.rebuild),
+      });
+      if (code !== 0) {
+        process.exitCode = code;
+      }
     });
 
   // huma session (manual IR authoring/inspection utilities)
@@ -1569,6 +1924,10 @@ export function createProgram(): Command {
         actionCommand.parent && actionCommand.parent !== program
           ? `${actionCommand.parent.name()} ${actionCommand.name()}`
           : actionCommand.name();
+
+      if (fullCommandName === "bar _run" || fullCommandName === "daemon _run") {
+        return;
+      }
 
       await maybeNotifyUpdate({
         humaHome: globals.home,
