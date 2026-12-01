@@ -12,7 +12,7 @@ const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf-8")) as
 };
 
 const REPO = "langchou/sgit";
-const NPM_PACKAGE_NAME = "@langchou/sgit";
+const NPM_PACKAGE_NAME = "sgit-cli";
 const VERSION = process.env.SGIT_RELEASE_VERSION?.replace(/^v/, "") || rootPkg.version;
 
 // Clean previous npm staging directory
@@ -93,14 +93,14 @@ function detectTarget() {
   if (osName === "darwin") osPart = "darwin";
   else if (osName === "linux") osPart = "linux";
   else {
-    throw new Error(\`Unsupported OS "\${osName}" for standalone binary. Install Bun (https://bun.sh) to run @langchou/sgit.\`);
+    throw new Error(\`Unsupported OS "\${osName}" for standalone binary. Install Bun (https://bun.sh) to run sgit-cli.\`);
   }
 
   let archPart;
   if (cpuArch === "arm64") archPart = "arm64";
   else if (cpuArch === "x64") archPart = "x64";
   else {
-    throw new Error(\`Unsupported CPU architecture "\${cpuArch}". Install Bun (https://bun.sh) to run @langchou/sgit.\`);
+    throw new Error(\`Unsupported CPU architecture "\${cpuArch}". Install Bun (https://bun.sh) to run sgit-cli.\`);
   }
 
   return \`\${osPart}-\${archPart}\`;

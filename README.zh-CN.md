@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/langchou/sgit/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/sgit/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/sgit/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/sgit/actions/workflows/release.yml)
-[![npm version](https://img.shields.io/npm/v/@langchou/sgit.svg)](https://www.npmjs.com/package/@langchou/sgit)
+[![npm version](https://img.shields.io/npm/v/sgit-cli.svg)](https://www.npmjs.com/package/sgit-cli)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) · **简体中文**
@@ -67,8 +67,8 @@ AI 辅助编程过程中沉淀了大量高价值上下文（架构取舍、排�
 ```text
 请帮我安装并配置 sgit（Git-Native AI Coding Session 版本控制工具）：
 1. 按本机环境优先选择以下任一方式全局安装 `sgit`：
-   - 已安装 Bun：`bun install -g @langchou/sgit`
-   - 已安装 npm：`npm install -g @langchou/sgit`
+   - 已安装 Bun：`bun install -g sgit-cli`
+   - 已安装 npm：`npm install -g sgit-cli`
    - 或免 Node/Bun 独立二进制脚本：`curl -fsSL https://raw.githubusercontent.com/langchou/sgit/main/install.sh | sh`
 2. 执行 `sgit --version` 确认安装成功（如用 install.sh 且提示未找到命令，将 ~/.local/bin 加入 PATH）。
 3. 执行 `sgit init` 初始化 ~/.sgit/ 并探测本机已安装的 AI Harness。
@@ -84,14 +84,14 @@ AI 辅助编程过程中沉淀了大量高价值上下文（架构取舍、排�
 
 ```bash
 # Bun 全局安装（直跑预打包 bundle，零额外下载）
-bun install -g @langchou/sgit
+bun install -g sgit-cli
 
 # npm 全局安装（有 Bun 直跑 bundle，纯 Node 机器自动拉取独立二进制）
-npm install -g @langchou/sgit
+npm install -g sgit-cli
 
 # 免安装直接运行
-bunx @langchou/sgit status
-npx @langchou/sgit status
+bunx sgit-cli status
+npx sgit-cli status
 ```
 
 ### 独立二进制一键安装（macOS / Linux，无需 Node 或 Bun）
@@ -292,7 +292,7 @@ bun install
 bun run typecheck    # 全仓 TypeScript 严格检查
 bun test             # 27 个隔离单元测试与集成测试
 bun run build:binary # 编译当前平台单文件二进制 (dist/sgit)
-bun run build:npm    # 生成可发布的 @langchou/sgit npm 包 (dist/npm)
+bun run build:npm    # 生成可发布的 sgit-cli npm 包 (dist/npm)
 ```
 
 欢迎提交 Issue 和 Pull Request！

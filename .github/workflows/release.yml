@@ -79,11 +79,11 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
       - run: bun install --frozen-lockfile || bun install
-      - name: Prepare @langchou/sgit npm package
+      - name: Prepare sgit-cli npm package
         env:
           SGIT_RELEASE_VERSION: ${{ github.ref_name }}
         run: bun run build:npm
-      - name: Publish @langchou/sgit to npm
+      - name: Publish sgit-cli to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |

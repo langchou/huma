@@ -8,7 +8,7 @@ Branch, checkpoint, diff, sync, and hand off AI coding conversations across mach
 
 [![CI](https://github.com/langchou/sgit/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/sgit/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/sgit/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/sgit/actions/workflows/release.yml)
-[![npm version](https://img.shields.io/npm/v/@langchou/sgit.svg)](https://www.npmjs.com/package/@langchou/sgit)
+[![npm version](https://img.shields.io/npm/v/sgit-cli.svg)](https://www.npmjs.com/package/sgit-cli)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** · [简体中文](./README.zh-CN.md)
@@ -67,8 +67,8 @@ Don't configure it by hand — paste this prompt directly into **Antigravity**, 
 ```text
 Please install and set up sgit (Git-native AI coding session version control) on my machine:
 1. Install the `sgit` CLI globally using the best option for this environment:
-   - With Bun: `bun install -g @langchou/sgit`
-   - With npm: `npm install -g @langchou/sgit`
+   - With Bun: `bun install -g sgit-cli`
+   - With npm: `npm install -g sgit-cli`
    - Or standalone binary (no Node/Bun needed): `curl -fsSL https://raw.githubusercontent.com/langchou/sgit/main/install.sh | sh`
 2. Verify installation with `sgit --version` (if installed via install.sh, ensure ~/.local/bin is in PATH).
 3. Run `sgit init` to initialize ~/.sgit/ and detect installed AI harnesses.
@@ -84,14 +84,14 @@ Please install and set up sgit (Git-native AI coding session version control) on
 
 ```bash
 # Global install via Bun (runs bundled CLI directly, zero extra download)
-bun install -g @langchou/sgit
+bun install -g sgit-cli
 
 # Global install via npm (uses Bun if available, or auto-fetches standalone binary on pure Node)
-npm install -g @langchou/sgit
+npm install -g sgit-cli
 
 # Or run without installing
-bunx @langchou/sgit status
-npx @langchou/sgit status
+bunx sgit-cli status
+npx sgit-cli status
 ```
 
 ### Standalone Binary Installer (macOS / Linux — No Node or Bun Required)
@@ -292,7 +292,7 @@ bun install
 bun run typecheck    # Strict TypeScript check across all workspaces
 bun test             # 27 hermetic unit & integration tests (isolated temp dirs)
 bun run build:binary # Compile standalone single-file executable (dist/sgit)
-bun run build:npm    # Stage publishable @langchou/sgit npm package (dist/npm)
+bun run build:npm    # Stage publishable sgit-cli npm package (dist/npm)
 ```
 
 Issues and PRs are welcome!
