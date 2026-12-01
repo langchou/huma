@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
   chmodSync,
@@ -9,6 +9,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { arch as osArch, platform as osPlatform } from "node:os";
@@ -136,7 +137,6 @@ export type UpdateMessageKey =
   | "assetLabel"
   | "checksumLabel"
   | "checksumVerified"
-  | "checksumSkipped"
   | "releaseLabel"
   | "commandLabel"
   | "runToUpgrade"
@@ -162,7 +162,6 @@ const UPDATE_MESSAGES: Record<UpdateLocale, MessageCatalog> = {
     assetLabel: "Asset:",
     checksumLabel: "Checksum:",
     checksumVerified: "verified (sha256: {{hash}})",
-    checksumSkipped: "no checksums.txt in release (sha256: {{hash}})",
     releaseLabel: "Release:",
     commandLabel: "Command:",
     runToUpgrade: 'Run "huma update" to install {{tag}}.',
@@ -185,7 +184,6 @@ const UPDATE_MESSAGES: Record<UpdateLocale, MessageCatalog> = {
     assetLabel: "下载文件:",
     checksumLabel: "SHA-256:",
     checksumVerified: "校验通过 ({{hash}})",
-    checksumSkipped: "发布页无 checksums.txt ({{hash}})",
     releaseLabel: "发布页面:",
     commandLabel: "执行命令:",
     runToUpgrade: '运行 "huma update" 以安装 {{tag}}。',
@@ -734,9 +732,117 @@ interface GitHubReleasePayload {
   message?: unknown;
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
+
+export function validateRepoSlug(raw: string): string {
+  const trimmed = raw.trim();
+  if (!REPO_SLUG_REGEX.test(trimmed)) {
+    throw new Error(`Invalid GitHub repository "${raw}": expected "<owner>/<repo>" format.`);
+  }
+  const [owner, name] = trimmed.split("/");
+  if (!owner || !name || owner === "." || owner === ".." || name === "." || name === "..") {
+    throw new Error(`Invalid GitHub repository "${raw}": path traversal segments are not allowed.`);
+  }
+  return trimmed;
+}
+
+export function validateReleaseUrl(urlString: string, label: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlString);
+  } catch {
+    throw new Error(`Invalid ${label} URL: "${urlString}".`);
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (parsed.protocol === "https:") {
+    return parsed;
+  }
+  if (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(hostname)) {
+    return parsed;
+  }
+  throw new Error(
+    `Refusing insecure ${label} URL "${urlString}": only https: (or http: on loopback for testing) is allowed.`,
+  );
+}
+
+function validateRedirectResponseUrl(requestUrl: URL, responseUrl: string | undefined, label: string): void {
+  if (!responseUrl || responseUrl.trim().length === 0) {
+    return;
+  }
+  const finalUrl = validateReleaseUrl(responseUrl, `redirected ${label}`);
+  if (requestUrl.protocol === "https:" && finalUrl.protocol !== "https:") {
+    throw new Error(
+      `Refusing protocol downgrade on ${label} redirect from ${requestUrl.href} to ${finalUrl.href}.`,
+    );
+  }
+}
+
+async function fetchWithSafeRedirects(
+  urlString: string,
+  options: {
+    label: string;
+    headers: Record<string, string>;
+    timeoutMs: number;
+    fetchImpl: typeof fetch;
+  },
+): Promise<Response> {
+  let currentUrl = validateReleaseUrl(urlString, options.label);
+  const hopHeaders: Record<string, string> = { ...options.headers };
+
+  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+    let response: Response;
+    try {
+      response = await options.fetchImpl(currentUrl.href, {
+        headers: hopHeaders,
+        redirect: "manual",
+        signal: AbortSignal.timeout(options.timeoutMs),
+      });
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`Failed to fetch ${options.label} from ${currentUrl.href}: ${detail}`);
+    }
+
+    if (REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get("location");
+      if (!location) {
+        return response;
+      }
+      if (redirects >= MAX_REDIRECTS) {
+        throw new Error(`Too many redirects while fetching ${options.label} from ${urlString}.`);
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new Error(`Invalid redirect location "${location}" while fetching ${options.label}.`);
+      }
+      validateReleaseUrl(nextUrl.href, `redirected ${options.label}`);
+      if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
+        throw new Error(
+          `Refusing protocol downgrade on ${options.label} redirect from ${currentUrl.href} to ${nextUrl.href}.`,
+        );
+      }
+      if (nextUrl.origin !== currentUrl.origin) {
+        delete hopHeaders.Authorization;
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    validateRedirectResponseUrl(currentUrl, response.url, options.label);
+    return response;
+  }
+
+  throw new Error(`Too many redirects while fetching ${options.label} from ${urlString}.`);
+}
+
 function isGitHubApiHost(urlString: string): boolean {
   try {
-    return new URL(urlString).hostname === "api.github.com";
+    const parsed = new URL(urlString);
+    return parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "api.github.com";
   } catch {
     return false;
   }
@@ -744,20 +850,37 @@ function isGitHubApiHost(urlString: string): boolean {
 
 export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<ReleaseInfo> {
   const env = options?.env ?? process.env;
-  const repo = (options?.repo ?? env.HUMA_REPO ?? DEFAULT_HUMA_REPO).trim();
+  const repo = validateRepoSlug(options?.repo ?? env.HUMA_REPO ?? DEFAULT_HUMA_REPO);
   const apiBase = (options?.apiBase ?? env.HUMA_RELEASES_API_URL ?? DEFAULT_GITHUB_API_BASE)
     .trim()
     .replace(/\/+$/, "");
+  validateReleaseUrl(apiBase, "releases API base");
+
   const downloadBaseRaw = options?.downloadBase ?? env.HUMA_RELEASES_DOWNLOAD_BASE;
   const downloadBase = downloadBaseRaw?.trim() ? downloadBaseRaw.trim().replace(/\/+$/, "") : undefined;
+  if (downloadBase) {
+    validateReleaseUrl(downloadBase, "releases download base");
+  }
+
   const timeoutMs = options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
   const currentVersion = options?.currentVersion ?? getCurrentVersion(env);
 
-  const requestedTag = options?.version ? toReleaseTag(options.version) : undefined;
+  let requestedTag: string | undefined;
+  if (options?.version !== undefined) {
+    const trimmedVersion = options.version.trim();
+    if (!isValidSemver(trimmedVersion)) {
+      throw new Error(
+        `Invalid release version "${options.version}": expected a valid semver tag such as v0.2.2.`,
+      );
+    }
+    requestedTag = toReleaseTag(trimmedVersion);
+  }
+
   const endpoint = requestedTag
     ? `${apiBase}/repos/${repo}/releases/tags/${encodeURIComponent(requestedTag)}`
     : `${apiBase}/repos/${repo}/releases/latest`;
+  validateReleaseUrl(endpoint, "release endpoint");
 
   const headers: Record<string, string> = {
     Accept: "application/vnd.github+json",
@@ -771,17 +894,12 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     headers.Authorization = `Bearer ${token.trim()}`;
   }
 
-  let response: Response;
-  try {
-    response = await fetchImpl(endpoint, {
-      headers,
-      redirect: "follow",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to fetch release metadata from ${endpoint}: ${detail}`);
-  }
+  const response = await fetchWithSafeRedirects(endpoint, {
+    label: "release metadata",
+    headers,
+    timeoutMs,
+    fetchImpl,
+  });
 
   if (!response.ok) {
     let apiMessage = "";
@@ -820,10 +938,17 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
   const publishedAt = typeof payload.published_at === "string" && payload.published_at.trim()
     ? payload.published_at.trim()
     : null;
-  const htmlUrl =
-    typeof payload.html_url === "string" && payload.html_url.trim().length > 0
-      ? payload.html_url.trim()
-      : `https://github.com/${repo}/releases/tag/${encodeURIComponent(tagName)}`;
+  const fallbackHtmlUrl = `https://github.com/${repo}/releases/tag/${encodeURIComponent(tagName)}`;
+  let htmlUrl = fallbackHtmlUrl;
+  if (typeof payload.html_url === "string" && payload.html_url.trim().length > 0) {
+    const candidateHtmlUrl = payload.html_url.trim();
+    try {
+      validateReleaseUrl(candidateHtmlUrl, "release page");
+      htmlUrl = candidateHtmlUrl;
+    } catch {
+      htmlUrl = fallbackHtmlUrl;
+    }
+  }
 
   const rawAssets = Array.isArray(payload.assets) ? (payload.assets as GitHubReleaseAssetPayload[]) : [];
   const assets: ReleaseAsset[] = [];
@@ -1015,19 +1140,16 @@ async function downloadBytes(
   url: string,
   options: { fetchImpl: typeof fetch; timeoutMs: number; currentVersion: string },
 ): Promise<Uint8Array> {
-  let response: Response;
-  try {
-    response = await options.fetchImpl(url, {
-      headers: {
-        "User-Agent": `huma-cli/${options.currentVersion}`,
-      },
-      redirect: "follow",
-      signal: AbortSignal.timeout(options.timeoutMs),
-    });
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to download ${url}: ${detail}`);
-  }
+  validateReleaseUrl(url, "asset download");
+
+  const response = await fetchWithSafeRedirects(url, {
+    label: "asset download",
+    headers: {
+      "User-Agent": `huma-cli/${options.currentVersion}`,
+    },
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+  });
 
   if (!response.ok) {
     throw new Error(`Failed to download ${url}: HTTP ${response.status}.`);
@@ -1056,6 +1178,13 @@ function resolveWritableBinaryTarget(rawPath: string): string {
     throw new Error(`Target binary directory does not exist: ${parentDir}`);
   }
 
+  if (existsSync(targetPath)) {
+    const stats = statSync(targetPath);
+    if (!stats.isFile()) {
+      throw new Error(`Target executable path is not a regular file: ${targetPath}`);
+    }
+  }
+
   try {
     accessSync(parentDir, fsConstants.W_OK);
     if (existsSync(targetPath)) {
@@ -1071,16 +1200,22 @@ function resolveWritableBinaryTarget(rawPath: string): string {
 }
 
 function writeBinaryAtomically(targetPath: string, bytes: Uint8Array): void {
-  const tmpPath = `${targetPath}.tmp.${process.pid}`;
+  const suffix = randomBytes(6).toString("hex");
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${suffix}`;
+  let created = false;
   try {
-    writeFileSync(tmpPath, bytes, { mode: 0o755 });
+    writeFileSync(tmpPath, bytes, { mode: 0o755, flag: "wx" });
+    created = true;
     chmodSync(tmpPath, 0o755);
     renameSync(tmpPath, targetPath);
   } catch (error: unknown) {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore cleanup error
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (created || (code && code !== "EEXIST")) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
     }
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(`Failed to replace binary at ${targetPath}: ${detail}`);
@@ -1129,15 +1264,25 @@ export function readUpdateCheckCache(humaHome?: string): UpdateCheckCache | null
 export function writeUpdateCheckCache(cache: UpdateCheckCache, humaHome?: string): void {
   const cachePath = getUpdateCheckCachePath(humaHome);
   mkdirSync(dirname(cachePath), { recursive: true });
-  const tmpPath = `${cachePath}.tmp.${process.pid}`;
+  const suffix = randomBytes(6).toString("hex");
+  const tmpPath = `${cachePath}.tmp.${process.pid}.${suffix}`;
+  let created = false;
   try {
-    writeFileSync(tmpPath, `${JSON.stringify(cache, null, 2)}\n`, "utf-8");
+    writeFileSync(tmpPath, `${JSON.stringify(cache, null, 2)}\n`, {
+      encoding: "utf-8",
+      mode: 0o600,
+      flag: "wx",
+    });
+    created = true;
     renameSync(tmpPath, cachePath);
-  } catch {
-    try {
-      rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore cleanup failure
+  } catch (error: unknown) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (created || (code && code !== "EEXIST")) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
     }
   }
 }
@@ -1445,6 +1590,9 @@ export async function performSelfUpdate(
 
   // Handle npm / bun global package installs
   if (installInfo.method === "bun" || installInfo.method === "npm") {
+    if (!isValidSemver(release.version)) {
+      throw new Error(`Refusing package manager update: invalid release version "${release.version}".`);
+    }
     const pmArgs = [installInfo.method, "install", "-g", `huma-git@${release.version}`];
     const command = pmArgs.join(" ");
     if (dryRun) {
@@ -1497,6 +1645,16 @@ export async function performSelfUpdate(
     );
   }
 
+  const checksumsAsset = release.assets.find((a) => a.name === "checksums.txt");
+  if (!checksumsAsset) {
+    throw new Error(
+      `Release ${release.tagName} does not contain checksums.txt; refusing unverified binary update.`,
+    );
+  }
+
+  // Validate target path (must be writable regular file, not a directory) before downloading
+  const writableTarget = resolveWritableBinaryTarget(installInfo.executablePath);
+
   const downloadTimeoutMs = options?.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
   const binaryBytes = await downloadBytes(binaryAsset.browserDownloadUrl, {
     fetchImpl,
@@ -1505,30 +1663,24 @@ export async function performSelfUpdate(
   });
 
   const actualSha256 = computeSha256(binaryBytes);
-  let checksumVerified = false;
 
-  const checksumsAsset = release.assets.find((a) => a.name === "checksums.txt");
-  if (checksumsAsset) {
-    const checksumsBytes = await downloadBytes(checksumsAsset.browserDownloadUrl, {
-      fetchImpl,
-      timeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
-      currentVersion,
-    });
-    const checksumsText = new TextDecoder("utf-8").decode(checksumsBytes);
-    const checksumsMap = parseChecksumsFile(checksumsText);
-    const expectedSha256 = checksumsMap.get(assetName);
-    if (!expectedSha256) {
-      throw new Error(`SHA-256 checksum entry for "${assetName}" was not found in checksums.txt.`);
-    }
-    if (expectedSha256 !== actualSha256) {
-      throw new Error(
-        `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}. Aborting update.`,
-      );
-    }
-    checksumVerified = true;
+  const checksumsBytes = await downloadBytes(checksumsAsset.browserDownloadUrl, {
+    fetchImpl,
+    timeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+    currentVersion,
+  });
+  const checksumsText = new TextDecoder("utf-8").decode(checksumsBytes);
+  const checksumsMap = parseChecksumsFile(checksumsText);
+  const expectedSha256 = checksumsMap.get(assetName);
+  if (!expectedSha256) {
+    throw new Error(`SHA-256 checksum entry for "${assetName}" was not found in checksums.txt.`);
   }
-
-  const writableTarget = resolveWritableBinaryTarget(installInfo.executablePath);
+  if (expectedSha256 !== actualSha256) {
+    throw new Error(
+      `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}. Aborting update.`,
+    );
+  }
+  const checksumVerified = true;
 
   if (dryRun) {
     return {
@@ -1624,11 +1776,9 @@ export function formatSelfUpdateOutput(
         const sizePart = result.assetSize !== undefined ? ` (${formatAssetSize(result.assetSize)})` : "";
         lines.push(`  ${translateUpdate("assetLabel", locale)} ${result.assetName}${pc.dim(sizePart)}`);
       }
-      if (result.sha256) {
+      if (result.sha256 && result.checksumVerified) {
         const shortHash = `${result.sha256.slice(0, 16)}...`;
-        const checksumText = result.checksumVerified
-          ? pc.green(translateUpdate("checksumVerified", locale, { hash: shortHash }))
-          : pc.yellow(translateUpdate("checksumSkipped", locale, { hash: shortHash }));
+        const checksumText = pc.green(translateUpdate("checksumVerified", locale, { hash: shortHash }));
         lines.push(`  ${translateUpdate("checksumLabel", locale)} ${checksumText}`);
       }
     } else if (result.command) {

@@ -31,6 +31,8 @@ import {
   readUpdateCheckCache,
   resolveUpdateLocale,
   SOURCE_UPDATE_COMMAND,
+  validateReleaseUrl,
+  validateRepoSlug,
   writeUpdateCheckCache,
 } from "../src/update.ts";
 
@@ -66,7 +68,16 @@ const BILINGUAL_RELEASE_BODY = `<!-- lang:en -->
 interface MockServerState {
   latestTag: string;
   latestBody: string;
-  latestAssetsMode: "valid" | "bad-checksum" | "missing-checksum-entry" | "empty-binary" | "no-checksums";
+  latestAssetsMode:
+    | "valid"
+    | "bad-checksum"
+    | "missing-checksum-entry"
+    | "empty-binary"
+    | "no-checksums"
+    | "insecure-asset-url"
+    | "redirect-insecure"
+    | "redirect-loopback";
+  latestHtmlUrl: string | null;
   apiStatus: number;
   apiDelayMs: number;
   latestRequestCount: number;
@@ -81,6 +92,7 @@ const mockState: MockServerState = {
   latestTag: "v0.3.0",
   latestBody: BILINGUAL_RELEASE_BODY,
   latestAssetsMode: "valid",
+  latestHtmlUrl: null,
   apiStatus: 200,
   apiDelayMs: 0,
   latestRequestCount: 0,
@@ -101,6 +113,7 @@ function resetMockState(): void {
   mockState.latestTag = "v0.3.0";
   mockState.latestBody = BILINGUAL_RELEASE_BODY;
   mockState.latestAssetsMode = "valid";
+  mockState.latestHtmlUrl = null;
   mockState.apiStatus = 200;
   mockState.apiDelayMs = 0;
   mockState.latestRequestCount = 0;
@@ -109,6 +122,11 @@ function resetMockState(): void {
 }
 
 function buildMockReleaseJson(tag: string, body: string, baseUrl: string) {
+  const binaryUrl =
+    mockState.latestAssetsMode === "insecure-asset-url"
+      ? `http://evil.example/downloads/${tag}/${CURRENT_PLATFORM_ASSET}`
+      : `${baseUrl}/downloads/${tag}/${CURRENT_PLATFORM_ASSET}`;
+
   const assets: Array<{
     name: string;
     browser_download_url: string;
@@ -117,7 +135,7 @@ function buildMockReleaseJson(tag: string, body: string, baseUrl: string) {
   }> = [
     {
       name: CURRENT_PLATFORM_ASSET,
-      browser_download_url: `${baseUrl}/downloads/${tag}/${CURRENT_PLATFORM_ASSET}`,
+      browser_download_url: binaryUrl,
       size: mockState.binaryPayload.byteLength,
       content_type: "application/octet-stream",
     },
@@ -137,7 +155,7 @@ function buildMockReleaseJson(tag: string, body: string, baseUrl: string) {
     name: `huma ${tag}`,
     body,
     published_at: "2026-04-15T10:30:00Z",
-    html_url: `https://github.com/langchou/huma/releases/tag/${tag}`,
+    html_url: mockState.latestHtmlUrl ?? `https://github.com/langchou/huma/releases/tag/${tag}`,
     prerelease: tag.includes("-"),
     assets,
   };
@@ -175,8 +193,32 @@ beforeAll(() => {
         return Response.json({ message: "Not Found" }, { status: 404 });
       }
 
+      if (path.startsWith("/alt-downloads/")) {
+        const fileName = path.slice("/alt-downloads/".length);
+        if (fileName === CURRENT_PLATFORM_ASSET) {
+          mockState.downloadRequestCount += 1;
+          return new Response(mockState.binaryPayload, { status: 200 });
+        }
+        if (fileName === "checksums.txt") {
+          const realHash = computeSha256(mockState.binaryPayload);
+          return new Response(`${realHash}  ${CURRENT_PLATFORM_ASSET}\n`, { status: 200 });
+        }
+      }
+
       if (path.endsWith(`/${CURRENT_PLATFORM_ASSET}`)) {
         mockState.downloadRequestCount += 1;
+        if (mockState.latestAssetsMode === "redirect-insecure") {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `http://evil.example/${CURRENT_PLATFORM_ASSET}` },
+          });
+        }
+        if (mockState.latestAssetsMode === "redirect-loopback") {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: `/alt-downloads/${CURRENT_PLATFORM_ASSET}` },
+          });
+        }
         if (mockState.latestAssetsMode === "empty-binary") {
           return new Response(new Uint8Array(0), { status: 200 });
         }
@@ -196,18 +238,6 @@ beforeAll(() => {
           return new Response(`${realHash}  huma-other-arch\n`, { status: 200 });
         }
         return new Response(`${realHash}  ${CURRENT_PLATFORM_ASSET}\n`, { status: 200 });
-      }
-
-      if (path.startsWith("/alt-downloads/")) {
-        const fileName = path.slice("/alt-downloads/".length);
-        if (fileName === CURRENT_PLATFORM_ASSET) {
-          mockState.downloadRequestCount += 1;
-          return new Response(mockState.binaryPayload, { status: 200 });
-        }
-        if (fileName === "checksums.txt") {
-          const realHash = computeSha256(mockState.binaryPayload);
-          return new Response(`${realHash}  ${CURRENT_PLATFORM_ASSET}\n`, { status: 200 });
-        }
       }
 
       return new Response("Not Found", { status: 404 });
@@ -608,12 +638,26 @@ describe("huma update CLI and self-update engine", () => {
     expect(readdirSync(binDir)).toEqual(["huma"]);
   });
 
-  test("fails closed on empty binary download or missing checksum entry", async () => {
+  test("fails closed on missing checksums.txt, empty binary download, or missing checksum entry", async () => {
     const humaHome = createTempDir("huma-failclosed-home-");
     const binDir = createTempDir("huma-failclosed-bin-");
     const dummyBinary = join(binDir, "huma");
     writeFileSync(dummyBinary, "original");
     chmodSync(dummyBinary, 0o755);
+
+    // Missing checksums.txt asset MUST refuse update without touching binary or downloading asset
+    mockState.latestAssetsMode = "no-checksums";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/checksums\.txt/i);
+    expect(mockState.downloadRequestCount).toBe(0);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original");
 
     mockState.latestAssetsMode = "empty-binary";
     await expect(
@@ -638,6 +682,150 @@ describe("huma update CLI and self-update engine", () => {
       }),
     ).rejects.toThrow(/not found in checksums\.txt/i);
     expect(readFileSync(dummyBinary, "utf-8")).toBe("original");
+  });
+
+  test("enforces HTTPS URL validation, blocks insecure redirects/downgrades, validates repo/--version, and rejects directory targets", async () => {
+    const humaHome = createTempDir("huma-sec-home-");
+    const binDir = createTempDir("huma-sec-bin-");
+    const dummyBinary = join(binDir, "huma");
+    writeFileSync(dummyBinary, "original-binary");
+    chmodSync(dummyBinary, 0o755);
+
+    // 1. URL validator allows https and loopback http, rejects remote http / non-http schemes
+    expect(validateReleaseUrl("https://api.github.com/repos/langchou/huma", "api").protocol).toBe("https:");
+    expect(validateReleaseUrl("http://127.0.0.1:8080/test", "api").hostname).toBe("127.0.0.1");
+    expect(validateReleaseUrl("http://localhost:8080/test", "api").hostname).toBe("localhost");
+    expect(validateReleaseUrl("http://[::1]:8080/test", "api").protocol).toBe("http:");
+    expect(() => validateReleaseUrl("http://api.github.com", "api")).toThrow(/Refusing insecure/);
+    expect(() => validateReleaseUrl("file:///etc/passwd", "api")).toThrow(/Refusing insecure/);
+    expect(() => validateReleaseUrl("javascript:alert(1)", "api")).toThrow(/Refusing insecure/);
+
+    // 2. Repo slug validator rejects path traversal and malformed inputs before making any request
+    expect(validateRepoSlug("langchou/huma")).toBe("langchou/huma");
+    expect(validateRepoSlug("my-org/huma.cli_2")).toBe("my-org/huma.cli_2");
+    for (const badRepo of ["a/b/../../user", "../evil", "owner/..", "./repo", "owner/repo?x=1", "just-one"]) {
+      await expect(
+        fetchReleaseInfo({
+          apiBase: serverBaseUrl,
+          repo: badRepo,
+        }),
+      ).rejects.toThrow(/Invalid GitHub repository/);
+    }
+    expect(mockState.latestRequestCount).toBe(0);
+
+    // 3. Invalid --version rejected before making any API request
+    for (const badVersion of ["../latest", "latest", "0.2.2; rm -rf /", "0.2"]) {
+      await expect(
+        fetchReleaseInfo({
+          apiBase: serverBaseUrl,
+          version: badVersion,
+        }),
+      ).rejects.toThrow(/Invalid release version/);
+    }
+    expect(mockState.latestRequestCount).toBe(0);
+
+    // 4. Non-HTTPS apiBase and downloadBase rejected; GITHUB_TOKEN never sent over HTTP
+    let fetchCalled = false;
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "http://api.github.com",
+        env: { GITHUB_TOKEN: "ghp_secret_must_not_leak" },
+        fetchImpl: (async () => {
+          fetchCalled = true;
+          return new Response("{}");
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Refusing insecure/);
+    expect(fetchCalled).toBe(false);
+
+    await expect(
+      fetchReleaseInfo({
+        apiBase: serverBaseUrl,
+        downloadBase: "http://evil.example/downloads",
+      }),
+    ).rejects.toThrow(/Refusing insecure/);
+
+    // 5. Malicious html_url in payload falls back safely to https://github.com/...
+    mockState.latestHtmlUrl = "javascript:alert(1)";
+    const safeHtmlRelease = await fetchReleaseInfo({ apiBase: serverBaseUrl });
+    expect(safeHtmlRelease.htmlUrl).toBe("https://github.com/langchou/huma/releases/tag/v0.3.0");
+    mockState.latestHtmlUrl = null;
+
+    // 6. Untrusted non-HTTPS browser_download_url rejected before download
+    mockState.latestAssetsMode = "insecure-asset-url";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/Refusing insecure asset download URL/);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original-binary");
+
+    // 7. HTTP 302 redirect to remote non-HTTPS host rejected without contacting remote host
+    mockState.latestAssetsMode = "redirect-insecure";
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: dummyBinary,
+      }),
+    ).rejects.toThrow(/Refusing insecure redirected asset download URL/);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe("original-binary");
+
+    // 8. HTTPS -> HTTP protocol downgrade (even to loopback) rejected on both Location and response.url
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "https://api.github.com",
+        fetchImpl: (async () =>
+          new Response(null, {
+            status: 302,
+            headers: { Location: "http://127.0.0.1:9999/downgrade" },
+          })) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Refusing protocol downgrade/);
+
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "https://api.github.com",
+        fetchImpl: (async () => {
+          const res = new Response(JSON.stringify({ tag_name: "v0.3.0" }), { status: 200 });
+          Object.defineProperty(res, "url", { value: "http://127.0.0.1:9999/downgraded" });
+          return res;
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/Refusing protocol downgrade/);
+
+    // 9. Safe loopback redirect succeeds end-to-end
+    mockState.latestAssetsMode = "redirect-loopback";
+    const redirOk = await performSelfUpdate({
+      humaHome,
+      apiBase: serverBaseUrl,
+      currentVersion: "0.2.1",
+      installMethod: "standalone-binary",
+      binaryPath: dummyBinary,
+    });
+    expect(redirOk.updated).toBe(true);
+    expect(redirOk.checksumVerified).toBe(true);
+    expect(readFileSync(dummyBinary, "utf-8")).toBe(new TextDecoder().decode(mockState.binaryPayload));
+
+    // 10. Directory target path fails cleanly BEFORE downloading any assets
+    mockState.latestAssetsMode = "valid";
+    mockState.downloadRequestCount = 0;
+    await expect(
+      performSelfUpdate({
+        humaHome,
+        apiBase: serverBaseUrl,
+        currentVersion: "0.2.1",
+        installMethod: "standalone-binary",
+        binaryPath: binDir,
+      }),
+    ).rejects.toThrow(/not a regular file/i);
+    expect(mockState.downloadRequestCount).toBe(0);
   });
 
   test("skips reinstall when already up to date and reinstalls when --force is passed", async () => {
