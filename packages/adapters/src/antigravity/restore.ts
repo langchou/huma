@@ -1,8 +1,11 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import {
   type HistoricalSessionSnapshot,
   materializeHandoffBundle,
 } from "@huma/core";
 import type { RestoreSessionOptions, RestoreSessionResult } from "../types.ts";
+import { restoreAntigravityNativeMirror } from "./native-mirror.ts";
 
 export interface ConversationServiceConfig {
   lsAddress: string;
@@ -87,16 +90,23 @@ export async function restoreToAntigravity(
   snapshot: HistoricalSessionSnapshot,
   options: RestoreSessionOptions,
   deps?: {
+    antigravityDir?: string;
     env?: Record<string, string | undefined>;
     fetchImpl?: typeof fetch;
   },
 ): Promise<RestoreSessionResult> {
+  const requestedMode = options.mode ?? "auto";
+
+  if (requestedMode === "native") {
+    const antigravityDir = deps?.antigravityDir ?? join(homedir(), ".gemini", "antigravity");
+    return restoreAntigravityNativeMirror(antigravityDir, snapshot, options);
+  }
+
   const handoffBundle = materializeHandoffBundle(options.paths, snapshot, {
     outDir: options.outDir,
     targetHarness: "antigravity",
   });
 
-  const requestedMode = options.mode ?? "auto";
   const envConfig = detectConversationServiceEnv(deps?.env);
   const launchCommand = buildAgyLaunchCommand(handoffBundle.handoffPath, options.targetProjectPath);
 

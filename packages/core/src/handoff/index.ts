@@ -187,6 +187,10 @@ export function materializeHandoffBundle(
     if (!safeRel || safeRel === ".." || safeRel.startsWith("../")) {
       continue;
     }
+    // Skip internal native-mirror artifacts when materializing human-facing HANDOFF.md bundles
+    if (safeRel === ".huma-native" || safeRel.startsWith(".huma-native/")) {
+      continue;
+    }
 
     if (art.content === null || art.missingBlob) {
       missingBlobs.push(safeRel);

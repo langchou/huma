@@ -59,18 +59,21 @@ export interface ExportSessionOptions {
 export interface RestoreSessionOptions {
   paths: HumaPaths;
   targetProjectPath?: string | null;
-  mode?: "auto" | "conversation-service" | "handoff" | "agy-cli";
+  mode?: "auto" | "native" | "conversation-service" | "handoff" | "agy-cli";
   model?: string;
   projectId?: string;
   outDir?: string;
   dryRun?: boolean;
   noPrompt?: boolean;
+  force?: boolean;
 }
 
 export interface RestoreSessionResult {
   harness: HarnessType | "handoff";
-  mode: "conversation-service" | "handoff" | "agy-cli";
+  mode: "native" | "conversation-service" | "handoff" | "agy-cli";
   conversationId?: string;
+  nativePath?: string;
+  backupPath?: string;
   handoffBundle: HandoffBundleResult;
   launchCommand?: string;
   instructions: string;

@@ -13,6 +13,7 @@ import type {
   RestoreSessionResult,
 } from "../types.ts";
 import { collectAntigravityArtifacts, synthesizeAntigravityContext } from "./artifacts.ts";
+import { collectAntigravityNativeMirror } from "./native-mirror.ts";
 import { restoreToAntigravity } from "./restore.ts";
 import {
   type AntigravitySummaryRow,
@@ -199,7 +200,13 @@ export class AntigravityAdapter implements HarnessAdapter {
       includeSystemMessages: options?.includeSystemMessages,
     });
 
-    const artifacts = collectAntigravityArtifacts(brainConvDir);
+    const userArtifacts = collectAntigravityArtifacts(brainConvDir);
+    const nativeMirrorArtifacts = collectAntigravityNativeMirror(
+      this.antigravityDir,
+      conversationId,
+      dbRow,
+    );
+    const artifacts = [...userArtifacts, ...nativeMirrorArtifacts];
     const title = deriveFallbackTitle(dbRow, transcript.firstUserPrompt, conversationId);
     const projectPath = dbRow?.workspacePaths[0] ?? null;
 
@@ -208,7 +215,7 @@ export class AntigravityAdapter implements HarnessAdapter {
       conversationId,
       projectPath,
       transcript,
-      artifacts,
+      artifacts: userArtifacts,
     });
 
     const now = new Date().toISOString();
@@ -250,6 +257,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     options: RestoreSessionOptions,
   ): Promise<RestoreSessionResult> {
     return restoreToAntigravity(snapshot, options, {
+      antigravityDir: this.antigravityDir,
       env: this.env,
       fetchImpl: this.fetchImpl,
     });

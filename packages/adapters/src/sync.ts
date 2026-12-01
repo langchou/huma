@@ -234,6 +234,7 @@ export interface CheckoutSessionOptions {
   outDir?: string;
   dryRun?: boolean;
   noPrompt?: boolean;
+  force?: boolean;
 }
 
 function buildGenericLaunchHint(
@@ -391,6 +392,7 @@ export async function checkoutRefOrSession(
         outDir: options.outDir,
         dryRun: options.dryRun,
         noPrompt: options.noPrompt,
+        force: options.force,
       });
       return { kind: "session_restored", snapshot, restore };
     }

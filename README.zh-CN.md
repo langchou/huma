@@ -252,11 +252,11 @@ huma diff main exp/graphql --raw
 # 查看分支树与里程碑历史
 huma log --graph --all
 
-# 还原当前或历史 Checkpoint 会话（支持 Antigravity 与跨 Harness 便携 Handoff）
-huma checkout my-session-slug
+# 还原当前或历史 Checkpoint 会话（支持原生可回翻历史记录）
+huma checkout my-session-slug --to claude-code   # 原生写回 ~/.claude/projects/ JSONL（claude --resume 直接往回翻）
+huma checkout my-session-slug --to codex         # 原生写回 ~/.codex/sessions/ rollout（codex resume 直接往回翻）
+huma checkout my-session-slug --mode native      # 实验性 Antigravity 原生 .pb + SQLite 镜像恢复（自动备份 + 路径重映射）
 huma checkout v1-spec:my-session-slug --handoff-only
-huma checkout my-session-slug --to claude-code
-huma checkout my-session-slug --to codex
 ```
 
 <details>
@@ -278,7 +278,8 @@ huma checkout my-session-slug --to codex
 | `huma branch [name] [fromRef] [-c \| -s \| -d]` | 列举、创建、切换或删除会话分支 |
 | `huma diff [refA] [refB] [--raw] [--project]` | 语义对比 Project / Session / Turns / Artifacts / `context.md` |
 | `huma log [--graph] [--all] [--project] [--oneline]` | 查看提交历史与里程碑 |
-| `huma checkout <target> [--to <harness>] [--handoff-only]` | 还原当前或 `<ref>:<slug>` 历史会话，或切换分支 |
+| `huma setup antigravity` | 安装内置 Antigravity Skill（`~/.gemini/config/skills/huma/`），在 Antigravity 内一句话直接把会话恢复到左侧栏 |
+| `huma checkout <target> [--to <harness>] [--exec]` | 还原会话到 Antigravity 左侧栏 / 终端直接续聊（`--exec`），或切换分支 |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Huma Host / Git / WebDAV / S3 / R2 / rclone 后端 |
 | `huma push / pull / sync` | 推送、拉取或双向同步（含大文件 Blob 与门户索引传输） |
 | `huma daemon [start \| stop \| status \| tick]` | 启停后台守护进程或执行单次 Hook 同步 |
@@ -340,7 +341,7 @@ flowchart LR
 - [x] **Phase 3 — 多存储后端 & 后台 Daemon**：原生 Git + 零依赖原生 WebDAV（`ETag` 原子锁）& 原生 S3/R2（`Bun.S3Client`）+ 可选 `rclone://`、Blob 分离与 `huma daemon`
 - [x] **Phase 3.5 — Huma Host 与浏览器一键授权**：双运行时 Hono 服务端（Cloudflare Workers + R2 与 Docker / `huma serve`）、内置 Web 门户、`huma host deploy`（浏览器 Cloudflare OAuth）与 `huma login --clone`（浏览器一键设备批准）
 - [ ] **Phase 4 — 双层 3-Way `huma merge`**：Layer 1 无损结构合并 + Layer 2 可插拔 LLM（Gemini / Anthropic / OpenAI / Ollama）语义整合与冲突裁决（支持 `--no-llm` 回退）
-- [ ] **Phase 5 — 多 Harness 扩展**：原生接入 Claude Code（`~/.claude/projects/`）、Codex CLI（`~/.codex/sessions/`）与 Gemini CLI
+- [x] **Phase 5 — 多 Harness 原生双向同步与写回**：原生接入 **Claude Code**（`~/.claude/projects/`）与 **Codex CLI**（`~/.codex/sessions/`）双向解析及原生可回翻写回，并支持 **Antigravity** 实验性原生 `.pb` + SQLite 镜像恢复（`--mode native`）与 `huma setup antigravity` Skill
 
 完整技术设计详见 [DESIGN.md](./DESIGN.md)。
 

@@ -243,11 +243,11 @@ huma diff main exp/graphql --raw
 # Inspect commit tree & milestones
 huma log --graph --all
 
-# Restore any current or historical session into Antigravity or another harness
-huma checkout my-session-slug
+# Restore any current or historical session with full scrollable history
+huma checkout my-session-slug --to claude-code   # Native ~/.claude/projects/ JSONL writeback (`claude --resume`)
+huma checkout my-session-slug --to codex         # Native ~/.codex/sessions/ rollout writeback (`codex resume`)
+huma checkout my-session-slug --mode native      # Experimental Antigravity native `.pb` + SQLite mirror restore
 huma checkout v1-spec:my-session-slug --handoff-only
-huma checkout my-session-slug --to claude-code
-huma checkout my-session-slug --to codex
 ```
 
 <details>
@@ -269,7 +269,8 @@ huma checkout my-session-slug --to codex
 | `huma branch [name] [fromRef] [-c \| -s \| -d]` | List, create, switch, or delete session branches |
 | `huma diff [refA] [refB] [--raw] [--project]` | Semantic diff of projects, sessions, turns, artifacts, and `context.md` |
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
-| `huma checkout <target> [--to <harness>] [--handoff-only]` | Restore a session at `HEAD` or `<ref>:<slug>`, or switch branches |
+| `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
+| `huma checkout <target> [--to <harness>] [--exec]` | Restore a session into Antigravity sidebar / terminal (`--exec`) or switch branches |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Huma Host, Git, WebDAV, S3/R2, and rclone |
 | `huma push / pull / sync` | Push, pull, or bidirectionally sync commits, tags, blobs, and portal index |
 | `huma daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
@@ -331,7 +332,7 @@ flowchart LR
 - [x] **Phase 3 — Switchable Storage Backends & Daemon**: Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://` Bundle Transport, large-file Blob Store, and `huma daemon`
 - [x] **Phase 3.5 — Huma Host & Browser-First Onboarding**: Dual-runtime Hono server (`Cloudflare Workers + R2` & `Docker` / `huma serve`), built-in Web Portal, `huma host deploy` (browser Cloudflare OAuth), and `huma login --clone` (browser 1-click device approval)
 - [ ] **Phase 4 — Dual-Layer 3-Way `huma merge`**: Layer 1 lossless structural turn/artifact merge + Layer 2 pluggable LLM (Gemini / Anthropic / OpenAI / Ollama) semantic synthesis & conflict resolution (`--no-llm` fallback)
-- [ ] **Phase 5 — Multi-Harness Parsers**: Native transcript ingestion & bidirectional checkout for Claude Code (`~/.claude/projects/`), Codex CLI (`~/.codex/sessions/`), and Gemini CLI
+- [x] **Phase 5 — Multi-Harness Native Sync & Writeback**: Bidirectional transcript ingestion & native scrollable-history writeback for **Claude Code** (`~/.claude/projects/`), **Codex CLI** (`~/.codex/sessions/`), plus experimental **Antigravity** native `.pb` + SQLite mirror (`--mode native`) and `huma setup antigravity` Skill
 
 See [DESIGN.md](./DESIGN.md) for the full architecture specification.
 

@@ -245,8 +245,16 @@ export function formatCheckoutOutput(result: CheckoutActionResult): string {
   }
 
   const { snapshot, restore } = result;
+  const createdInSidebar = restore.mode === "conversation-service" && Boolean(restore.conversationId);
+  const restoredNative = restore.mode === "native";
+  const header = createdInSidebar
+    ? `${pc.green("Restored into Antigravity sidebar")} ${pc.bold(snapshot.meta.slug)} — ${snapshot.meta.title}`
+    : restoredNative
+      ? `${pc.green(`Restored native ${restore.harness} session`)} ${pc.bold(snapshot.meta.slug)} — ${snapshot.meta.title}`
+      : `${pc.yellow("Prepared session handoff")} ${pc.bold(snapshot.meta.slug)} — ${snapshot.meta.title}`;
+
   const lines = [
-    `${pc.green("Restored session")} ${pc.bold(snapshot.meta.slug)} — ${snapshot.meta.title}`,
+    header,
     `  Ref:      ${pc.yellow(snapshot.ref)} ${pc.dim(`(${snapshot.commitSha.slice(0, 7)})`)}`,
     `  Project:  ${snapshot.projectMeta?.name ?? snapshot.projectFingerprint} ${pc.dim(`[${snapshot.projectFingerprint}]`)}`,
     `  Target:   ${pc.cyan(restore.harness)} ${pc.dim(`(mode: ${restore.mode})`)}`,
@@ -256,10 +264,46 @@ export function formatCheckoutOutput(result: CheckoutActionResult): string {
   if (restore.conversationId) {
     lines.push(`  Conv ID:  ${pc.green(pc.bold(restore.conversationId))}`);
   }
+  if (restore.nativePath) {
+    lines.push(`  Native:   ${pc.cyan(restore.nativePath)}`);
+  }
+  if (restore.backupPath) {
+    lines.push(`  Backup:   ${pc.dim(restore.backupPath)}`);
+  }
   lines.push(`  Handoff:  ${restore.handoffBundle.handoffPath}`);
   if (restore.handoffBundle.missingBlobs.length > 0) {
     lines.push(
       `  ${pc.yellow("Warning:")} ${restore.handoffBundle.missingBlobs.length} blob artifact(s) not cached locally`,
+    );
+  }
+  if (restoredNative && restore.harness === "antigravity") {
+    lines.push("");
+    lines.push(
+      pc.yellow(
+        "Important: Fully quit and reopen Antigravity if it is running so the sidebar reloads this conversation.",
+      ),
+    );
+  } else if (!createdInSidebar && !restoredNative && restore.harness === "antigravity") {
+    lines.push("");
+    lines.push(
+      pc.yellow(
+        "Note: External terminals cannot directly add items to the Antigravity sidebar.",
+      ),
+    );
+    lines.push(
+      pc.dim(
+        `  • Native mirror (scrollable history, experimental): \`huma checkout ${snapshot.meta.slug} --mode native\``,
+      ),
+    );
+    lines.push(
+      pc.dim(
+        `  • Sidebar API restore: run \`huma setup antigravity\` once, then ask Antigravity to run \`huma checkout ${snapshot.meta.slug}\`.`,
+      ),
+    );
+    lines.push(
+      pc.dim(
+        `  • Or resume directly in this terminal with \`huma checkout ${snapshot.meta.slug} --exec\`.`,
+      ),
     );
   }
   if (restore.launchCommand && restore.mode !== "conversation-service") {

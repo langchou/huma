@@ -58,6 +58,7 @@ import {
   formatSyncResultOutput,
 } from "./format.ts";
 import { deployToCloudflareWorkers, prepareCloudflareR2Bucket } from "./host-deploy.ts";
+import { installAntigravitySkill, uninstallAntigravitySkill } from "./setup.ts";
 
 export interface GlobalCliOptions {
   home?: string;
@@ -881,6 +882,40 @@ export function createProgram(): Command {
       emitOutput({ ...result, ingestion }, lines.join("\n"), globals.json);
     });
 
+  // huma setup
+  const setupCmd = program
+    .command("setup")
+    .description("Install local AI harness integrations (e.g. Antigravity sidebar restore skill)");
+
+  setupCmd
+    .command("antigravity")
+    .description(
+      "Install the huma Skill into ~/.gemini/config/skills/huma/ so Antigravity can pull and restore sessions straight into your sidebar",
+    )
+    .option("--uninstall", "Remove the installed huma Antigravity Skill")
+    .action((options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
+      const res = options.uninstall
+        ? uninstallAntigravitySkill(harnessHome)
+        : installAntigravitySkill(harnessHome);
+
+      const text =
+        res.action === "installed"
+          ? [
+              `${pc.green("Installed huma Antigravity Skill")} at ${pc.bold(res.skillPath)}`,
+              "",
+              pc.bold("Now inside Antigravity you can simply say:"),
+              `  ${pc.cyan('"Pull and restore my latest huma session into the sidebar"')}`,
+              `  ${pc.cyan('"Run huma checkout <slug>"')}`,
+            ].join("\n")
+          : res.action === "uninstalled"
+            ? `${pc.red("Removed huma Antigravity Skill")} (${res.skillPath})`
+            : pc.dim(`huma Antigravity Skill is not installed at ${res.skillPath}.`);
+
+      emitOutput(res, text, globals.json);
+    });
+
   // huma checkout
   program
     .command("checkout")
@@ -890,11 +925,13 @@ export function createProgram(): Command {
     .option("-s, --session <slug>", "Session slug to restore when <target> is a Git ref")
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")
     .option("--handoff-only", "Materialize portable HANDOFF.md bundle without calling live harness APIs")
-    .option("--mode <mode>", "Restore mode (auto|conversation-service|handoff|agy-cli)")
+    .option("--mode <mode>", "Restore mode (auto|native|conversation-service|handoff|agy-cli)")
     .option("--model <model>", "Model alias or ID when creating a new Antigravity conversation")
     .option("--project-id <id>", "Antigravity projectId override for ConversationService")
     .option("--out-dir <dir>", "Custom output directory for materialized handoff bundle")
     .option("--no-prompt", "Create empty conversation without submitting the initial handoff prompt")
+    .option("-f, --force", "Overwrite existing native session files (.pb / .jsonl) if present")
+    .option("--exec", "Immediately execute the launch command in this terminal after checkout")
     .option("--dry-run", "Materialize handoff bundle locally without calling external APIs")
     .action(async (target, options, cmd) => {
       const globals = getGlobalOptions(cmd);
@@ -923,9 +960,28 @@ export function createProgram(): Command {
         outDir: options.outDir ? resolve(options.outDir) : undefined,
         dryRun: Boolean(options.dryRun),
         noPrompt: options.prompt === false,
+        force: Boolean(options.force),
       });
 
       emitOutput(result, formatCheckoutOutput(result), globals.json);
+
+      if (
+        options.exec &&
+        !options.dryRun &&
+        result.kind === "session_restored" &&
+        result.restore.mode !== "conversation-service" &&
+        result.restore.launchCommand
+      ) {
+        const proc = Bun.spawn(["sh", "-c", result.restore.launchCommand], {
+          stdin: "inherit",
+          stdout: "inherit",
+          stderr: "inherit",
+        });
+        const exitCode = await proc.exited;
+        if (exitCode !== 0) {
+          process.exitCode = exitCode;
+        }
+      }
     });
 
   // huma checkpoint

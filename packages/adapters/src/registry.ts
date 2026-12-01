@@ -1,8 +1,8 @@
 import type { HarnessConfigEntry, HarnessType } from "@huma/core";
 import { createAntigravityAdapter } from "./antigravity/adapter.ts";
+import { createClaudeCodeAdapter } from "./claude-code/adapter.ts";
+import { createCodexAdapter } from "./codex/adapter.ts";
 import {
-  createClaudeCodeDetector,
-  createCodexDetector,
   createGeminiCliDetector,
   type DetectorOptions,
 } from "./detectors.ts";
@@ -44,7 +44,7 @@ export class AdapterRegistry {
 export function createDefaultAdapterRegistry(options?: DetectorOptions): AdapterRegistry {
   return new AdapterRegistry()
     .register(createAntigravityAdapter({ homeDir: options?.homeDir }))
-    .register(createClaudeCodeDetector(options))
-    .register(createCodexDetector(options))
+    .register(createClaudeCodeAdapter({ homeDir: options?.homeDir }))
+    .register(createCodexAdapter({ homeDir: options?.homeDir }))
     .register(createGeminiCliDetector(options));
 }

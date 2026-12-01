@@ -360,6 +360,7 @@ function inspectSessionArtifacts(
   const items: HostSessionArtifactInfo[] = [];
 
   for (const relPath of artifactPaths) {
+    if (relPath === ".huma-native" || relPath.startsWith(".huma-native/")) continue;
     const absPath = toRepoAbsPath(repo.paths, posix.join(artifactsRelDir, relPath));
     if (!existsSync(absPath)) continue;
 
