@@ -310,4 +310,82 @@ describe("HumaRepository core lifecycle", () => {
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.turnCount).toBe(1);
   });
+
+  test("RC-4: deletes stale inline/pointer opposite file across blob threshold transitions and prefers blob pointer on legacy duplicate commits", async () => {
+    const humaHome = createTempDir("huma-home-blob-dedup-");
+    const repo = new HumaRepository({ humaHome });
+    await repo.init({ deviceId: "mac-dedup", blobThresholdBytes: 128 });
+
+    const sess = await repo.createSession({
+      projectFingerprint: GLOBAL_PROJECT_FINGERPRINT,
+      title: "Blob Threshold Transition",
+      sourceHarness: "antigravity",
+      sourceConversationId: "conv-dedup-1",
+    });
+
+    const relName = ".huma-native/antigravity/conversation.db";
+    const smallBytes = new Uint8Array(64).fill(0x11);
+    const largeBytes = new Uint8Array(256).fill(0x22);
+    const shrunkBytes = new Uint8Array(48).fill(0x33);
+
+    // 1. Write small inline artifact
+    const r1 = await repo.writeArtifact(GLOBAL_PROJECT_FINGERPRINT, sess.slug, relName, smallBytes);
+    expect(r1.storedAsBlobPointer).toBe(false);
+    const inlineAbs = join(
+      repo.paths.repoDir,
+      "projects",
+      GLOBAL_PROJECT_FINGERPRINT,
+      "sessions",
+      sess.slug,
+      "artifacts",
+      relName,
+    );
+    const pointerAbs = `${inlineAbs}.huma-blob.json`;
+    expect(existsSync(inlineAbs)).toBe(true);
+    expect(existsSync(pointerAbs)).toBe(false);
+
+    // 2. Grow past 128 B threshold -> writes .huma-blob.json AND deletes old inline file!
+    const r2 = await repo.writeArtifact(GLOBAL_PROJECT_FINGERPRINT, sess.slug, relName, largeBytes);
+    expect(r2.storedAsBlobPointer).toBe(true);
+    expect(existsSync(inlineAbs)).toBe(false);
+    expect(existsSync(pointerAbs)).toBe(true);
+    expect(repo.readArtifact(GLOBAL_PROJECT_FINGERPRINT, sess.slug, relName)!.content).toEqual(
+      largeBytes,
+    );
+
+    // 3. Shrink back below threshold -> writes inline AND deletes old .huma-blob.json!
+    const r3 = await repo.writeArtifact(GLOBAL_PROJECT_FINGERPRINT, sess.slug, relName, shrunkBytes);
+    expect(r3.storedAsBlobPointer).toBe(false);
+    expect(existsSync(inlineAbs)).toBe(true);
+    expect(existsSync(pointerAbs)).toBe(false);
+
+    // 4. Simulate legacy commit where BOTH stale inline and newer .huma-blob.json coexist in Git
+    const r4 = await repo.writeArtifact(GLOBAL_PROJECT_FINGERPRINT, sess.slug, relName, largeBytes);
+    expect(r4.storedAsBlobPointer).toBe(true);
+    writeFileSync(inlineAbs, smallBytes); // Re-inject stale inline file alongside pointer
+    await repo.commit({ all: true, message: "Legacy duplicate inline + pointer commit" });
+
+    // readArtifact and getSessionAtRef MUST deduplicate and return the newer blob pointer (largeBytes)!
+    expect(repo.readArtifact(GLOBAL_PROJECT_FINGERPRINT, sess.slug, relName)!.content).toEqual(
+      largeBytes,
+    );
+    const snap = await repo.getSessionAtRef("HEAD", GLOBAL_PROJECT_FINGERPRINT, sess.slug);
+    const matching = snap!.artifacts.filter((a) => a.relativeName === relName);
+    expect(matching).toHaveLength(1);
+    expect(matching[0]!.isBlobPointer).toBe(true);
+    expect(matching[0]!.content).toEqual(largeBytes);
+
+    // Re-importing the same largeBytes cleans up the legacy duplicate inline file automatically!
+    const reimport = await repo.importSession({
+      projectFingerprint: GLOBAL_PROJECT_FINGERPRINT,
+      title: "Blob Threshold Transition",
+      sourceHarness: "antigravity",
+      sourceConversationId: "conv-dedup-1",
+      turns: [],
+      artifacts: [{ relativeName: relName, content: largeBytes }],
+    });
+    expect(reimport.artifactsWritten).toBe(1);
+    expect(existsSync(inlineAbs)).toBe(false);
+    expect(existsSync(pointerAbs)).toBe(true);
+  });
 });

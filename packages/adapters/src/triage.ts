@@ -69,6 +69,8 @@ export const ESSENTIAL_NATIVE_FILENAMES: ReadonlySet<string> = new Set([
   "conversation.db",
   "conversation.pb",
   "summary.json",
+  "raw_summary.pb",
+  "annotations.pbtxt",
   "transcript.jsonl",
 ]);
 

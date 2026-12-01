@@ -28,6 +28,8 @@ export interface RawHarnessSessionSummary {
   harnessProjectId?: string | null;
   parentConversationId?: string | null;
   hasTranscript: boolean;
+  /** True when a native `.db`/`.pb` conversation store exists on disk even without a JSONL transcript. */
+  hasNativeStore?: boolean;
 }
 
 export interface ExportedArtifact {
@@ -77,6 +79,7 @@ export interface RestoreSessionResult {
   handoffBundle: HandoffBundleResult;
   launchCommand?: string;
   instructions: string;
+  warnings?: string[];
   apiResponse?: unknown;
 }
 

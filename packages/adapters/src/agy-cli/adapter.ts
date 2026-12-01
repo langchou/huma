@@ -1,10 +1,7 @@
-import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -13,7 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -25,22 +22,29 @@ import {
 } from "@huma/core";
 import { collectAntigravityArtifacts } from "../antigravity/artifacts.ts";
 import {
+  ANTIGRAVITY_NATIVE_ANNOTATIONS_KEY,
   ANTIGRAVITY_NATIVE_DB_KEY,
   ANTIGRAVITY_NATIVE_PB_KEY,
+  ANTIGRAVITY_NATIVE_RAW_SUMMARY_KEY,
   ANTIGRAVITY_NATIVE_SUMMARY_KEY,
   ANTIGRAVITY_NATIVE_TRANSCRIPT_FULL_KEY,
   ANTIGRAVITY_NATIVE_TRANSCRIPT_KEY,
   backupFileWithSidecars,
+  buildFinalRawSummaryBytes,
+  CLI_SUMMARIES_PROTO_FILENAME,
   isValidSqliteBytes,
+  preparePatchedConversationDbBytes,
   removeSqliteSidecars,
   sqliteDbContentEquals,
   trySnapshotSqliteConversationDb,
+  upsertConversationSummaryRow,
+  upsertSummariesStateProtoFile,
 } from "../antigravity/native-mirror.ts";
 import {
   type AntigravitySummaryRow,
   listBrainConversationDirs,
-  normalizeSqliteTimestamp,
-  parseWorkspaceUris,
+  readAntigravitySummaries,
+  readConversationRawSummaryBlob,
 } from "../antigravity/summary-db.ts";
 import { parseAntigravityTranscriptFiles } from "../antigravity/transcript.ts";
 import type {
@@ -59,6 +63,8 @@ export const AGY_CLI_NATIVE_PREFIX = ".huma-native/agy-cli";
 export const AGY_CLI_NATIVE_DB_KEY = `${AGY_CLI_NATIVE_PREFIX}/conversation.db`;
 export const AGY_CLI_NATIVE_PB_KEY = `${AGY_CLI_NATIVE_PREFIX}/conversation.pb`;
 export const AGY_CLI_NATIVE_SUMMARY_KEY = `${AGY_CLI_NATIVE_PREFIX}/summary.json`;
+export const AGY_CLI_NATIVE_RAW_SUMMARY_KEY = `${AGY_CLI_NATIVE_PREFIX}/raw_summary.pb`;
+export const AGY_CLI_NATIVE_ANNOTATIONS_KEY = `${AGY_CLI_NATIVE_PREFIX}/annotations.pbtxt`;
 export const AGY_CLI_NATIVE_TRANSCRIPT_KEY = `${AGY_CLI_NATIVE_PREFIX}/transcript.jsonl`;
 export const AGY_CLI_NATIVE_TRANSCRIPT_FULL_KEY = `${AGY_CLI_NATIVE_PREFIX}/transcript_full.jsonl`;
 
@@ -142,103 +148,12 @@ export function sanitizeConversationId(rawId: string): string {
   return trimmed;
 }
 
-function formatSqliteTimestamp(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) {
-    return new Date().toISOString().replace("T", " ").replace("Z", "+00:00");
-  }
-  return d.toISOString().replace("T", " ").replace("Z", "+00:00");
-}
-
-function queryAgyCliSummaryRows(db: Database): AntigravitySummaryRow[] {
-  db.exec("PRAGMA busy_timeout = 2000;");
-  const rows = db
-    .query<
-      {
-        conversation_id: string;
-        title: string;
-        preview: string;
-        step_count: number;
-        last_modified_time: string;
-        workspace_uris: string;
-        status: string;
-        project_id: string;
-        parent_conversation_id: string;
-        nesting_depth: number;
-      },
-      []
-    >(
-      `SELECT
-        conversation_id,
-        title,
-        preview,
-        step_count,
-        last_modified_time,
-        workspace_uris,
-        status,
-        project_id,
-        parent_conversation_id,
-        nesting_depth
-      FROM conversation_summaries
-      ORDER BY last_modified_time DESC`,
-    )
-    .all();
-
-  return rows.map((row) => ({
-    conversationId: row.conversation_id,
-    title: row.title ?? "",
-    preview: row.preview ?? "",
-    stepCount: Number(row.step_count ?? 0),
-    lastModifiedTime: normalizeSqliteTimestamp(row.last_modified_time),
-    workspacePaths: parseWorkspaceUris(row.workspace_uris),
-    status: row.status ?? "",
-    projectId: row.project_id ?? "",
-    parentConversationId: row.parent_conversation_id ?? "",
-    nestingDepth: Number(row.nesting_depth ?? 0),
-  }));
-}
-
 /**
  * Reads `conversation_summaries.db` without mutating the source directory.
- * Falls back to a writable temporary snapshot copy when SQLite WAL-mode databases
- * have unlinked `-shm` files (which cause `SQLITE_CANTOPEN` under `SQLITE_OPEN_READONLY`).
+ * Supports both legacy 12-column and modern 21-column Antigravity 2.36 schemas.
  */
 export function readAgyCliSummaries(agyCliDir: string): AntigravitySummaryRow[] {
-  const dbPath = join(agyCliDir, "conversation_summaries.db");
-  if (!existsSync(dbPath)) {
-    return [];
-  }
-
-  try {
-    const db = new Database(dbPath, { readonly: true });
-    try {
-      return queryAgyCliSummaryRows(db);
-    } finally {
-      db.close();
-    }
-  } catch {
-    const snapshotDir = mkdtempSync(join(tmpdir(), "huma-agycli-db-"));
-    try {
-      const dstDb = join(snapshotDir, "conversation_summaries.db");
-      copyFileSync(dbPath, dstDb);
-      for (const suffix of ["-wal", "-shm"]) {
-        const srcSidecar = `${dbPath}${suffix}`;
-        if (existsSync(srcSidecar)) {
-          copyFileSync(srcSidecar, `${dstDb}${suffix}`);
-        }
-      }
-      const db = new Database(dstDb);
-      try {
-        return queryAgyCliSummaryRows(db);
-      } finally {
-        db.close();
-      }
-    } catch {
-      return [];
-    } finally {
-      rmSync(snapshotDir, { recursive: true, force: true });
-    }
-  }
+  return readAntigravitySummaries(agyCliDir);
 }
 
 function readLastConversationsById(agyCliDir: string): Map<string, string[]> {
@@ -312,6 +227,37 @@ function updateLastConversationsCache(
   }
   current[workspacePath] = conversationId;
   writeFileAtomic(cachePath, `${JSON.stringify(current, null, 2)}\n`);
+}
+
+function updateConversationMetadataCache(
+  agyCliDir: string,
+  conversationId: string,
+  lastModifiedTimeIso: string,
+): void {
+  const metaPath = join(agyCliDir, "cache", "conversation_metadata.json");
+  let parsed: AgyCliMetadataFile = {};
+  if (existsSync(metaPath)) {
+    try {
+      const raw = JSON.parse(readFileSync(metaPath, "utf-8")) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as AgyCliMetadataFile;
+      }
+    } catch {
+      parsed = {};
+    }
+  }
+  const conversations =
+    parsed.conversations && typeof parsed.conversations === "object"
+      ? { ...parsed.conversations }
+      : {};
+  conversations[conversationId] = {
+    is_internal: false,
+    last_modified_time: lastModifiedTimeIso,
+  };
+  writeFileAtomic(
+    metaPath,
+    `${JSON.stringify({ ...parsed, conversations }, null, 2)}\n`,
+  );
 }
 
 function deriveAgyCliTitle(
@@ -409,6 +355,24 @@ function collectAgyCliNativeMirror(
       relativeName: AGY_CLI_NATIVE_SUMMARY_KEY,
       content: new TextEncoder().encode(`${JSON.stringify(dbRow, null, 2)}\n`),
       mimeType: "application/json",
+    });
+  }
+
+  const rawSummaryBytes = readConversationRawSummaryBlob(agyCliDir, safeId);
+  if (rawSummaryBytes && rawSummaryBytes.byteLength > 0) {
+    mirrorArtifacts.push({
+      relativeName: AGY_CLI_NATIVE_RAW_SUMMARY_KEY,
+      content: rawSummaryBytes,
+      mimeType: "application/x-protobuf",
+    });
+  }
+
+  const annotationsPath = join(agyCliDir, "annotations", `${safeId}.pbtxt`);
+  if (existsSync(annotationsPath) && statSync(annotationsPath).isFile()) {
+    mirrorArtifacts.push({
+      relativeName: AGY_CLI_NATIVE_ANNOTATIONS_KEY,
+      content: new Uint8Array(readFileSync(annotationsPath)),
+      mimeType: "text/plain",
     });
   }
 
@@ -513,81 +477,6 @@ function serializeTurnsToAntigravityJsonl(turns: Turn[]): string {
 
 function backupSummariesDb(agyCliDir: string, dbPath: string): string | undefined {
   return backupFileWithSidecars(agyCliDir, dbPath, "conversation_summaries", ".db");
-}
-
-function upsertAgyCliSummaryRow(
-  dbPath: string,
-  row: {
-    conversationId: string;
-    title: string;
-    preview: string;
-    stepCount: number;
-    lastModifiedTime: string;
-    workspaceUris: string;
-    status: string;
-    projectId: string;
-    parentConversationId: string;
-    nestingDepth: number;
-  },
-): void {
-  mkdirSync(dirname(dbPath), { recursive: true });
-  const db = new Database(dbPath);
-  try {
-    db.exec("PRAGMA busy_timeout = 3000;");
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS conversation_summaries (
-        conversation_id text PRIMARY KEY,
-        title text NOT NULL DEFAULT "",
-        preview text NOT NULL DEFAULT "",
-        step_count integer NOT NULL DEFAULT 0,
-        last_modified_time datetime NOT NULL,
-        workspace_uris text NOT NULL,
-        status text NOT NULL DEFAULT "",
-        source text NOT NULL DEFAULT "",
-        project_id text NOT NULL DEFAULT "",
-        agent_name text NOT NULL DEFAULT "",
-        parent_conversation_id text NOT NULL DEFAULT "",
-        nesting_depth integer NOT NULL DEFAULT 0
-      );
-    `);
-
-    const tableInfo = db
-      .query<{ name: string }, []>("PRAGMA table_info(conversation_summaries)")
-      .all();
-    const existingCols = new Set(tableInfo.map((c) => c.name));
-
-    const formattedTime = formatSqliteTimestamp(row.lastModifiedTime);
-    const valuesByCol: Record<string, string | number> = {
-      conversation_id: row.conversationId,
-      title: row.title,
-      preview: row.preview,
-      step_count: row.stepCount,
-      last_modified_time: formattedTime,
-      last_user_input_time: formattedTime,
-      workspace_uris: row.workspaceUris,
-      status: row.status,
-      project_id: row.projectId,
-      parent_conversation_id: row.parentConversationId,
-      nesting_depth: row.nestingDepth,
-    };
-
-    const cols = Object.keys(valuesByCol).filter((col) => existingCols.has(col));
-    const placeholders = cols.map(() => "?").join(", ");
-    const updates = cols
-      .filter((col) => col !== "conversation_id")
-      .map((col) => `${col} = excluded.${col}`)
-      .join(", ");
-    const params = cols.map((col) => valuesByCol[col]!);
-
-    const sql =
-      updates.length > 0
-        ? `INSERT INTO conversation_summaries (${cols.join(", ")}) VALUES (${placeholders}) ON CONFLICT(conversation_id) DO UPDATE SET ${updates}`
-        : `INSERT OR IGNORE INTO conversation_summaries (${cols.join(", ")}) VALUES (${placeholders})`;
-
-    db.query(sql).run(...params);
-  } finally {
-    db.close();
-  }
 }
 
 export function buildAgyCliResumeCommand(
@@ -712,6 +601,12 @@ export class AgyCliAdapter implements HarnessAdapter {
       const dbRow = dbMap.get(convId);
       const brainInfo = brainMap.get(convId);
       const metaEntry = convMetadata.get(convId);
+      const hasNativeStore = convFileIds.has(convId);
+
+      // Skip Desktop Antigravity rows mirrored into CLI summaries DB without local CLI files
+      if (dbRow?.appDataDir === "antigravity" && !brainInfo && !hasNativeStore) {
+        continue;
+      }
 
       if (!filter?.includeSubagents) {
         if (
@@ -723,7 +618,7 @@ export class AgyCliAdapter implements HarnessAdapter {
       }
 
       const hasTranscript = Boolean(brainInfo?.transcriptPath);
-      if (!hasTranscript && (!dbRow || dbRow.stepCount === 0)) {
+      if (!hasTranscript && !hasNativeStore && (!dbRow || dbRow.stepCount === 0)) {
         continue;
       }
 
@@ -780,6 +675,7 @@ export class AgyCliAdapter implements HarnessAdapter {
           dbRow?.projectId && dbRow.projectId !== "outside-of-project" ? dbRow.projectId : null,
         parentConversationId: dbRow?.parentConversationId || null,
         hasTranscript,
+        hasNativeStore,
       });
     }
 
@@ -959,6 +855,13 @@ export class AgyCliAdapter implements HarnessAdapter {
       }
     }
 
+    const rawSummaryArtifact =
+      snapshot.artifacts.find((a) => a.relativeName === AGY_CLI_NATIVE_RAW_SUMMARY_KEY) ??
+      snapshot.artifacts.find((a) => a.relativeName === ANTIGRAVITY_NATIVE_RAW_SUMMARY_KEY);
+    const annotationsArtifact =
+      snapshot.artifacts.find((a) => a.relativeName === AGY_CLI_NATIVE_ANNOTATIONS_KEY) ??
+      snapshot.artifacts.find((a) => a.relativeName === ANTIGRAVITY_NATIVE_ANNOTATIONS_KEY);
+
     const safeSavedId =
       typeof savedSummary?.conversationId === "string" &&
       SAFE_CONVERSATION_ID_REGEX.test(savedSummary.conversationId.trim()) &&
@@ -975,17 +878,42 @@ export class AgyCliAdapter implements HarnessAdapter {
       safeSavedId ?? (canReuseSourceId ? snapshot.meta.sourceConversationId!.trim() : randomUUID());
     const conversationId = sanitizeConversationId(rawConvId);
 
+    const targetWorkspaceUris = [pathToFileURL(targetCwd).toString()];
+    const workspaceUris = JSON.stringify(targetWorkspaceUris);
+    const resolvedProjectId = options.projectId?.trim() || "default-cli-project";
+
+    // Patch conversations/<id>.db `trajectory_metadata_blob` for Machine B before collision guard & write
+    let finalConvBytes = nativeArtifact?.content ?? null;
+    let trajectoryId = conversationId;
+    let stepCountFromDb: number | null = null;
+    let patchedTrajectoryMetadata: Uint8Array | null = null;
+
+    if (finalConvBytes && nativeKind === "db") {
+      const prepared = preparePatchedConversationDbBytes(finalConvBytes, {
+        conversationId,
+        workspaceUris: targetWorkspaceUris,
+        projectId: resolvedProjectId,
+        createdAtIso: snapshot.meta.createdAt,
+      });
+      finalConvBytes = prepared.dbBytes;
+      if (prepared.trajectoryId) {
+        trajectoryId = prepared.trajectoryId;
+      }
+      stepCountFromDb = prepared.stepCountFromDb;
+      patchedTrajectoryMetadata = prepared.patchedTrajectoryMetadata;
+    }
+
     const targetConvPath = join(this.conversationsDir, `${conversationId}.${nativeKind}`);
     const brainConvDir = join(this.brainDir, conversationId);
     const logsDir = join(brainConvDir, ".system_generated", "logs");
     const transcriptPath = join(logsDir, "transcript.jsonl");
 
-    if (nativeArtifact?.content) {
+    if (finalConvBytes) {
       if (existsSync(targetConvPath) && !options.force) {
         const matchesExisting =
           nativeKind === "db"
-            ? sqliteDbContentEquals(targetConvPath, nativeArtifact.content)
-            : bytesEqual(new Uint8Array(readFileSync(targetConvPath)), nativeArtifact.content);
+            ? sqliteDbContentEquals(targetConvPath, finalConvBytes)
+            : bytesEqual(new Uint8Array(readFileSync(targetConvPath)), finalConvBytes);
         if (!matchesExisting) {
           throw new Error(
             `Antigravity CLI conversation file "${targetConvPath}" already exists with different content. Pass --force to overwrite it safely.`,
@@ -1000,7 +928,7 @@ export class AgyCliAdapter implements HarnessAdapter {
 
     const summariesDbPath = join(this.agyCliDir, "conversation_summaries.db");
     const summariesBackupPath = backupSummariesDb(this.agyCliDir, summariesDbPath);
-    const convBackupPath = nativeArtifact?.content
+    const convBackupPath = finalConvBytes
       ? backupFileWithSidecars(
           this.agyCliDir,
           targetConvPath,
@@ -1010,8 +938,8 @@ export class AgyCliAdapter implements HarnessAdapter {
       : undefined;
     const backupPath = summariesBackupPath ?? convBackupPath;
 
-    if (nativeArtifact?.content) {
-      writeFileAtomic(targetConvPath, nativeArtifact.content);
+    if (finalConvBytes) {
+      writeFileAtomic(targetConvPath, finalConvBytes);
       if (nativeKind === "db") {
         removeSqliteSidecars(targetConvPath);
       }
@@ -1053,28 +981,71 @@ export class AgyCliAdapter implements HarnessAdapter {
       writeFileAtomic(transcriptPath, serializeTurnsToAntigravityJsonl(snapshot.turns));
     }
 
-    const workspaceUris = JSON.stringify([pathToFileURL(targetCwd).toString()]);
+    const resolvedTitle = savedSummary?.title || snapshot.meta.title;
+    const annotationsTargetPath = join(this.agyCliDir, "annotations", `${conversationId}.pbtxt`);
+    if (annotationsArtifact?.content && annotationsArtifact.content.byteLength > 0) {
+      writeFileAtomic(annotationsTargetPath, annotationsArtifact.content);
+    } else if (!existsSync(annotationsTargetPath) && resolvedTitle.trim().length > 0) {
+      writeFileAtomic(annotationsTargetPath, `title:${JSON.stringify(resolvedTitle.trim())}\n`);
+    }
+
     const firstUserTurn = snapshot.turns.find((t) => t.role === "user");
     const preview =
       savedSummary?.preview ||
       (firstUserTurn ? firstUserTurn.content.replace(/\s+/g, " ").trim().slice(0, 140) : "");
+    const resolvedStepCount =
+      savedSummary?.stepCount ?? stepCountFromDb ?? snapshot.turns.length;
+    const resolvedLastModIso = savedSummary?.lastModifiedTime ?? snapshot.meta.updatedAt;
+    const resolvedLastUserInputIso = savedSummary?.lastUserInputTime ?? resolvedLastModIso;
+    const resolvedLastUserInputStepIdx = savedSummary?.lastUserInputStepIndex ?? -1;
 
-    upsertAgyCliSummaryRow(summariesDbPath, {
-      conversationId,
-      title: savedSummary?.title || snapshot.meta.title,
-      preview,
-      stepCount: savedSummary?.stepCount ?? snapshot.turns.length,
-      lastModifiedTime: savedSummary?.lastModifiedTime ?? snapshot.meta.updatedAt,
-      workspaceUris,
+    const finalRawSummary = buildFinalRawSummaryBytes({
+      capturedRawSummaryBytes: rawSummaryArtifact?.content ?? null,
+      title: resolvedTitle,
+      stepCount: resolvedStepCount,
+      trajectoryId,
+      cascadeId: conversationId,
+      createdAtIso: snapshot.meta.createdAt,
+      lastModifiedIso: resolvedLastModIso,
+      lastUserInputIso: resolvedLastUserInputIso,
+      lastUserInputStepIndex: resolvedLastUserInputStepIdx,
       status: savedSummary?.status || "CASCADE_RUN_STATUS_IDLE",
-      projectId: options.projectId ?? savedSummary?.projectId ?? "default-cli-project",
+      workspaceUris: targetWorkspaceUris,
+      projectId: resolvedProjectId,
+      patchedTrajectoryMetadata,
+    });
+
+    const protoResult = upsertSummariesStateProtoFile(this.agyCliDir, {
+      filename: CLI_SUMMARIES_PROTO_FILENAME,
+      conversationId,
+      rawSummary: finalRawSummary,
+      includeModTimeMap: false,
+    });
+
+    upsertConversationSummaryRow(summariesDbPath, {
+      conversationId,
+      title: resolvedTitle,
+      preview,
+      stepCount: resolvedStepCount,
+      lastModifiedTime: resolvedLastModIso,
+      lastUserInputTime: resolvedLastUserInputIso,
+      lastUserInputStepIndex: resolvedLastUserInputStepIdx,
+      workspaceUris,
+      status: "CASCADE_RUN_STATUS_IDLE",
+      source: "",
+      projectId: resolvedProjectId,
+      agentName: savedSummary?.agentName ?? "",
       parentConversationId: savedSummary?.parentConversationId ?? "",
       nestingDepth: savedSummary?.nestingDepth ?? 0,
+      appDataDir: "antigravity-cli",
+      rawSummary: finalRawSummary,
+      groupId: savedSummary?.groupId ?? "",
     });
 
     updateLastConversationsCache(this.agyCliDir, targetCwd, conversationId);
+    updateConversationMetadataCache(this.agyCliDir, conversationId, resolvedLastModIso);
 
-    const hasNativeMirror = Boolean(nativeArtifact?.content);
+    const hasNativeMirror = Boolean(finalConvBytes);
     const launchCommand = hasNativeMirror
       ? buildAgyCliResumeCommand(conversationId, targetCwd)
       : promptLaunch;
@@ -1085,13 +1056,15 @@ export class AgyCliAdapter implements HarnessAdapter {
       mode: "native",
       conversationId,
       nativePath,
-      backupPath,
+      backupPath: backupPath ?? protoResult.backupPath,
       handoffBundle,
       launchCommand,
       instructions: [
-        `Restored Antigravity CLI session "${snapshot.meta.title}" (${conversationId}) to ${this.agyCliDir}`,
+        `Restored Antigravity CLI session "${resolvedTitle}" (${conversationId}) to ${this.agyCliDir}`,
         `  Native Path: ${nativePath}`,
+        `  Index Proto: ${protoResult.protoPath}`,
         ...(summariesBackupPath ? [`  DB Backup:   ${summariesBackupPath}`] : []),
+        ...(protoResult.backupPath ? [`  PB Backup:   ${protoResult.backupPath}`] : []),
         ...(convBackupPath ? [`  Conv Backup: ${convBackupPath}`] : []),
         `  Resume CLI:  ${launchCommand}`,
       ].join("\n"),

@@ -8,6 +8,7 @@ import {
   resolveSyncConcurrency,
   runWithConcurrency,
   syncBlobsDown,
+  syncBlobsDownForRefs,
   syncBlobsUp,
 } from "./blobs.ts";
 import {
@@ -22,6 +23,7 @@ import {
 } from "./crypto-codec.ts";
 import {
   type BlobStore,
+  type FetchBlobsForRefResult,
   OptimisticLockConflictError,
   PreconditionFailedError,
   type RemoteObjectStore,
@@ -473,6 +475,7 @@ export class ObjectBundleTransport implements StorageTransport {
       const blobMetrics = {
         blobsUploaded,
         blobsSkippedExisting: up.blobsSkippedExisting,
+        ...(up.missingLocal.length > 0 ? { missingLocalBlobs: up.missingLocal } : {}),
         rawBytesUploaded: up.rawBytesUploaded,
         wireBytesUploaded: up.wireBytesUploaded,
       };
@@ -558,7 +561,45 @@ export class ObjectBundleTransport implements StorageTransport {
           deviceBranchCreated = `device/${config.deviceId}/${branch}`;
           targetRefName = `refs/heads/${deviceBranchCreated}`;
           await this.repo.git.updateRef(targetRefName, localCommit);
-          baseSha = await this.repo.git.mergeBase(localCommit, remoteCommit);
+
+          // Compare against the existing device branch tip on remote so unchanged diverged
+          // branches do NOT re-upload identical multi-MB bundles on every sync tick, and
+          // incremental advances only bundle commits since the previous device branch tip.
+          const existingDeviceTip = manifest?.refs[targetRefName]?.commitSha ?? null;
+          if (
+            existingDeviceTip === localCommit &&
+            newTags.length === 0 &&
+            !shouldUpgradeManifestEncryption
+          ) {
+            await this.repo.git.updateRef(
+              `refs/remotes/${this.remoteName}/${deviceBranchCreated}`,
+              localCommit,
+            );
+            return {
+              remoteName: this.remoteName,
+              transportKind: this.kind,
+              branch,
+              updated: blobsUploaded > 0,
+              localCommit,
+              remoteCommit,
+              diverged: true,
+              deviceBranchCreated,
+              ...blobMetrics,
+              durationMs: Date.now() - startedAt,
+              manifestGeneration: expectedGeneration,
+              encrypted: Boolean(secret || manifest?.encrypted),
+              message: `Already up to date on device branch "${deviceBranchCreated}" (${localCommit.slice(0, 7)}).`,
+            };
+          }
+
+          if (
+            existingDeviceTip &&
+            (await this.repo.git.isAncestor(existingDeviceTip, localCommit))
+          ) {
+            baseSha = existingDeviceTip;
+          } else {
+            baseSha = await this.repo.git.mergeBase(localCommit, remoteCommit);
+          }
         }
 
         // Create immutable Git bundle locally, then frame with async compression + optional encryption for wire storage
@@ -812,29 +853,57 @@ export class ObjectBundleTransport implements StorageTransport {
       }
       await this.fetchManifestBundles(manifest, secret, concurrency);
 
+      // Collect all fetched branch commits (including `refs/heads/device/*` branches!) so
+      // diverged device branches never leave `.huma-blob.json` pointers uncached on other machines.
+      const blobSyncCommitShas: string[] = [];
+      const seenCommitShas = new Set<string>();
+      const addCommitForBlobSync = async (sha: string | null | undefined) => {
+        if (!sha || seenCommitShas.has(sha)) return;
+        const resolved = await this.repo.git.resolveRef(sha);
+        if (resolved) {
+          seenCommitShas.add(resolved);
+          blobSyncCommitShas.push(resolved);
+        }
+      };
+
       const remoteEntry = manifest.refs[`refs/heads/${branch}`] ?? null;
       const remoteCommit = remoteEntry?.commitSha ?? null;
       const localCommit = await this.repo.git.resolveRef(`refs/heads/${branch}`);
+
+      await addCommitForBlobSync(remoteCommit);
+      for (const [refName, info] of Object.entries(manifest.refs)) {
+        if (refName.startsWith("refs/heads/")) {
+          await addCommitForBlobSync(info.commitSha);
+        }
+      }
+
+      const down = await syncBlobsDownForRefs(
+        this.repo,
+        blobSyncCommitShas,
+        this.blobStore,
+        { concurrency },
+      );
+      const blobsDownloaded = down.downloaded;
+      const missingRemoteExtra =
+        down.missingRemote.length > 0 ? { missingRemoteBlobs: down.missingRemote } : {};
 
       if (!remoteCommit) {
         return {
           remoteName: this.remoteName,
           transportKind: this.kind,
           branch,
-          updated: false,
+          updated: blobsDownloaded > 0,
           localCommit,
           remoteCommit: null,
           diverged: false,
-          blobsDownloaded: 0,
+          blobsDownloaded,
+          ...missingRemoteExtra,
           durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: `Branch "${branch}" not found on remote "${this.remoteName}".`,
         };
       }
-
-      const down = await syncBlobsDown(this.repo, remoteCommit, this.blobStore, { concurrency });
-      const blobsDownloaded = down.downloaded;
 
       if (!localCommit) {
         await this.repo.git.createBranch(branch, { startPoint: remoteCommit, checkout: true });
@@ -847,6 +916,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          ...missingRemoteExtra,
           durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
@@ -864,6 +934,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          ...missingRemoteExtra,
           durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
@@ -881,6 +952,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          ...missingRemoteExtra,
           durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
@@ -904,6 +976,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          ...missingRemoteExtra,
           durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
@@ -923,6 +996,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          ...missingRemoteExtra,
           durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
@@ -939,10 +1013,42 @@ export class ObjectBundleTransport implements StorageTransport {
         remoteCommit,
         diverged: true,
         blobsDownloaded,
+        ...missingRemoteExtra,
         durationMs: Date.now() - startedAt,
         manifestGeneration: manifest.generation,
         encrypted: Boolean(manifest.encrypted),
         message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "huma merge ${this.remoteName}/${branch}".`,
+      };
+    } finally {
+      this.activeSyncOptions = undefined;
+    }
+  }
+
+  /**
+   * On-demand blob download for a specific commit or Git ref (e.g. when `huma checkout`
+   * restores a session from a remote `device/*` branch or after cache pruning).
+   */
+  async fetchBlobsForRef(
+    ref: string,
+    options?: StorageSyncOptions,
+  ): Promise<FetchBlobsForRefResult> {
+    this.repo.ensureInitialized();
+    this.activeSyncOptions = options;
+    const concurrency = resolveSyncConcurrency(options?.concurrency ?? this.concurrency);
+    try {
+      const secret = this.resolveActiveSecret(options);
+      const manifest = await this.readManifest();
+      this.validateManifestEncryption(manifest, secret);
+      if (manifest?.blobs) {
+        this.blobStore.seedKnownPresent(Object.keys(manifest.blobs));
+      }
+
+      const resolved = (await this.repo.git.resolveRef(ref)) ?? ref;
+      const down = await syncBlobsDown(this.repo, resolved, this.blobStore, { concurrency });
+      return {
+        downloaded: down.downloaded,
+        skippedLocal: down.skippedLocal,
+        missingRemote: down.missingRemote,
       };
     } finally {
       this.activeSyncOptions = undefined;

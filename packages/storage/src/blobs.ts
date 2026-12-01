@@ -213,21 +213,41 @@ export async function syncBlobsUp(
   };
 }
 
-export async function syncBlobsDown(
+export async function syncBlobsDownForRefs(
   repo: HumaRepository,
-  ref: string,
+  refs: readonly string[],
   blobStore: BlobStore,
   options?: SyncBlobsOptions,
 ): Promise<SyncBlobsDownResult> {
   const startedAt = Date.now();
   const concurrency = resolveSyncConcurrency(options?.concurrency);
-  const refs = await collectBlobPointersAtRef(repo, ref, { concurrency });
+  const uniqueRefs = Array.from(new Set(refs.filter((r) => r && r.trim().length > 0)));
+  if (uniqueRefs.length === 0) {
+    return {
+      downloaded: 0,
+      skippedLocal: 0,
+      durationMs: 0,
+      missingRemote: [],
+    };
+  }
+
+  const dedupedPointers: ReferencedBlob[] = [];
+  const seenSha = new Set<string>();
+  for (const ref of uniqueRefs) {
+    const refPointers = await collectBlobPointersAtRef(repo, ref, { concurrency });
+    for (const entry of refPointers) {
+      if (!seenSha.has(entry.pointer.sha256)) {
+        seenSha.add(entry.pointer.sha256);
+        dedupedPointers.push(entry);
+      }
+    }
+  }
 
   let downloaded = 0;
   let skippedLocal = 0;
   const missingRemote: string[] = [];
 
-  await runWithConcurrency(refs, concurrency, async ({ pointer }) => {
+  await runWithConcurrency(dedupedPointers, concurrency, async ({ pointer }) => {
     const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
     if (existsSync(localAbs)) {
       skippedLocal += 1;
@@ -255,6 +275,15 @@ export async function syncBlobsDown(
     durationMs: Date.now() - startedAt,
     missingRemote,
   };
+}
+
+export async function syncBlobsDown(
+  repo: HumaRepository,
+  ref: string,
+  blobStore: BlobStore,
+  options?: SyncBlobsOptions,
+): Promise<SyncBlobsDownResult> {
+  return syncBlobsDownForRefs(repo, [ref], blobStore, options);
 }
 
 export interface LocalDirectoryBlobStoreOptions {

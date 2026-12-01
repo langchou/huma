@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,6 +14,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  createHumaPaths,
+  writeDaemonPid,
+  writeDaemonState,
+} from "@huma/core";
 import {
   compareSemver,
   computeSha256,
@@ -31,6 +37,7 @@ import {
   performSelfUpdate,
   readUpdateCheckCache,
   resolveUpdateLocale,
+  restartBackgroundServicesAfterUpdate,
   SOURCE_UPDATE_COMMAND,
   validateReleaseUrl,
   validateRepoSlug,
@@ -1201,5 +1208,102 @@ describe("non-intrusive cached update reminder notifier", () => {
     expect(bannerZh.stdout).toContain("当前分支");
     expect(bannerZh.stderr).toContain("发现新版本：v0.2.1 -> v0.3.0");
     expect(bannerZh.stderr).toContain("新增 huma update 自更新命令");
+  });
+
+  test("RC-5: automatically restarts a running huma daemon with preserved flags after binary self-update", async () => {
+    const humaHome = createTempDir("huma-upd-restart-home-");
+    const paths = createHumaPaths(humaHome);
+
+    // Spawn a real dummy sleep child process to stand in for a running stale daemon PID
+    const dummy = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    try {
+      writeDaemonPid(paths, dummy.pid);
+      writeDaemonState(paths, {
+        status: "running",
+        pid: dummy.pid,
+        startedAt: "2026-12-01T10:00:00.000Z",
+        stoppedAt: null,
+        intervalMs: 45_000,
+        remoteName: "origin",
+        autoPush: true,
+        totalTicks: 5,
+        totalCommits: 2,
+        totalSyncs: 1,
+        lastTickAt: "2026-12-01T10:05:00.000Z",
+        lastSync: null,
+        lastError: null,
+        phase: "idle",
+        paused: false,
+        idleSeconds: 90,
+        pendingUpload: false,
+        pendingUploadCommits: 0,
+        lastActivityAt: null,
+        lastUploadAt: null,
+        trackedSessionsCount: 3,
+        lastSyncNowNonce: null,
+      });
+
+      const spawnedCmds: string[][] = [];
+      const restartRes = await restartBackgroundServicesAfterUpdate({
+        humaHome,
+        executablePath: "/usr/local/bin/huma",
+        installMethod: "standalone-binary",
+        spawnCommand: (cmd) => {
+          spawnedCmds.push(cmd);
+          return { exitCode: 0, stdout: "started", stderr: "" };
+        },
+      });
+
+      expect(restartRes.restartedDaemon).toBe(true);
+      expect(restartRes.restartedMenubar).toBe(false);
+      expect(restartRes.restartError).toBeUndefined();
+      expect(spawnedCmds).toHaveLength(1);
+      expect(spawnedCmds[0]).toEqual([
+        "/usr/local/bin/huma",
+        "--home",
+        humaHome,
+        "daemon",
+        "start",
+        "--interval-ms",
+        "45000",
+        "--idle-seconds",
+        "90",
+        "--remote",
+        "origin",
+      ]);
+
+      // Verify performSelfUpdate invokes restartServicesImpl on real binary replacement
+      const binDir = createTempDir("huma-upd-restart-bin-");
+      const targetBin = join(binDir, "huma");
+      writeFileSync(targetBin, "old-v0.2.2-binary");
+      chmodSync(targetBin, 0o755);
+
+      let restartHookCalledWith = "";
+      const updRes = await performSelfUpdate({
+        apiBase: serverBaseUrl,
+        downloadBase: serverBaseUrl,
+        currentVersion: "0.2.2",
+        installMethod: "standalone-binary",
+        binaryPath: targetBin,
+        humaHome,
+        platform: "darwin",
+        arch: "arm64",
+        restartServices: true,
+        restartServicesImpl: async ({ executablePath }) => {
+          restartHookCalledWith = executablePath;
+          return { restartedDaemon: true, restartedMenubar: false };
+        },
+      });
+
+      expect(updRes.status).toBe("updated");
+      expect(updRes.restartedDaemon).toBe(true);
+      expect(restartHookCalledWith).toBe(realpathSync(targetBin));
+    } finally {
+      try {
+        dummy.kill();
+      } catch {
+        // already stopped by stopDaemonProcess
+      }
+    }
   });
 });

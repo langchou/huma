@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HumaRepository, shortHash } from "@huma/core";
+import { getBlobCacheAbsPath, HumaRepository, shortHash } from "@huma/core";
 import {
   BundleManifestSchema,
   CiphertextIntegrityError,
@@ -572,5 +572,104 @@ describe("Storage Sync Performance & Parallel Codec", () => {
     expect(pushZero.blobsUploaded).toBe(0);
     expect(pushZero.blobsSkippedExisting).toBe(1);
     expect(bucket.metrics().existsCalls).toBe(0);
+  });
+
+  test("RC-6: deduplicates & incrementalizes diverged device/* pushes, downloads device/* blobs on pull, supports fetchBlobsForRef, and surfaces missing blobs", async () => {
+    const bucket = createInstrumentedBucketStore();
+    const homeA = createTempDir("huma-div-a-");
+    const homeB = createTempDir("huma-div-b-");
+    const repoA = new HumaRepository({ humaHome: homeA });
+    const repoB = new HumaRepository({ humaHome: homeB });
+    await repoA.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+    await repoB.init({ deviceId: "mac-b", blobThresholdBytes: 128 });
+
+    const transportA = new ObjectBundleTransport(repoA, "origin", "cf-r2://div-bucket", bucket.store);
+    const transportB = new ObjectBundleTransport(repoB, "origin", "cf-r2://div-bucket", bucket.store);
+
+    // 1. Common ancestor pushed by Device A, adopted by Device B
+    const baseSess = await repoA.createSession({
+      projectFingerprint: "_global",
+      title: "Shared Base",
+      sourceHarness: "antigravity",
+    });
+    await repoA.appendTurn("_global", baseSess.slug, { role: "user", content: "base turn" });
+    await repoA.commit({ all: true, message: "Base commit" });
+    await transportA.push();
+    await transportB.pull();
+
+    // 2. Device A advances main, Device B diverges with a >128 B .db blob artifact
+    await repoA.appendTurn("_global", baseSess.slug, { role: "assistant", content: "main advance A" });
+    await repoA.commit({ all: true, message: "Main commit on A" });
+    await transportA.push();
+
+    const dbPayloadB1 = new Uint8Array(512);
+    for (let i = 0; i < dbPayloadB1.length; i += 1) dbPayloadB1[i] = (i * 19 + 3) & 0xff;
+    const sessB = await repoB.createSession({
+      projectFingerprint: "_global",
+      title: "Device B Native Session",
+      sourceHarness: "antigravity",
+      sourceConversationId: "conv-b-div-1",
+    });
+    const artB1 = await repoB.writeArtifact(
+      "_global",
+      sessB.slug,
+      ".huma-native/antigravity/conversation.db",
+      dbPayloadB1,
+    );
+    expect(artB1.storedAsBlobPointer).toBe(true);
+    await repoB.commit({ all: true, message: "Diverged commit 1 on B" });
+
+    // First diverged push creates device/mac-b/main and uploads 1 bundle + 1 blob
+    const pushDiv1 = await transportB.push();
+    expect(pushDiv1.diverged).toBe(true);
+    expect(pushDiv1.deviceBranchCreated).toBe("device/mac-b/main");
+    expect(pushDiv1.updated).toBe(true);
+    expect(pushDiv1.blobsUploaded).toBe(1);
+    const manifestAfterDiv1 = (await transportB.readManifest())!;
+    const bundleCountAfterDiv1 = manifestAfterDiv1.bundles.length;
+    const tipDiv1 = manifestAfterDiv1.refs["refs/heads/device/mac-b/main"]!.commitSha;
+
+    // 3. Re-pushing unchanged diverged Device B MUST be a NO-OP (ZERO new bundles uploaded!)
+    const pushDivNoop = await transportB.push();
+    expect(pushDivNoop.diverged).toBe(true);
+    expect(pushDivNoop.deviceBranchCreated).toBe("device/mac-b/main");
+    expect(pushDivNoop.updated).toBe(false);
+    expect(pushDivNoop.blobsUploaded).toBe(0);
+    const manifestAfterNoop = (await transportB.readManifest())!;
+    expect(manifestAfterNoop.bundles.length).toBe(bundleCountAfterDiv1);
+
+    // 4. Adding a second commit on diverged Device B uploads an INCREMENTAL bundle from tipDiv1!
+    await repoB.appendTurn("_global", sessB.slug, { role: "user", content: "follow-up on B" });
+    await repoB.commit({ all: true, message: "Diverged commit 2 on B" });
+    const pushDiv2 = await transportB.push();
+    expect(pushDiv2.diverged).toBe(true);
+    expect(pushDiv2.updated).toBe(true);
+    const manifestAfterDiv2 = (await transportB.readManifest())!;
+    expect(manifestAfterDiv2.bundles.length).toBe(bundleCountAfterDiv1 + 1);
+    expect(manifestAfterDiv2.bundles[manifestAfterDiv2.bundles.length - 1]!.baseSha).toBe(tipDiv1);
+
+    // 5. Device A pulls -> automatically downloads Device B's .db blob from origin/device/mac-b/main!
+    const pullA = await transportA.pull();
+    expect(pullA.blobsDownloaded).toBe(1);
+    expect(pullA.missingRemoteBlobs).toBeUndefined();
+    const cachedBlobA = getBlobCacheAbsPath(repoA.paths, artB1.pointer!.sha256);
+    expect(existsSync(cachedBlobA)).toBe(true);
+    const snapBOnA = await repoA.getSessionAtRef("origin/device/mac-b/main", "_global", sessB.slug);
+    expect(snapBOnA?.artifacts[0]?.missingBlob).toBe(false);
+    expect(snapBOnA?.artifacts[0]?.content).toEqual(dbPayloadB1);
+
+    // 6. On-demand fetchBlobsForRef recovers a pruned local blob cleanly!
+    rmSync(cachedBlobA, { force: true });
+    expect(existsSync(cachedBlobA)).toBe(false);
+    const fetched = await transportA.fetchBlobsForRef("origin/device/mac-b/main");
+    expect(fetched.downloaded).toBe(1);
+    expect(fetched.missingRemote).toEqual([]);
+    expect(existsSync(cachedBlobA)).toBe(true);
+
+    // 7. Missing remote blob is surfaced in pull().missingRemoteBlobs (never silently swallowed!)
+    rmSync(cachedBlobA, { force: true });
+    await bucket.store.delete(`blobs/sha256/${artB1.pointer!.sha256.slice(0, 2)}/${artB1.pointer!.sha256}`);
+    const pullMissing = await transportA.pull();
+    expect(pullMissing.missingRemoteBlobs).toEqual([artB1.pointer!.sha256]);
   });
 });

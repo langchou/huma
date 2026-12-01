@@ -24,6 +24,7 @@ import {
   addRemote,
   createStorageTransport,
   deleteRemoteEncryptionPassphrase,
+  fetchMissingBlobsFromRemotes,
   listConfiguredRemotes,
   removeRemote,
   resolveRemoteName,
@@ -708,6 +709,13 @@ export function createProgram(): Command {
         dryRun: Boolean(options.dryRun),
         noPrompt: options.prompt === false,
         force: Boolean(options.force),
+        fetchMissingBlobs: async (commitSha) => {
+          if (listConfiguredRemotes(repo).length === 0) {
+            return false;
+          }
+          const fetched = await fetchMissingBlobsFromRemotes(repo, commitSha);
+          return fetched.downloaded > 0;
+        },
       });
 
       emitOutput(result, formatCheckoutOutput(result), globals.json);

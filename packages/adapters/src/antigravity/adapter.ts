@@ -1,6 +1,6 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import type { HistoricalSessionSnapshot } from "@huma/core";
 import type {
   ExportedHarnessSession,
@@ -125,12 +125,37 @@ export class AntigravityAdapter implements HarnessAdapter {
       brainMap.set(b.conversationId, b);
     }
 
-    const allIds = new Set<string>([...dbMap.keys(), ...brainMap.keys()]);
+    const conversationsDir = join(this.antigravityDir, "conversations");
+    const convFileIds = new Set<string>();
+    if (existsSync(conversationsDir)) {
+      for (const entry of readdirSync(conversationsDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (entry.name.endsWith(".db")) {
+          convFileIds.add(basename(entry.name, ".db"));
+        } else if (entry.name.endsWith(".pb")) {
+          convFileIds.add(basename(entry.name, ".pb"));
+        }
+      }
+    }
+
+    const allIds = new Set<string>([...dbMap.keys(), ...brainMap.keys(), ...convFileIds]);
     const summaries: RawHarnessSessionSummary[] = [];
 
     for (const convId of allIds) {
       const dbRow = dbMap.get(convId);
       const brainInfo = brainMap.get(convId);
+      const hasNativeStore = convFileIds.has(convId);
+
+      // Skip CLI conversations mirrored into Desktop's conversation_summaries.db (owned by AgyCliAdapter)
+      if (
+        dbRow &&
+        (dbRow.source === "CORTEX_TRAJECTORY_SOURCE_CLI" ||
+          dbRow.appDataDir === "antigravity-cli") &&
+        !brainInfo &&
+        !hasNativeStore
+      ) {
+        continue;
+      }
 
       // Skip subagent conversations by default
       if (
@@ -141,9 +166,9 @@ export class AntigravityAdapter implements HarnessAdapter {
         continue;
       }
 
-      // Must have either a brain transcript or non-zero steps in DB
+      // Must have either a brain transcript, a native .db/.pb store, or non-zero steps in DB
       const hasTranscript = Boolean(brainInfo?.transcriptPath);
-      if (!hasTranscript && (!dbRow || dbRow.stepCount === 0)) {
+      if (!hasTranscript && !hasNativeStore && (!dbRow || dbRow.stepCount === 0)) {
         continue;
       }
 
@@ -159,19 +184,43 @@ export class AntigravityAdapter implements HarnessAdapter {
           ? dbRow.title.trim()
           : `Antigravity Session ${convId.slice(0, 8)}`;
 
+      let convFileMtimeIso: string | null = null;
+      if (hasNativeStore && !dbRow && !brainInfo) {
+        const convDbPath = join(conversationsDir, `${convId}.db`);
+        const convDbWalPath = `${convDbPath}-wal`;
+        const convPbPath = join(conversationsDir, `${convId}.pb`);
+        let bestMtime: number | null = null;
+        for (const candidate of [convDbPath, convDbWalPath, convPbPath]) {
+          if (existsSync(candidate)) {
+            const m = statSync(candidate).mtimeMs;
+            if (bestMtime === null || m > bestMtime) {
+              bestMtime = m;
+            }
+          }
+        }
+        if (bestMtime !== null) {
+          convFileMtimeIso = new Date(bestMtime).toISOString();
+        }
+      }
+
       summaries.push({
         harness: "antigravity",
         conversationId: convId,
         title,
         projectPath: workspacePaths[0] ?? null,
         workspacePaths,
-        updatedAt: dbRow?.lastModifiedTime ?? brainInfo?.mtimeIso ?? new Date().toISOString(),
+        updatedAt:
+          dbRow?.lastModifiedTime ??
+          brainInfo?.mtimeIso ??
+          convFileMtimeIso ??
+          new Date().toISOString(),
         stepCount: dbRow?.stepCount,
         status: dbRow?.status,
         harnessProjectId:
           dbRow?.projectId && dbRow.projectId !== "outside-of-project" ? dbRow.projectId : null,
         parentConversationId: dbRow?.parentConversationId || null,
         hasTranscript,
+        hasNativeStore,
       });
     }
 

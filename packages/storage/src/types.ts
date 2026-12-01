@@ -264,12 +264,20 @@ export interface StorageSyncResult {
   blobsUploaded?: number;
   blobsDownloaded?: number;
   blobsSkippedExisting?: number;
+  missingLocalBlobs?: string[];
+  missingRemoteBlobs?: string[];
   rawBytesUploaded?: number;
   wireBytesUploaded?: number;
   durationMs?: number;
   manifestGeneration?: number;
   encrypted?: boolean;
   message?: string;
+}
+
+export interface FetchBlobsForRefResult {
+  downloaded: number;
+  skippedLocal: number;
+  missingRemote: string[];
 }
 
 export interface StorageTransport {
@@ -280,6 +288,11 @@ export interface StorageTransport {
   lsRemote(): Promise<Record<string, string>>;
   push(options?: StorageSyncOptions): Promise<StorageSyncResult>;
   pull(options?: StorageSyncOptions): Promise<StorageSyncResult>;
+  /** Optional on-demand blob download for a specific commit/ref (e.g. during checkout of a device/* branch). */
+  fetchBlobsForRef?(
+    ref: string,
+    options?: StorageSyncOptions,
+  ): Promise<FetchBlobsForRefResult>;
 }
 
 export interface BlobStore {

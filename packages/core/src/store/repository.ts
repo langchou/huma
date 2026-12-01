@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -118,6 +119,12 @@ export interface SessionSummary {
   artifactCount: number;
   mergeCount: number;
   lastTurnAt: string | null;
+}
+
+export interface LightweightSessionRecord {
+  projectFingerprint: string;
+  meta: SessionMeta;
+  turnCount: number;
 }
 
 export interface SessionDetail {
@@ -871,6 +878,11 @@ export class HumaRepository {
     const artifactsRelDir = getSessionArtifactsRelDir(projectFingerprint, sessionSlug);
     const now = new Date().toISOString();
 
+    const directRelPath = posix.join(artifactsRelDir, safeRel);
+    const directAbsPath = toRepoAbsPath(this.paths, directRelPath);
+    const pointerRelPath = posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`);
+    const pointerAbsPath = toRepoAbsPath(this.paths, pointerRelPath);
+
     let result: WriteArtifactResult;
     if (bytes.byteLength > repoConfig.blobThresholdBytes) {
       const digest = sha256Hex(bytes);
@@ -889,10 +901,13 @@ export class HumaRepository {
         storageKey,
       });
 
-      const pointerRelPath = posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`);
-      const pointerAbsPath = toRepoAbsPath(this.paths, pointerRelPath);
       mkdirSync(dirname(pointerAbsPath), { recursive: true });
       writeFileSync(pointerAbsPath, `${JSON.stringify(pointer, null, 2)}\n`, "utf-8");
+
+      // Remove stale inline file if the artifact previously crossed the blob threshold
+      if (existsSync(directAbsPath)) {
+        rmSync(directAbsPath, { force: true });
+      }
 
       result = {
         relativeName: safeRel,
@@ -902,14 +917,17 @@ export class HumaRepository {
         pointer,
       };
     } else {
-      const relPath = posix.join(artifactsRelDir, safeRel);
-      const absPath = toRepoAbsPath(this.paths, relPath);
-      mkdirSync(dirname(absPath), { recursive: true });
-      writeFileSync(absPath, bytes);
+      mkdirSync(dirname(directAbsPath), { recursive: true });
+      writeFileSync(directAbsPath, bytes);
+
+      // Remove stale blob pointer if the artifact shrank below the blob threshold
+      if (existsSync(pointerAbsPath)) {
+        rmSync(pointerAbsPath, { force: true });
+      }
 
       result = {
         relativeName: safeRel,
-        repoRelPath: relPath,
+        repoRelPath: directRelPath,
         storedAsBlobPointer: false,
         sizeBytes: bytes.byteLength,
       };
@@ -936,15 +954,8 @@ export class HumaRepository {
     this.ensureInitialized();
     const safeRel = sanitizeArtifactRelativePath(relativeName);
     const artifactsRelDir = getSessionArtifactsRelDir(projectFingerprint, sessionSlug);
-    const directAbs = toRepoAbsPath(this.paths, posix.join(artifactsRelDir, safeRel));
 
-    if (existsSync(directAbs) && statSync(directAbs).isFile()) {
-      return {
-        content: new Uint8Array(readFileSync(directAbs)),
-        isBlobPointer: false,
-      };
-    }
-
+    // Prefer `.huma-blob.json` over inline file if a legacy commit left both behind
     const pointerAbs = toRepoAbsPath(
       this.paths,
       posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`),
@@ -961,6 +972,14 @@ export class HumaRepository {
         content: new Uint8Array(readFileSync(blobAbs)),
         isBlobPointer: true,
         pointer,
+      };
+    }
+
+    const directAbs = toRepoAbsPath(this.paths, posix.join(artifactsRelDir, safeRel));
+    if (existsSync(directAbs) && statSync(directAbs).isFile()) {
+      return {
+        content: new Uint8Array(readFileSync(directAbs)),
+        isBlobPointer: false,
       };
     }
 
@@ -1387,13 +1406,70 @@ export class HumaRepository {
     };
   }
 
+  /**
+   * Lightweight session metadata index: reads only `meta.yaml` and counts turn files
+   * without parsing every turn JSON. Used for O(N) live discovery and source lookups.
+   */
+  listSessionIndex(options?: {
+    projectFingerprint?: string;
+    all?: boolean;
+  }): LightweightSessionRecord[] {
+    this.ensureInitialized();
+    const projects = this.listProjects();
+    const targetProjects =
+      options?.projectFingerprint && !options.all
+        ? projects.filter((p) => p.meta.fingerprint === options.projectFingerprint)
+        : projects;
+
+    const records: LightweightSessionRecord[] = [];
+    for (const proj of targetProjects) {
+      const fp = proj.meta.fingerprint;
+      const sessionsAbs = toRepoAbsPath(this.paths, posix.join(getProjectRelDir(fp), "sessions"));
+      if (!existsSync(sessionsAbs)) {
+        continue;
+      }
+
+      for (const entry of readdirSync(sessionsAbs, { withFileTypes: true })) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const metaAbs = toRepoAbsPath(this.paths, getSessionMetaRelPath(fp, entry.name));
+        if (!existsSync(metaAbs)) {
+          continue;
+        }
+        let meta: SessionMeta;
+        try {
+          meta = parseYamlWithSchema(readFileSync(metaAbs, "utf-8"), SessionMetaSchema);
+        } catch {
+          continue;
+        }
+        const turnsAbs = toRepoAbsPath(this.paths, getSessionTurnsRelDir(fp, entry.name));
+        let turnCount = 0;
+        if (existsSync(turnsAbs)) {
+          for (const f of readdirSync(turnsAbs)) {
+            if (f.endsWith(".json")) {
+              turnCount += 1;
+            }
+          }
+        }
+        records.push({
+          projectFingerprint: fp,
+          meta,
+          turnCount,
+        });
+      }
+    }
+
+    return records.sort((a, b) => b.meta.updatedAt.localeCompare(a.meta.updatedAt));
+  }
+
   findSessionBySource(
     projectFingerprint: string,
     sourceHarness: HarnessType,
     sourceConversationId: string,
   ): SessionDetail | null {
     this.ensureInitialized();
-    const sessions = this.listSessions({ projectFingerprint });
+    const sessions = this.listSessionIndex({ projectFingerprint });
     const match = sessions.find(
       (s) =>
         s.meta.sourceHarness === sourceHarness &&
@@ -1410,7 +1486,7 @@ export class HumaRepository {
     sourceConversationId: string,
   ): SessionDetail | null {
     this.ensureInitialized();
-    const sessions = this.listSessions({ all: true });
+    const sessions = this.listSessionIndex({ all: true });
     const match = sessions.find(
       (s) =>
         s.meta.sourceHarness === sourceHarness &&
@@ -1432,8 +1508,8 @@ export class HumaRepository {
       return null;
     }
 
-    const searchIn = (projectFingerprint?: string): SessionSummary | undefined => {
-      const candidates = this.listSessions({
+    const searchIn = (projectFingerprint?: string): LightweightSessionRecord | undefined => {
+      const candidates = this.listSessionIndex({
         projectFingerprint,
         all: !projectFingerprint,
       });
@@ -1734,20 +1810,30 @@ export class HumaRepository {
     const safeRel = sanitizeArtifactRelativePath(relativeName);
     const artifactsRelDir = getSessionArtifactsRelDir(projectFingerprint, sessionSlug);
     const directAbs = toRepoAbsPath(this.paths, posix.join(artifactsRelDir, safeRel));
-    if (existsSync(directAbs) && statSync(directAbs).isFile()) {
-      return sha256Hex(new Uint8Array(readFileSync(directAbs)));
-    }
     const pointerAbs = toRepoAbsPath(
       this.paths,
       posix.join(artifactsRelDir, `${safeRel}.huma-blob.json`),
     );
-    if (existsSync(pointerAbs) && statSync(pointerAbs).isFile()) {
+
+    const hasDirect = existsSync(directAbs) && statSync(directAbs).isFile();
+    const hasPointer = existsSync(pointerAbs) && statSync(pointerAbs).isFile();
+
+    // If a legacy commit left BOTH inline and `.huma-blob.json` behind, force a rewrite so `writeArtifact` cleans up the duplicate
+    if (hasDirect && hasPointer) {
+      return null;
+    }
+
+    if (hasPointer) {
       try {
         const pointer = BlobPointerSchema.parse(JSON.parse(readFileSync(pointerAbs, "utf-8")));
         return pointer.sha256;
       } catch {
         return null;
       }
+    }
+
+    if (hasDirect) {
+      return sha256Hex(new Uint8Array(readFileSync(directAbs)));
     }
     return null;
   }
@@ -1805,7 +1891,7 @@ export class HumaRepository {
     const treeFiles = await this.git.listTreeFiles(commitSha, sessionRelDir);
 
     const turns: Turn[] = [];
-    const artifacts: HistoricalArtifact[] = [];
+    const artifactMap = new Map<string, HistoricalArtifact>();
     const merges: MergeRecord[] = [];
     let context = "";
 
@@ -1828,16 +1914,22 @@ export class HumaRepository {
           const pointer = BlobPointerSchema.parse(JSON.parse(raw));
           const blobAbs = getBlobCacheAbsPath(this.paths, pointer.sha256);
           const hasLocalBlob = existsSync(blobAbs);
-          artifacts.push({
-            relativeName: relArtName.slice(0, -".huma-blob.json".length),
+          const logicalName = relArtName.slice(0, -".huma-blob.json".length);
+          // Prefer `.huma-blob.json` over stale inline file if a legacy commit contains both
+          artifactMap.set(logicalName, {
+            relativeName: logicalName,
             content: hasLocalBlob ? new Uint8Array(readFileSync(blobAbs)) : null,
             isBlobPointer: true,
             pointer,
             missingBlob: !hasLocalBlob,
           });
         } else {
+          // Skip inline duplicate if a blob pointer entry for this relativeName was already recorded
+          if (artifactMap.get(relArtName)?.isBlobPointer) {
+            continue;
+          }
           const bytes = await this.git.showFileBytes(commitSha, file);
-          artifacts.push({
+          artifactMap.set(relArtName, {
             relativeName: relArtName,
             content: bytes,
             isBlobPointer: false,
@@ -1853,6 +1945,8 @@ export class HumaRepository {
         }
       }
     }
+
+    const artifacts: HistoricalArtifact[] = Array.from(artifactMap.values());
 
     turns.sort((a, b) => a.sequence - b.sequence || a.createdAt.localeCompare(b.createdAt));
 

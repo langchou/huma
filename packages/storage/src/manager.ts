@@ -456,3 +456,66 @@ export async function syncWithRemote(
     deviceBranchCreated: push.deviceBranchCreated,
   };
 }
+
+/**
+ * Attempts to on-demand download any missing `.huma-blob.json` payloads referenced at `ref`
+ * from configured remotes (default remote first). Used by `huma checkout` so sessions on
+ * diverged `device/*` branches or after cache pruning restore seamlessly.
+ */
+export async function fetchMissingBlobsFromRemotes(
+  repo: HumaRepository,
+  ref: string,
+  options?: StorageSyncOptions & {
+    remoteName?: string;
+    rcloneOptions?: RcloneTransportOptions;
+    cfR2Options?: CfR2TransportOptions;
+  },
+): Promise<{ downloaded: number; skippedLocal: number; missingRemote: string[] }> {
+  const remotes = listConfiguredRemotes(repo);
+  if (remotes.length === 0) {
+    return { downloaded: 0, skippedLocal: 0, missingRemote: [] };
+  }
+
+  const ordered = options?.remoteName
+    ? remotes.filter((r) => r.name === options.remoteName)
+    : [...remotes].sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+
+  let totalDownloaded = 0;
+  let totalSkipped = 0;
+  let lastMissing: string[] = [];
+
+  for (const remote of ordered) {
+    try {
+      const transport = createStorageTransport(
+        repo,
+        remote.name,
+        options?.rcloneOptions,
+        options?.cfR2Options,
+        {
+          passphrase: options?.passphrase,
+          encryptionPassphrase: options?.encryptionPassphrase,
+          encryptionKey: options?.encryptionKey,
+          concurrency: options?.concurrency,
+        },
+      );
+      if (!transport.fetchBlobsForRef) {
+        continue;
+      }
+      const res = await transport.fetchBlobsForRef(ref, options);
+      totalDownloaded += res.downloaded;
+      totalSkipped += res.skippedLocal;
+      lastMissing = res.missingRemote;
+      if (res.missingRemote.length === 0) {
+        break;
+      }
+    } catch {
+      // Try next remote if one fails or is temporarily unreachable
+    }
+  }
+
+  return {
+    downloaded: totalDownloaded,
+    skippedLocal: totalSkipped,
+    missingRemote: lastMissing,
+  };
+}

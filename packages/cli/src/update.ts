@@ -15,7 +15,14 @@ import {
 import { arch as osArch, platform as osPlatform } from "node:os";
 import { basename, dirname, join } from "node:path";
 import pc from "picocolors";
-import { resolveHumaHome } from "@huma/core";
+import {
+  createHumaPaths,
+  DEFAULT_DAEMON_IDLE_SECONDS,
+  getDaemonStatus,
+  readDaemonState,
+  resolveHumaHome,
+  stopDaemonProcess,
+} from "@huma/core";
 import cliPkg from "../package.json";
 import {
   extractLocalizedReleaseNotes as i18nExtractLocalizedReleaseNotes,
@@ -27,6 +34,7 @@ import {
   resolveLocale,
   t,
 } from "./i18n.ts";
+import { getMenubarStatus, stopMenubarProcess } from "./menubar-macos.ts";
 
 export type UpdateLocale = HumaLocale;
 
@@ -113,6 +121,9 @@ export interface SelfUpdateResult {
   readonly sha256?: string;
   readonly checksumVerified?: boolean;
   readonly command?: string;
+  readonly restartedDaemon?: boolean;
+  readonly restartedMenubar?: boolean;
+  readonly restartError?: string;
   readonly dryRun: boolean;
   readonly forced: boolean;
   readonly checkOnly: boolean;
@@ -1282,6 +1293,12 @@ export interface SpawnResultLike {
   readonly stderr?: string;
 }
 
+export interface BackgroundServiceRestartResult {
+  readonly restartedDaemon: boolean;
+  readonly restartedMenubar: boolean;
+  readonly restartError?: string;
+}
+
 export interface PerformSelfUpdateOptions {
   readonly checkOnly?: boolean;
   readonly version?: string;
@@ -1302,8 +1319,116 @@ export interface PerformSelfUpdateOptions {
   readonly env?: Record<string, string | undefined>;
   readonly fetchImpl?: typeof fetch;
   readonly spawnImpl?: (cmd: string[]) => SpawnResultLike;
+  readonly restartServices?: boolean;
+  readonly restartServicesImpl?: (params: {
+    humaHome?: string;
+    executablePath: string;
+    installMethod: InstallMethod;
+    env: Record<string, string | undefined>;
+  }) => Promise<BackgroundServiceRestartResult>;
   readonly timeoutMs?: number;
   readonly downloadTimeoutMs?: number;
+}
+
+/**
+ * Restarts any currently running `huma daemon` and/or `huma bar` background process
+ * after a self-update so stale binaries do not linger in memory with old capture/sync logic.
+ */
+export async function restartBackgroundServicesAfterUpdate(params: {
+  humaHome?: string;
+  executablePath: string;
+  installMethod: InstallMethod;
+  env?: Record<string, string | undefined>;
+  spawnCommand?: (cmd: string[], env: Record<string, string | undefined>) => SpawnResultLike;
+}): Promise<BackgroundServiceRestartResult> {
+  const env = params.env ?? process.env;
+  const paths = createHumaPaths(params.humaHome ?? env.HUMA_HOME);
+  const daemonStatus = getDaemonStatus(paths);
+  const menubarStatus = getMenubarStatus(paths);
+
+  if (!daemonStatus.running && !menubarStatus.running) {
+    return { restartedDaemon: false, restartedMenubar: false };
+  }
+
+  const commandBin =
+    params.installMethod === "standalone-binary" ? params.executablePath : "huma";
+
+  const runCmd =
+    params.spawnCommand ??
+    ((cmd: string[], runEnv: Record<string, string | undefined>): SpawnResultLike => {
+      const proc = Bun.spawnSync(cmd, {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: runEnv,
+      });
+      return {
+        exitCode: proc.exitCode,
+        stdout: proc.stdout.toString(),
+        stderr: proc.stderr.toString(),
+      };
+    });
+
+  let restartedDaemon = false;
+  let restartedMenubar = false;
+  const errors: string[] = [];
+
+  if (daemonStatus.running) {
+    try {
+      const prevState = readDaemonState(paths);
+      await stopDaemonProcess(paths);
+
+      const intervalMs = prevState?.intervalMs ?? 30_000;
+      const idleSeconds = prevState?.idleSeconds ?? DEFAULT_DAEMON_IDLE_SECONDS;
+      const remoteName = prevState?.remoteName ?? null;
+      const autoPush = prevState?.autoPush !== false;
+
+      const args = [
+        commandBin,
+        "--home",
+        paths.home,
+        "daemon",
+        "start",
+        "--interval-ms",
+        String(intervalMs),
+        "--idle-seconds",
+        String(idleSeconds),
+        ...(remoteName ? ["--remote", remoteName] : []),
+        ...(autoPush ? [] : ["--no-push"]),
+      ];
+      const res = runCmd(args, env);
+      if (res.exitCode !== 0) {
+        const detail = (res.stderr || res.stdout || "").trim();
+        errors.push(`daemon restart failed (exit ${res.exitCode}${detail ? `: ${detail}` : ""})`);
+      } else {
+        restartedDaemon = true;
+      }
+    } catch (err) {
+      errors.push(`daemon restart failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (menubarStatus.running) {
+    try {
+      await stopMenubarProcess(paths);
+      const args = [commandBin, "--home", paths.home, "bar", "start", "--no-daemon"];
+      const res = runCmd(args, env);
+      if (res.exitCode !== 0) {
+        const detail = (res.stderr || res.stdout || "").trim();
+        errors.push(`menubar restart failed (exit ${res.exitCode}${detail ? `: ${detail}` : ""})`);
+      } else {
+        restartedMenubar = true;
+      }
+    } catch (err) {
+      errors.push(`menubar restart failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  return {
+    restartedDaemon,
+    restartedMenubar,
+    ...(errors.length > 0 ? { restartError: errors.join("; ") } : {}),
+  };
 }
 
 export async function performSelfUpdate(
@@ -1444,11 +1569,34 @@ export async function performSelfUpdate(
       );
     }
 
+    const shouldRestart =
+      options?.restartServices ??
+      (options?.restartServicesImpl !== undefined ||
+        (options?.fetchImpl === undefined && options?.spawnImpl === undefined));
+    const restartInfo: BackgroundServiceRestartResult = shouldRestart
+      ? await (options?.restartServicesImpl
+          ? options.restartServicesImpl({
+              humaHome,
+              executablePath: installInfo.executablePath,
+              installMethod: installInfo.method,
+              env,
+            })
+          : restartBackgroundServicesAfterUpdate({
+              humaHome,
+              executablePath: installInfo.executablePath,
+              installMethod: installInfo.method,
+              env,
+            }))
+      : { restartedDaemon: false, restartedMenubar: false };
+
     return {
       ...baseResult,
       status: "updated",
       updated: true,
       command,
+      ...(restartInfo.restartedDaemon ? { restartedDaemon: true } : {}),
+      ...(restartInfo.restartedMenubar ? { restartedMenubar: true } : {}),
+      ...(restartInfo.restartError ? { restartError: restartInfo.restartError } : {}),
     };
   }
 
@@ -1515,6 +1663,26 @@ export async function performSelfUpdate(
 
   writeBinaryAtomically(writableTarget, binaryBytes);
 
+  const shouldRestart =
+    options?.restartServices ??
+    (options?.restartServicesImpl !== undefined ||
+      (options?.fetchImpl === undefined && options?.spawnImpl === undefined));
+  const restartInfo: BackgroundServiceRestartResult = shouldRestart
+    ? await (options?.restartServicesImpl
+        ? options.restartServicesImpl({
+            humaHome,
+            executablePath: writableTarget,
+            installMethod: installInfo.method,
+            env,
+          })
+        : restartBackgroundServicesAfterUpdate({
+            humaHome,
+            executablePath: writableTarget,
+            installMethod: installInfo.method,
+            env,
+          }))
+    : { restartedDaemon: false, restartedMenubar: false };
+
   return {
     ...baseResult,
     executablePath: writableTarget,
@@ -1524,6 +1692,9 @@ export async function performSelfUpdate(
     assetSize: binaryBytes.byteLength,
     sha256: actualSha256,
     checksumVerified,
+    ...(restartInfo.restartedDaemon ? { restartedDaemon: true } : {}),
+    ...(restartInfo.restartedMenubar ? { restartedMenubar: true } : {}),
+    ...(restartInfo.restartError ? { restartError: restartInfo.restartError } : {}),
   };
 }
 
@@ -1610,6 +1781,19 @@ export function formatSelfUpdateOutput(
 
   if (result.releaseUrl) {
     lines.push(`  ${translateUpdate("releaseLabel", locale)} ${pc.dim(result.releaseUrl)}`);
+  }
+
+  if (result.restartedDaemon || result.restartedMenubar) {
+    const restarted = [
+      ...(result.restartedDaemon ? ["daemon"] : []),
+      ...(result.restartedMenubar ? ["menubar"] : []),
+    ].join(" + ");
+    lines.push(`  ${pc.green(`Restarted running ${restarted} with v${latest}.`)}`);
+  }
+  if (result.restartError) {
+    lines.push(
+      `  ${pc.yellow(`Warning: ${result.restartError}. Run "huma daemon stop && huma daemon start" manually.`)}`,
+    );
   }
 
   if (result.status === "manual-required" && result.command) {

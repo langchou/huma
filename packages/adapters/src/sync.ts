@@ -7,11 +7,17 @@ import {
   type HarnessType,
   type HistoricalSessionSnapshot,
   type ImportSessionResult,
+  type LightweightSessionRecord,
   type ProjectIdentity,
   resolveProjectIdentity,
   toRepoAbsPath,
   type HumaRepository,
 } from "@huma/core";
+import {
+  CLI_SUMMARIES_PROTO_FILENAME,
+  DESKTOP_SUMMARIES_PROTO_FILENAME,
+} from "./antigravity/native-mirror.ts";
+import { readConversationRawSummaryBlob } from "./antigravity/summary-db.ts";
 import type { AdapterRegistry } from "./registry.ts";
 import {
   DEFAULT_MAX_ARTIFACT_BYTES,
@@ -107,6 +113,28 @@ export async function discoverLiveSessions(
     return typeof adapter.listSessions === "function";
   });
 
+  // Pre-index all tracked sessions once (reads only meta.yaml + turn counts, O(N) instead of O(N^2 * T))
+  const trackedByProjectSource = new Map<string, LightweightSessionRecord>();
+  const trackedBySource = new Map<string, LightweightSessionRecord>();
+  const projectNameCache = new Map<string, string>();
+  if (repo.isInitialized()) {
+    for (const proj of repo.listProjects()) {
+      projectNameCache.set(proj.meta.fingerprint, proj.meta.name);
+    }
+    for (const rec of repo.listSessionIndex({ all: true })) {
+      const convId = rec.meta.sourceConversationId;
+      if (!convId) continue;
+      const projKey = `${rec.projectFingerprint}\0${rec.meta.sourceHarness}\0${convId}`;
+      if (!trackedByProjectSource.has(projKey)) {
+        trackedByProjectSource.set(projKey, rec);
+      }
+      const globalKey = `${rec.meta.sourceHarness}\0${convId}`;
+      if (!trackedBySource.has(globalKey)) {
+        trackedBySource.set(globalKey, rec);
+      }
+    }
+  }
+
   const results: LiveSessionStatus[] = [];
 
   for (const adapter of adapters) {
@@ -124,8 +152,10 @@ export async function discoverLiveSessions(
       let effectiveFingerprint = identity.fingerprint;
       let effectiveProjectName = identity.name;
 
-      let tracked = repo.isInitialized()
-        ? repo.findSessionBySource(identity.fingerprint, adapter.id, summary.conversationId)
+      let tracked: LightweightSessionRecord | null = repo.isInitialized()
+        ? (trackedByProjectSource.get(
+            `${identity.fingerprint}\0${adapter.id}\0${summary.conversationId}`,
+          ) ?? null)
         : null;
 
       // If the session's recorded local directory no longer exists (e.g. directory renamed),
@@ -136,15 +166,13 @@ export async function discoverLiveSessions(
         summary.projectPath &&
         !existsSync(summary.projectPath)
       ) {
-        const relocated = repo.findSessionBySourceAcrossProjects(
-          adapter.id,
-          summary.conversationId,
-        );
+        const relocated =
+          trackedBySource.get(`${adapter.id}\0${summary.conversationId}`) ?? null;
         if (relocated) {
           tracked = relocated;
           effectiveFingerprint = relocated.projectFingerprint;
           effectiveProjectName =
-            repo.getProject(relocated.projectFingerprint)?.name ?? relocated.projectFingerprint;
+            projectNameCache.get(relocated.projectFingerprint) ?? relocated.projectFingerprint;
         }
       }
 
@@ -169,7 +197,7 @@ export async function discoverLiveSessions(
         projectName: effectiveProjectName,
         syncState,
         trackedSlug: tracked?.meta.slug ?? null,
-        trackedTurnCount: tracked?.turns.length ?? 0,
+        trackedTurnCount: tracked?.turnCount ?? 0,
         trackedUpdatedAt: tracked?.meta.updatedAt ?? null,
       });
     }
@@ -279,7 +307,7 @@ function canFastSkipUnchangedSession(
     return false;
   }
 
-  if (item.trackedTurnCount <= 0) {
+  if (item.trackedTurnCount <= 0 && item.summary.hasTranscript) {
     return false;
   }
 
@@ -324,6 +352,7 @@ function canFastSkipUnchangedSession(
       const pbPath = join(baseDir, "conversations", `${convId}.pb`);
       const dbPath = join(baseDir, "conversations", `${convId}.db`);
       const dbWalPath = `${dbPath}-wal`;
+      const annotationsPath = join(baseDir, "annotations", `${convId}.pbtxt`);
       const brainConvDir = join(baseDir, "brain", convId);
       const transcriptPath = join(brainConvDir, ".system_generated", "logs", "transcript.jsonl");
 
@@ -350,7 +379,34 @@ function canFastSkipUnchangedSession(
         }
       }
 
-      for (const candidatePath of [transcriptPath, pbPath, dbPath, dbWalPath]) {
+      if ((hasDiskDb || hasDiskPb) && existsSync(annotationsPath)) {
+        const hasTrackedAnnotations = tracked.artifacts.some(
+          (a) =>
+            a.startsWith(".huma-native/") &&
+            (a.endsWith("/annotations.pbtxt") || a.endsWith("/annotations.pbtxt.huma-blob.json")),
+        );
+        if (!hasTrackedAnnotations) {
+          return false;
+        }
+      }
+
+      if (hasDiskDb || hasDiskPb) {
+        const hasTrackedRawSummary = tracked.artifacts.some(
+          (a) =>
+            a.startsWith(".huma-native/") &&
+            (a.endsWith("/raw_summary.pb") || a.endsWith("/raw_summary.pb.huma-blob.json")),
+        );
+        if (
+          !hasTrackedRawSummary &&
+          (existsSync(join(baseDir, DESKTOP_SUMMARIES_PROTO_FILENAME)) ||
+            existsSync(join(baseDir, CLI_SUMMARIES_PROTO_FILENAME))) &&
+          readConversationRawSummaryBlob(baseDir, convId) !== null
+        ) {
+          return false;
+        }
+      }
+
+      for (const candidatePath of [transcriptPath, pbPath, dbPath, dbWalPath, annotationsPath]) {
         if (existsSync(candidatePath)) {
           try {
             if (statSync(candidatePath).mtimeMs > metaMtimeMs) {
@@ -386,7 +442,7 @@ export async function ingestLiveSessions(
     includeSubagents: options?.includeSubagents,
   });
 
-  let candidates = live.filter((item) => item.summary.hasTranscript);
+  let candidates = live.filter((item) => item.summary.hasTranscript || item.summary.hasNativeStore);
   if (options?.conversationId) {
     const needle = options.conversationId.trim();
     candidates = candidates.filter(
@@ -500,6 +556,12 @@ export interface CheckoutSessionOptions {
   dryRun?: boolean;
   noPrompt?: boolean;
   force?: boolean;
+  /**
+   * Optional on-demand blob fetcher invoked when the resolved snapshot has missing
+   * `.huma-blob.json` payloads (e.g. checking out a session from a `device/*` remote branch).
+   * Returns `true` if one or more missing blobs were downloaded so the snapshot should be reloaded.
+   */
+  fetchMissingBlobs?: (commitSha: string, snapshot: HistoricalSessionSnapshot) => Promise<boolean>;
 }
 
 function buildGenericLaunchHint(
@@ -651,6 +713,27 @@ export async function checkoutRefOrSession(
 
   if (!snapshot) {
     throw new Error(`Could not resolve session or ref "${rawTarget}".`);
+  }
+
+  // On-demand fetch missing blobs from remote before restoring (e.g. sessions on diverged device/* branches)
+  if (
+    options.fetchMissingBlobs &&
+    snapshot.artifacts.some((a) => a.missingBlob)
+  ) {
+    const fetched = await options.fetchMissingBlobs(snapshot.commitSha, snapshot);
+    if (fetched) {
+      const reloaded = await repo.getSessionAtRef(
+        snapshot.commitSha,
+        snapshot.projectFingerprint,
+        snapshot.meta.slug,
+      );
+      if (reloaded) {
+        snapshot = {
+          ...reloaded,
+          ref: snapshot.ref,
+        };
+      }
+    }
   }
 
   const targetHarness = options.to ?? snapshot.meta.sourceHarness;

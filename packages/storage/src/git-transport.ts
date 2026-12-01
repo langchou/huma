@@ -2,10 +2,16 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { HumaRepository } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
-import { LocalDirectoryBlobStore, syncBlobsDown, syncBlobsUp } from "./blobs.ts";
+import {
+  LocalDirectoryBlobStore,
+  syncBlobsDown,
+  syncBlobsDownForRefs,
+  syncBlobsUp,
+} from "./blobs.ts";
 import { resolveRemoteEncryptionSecret } from "./crypto-codec.ts";
 import {
   type BlobStore,
+  type FetchBlobsForRefResult,
   parseRemoteUrl,
   type StorageSyncOptions,
   type StorageSyncResult,
@@ -100,10 +106,13 @@ export class GitStorageTransport implements StorageTransport {
     const remoteCommit = remoteRefs[remoteBranchRef] ?? null;
 
     let blobsUploaded = 0;
+    let missingLocalBlobs: string[] = [];
     if (this.blobStore) {
       const up = await syncBlobsUp(this.repo, localCommit, this.blobStore);
       blobsUploaded = up.uploaded;
+      missingLocalBlobs = up.missingLocal;
     }
+    const missingLocalExtra = missingLocalBlobs.length > 0 ? { missingLocalBlobs } : {};
 
     // Push any local checkpoint tags
     const checkpointTags = await this.repo.git.listTags("checkpoint/*");
@@ -126,6 +135,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsUploaded,
+        ...missingLocalExtra,
         message: "Already up to date.",
       };
     }
@@ -149,6 +159,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit: localCommit,
         diverged: false,
         blobsUploaded,
+        ...missingLocalExtra,
         message: `Pushed ${branch} (${localCommit.slice(0, 7)}) to ${this.remoteName}.`,
       };
     }
@@ -165,6 +176,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsUploaded,
+        ...missingLocalExtra,
         message: `Local branch "${branch}" is behind ${this.remoteName}/${branch}; run pull first.`,
       };
     }
@@ -196,6 +208,7 @@ export class GitStorageTransport implements StorageTransport {
       diverged: true,
       deviceBranchCreated: deviceBranch,
       blobsUploaded,
+      ...missingLocalExtra,
       message: `Diverged from ${this.remoteName}/${branch}; safely pushed local commits to "${deviceBranch}".`,
     };
   }
@@ -212,24 +225,35 @@ export class GitStorageTransport implements StorageTransport {
     const remoteCommit = await this.repo.git.resolveRef(remoteTrackingRef);
     const localCommit = await this.repo.git.resolveRef(`refs/heads/${branch}`);
 
+    let blobsDownloaded = 0;
+    let missingRemoteBlobs: string[] = [];
+    if (this.blobStore) {
+      const remoteRefMap = await this.repo.git.listRefs(`refs/remotes/${this.remoteName}`);
+      const allRemoteShas = [
+        ...(remoteCommit ? [remoteCommit] : []),
+        ...Object.values(remoteRefMap),
+      ];
+      if (allRemoteShas.length > 0) {
+        const down = await syncBlobsDownForRefs(this.repo, allRemoteShas, this.blobStore);
+        blobsDownloaded = down.downloaded;
+        missingRemoteBlobs = down.missingRemote;
+      }
+    }
+    const missingRemoteExtra = missingRemoteBlobs.length > 0 ? { missingRemoteBlobs } : {};
+
     if (!remoteCommit) {
       return {
         remoteName: this.remoteName,
         transportKind: "git",
         branch,
-        updated: false,
+        updated: blobsDownloaded > 0,
         localCommit,
         remoteCommit: null,
         diverged: false,
-        blobsDownloaded: 0,
+        blobsDownloaded,
+        ...missingRemoteExtra,
         message: `Remote branch "${this.remoteName}/${branch}" does not exist yet.`,
       };
-    }
-
-    let blobsDownloaded = 0;
-    if (this.blobStore) {
-      const down = await syncBlobsDown(this.repo, remoteCommit, this.blobStore);
-      blobsDownloaded = down.downloaded;
     }
 
     if (!localCommit) {
@@ -243,6 +267,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsDownloaded,
+        ...missingRemoteExtra,
         message: `Created local branch "${branch}" from ${this.remoteName}/${branch}.`,
       };
     }
@@ -257,6 +282,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsDownloaded,
+        ...missingRemoteExtra,
         message: "Already up to date.",
       };
     }
@@ -272,6 +298,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsDownloaded,
+        ...missingRemoteExtra,
         message: `Local "${branch}" is ahead of ${this.remoteName}/${branch}.`,
       };
     }
@@ -293,6 +320,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsDownloaded,
+        ...missingRemoteExtra,
         message: `Fast-forwarded "${branch}" to ${remoteCommit.slice(0, 7)}.`,
       };
     }
@@ -309,6 +337,7 @@ export class GitStorageTransport implements StorageTransport {
         remoteCommit,
         diverged: false,
         blobsDownloaded,
+        ...missingRemoteExtra,
         message: `Joined remote repository: adopted ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}).`,
       };
     }
@@ -323,7 +352,27 @@ export class GitStorageTransport implements StorageTransport {
       remoteCommit,
       diverged: true,
       blobsDownloaded,
+      ...missingRemoteExtra,
       message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "huma merge ${this.remoteName}/${branch}".`,
+    };
+  }
+
+  async fetchBlobsForRef(
+    ref: string,
+    options?: StorageSyncOptions,
+  ): Promise<FetchBlobsForRefResult> {
+    this.repo.ensureInitialized();
+    if (!this.blobStore) {
+      return { downloaded: 0, skippedLocal: 0, missingRemote: [] };
+    }
+    const resolved = (await this.repo.git.resolveRef(ref)) ?? ref;
+    const down = await syncBlobsDown(this.repo, resolved, this.blobStore, {
+      concurrency: options?.concurrency,
+    });
+    return {
+      downloaded: down.downloaded,
+      skippedLocal: down.skippedLocal,
+      missingRemote: down.missingRemote,
     };
   }
 }

@@ -323,6 +323,11 @@ export function formatCheckoutOutput(
       `  ${pc.yellow(tr("common.warning"))} ${tr("checkout.missingBlobs", { count: restore.handoffBundle.missingBlobs.length })}`,
     );
   }
+  if (restore.warnings && restore.warnings.length > 0) {
+    for (const warning of restore.warnings) {
+      lines.push(`  ${pc.yellow(tr("common.warning"))} ${pc.yellow(warning)}`);
+    }
+  }
   if (restoredNative && restore.harness === "antigravity") {
     lines.push("");
     lines.push(pc.yellow(tr("checkout.antigravityNativeRestart")));
@@ -424,6 +429,16 @@ export function formatSyncResultOutput(
   }
   if (extras.length > 0) {
     lines.push(`  ${pc.dim(extras.join(" · "))}`);
+  }
+  if (res.missingLocalBlobs && res.missingLocalBlobs.length > 0) {
+    lines.push(
+      `  ${pc.yellow(tr("common.warning"))} ${res.missingLocalBlobs.length} referenced blob(s) missing from local cache during push (${res.missingLocalBlobs.slice(0, 3).map((s) => s.slice(0, 10)).join(", ")}).`,
+    );
+  }
+  if (res.missingRemoteBlobs && res.missingRemoteBlobs.length > 0) {
+    lines.push(
+      `  ${pc.yellow(tr("common.warning"))} ${res.missingRemoteBlobs.length} referenced blob(s) missing on remote "${res.remoteName}" (${res.missingRemoteBlobs.slice(0, 3).map((s) => s.slice(0, 10)).join(", ")}).`,
+    );
   }
   return lines.join("\n");
 }
