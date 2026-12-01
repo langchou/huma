@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.3 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.4 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译（需 Bun >= 1.3）
@@ -278,7 +278,7 @@ huma update --check
 # 一键原地升级（强制校验 checksums.txt 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.2.3   # 查看或安装指定发布版本
+huma update --version v0.2.4   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 

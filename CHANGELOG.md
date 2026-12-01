@@ -2,6 +2,28 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.2.4] - 2026-12-02
+
+<!-- lang:en -->
+### What's New
+
+- **True cross-machine Antigravity Desktop and `agy-cli` native restore**: Added a zero-dependency lossless protobuf wire helper (`proto-wire.ts`) to upsert restored sessions directly into `agyhub_summaries_proto.pb` (Desktop sidebar index) and `jetbox_summaries_proto.pb` (`agy-cli`) while preserving existing conversations on the target machine. Upgraded `conversation_summaries.db` creation and migration to the full 21-column Antigravity 2.36 schema with `app_data_dir` and non-NULL `raw_summary` (preventing `language_server` `corrupt_on_open` wipes on fresh machines), wire-safely remaps `trajectory_metadata_blob` and `raw_summary` workspace URIs and target-machine `projectId` (resolved from `~/.gemini/config/projects/*.json` with safe fallback to `"outside-of-project"` or `"default-cli-project"`), syncs and restores `annotations/<id>.pbtxt`, synthesizes valid summaries for legacy v0.2.3 commits, updates CLI `cache/conversation_metadata.json`, and warns when Antigravity Desktop's `language_server` is currently running.
+- **Artifact deduplication, faster session discovery, and cleaner capture**: `HumaRepository.writeArtifact` now removes the stale opposite inline or `.huma-blob.json` file when an artifact crosses the 1 MiB blob threshold, and `readArtifact` / `getSessionAtRef` deduplicate legacy dual-file commits in favor of `.huma-blob.json`. Added an O(N) `listSessionIndex` path to speed up `huma list` and live discovery, filtered mirrored `CORTEX_TRAJECTORY_SOURCE_CLI` phantom rows out of the Desktop adapter, and enabled capturing native-store-only (`.db` / `.pb`) conversations even when `transcript.jsonl` is absent.
+- **Diverged multi-machine blob sync and on-demand checkout fetch**: Deduplicated unchanged diverged `device/<id>/<branch>` pushes and switched subsequent diverged pushes to incremental bundles anchored at the previous device branch tip, expanded `huma pull` to download blobs for all fetched remote branches (including `refs/heads/device/*`), added automatic on-demand missing blob download during `huma checkout`, and surfaced `missingLocalBlobs` / `missingRemoteBlobs` warnings clearly in sync output.
+- **Daemon auto-restart on self-update and compact `checkout --json` output**: `huma update` now automatically restarts any running `huma daemon` and `huma bar` processes with the updated binary so stale background daemons never linger, and `huma checkout --json` replaces raw binary `Uint8Array` artifact payloads with compact metadata (`sizeBytes`, `pointer`, `missingBlob`) to prevent multi-MB stdout bloat.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新内容
+
+- **真正可用的跨机 Antigravity Desktop 与 `agy-cli` 原生恢复**：新增零依赖无损 Protobuf 线协议工具（`proto-wire.ts`），写回时将恢复会话增量合并至 `agyhub_summaries_proto.pb`（Desktop 侧边栏索引）与 `jetbox_summaries_proto.pb`（`agy-cli`）并完整保留目标机器既有会话；将 `conversation_summaries.db` 建表与迁移升级为完整的 21 列 Antigravity 2.36 结构并填充 `app_data_dir` 与非空 `raw_summary`（彻底消除新机器上 `language_server` 的 `corrupt_on_open` 清库问题）；线协议安全地将 `conversations/<id>.db` 内 `trajectory_metadata_blob` 与 `raw_summary` 的工作区 URI 及目标机 `projectId`（从 `~/.gemini/config/projects/*.json` 自动解析，缺失时安全回退为 `"outside-of-project"` 或 `"default-cli-project"`）重映射至目标机器；同步恢复 `annotations/<id>.pbtxt`、兼容旧版 v0.2.3 历史提交的摘要合成、同步更新 CLI `cache/conversation_metadata.json`，并在检测到 Antigravity Desktop `language_server` 正在运行时给出清晰提醒。
+- **大文件阈值去重、会话发现提速与更干净的捕获**：产物跨越 1 MiB Blob 阈值时，`HumaRepository.writeArtifact` 自动清理对侧残留的内联或 `.huma-blob.json` 文件，并在 `readArtifact` / `getSessionAtRef` 中对历史双文件提交优先读取 `.huma-blob.json`；新增 O(N) 轻量索引 `listSessionIndex` 显著加速 `huma list` 与实时会话发现；Desktop 适配器自动过滤镜像的 `CORTEX_TRAJECTORY_SOURCE_CLI` 幽灵行，并支持在缺少 `transcript.jsonl` 时捕获仅含原生 `.db` / `.pb` 的会话。
+- **多机分叉分支 Blob 同步与 `checkout` 按需拉取**：消除未变更分叉分支 `device/<id>/<branch>` 的重复整包上传，后续提交改为基于上一次设备分支尖端生成增量包；`huma pull` 现会为所有拉取到的远端分支（含 `refs/heads/device/*`）同步下载 Blob；`huma checkout` 遇到缺失 Blob 时自动按需从远端补拉；同步输出清晰提示 `missingLocalBlobs` / `missingRemoteBlobs` 警告。
+- **自更新自动重启守护进程与 `checkout --json` 输出精简**：`huma update` 完成升级后自动重启正在运行的 `huma daemon` 与 `huma bar` 进程，避免旧版本后台驻留；`huma checkout --json` 不再将原始二进制 `Uint8Array` 产物字节直接序列化到标准输出，改为输出精简元数据（`sizeBytes`、`pointer`、`missingBlob`），彻底消除大 `.db` 恢复时的 JSON 膨胀与卡顿。
+<!-- /lang:zh-CN -->
+
 ## [v0.2.3] - 2026-12-01
 
 <!-- lang:en -->

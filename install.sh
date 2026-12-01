@@ -6,7 +6,7 @@
 #
 # Optional environment variables:
 #   HUMA_REPO         GitHub repository (default: langchou/huma)
-#   HUMA_VERSION      Release tag to install, e.g. v0.2.3 (default: latest)
+#   HUMA_VERSION      Release tag to install, e.g. v0.2.4 (default: latest)
 #   HUMA_INSTALL_DIR  Destination directory for the `huma` binary (default: $HOME/.local/bin)
 #   HUMA_FROM_SOURCE  Set to 1 to force building from source with Bun
 

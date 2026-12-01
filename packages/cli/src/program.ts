@@ -1944,7 +1944,7 @@ export function createProgram(): Command {
     .alias("upgrade")
     .description(t("cmd.update.desc"))
     .option("--check", "Check for updates and display What's New release notes without installing")
-    .option("--version <tag>", "Install or inspect a specific release tag (e.g. v0.2.3)")
+    .option("--version <tag>", "Install or inspect a specific release tag (e.g. v0.2.4)")
     .option("-f, --force", "Reinstall even if already on the latest version")
     .option("--dry-run", "Download and verify SHA-256 checksum without replacing the binary")
     .action(async (options, cmd) => {

@@ -700,7 +700,7 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     const trimmedVersion = options.version.trim();
     if (!isValidSemver(trimmedVersion)) {
       throw new Error(
-        `Invalid release version "${options.version}": expected a valid semver tag such as v0.2.3.`,
+        `Invalid release version "${options.version}": expected a valid semver tag such as v0.2.4.`,
       );
     }
     requestedTag = toReleaseTag(trimmedVersion);

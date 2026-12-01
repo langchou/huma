@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.3 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.4 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -273,7 +273,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against checksums.txt + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.2.3   # Inspect or install a specific release tag
+huma update --version v0.2.4   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
