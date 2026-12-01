@@ -21,57 +21,35 @@ jobs:
       - run: bun run typecheck
       - run: bun test
 
-  build:
+  build-and-release:
     needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-14
-            target: bun-darwin-arm64
-            artifact: sgit-darwin-arm64
-          - os: macos-13
-            target: bun-darwin-x64
-            artifact: sgit-darwin-x64
-          - os: ubuntu-latest
-            target: bun-linux-x64
-            artifact: sgit-linux-x64
-          - os: ubuntu-24.04-arm
-            target: bun-linux-arm64
-            artifact: sgit-linux-arm64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
       - run: bun install --frozen-lockfile || bun install
-      - name: Compile standalone binary
+      - name: Cross-compile standalone binaries (macOS & Linux)
         run: |
-          mkdir -p release-assets
-          bun build packages/cli/src/index.ts \
-            --compile \
-            --target=${{ matrix.target }} \
-            --outfile release-assets/${{ matrix.artifact }}
-          chmod +x release-assets/${{ matrix.artifact }}
-      - name: Smoke test binary
-        run: ./release-assets/${{ matrix.artifact }} --version
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact }}
-          path: release-assets/${{ matrix.artifact }}
-
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist-assets
-          merge-multiple: true
-      - name: Generate checksums
+          mkdir -p dist-assets
+          for entry in \
+            "bun-darwin-arm64:sgit-darwin-arm64" \
+            "bun-darwin-x64:sgit-darwin-x64" \
+            "bun-linux-x64:sgit-linux-x64" \
+            "bun-linux-arm64:sgit-linux-arm64"; do
+            target="${entry%%:*}"
+            artifact="${entry##*:}"
+            echo "Building ${artifact} (${target})..."
+            bun build packages/cli/src/index.ts \
+              --compile \
+              --target="${target}" \
+              --outfile "dist-assets/${artifact}"
+            chmod +x "dist-assets/${artifact}"
+          done
+      - name: Smoke test native linux-x64 binary
+        run: ./dist-assets/sgit-linux-x64 --version
+      - name: Generate SHA-256 checksums
         working-directory: dist-assets
         run: |
           sha256sum sgit-* > checksums.txt
@@ -86,7 +64,7 @@ jobs:
             install.sh
 
   publish-npm:
-    needs: publish
+    needs: build-and-release
     runs-on: ubuntu-latest
     permissions:
       contents: read
