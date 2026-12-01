@@ -226,4 +226,135 @@ describe("huma CLI Phase 2 Antigravity integration", () => {
     expect(checkoutCodexJson.restore.harness).toBe("codex");
     expect(checkoutCodexJson.restore.launchCommand).toContain("codex");
   });
+
+  test("huma checkout --mode native --json omits raw Uint8Array binary bytes from stdout JSON", async () => {
+    const humaHome = createTempDir("huma-agy-json-home-");
+    const harnessHomeA = createTempDir("huma-agy-json-src-");
+    const harnessHomeB = createTempDir("huma-agy-json-dst-");
+    const projectDirA = join(createTempDir("huma-agy-json-proj-a-"), "app");
+    const projectDirB = join(createTempDir("huma-agy-json-proj-b-"), "app");
+    mkdirSync(projectDirA, { recursive: true });
+    mkdirSync(projectDirB, { recursive: true });
+
+    const convId = "33333333-4444-4555-8666-777777777777";
+    const agyDirA = join(harnessHomeA, ".gemini", "antigravity");
+    mkdirSync(join(agyDirA, "conversations"), { recursive: true });
+    mkdirSync(join(agyDirA, "brain", convId, ".system_generated", "logs"), { recursive: true });
+
+    // Create a real ~2 MiB SQLite .db (would inflate to ~50 MiB & hang if Uint8Array were serialized!)
+    const dbConv = new Database(join(agyDirA, "conversations", `${convId}.db`));
+    dbConv.exec(`
+      CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+      CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, step_payload blob);
+      CREATE TABLE trajectory_metadata_blob (id text DEFAULT "main" PRIMARY KEY, data blob);
+    `);
+    dbConv.query("INSERT INTO trajectory_meta VALUES (?, ?, 4, 1)").run("traj-large-1", convId);
+    const bigPayload = new Uint8Array(2 * 1024 * 1024);
+    for (let i = 0; i < bigPayload.length; i += 1) bigPayload[i] = (i * 17) & 0xff;
+    dbConv.query("INSERT INTO steps VALUES (0, 1, 2, ?)").run(bigPayload);
+    dbConv.close();
+
+    writeFileSync(
+      join(agyDirA, "brain", convId, ".system_generated", "logs", "transcript.jsonl"),
+      `${JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-01T04:00:00Z",
+        content: "<USER_REQUEST>\nVerify JSON checkout performance on multi-MB DB.\n</USER_REQUEST>",
+      })}\n`,
+    );
+
+    const sumDb = new Database(join(agyDirA, "conversation_summaries.db"));
+    sumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        title text NOT NULL DEFAULT "",
+        preview text NOT NULL DEFAULT "",
+        step_count integer NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL,
+        workspace_uris text NOT NULL,
+        status text NOT NULL DEFAULT "",
+        source text NOT NULL DEFAULT "",
+        project_id text NOT NULL DEFAULT "",
+        agent_name text NOT NULL DEFAULT "",
+        parent_conversation_id text NOT NULL DEFAULT "",
+        nesting_depth integer NOT NULL DEFAULT 0
+      );
+    `);
+    sumDb
+      .query(
+        `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, '', '', '', '', 0)`,
+      )
+      .run(
+        convId,
+        "Large Native DB JSON Checkout",
+        "Verify JSON checkout performance",
+        1,
+        "2026-12-01 04:00:00+00:00",
+        JSON.stringify([pathToFileURL(projectDirA).toString()]),
+        "CASCADE_RUN_STATUS_IDLE",
+      );
+    sumDb.close();
+
+    const initRes = await runHuma(["init", "--device-id", "mac-json", "--json"], {
+      humaHome,
+      harnessHome: harnessHomeA,
+      cwd: projectDirA,
+    });
+    expect(initRes.exitCode).toBe(0);
+
+    const commitRes = await runHuma(["commit", "--all", "--json"], {
+      humaHome,
+      harnessHome: harnessHomeA,
+      cwd: projectDirA,
+    });
+    expect(commitRes.exitCode).toBe(0);
+
+    const startedMs = Date.now();
+    const checkoutRes = await runHuma(
+      ["checkout", "large-native-db-json-checkout", "--mode", "native", "--json"],
+      {
+        humaHome,
+        harnessHome: harnessHomeB,
+        cwd: projectDirB,
+      },
+    );
+    const elapsedMs = Date.now() - startedMs;
+
+    expect(checkoutRes.exitCode).toBe(0);
+    // Compact metadata JSON (well under 32 KiB, NOT ~50 MiB raw byte array!)
+    expect(checkoutRes.stdout.length).toBeLessThan(32 * 1024);
+    expect(elapsedMs).toBeLessThan(10_000);
+
+    const parsed = JSON.parse(checkoutRes.stdout) as {
+      kind: string;
+      snapshot: {
+        artifacts: Array<{
+          relativeName: string;
+          isBlobPointer: boolean;
+          pointer?: { sha256: string; sizeBytes: number };
+          missingBlob: boolean;
+          sizeBytes: number;
+          content?: unknown;
+        }>;
+      };
+      restore: { mode: string; conversationId: string; nativePath: string };
+    };
+    expect(parsed.kind).toBe("session_restored");
+    expect(parsed.restore.mode).toBe("native");
+    expect(parsed.restore.conversationId).toBe(convId);
+    expect(existsSync(parsed.restore.nativePath)).toBe(true);
+
+    const dbArt = parsed.snapshot.artifacts.find(
+      (a) => a.relativeName === ".huma-native/antigravity/conversation.db",
+    );
+    expect(dbArt).toBeDefined();
+    expect(dbArt!.isBlobPointer).toBe(true);
+    expect(dbArt!.missingBlob).toBe(false);
+    expect(dbArt!.sizeBytes).toBeGreaterThan(2 * 1024 * 1024);
+    expect(dbArt!.pointer?.sha256).toBeTruthy();
+    expect("content" in dbArt!).toBe(false);
+  });
 });

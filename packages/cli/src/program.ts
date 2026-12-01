@@ -3,6 +3,7 @@ import { basename, resolve } from "node:path";
 import { Command } from "commander";
 import pc from "picocolors";
 import {
+  type CheckoutActionResult,
   checkoutRefOrSession,
   createDefaultAdapterRegistry,
   discoverLiveSessions,
@@ -114,9 +115,35 @@ function getCwd(opts: GlobalCliOptions): string {
   return opts.cwd ? resolve(opts.cwd) : process.cwd();
 }
 
+function jsonSafeReplacer(_key: string, value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return { type: "Uint8Array", byteLength: value.byteLength };
+  }
+  return value;
+}
+
+export function sanitizeCheckoutResultForJson(result: CheckoutActionResult): unknown {
+  if (result.kind !== "session_restored") {
+    return result;
+  }
+  return {
+    ...result,
+    snapshot: {
+      ...result.snapshot,
+      artifacts: result.snapshot.artifacts.map((art) => ({
+        relativeName: art.relativeName,
+        isBlobPointer: art.isBlobPointer,
+        ...(art.pointer ? { pointer: art.pointer } : {}),
+        missingBlob: Boolean(art.missingBlob),
+        sizeBytes: art.content?.byteLength ?? art.pointer?.sizeBytes ?? 0,
+      })),
+    },
+  };
+}
+
 function emitOutput(data: unknown, text: string, asJson?: boolean): void {
   if (asJson) {
-    console.log(JSON.stringify(data, null, 2));
+    console.log(JSON.stringify(data, jsonSafeReplacer, 2));
   } else {
     console.log(text);
   }
@@ -718,7 +745,7 @@ export function createProgram(): Command {
         },
       });
 
-      emitOutput(result, formatCheckoutOutput(result), globals.json);
+      emitOutput(sanitizeCheckoutResultForJson(result), formatCheckoutOutput(result), globals.json);
 
       if (
         options.exec &&
