@@ -66,7 +66,7 @@ function exitWithChild(res) {
   process.exit(res.status ?? 0);
 }
 
-// Fast path 1: Already running inside Bun (e.g. bunx @langchou/sgit or bun)
+// Fast path 1: Already running inside Bun (e.g. bunx sgit-cli or bun)
 if (typeof process.versions.bun === "string") {
   const mod = await import(BUNDLE_PATH);
   await mod.runCli(process.argv);
@@ -197,7 +197,7 @@ const npmPkg = {
   type: "module",
   license: "MIT",
   bin: {
-    sgit: "./bin/sgit.mjs",
+    sgit: "bin/sgit.mjs",
   },
   files: ["bin", "dist", "README.md"],
   keywords: [
