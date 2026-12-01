@@ -238,6 +238,10 @@ describe("CLI i18n core helpers", () => {
       );
     }
 
+    // Fail-open checksumSkipped key must not exist (checksums.txt verification is mandatory)
+    expect("update.checksumSkipped" in messages.en).toBe(false);
+    expect("update.checksumSkipped" in messages["zh-CN"]).toBe(false);
+
     // Verify active locale helpers and template interpolation on update & reminder banner messages
     expect(getLocale()).toBe("en");
     expect(t("update.banner.available", { current: "0.2.1", latest: "0.3.0" })).toBe(

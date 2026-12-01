@@ -51,6 +51,7 @@ import {
   formatSyncResultOutput,
 } from "./format.ts";
 import {
+  getLocale,
   type MessageKey,
   normalizeLocale,
   readConfigLanguage,
@@ -62,10 +63,10 @@ import {
 } from "./i18n.ts";
 import { installAntigravitySkill, uninstallAntigravitySkill } from "./setup.ts";
 import {
+  CURRENT_VERSION,
   formatSelfUpdateOutput,
   maybeNotifyUpdate,
   performSelfUpdate,
-  resolveUpdateLocale,
 } from "./update.ts";
 
 export interface GlobalCliOptions {
@@ -109,7 +110,7 @@ export function createProgram(): Command {
   program
     .name("huma")
     .description(t("cli.description"))
-    .version("0.2.1")
+    .version(CURRENT_VERSION)
     .option("--home <path>", t("cli.opt.home"))
     .option("--harness-home <path>", t("cli.opt.harnessHome"))
     .option("--cwd <path>", t("cli.opt.cwd"))
@@ -1539,17 +1540,14 @@ export function createProgram(): Command {
   program
     .command("update")
     .alias("upgrade")
-    .description("Check for and install the latest huma release with release notes and SHA-256 verification")
+    .description(t("cmd.update.desc"))
     .option("--check", "Check for updates and display What's New release notes without installing")
     .option("--version <tag>", "Install or inspect a specific release tag (e.g. v0.2.2)")
     .option("-f, --force", "Reinstall even if already on the latest version")
     .option("--dry-run", "Download and verify SHA-256 checksum without replacing the binary")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
-      const locale = resolveUpdateLocale({
-        locale: globals.lang,
-        humaHome: globals.home,
-      });
+      const locale = getLocale();
 
       const result = await performSelfUpdate({
         checkOnly: Boolean(options.check),
@@ -1576,7 +1574,7 @@ export function createProgram(): Command {
         humaHome: globals.home,
         commandName: fullCommandName,
         json: Boolean(globals.json),
-        locale: globals.lang,
+        locale: getLocale(),
       });
     } catch {
       // Update notifier must never interrupt or fail CLI commands

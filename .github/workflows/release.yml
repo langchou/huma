@@ -53,10 +53,24 @@ jobs:
         run: |
           sha256sum huma-* > checksums.txt
           cat checksums.txt
+      - name: Extract release notes from CHANGELOG.md
+        id: release-notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if bun run scripts/extract-release-notes.ts "$RELEASE_TAG" --out dist/release-notes.md --strict; then
+            echo "body_path=dist/release-notes.md" >> "$GITHUB_OUTPUT"
+            echo "generate_release_notes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No CHANGELOG.md entry for $RELEASE_TAG; falling back to GitHub auto-generated release notes."
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+            echo "generate_release_notes=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: ${{ steps.release-notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.release-notes.outputs.generate_release_notes }}
           files: |
             dist-assets/huma-*
             dist-assets/checksums.txt

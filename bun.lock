@@ -11,14 +11,14 @@
     },
     "packages/adapters": {
       "name": "@huma/adapters",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "dependencies": {
         "@huma/core": "workspace:*",
       },
     },
     "packages/cli": {
       "name": "@huma/cli",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "bin": {
         "huma": "./src/index.ts",
       },
@@ -32,7 +32,7 @@
     },
     "packages/core": {
       "name": "@huma/core",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "dependencies": {
         "yaml": "^2.7.0",
         "zod": "^3.24.2",
@@ -40,14 +40,14 @@
     },
     "packages/llm": {
       "name": "@huma/llm",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "dependencies": {
         "@huma/core": "workspace:*",
       },
     },
     "packages/storage": {
       "name": "@huma/storage",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "dependencies": {
         "@huma/core": "workspace:*",
         "zod": "^3.24.2",

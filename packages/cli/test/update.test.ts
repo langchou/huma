@@ -17,6 +17,7 @@ import {
   compareSemver,
   computeSha256,
   configureUpdateI18n,
+  CURRENT_VERSION,
   detectInstallMethod,
   detectTargetAsset,
   extractLocalizedReleaseNotes,
@@ -525,8 +526,8 @@ describe("huma update CLI and self-update engine", () => {
       env: { HUMA_LANG: "zh-CN", HUMA_CURRENT_VERSION: "0.2.1" },
     });
     expect(zhRes.exitCode).toBe(0);
-    expect(zhRes.stdout).toContain("发现新版本: v0.2.1 -> v0.3.0");
-    expect(zhRes.stdout).toContain("v0.3.0 更新内容:");
+    expect(zhRes.stdout).toContain("发现新版本：v0.2.1 -> v0.3.0");
+    expect(zhRes.stdout).toContain("v0.3.0 更新内容：");
     expect(zhRes.stdout).toContain("自更新命令");
     expect(zhRes.stdout).not.toContain("Added huma update");
 
@@ -554,7 +555,7 @@ describe("huma update CLI and self-update engine", () => {
 
     const rootVerRes = await runHuma(["--version"], { humaHome });
     expect(rootVerRes.exitCode).toBe(0);
-    expect(rootVerRes.stdout.trim()).toBe("0.2.1");
+    expect(rootVerRes.stdout.trim()).toBe(CURRENT_VERSION);
   });
 
   test("supports HUMA_RELEASES_DOWNLOAD_BASE override for asset URLs", async () => {
@@ -969,7 +970,7 @@ describe("non-intrusive cached update reminder notifier", () => {
     });
     expect(st2.exitCode).toBe(0);
     expect(mockState.latestRequestCount).toBe(1); // Still 1! Served synchronously from cache!
-    expect(st2.stderr).toContain("发现新版本: v0.2.1 -> v0.3.0");
+    expect(st2.stderr).toContain("发现新版本：v0.2.1 -> v0.3.0");
     expect(st2.stderr).toContain("新增 huma update 自更新命令");
     expect(st2.stderr).toContain('运行 "huma update" 更新');
 
@@ -1136,5 +1137,67 @@ describe("non-intrusive cached update reminder notifier", () => {
     expect(offline.notified).toBe(false);
     expect(offline.skippedReason).toBe("fetch-failed");
     expect(stderrCaptured).toBe("");
+  });
+
+  test("integrates --lang flag and persisted config.language across huma update and reminder banner", async () => {
+    const humaHome = createTempDir("huma-i18n-update-home-");
+    const bizDir = createTempDir("huma-i18n-update-cwd-");
+
+    // Initialize and persist zh-CN language via `huma lang zh-CN`
+    const initRes = await runHuma(["init", "--device-id", "i18n-upd-dev", "--json"], {
+      humaHome,
+      cwd: bizDir,
+    });
+    expect(initRes.exitCode).toBe(0);
+
+    const setLangRes = await runHuma(["lang", "zh-CN"], {
+      humaHome,
+      cwd: bizDir,
+      env: { HUMA_LANG: undefined, LANG: "en_US.UTF-8" },
+    });
+    expect(setLangRes.exitCode).toBe(0);
+
+    // `huma update --check` picks up persisted `config.language: "zh-CN"` without HUMA_LANG
+    const cfgCheck = await runHuma(["update", "--check"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_LANG: undefined,
+        LANG: "en_US.UTF-8",
+        HUMA_CURRENT_VERSION: "0.2.1",
+      },
+    });
+    expect(cfgCheck.exitCode).toBe(0);
+    expect(cfgCheck.stdout).toContain("发现新版本：v0.2.1 -> v0.3.0");
+    expect(cfgCheck.stdout).toContain("自更新命令");
+
+    // `--lang en` overrides persisted `config.language: "zh-CN"` for both `huma update` and banner
+    const flagCheck = await runHuma(["--lang", "en", "update", "--check"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_LANG: undefined,
+        LANG: "zh_CN.UTF-8",
+        HUMA_CURRENT_VERSION: "0.2.1",
+      },
+    });
+    expect(flagCheck.exitCode).toBe(0);
+    expect(flagCheck.stdout).toContain("Update available: v0.2.1 -> v0.3.0");
+    expect(flagCheck.stdout).toContain("SHA-256 verification");
+
+    // `postAction` update reminder banner respects `--lang zh-CN` overriding `HUMA_LANG=en`
+    const bannerZh = await runHuma(["--lang", "zh-CN", "status"], {
+      humaHome,
+      cwd: bizDir,
+      env: {
+        HUMA_LANG: "en",
+        HUMA_CURRENT_VERSION: "0.2.1",
+        HUMA_FORCE_UPDATE_CHECK: "1",
+      },
+    });
+    expect(bannerZh.exitCode).toBe(0);
+    expect(bannerZh.stdout).toContain("当前分支");
+    expect(bannerZh.stderr).toContain("发现新版本：v0.2.1 -> v0.3.0");
+    expect(bannerZh.stderr).toContain("新增 huma update 自更新命令");
   });
 });

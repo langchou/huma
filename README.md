@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.1 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.2 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -256,6 +256,27 @@ huma checkout my-session-slug --mode native      # Experimental Antigravity Desk
 huma checkout v1-spec:my-session-slug --handoff-only
 ```
 
+### Self-Update, Release Notes & CLI Language
+
+```bash
+# Check for new releases and inspect localized What's New notes without installing
+huma update --check
+
+# Upgrade in place (mandatory SHA-256 verification against checksums.txt + atomic replacement)
+huma update
+huma update --version v0.2.2   # Inspect or install a specific release tag
+huma update --dry-run          # Verify download & checksum without replacing the binary
+huma update --force            # Reinstall even if already on the latest version
+
+# Switch CLI language (en / zh-CN)
+huma --lang zh-CN status       # One-off language override
+HUMA_LANG=zh-CN huma list      # Environment variable override
+huma lang zh-CN                # Persist language preference in ~/.huma/config.json
+huma lang auto                 # Reset to system locale auto-detection
+```
+
+Normal interactive CLI commands also check a local 24-hour cache (`~/.huma/update-check.json`) and print a concise non-intrusive update reminder with changelog highlights on `stderr` when a newer version is available. Set `HUMA_NO_UPDATE_CHECK=1` to silence it (it is automatically suppressed under `--json`, `CI`, and non-TTY streams).
+
 <details>
 <summary>Full CLI Command Reference</summary>
 
@@ -277,8 +298,10 @@ huma checkout v1-spec:my-session-slug --handoff-only
 | `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
 | `huma push / pull / sync [--passphrase <secret>]` | Push, pull, or bidirectionally sync compressed/encrypted commits, tags, and blobs |
 | `huma daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
+| `huma update [--check \| --version <tag> \| --dry-run \| --force]` | Self-update `huma` (alias `upgrade`) with SHA-256 checksum verification and localized What's New notes |
+| `huma lang [en \| zh-CN \| auto]` | View or persist CLI display language (`huma config lang` alias) |
 
-All commands support `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`.
+All commands support `--lang <en|zh-CN>` (or `HUMA_LANG`), `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`.
 
 </details>
 
@@ -323,16 +346,6 @@ flowchart LR
 ```
 
 </details>
-
----
-
-## Roadmap
-
-- [x] **Phase 1 — Core Git IR Engine & CLI**: Canonical IR (Zod), cross-machine Git project fingerprinting, `~/.huma/` isolation, semantic IR diff, `init / status / commit / checkpoint / branch / log / diff`
-- [x] **Phase 2 — Antigravity Adapter**: Read-only `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + artifact sync, incremental `list / commit / checkout` (`ConversationService` / `agy` / portable Handoff)
-- [x] **Phase 3 — Zero-Server Storage Backends, Compression & E2E Encryption**: `huma mount cloudflare` browser OAuth R2 mount, Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://`, automatic gzip framing (`HUMACMP1`), optional client-side `AES-256-GCM` encryption (`HUMAENC1`), large-file Blob Store, and `huma daemon`
-- [ ] **Phase 4 — Dual-Layer 3-Way `huma merge`**: Layer 1 lossless structural turn/artifact merge + Layer 2 pluggable LLM (Gemini / Anthropic / OpenAI / Ollama) semantic synthesis & conflict resolution (`--no-llm` fallback)
-- [x] **Phase 5 — Multi-Harness Native Sync & Writeback**: Bidirectional transcript ingestion & native resumable writeback across **Antigravity Desktop**, **Antigravity CLI (`agy-cli`)**, **Claude Code**, **Codex CLI**, **Kimi CLI**, **ZCode**, **Pi Coding Agent**, **Pi Desktop**, and **WorkBuddy**, plus `huma setup antigravity` Skill
 
 See [DESIGN.md](./DESIGN.md) for the full architecture specification.
 

@@ -89,27 +89,44 @@ const enMessages = {
   "cmd.session.show.desc": "Show detailed session metadata, turns, and artifacts",
   "cmd.lang.desc": "Show or persist the CLI display language (en|zh-CN|auto)",
   "cmd.config.desc": "View and update persistent ~/.huma/config.json settings",
+  "cmd.update.desc":
+    "Check for and install the latest huma release with release notes and SHA-256 verification",
 
   // Update command & self-update messages
   "update.checking": "Checking for updates...",
   "update.checkingVersion": "Checking release {{version}}...",
   "update.available": "Update available: v{{current}} → v{{latest}}",
   "update.upToDate": "Already up to date (v{{current}}).",
+  "update.alreadyUpToDateDetail": "Already up to date: huma v{{current}} (latest: v{{latest}})",
   "update.reinstalling": "Reinstalling v{{version}} (--force)...",
   "update.whatsNew": "What's New",
+  "update.whatsNewHeader": "What's New in {{tag}}:",
   "update.releaseUrl": "Release: {{url}}",
   "update.publishedAt": "Published: {{date}}",
-  "update.noReleaseNotes": "(No release notes provided.)",
+  "update.noReleaseNotes": "(No release notes provided for this release.)",
+  "update.installMethodLabel": "Install method:",
+  "update.binaryLabel": "Binary:",
+  "update.assetLabel": "Asset:",
+  "update.checksumLabel": "Checksum:",
+  "update.checksumVerifiedShort": "verified (sha256: {{hash}})",
+  "update.releaseLabel": "Release:",
+  "update.commandLabel": "Command:",
   "update.downloading": "Downloading {{asset}}...",
   "update.downloadingChecksums": "Downloading checksums.txt...",
   "update.verifyingChecksum": "Verifying SHA-256 checksum...",
   "update.checksumVerified": "SHA-256 checksum verified ({{sha256}}).",
-  "update.checksumSkipped": "No checksums.txt found in release; skipping checksum verification.",
   "update.installing": "Installing v{{version}} to {{path}}...",
   "update.dryRunReady":
     "Dry run complete: v{{version}} downloaded and verified (binary not replaced).",
+  "update.dryRunDetail":
+    "Dry run: ready to update huma v{{current}} -> v{{latest}} (no files modified)",
   "update.success": "Updated huma: v{{from}} → v{{to}}",
+  "update.updatedSuccess": "Updated huma: v{{current}} -> v{{latest}}",
+  "update.packageManagerUpdated": "Updated huma via {{method}}: v{{current}} -> v{{latest}}",
+  "update.manualSourceNotice": "huma is running from source. To update, run:",
   "update.checkHint": 'Run "huma update" to upgrade.',
+  "update.runToUpgrade": 'Run "huma update" to install {{tag}}.',
+  "update.runWithForce": 'Run "huma update --force" to reinstall.',
   "update.installMethod.npm": "Installed via npm. Upgrade with: {{command}}",
   "update.installMethod.bun": "Installed via Bun. Upgrade with: {{command}}",
   "update.installMethod.source": "Running from source checkout. Update with: {{command}}",
@@ -129,6 +146,8 @@ const enMessages = {
   // Update reminder banner
   "update.banner.available": "Update available: v{{current}} -> v{{latest}}",
   "update.banner.whatsNew": "What's new:",
+  "update.banner.action": 'Run "huma update" to upgrade',
+  "update.banner.silence": "set HUMA_NO_UPDATE_CHECK=1 to silence",
   "update.banner.upgradeHint":
     'Run "huma update" to upgrade (set HUMA_NO_UPDATE_CHECK=1 to silence)',
 
@@ -450,26 +469,41 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.session.show.desc": "查看会话详细元数据、对话轮次与产物",
   "cmd.lang.desc": "查看或保存 CLI 显示语言（en|zh-CN|auto）",
   "cmd.config.desc": "查看和修改 ~/.huma/config.json 持久化配置",
+  "cmd.update.desc": "检查并安装最新 huma 版本（展示更新内容并校验 SHA-256）",
 
   // Update command & self-update messages
   "update.checking": "正在检查更新...",
   "update.checkingVersion": "正在检查版本 {{version}}...",
   "update.available": "发现新版本：v{{current}} → v{{latest}}",
   "update.upToDate": "当前已是最新版本 (v{{current}})。",
+  "update.alreadyUpToDateDetail": "已是最新版本：huma v{{current}}（最新：v{{latest}}）",
   "update.reinstalling": "正在重新安装 v{{version}}（--force）...",
   "update.whatsNew": "更新内容",
+  "update.whatsNewHeader": "{{tag}} 更新内容：",
   "update.releaseUrl": "发布页面：{{url}}",
   "update.publishedAt": "发布时间：{{date}}",
-  "update.noReleaseNotes": "（本次发布未提供更新说明。）",
+  "update.noReleaseNotes": "（此版本未提供更新说明。）",
+  "update.installMethodLabel": "安装方式：",
+  "update.binaryLabel": "可执行文件：",
+  "update.assetLabel": "下载文件：",
+  "update.checksumLabel": "SHA-256：",
+  "update.checksumVerifiedShort": "校验通过 ({{hash}})",
+  "update.releaseLabel": "发布页面：",
+  "update.commandLabel": "执行命令：",
   "update.downloading": "正在下载 {{asset}}...",
   "update.downloadingChecksums": "正在下载 checksums.txt...",
   "update.verifyingChecksum": "正在校验 SHA-256 校验和...",
   "update.checksumVerified": "SHA-256 校验通过（{{sha256}}）。",
-  "update.checksumSkipped": "该版本未附带 checksums.txt，已跳过校验和验证。",
   "update.installing": "正在将 v{{version}} 安装至 {{path}}...",
   "update.dryRunReady": "演练完成：v{{version}} 已下载并校验通过（未替换本地二进制文件）。",
+  "update.dryRunDetail": "演练模式：已验证可更新 huma v{{current}} -> v{{latest}}（未修改任何文件）",
   "update.success": "huma 已更新：v{{from}} → v{{to}}",
+  "update.updatedSuccess": "已更新 huma：v{{current}} -> v{{latest}}",
+  "update.packageManagerUpdated": "已通过 {{method}} 更新 huma：v{{current}} -> v{{latest}}",
+  "update.manualSourceNotice": "当前从源码运行 huma，请执行以下命令更新：",
   "update.checkHint": '运行 "huma update" 即可更新。',
+  "update.runToUpgrade": '运行 "huma update" 以安装 {{tag}}。',
+  "update.runWithForce": '如需重新安装，请运行 "huma update --force"。',
   "update.installMethod.npm": "检测到通过 npm 安装，请运行更新命令：{{command}}",
   "update.installMethod.bun": "检测到通过 Bun 安装，请运行更新命令：{{command}}",
   "update.installMethod.source": "当前正从源码运行，请使用以下命令更新：{{command}}",
@@ -488,6 +522,8 @@ const zhCNMessages: Record<MessageKey, string> = {
   // Update reminder banner
   "update.banner.available": "发现新版本：v{{current}} -> v{{latest}}",
   "update.banner.whatsNew": "更新内容：",
+  "update.banner.action": '运行 "huma update" 更新',
+  "update.banner.silence": "设置 HUMA_NO_UPDATE_CHECK=1 可关闭提醒",
   "update.banner.upgradeHint":
     '运行 "huma update" 更新（设置 HUMA_NO_UPDATE_CHECK=1 可关闭提醒）',
 
@@ -906,10 +942,10 @@ export function readConfigLanguage(humaHome?: string): HumaLocale | undefined {
 }
 
 const LANG_COMMENT_BLOCK_RE =
-  /<!--\s*lang\s*:\s*([a-zA-Z0-9_-]+)\s*-->([\s\S]*?)<!--\s*\/\s*lang\s*:\s*\1\s*-->/gi;
+  /<!--\s*lang\s*:\s*([a-zA-Z0-9_-]+)\s*-->([\s\S]*?)<!--\s*\/\s*lang(?:\s*:\s*\1)?\s*-->/gi;
 
 const EN_HEADING_RE =
-  /^(?:what['’]?s\s+new(?:\s+in\s+v?[\w.-]+)?(?:\s*\(en(?:glish)?\))?|english(?:\s+(?:release\s+notes|changelog|notes))?(?:\s*\(en\))?|release\s+notes(?:\s*\(en(?:glish)?\))?|changelog(?:\s*\(en(?:glish)?\))?)$/i;
+  /^(?:what['’]?s\s+(?:new|changed)(?:\s+in\s+v?[\w.-]+)?(?:\s*\(en(?:glish)?\))?|english(?:\s+(?:release\s+notes|changelog|notes))?(?:\s*\(en\))?|release\s+notes(?:\s*\(en(?:glish)?\))?|changelog(?:\s*\(en(?:glish)?\))?)$/i;
 
 const ZH_HEADING_RE =
   /^(?:(?:中文更新说明|更新说明|更新日志|更新内容|新版特性|版本说明|简体中文|中文(?:版|说明|更新日志)?)(?:\s*\(zh(?:-cn)?\))?|(?:what['’]?s\s+new|release\s+notes|changelog)\s*\(zh(?:-cn)?\))$/i;

@@ -17,8 +17,18 @@ import { basename, dirname, join } from "node:path";
 import pc from "picocolors";
 import { resolveHumaHome } from "@huma/core";
 import cliPkg from "../package.json";
+import {
+  extractLocalizedReleaseNotes as i18nExtractLocalizedReleaseNotes,
+  getLocale,
+  type HumaLocale,
+  type MessageKey,
+  normalizeLocale,
+  readConfigLanguage as readI18nConfigLanguage,
+  resolveLocale,
+  t,
+} from "./i18n.ts";
 
-export type UpdateLocale = "en" | "zh-CN";
+export type UpdateLocale = HumaLocale;
 
 export const CURRENT_VERSION: string = cliPkg.version;
 export const DEFAULT_HUMA_REPO = "langchou/huma";
@@ -145,53 +155,27 @@ export type UpdateMessageKey =
   | "bannerSilenceHint"
   | "packageManagerUpdated";
 
-type MessageCatalog = Record<UpdateMessageKey, string>;
-
-const UPDATE_MESSAGES: Record<UpdateLocale, MessageCatalog> = {
-  en: {
-    updateAvailable: "Update available: v{{current}} -> v{{latest}}",
-    alreadyUpToDate: "Already up to date: huma v{{current}} (latest: v{{latest}})",
-    updatedSuccess: "Updated huma: v{{current}} -> v{{latest}}",
-    dryRunReady: "Dry run: ready to update huma v{{current}} -> v{{latest}} (no files modified)",
-    manualSourceNotice: "huma is running from source. To update, run:",
-    whatsNewHeader: "What's New in {{tag}}:",
-    whatsNewShort: "What's new:",
-    noReleaseNotes: "(No release notes provided for this release.)",
-    installMethodLabel: "Install method:",
-    binaryLabel: "Binary:",
-    assetLabel: "Asset:",
-    checksumLabel: "Checksum:",
-    checksumVerified: "verified (sha256: {{hash}})",
-    releaseLabel: "Release:",
-    commandLabel: "Command:",
-    runToUpgrade: 'Run "huma update" to install {{tag}}.',
-    runWithForce: 'Run "huma update --force" to reinstall.',
-    bannerUpgradeHint: 'Run "huma update" to upgrade',
-    bannerSilenceHint: "set HUMA_NO_UPDATE_CHECK=1 to silence",
-    packageManagerUpdated: "Updated huma via {{method}}: v{{current}} -> v{{latest}}",
-  },
-  "zh-CN": {
-    updateAvailable: "发现新版本: v{{current}} -> v{{latest}}",
-    alreadyUpToDate: "已是最新版本: huma v{{current}} (最新: v{{latest}})",
-    updatedSuccess: "已更新 huma: v{{current}} -> v{{latest}}",
-    dryRunReady: "演练模式: 已验证可更新 huma v{{current}} -> v{{latest}} (未修改任何文件)",
-    manualSourceNotice: "当前从源码运行 huma，请执行以下命令更新:",
-    whatsNewHeader: "{{tag}} 更新内容:",
-    whatsNewShort: "更新内容:",
-    noReleaseNotes: "(此版本未提供更新说明。)",
-    installMethodLabel: "安装方式:",
-    binaryLabel: "可执行文件:",
-    assetLabel: "下载文件:",
-    checksumLabel: "SHA-256:",
-    checksumVerified: "校验通过 ({{hash}})",
-    releaseLabel: "发布页面:",
-    commandLabel: "执行命令:",
-    runToUpgrade: '运行 "huma update" 以安装 {{tag}}。',
-    runWithForce: '如需重新安装，请运行 "huma update --force"。',
-    bannerUpgradeHint: '运行 "huma update" 更新',
-    bannerSilenceHint: "设置 HUMA_NO_UPDATE_CHECK=1 可关闭提醒",
-    packageManagerUpdated: "已通过 {{method}} 更新 huma: v{{current}} -> v{{latest}}",
-  },
+const UPDATE_MESSAGE_KEY_MAP: Record<UpdateMessageKey, MessageKey> = {
+  updateAvailable: "update.banner.available",
+  alreadyUpToDate: "update.alreadyUpToDateDetail",
+  updatedSuccess: "update.updatedSuccess",
+  dryRunReady: "update.dryRunDetail",
+  manualSourceNotice: "update.manualSourceNotice",
+  whatsNewHeader: "update.whatsNewHeader",
+  whatsNewShort: "update.banner.whatsNew",
+  noReleaseNotes: "update.noReleaseNotes",
+  installMethodLabel: "update.installMethodLabel",
+  binaryLabel: "update.binaryLabel",
+  assetLabel: "update.assetLabel",
+  checksumLabel: "update.checksumLabel",
+  checksumVerified: "update.checksumVerifiedShort",
+  releaseLabel: "update.releaseLabel",
+  commandLabel: "update.commandLabel",
+  runToUpgrade: "update.runToUpgrade",
+  runWithForce: "update.runWithForce",
+  bannerUpgradeHint: "update.banner.action",
+  bannerSilenceHint: "update.banner.silence",
+  packageManagerUpdated: "update.packageManagerUpdated",
 };
 
 export interface UpdateI18nAdapter {
@@ -206,44 +190,15 @@ export interface UpdateI18nAdapter {
 let customI18nAdapter: UpdateI18nAdapter | null = null;
 
 /**
- * Allows the CLI i18n subsystem to plug in its locale resolver and catalog
- * without coupling `update.ts` directly to `i18n.ts`.
+ * Allows tests or callers to override locale resolution or translation
+ * on top of the default `./i18n.ts` integration.
  */
 export function configureUpdateI18n(adapter: UpdateI18nAdapter | null): void {
   customI18nAdapter = adapter;
 }
 
 export function normalizeUpdateLocale(raw?: string | null): UpdateLocale | null {
-  if (!raw) {
-    return null;
-  }
-  const cleaned = raw.trim().replace(/\..*$/, "").replace(/@.*$/, "").replace(/_/g, "-").toLowerCase();
-  if (!cleaned) {
-    return null;
-  }
-  if (cleaned === "zh" || cleaned.startsWith("zh-")) {
-    return "zh-CN";
-  }
-  if (cleaned === "en" || cleaned.startsWith("en-") || cleaned === "c" || cleaned === "posix") {
-    return "en";
-  }
-  return null;
-}
-
-function readConfigLanguage(humaHome?: string): UpdateLocale | null {
-  try {
-    const configPath = join(resolveHumaHome(humaHome), "config.json");
-    if (!existsSync(configPath)) {
-      return null;
-    }
-    const parsed = JSON.parse(readFileSync(configPath, "utf-8")) as { language?: unknown };
-    if (typeof parsed.language === "string") {
-      return normalizeUpdateLocale(parsed.language);
-    }
-  } catch {
-    // Ignore unreadable or missing config files
-  }
-  return null;
+  return normalizeLocale(raw);
 }
 
 export function resolveUpdateLocale(options?: {
@@ -251,13 +206,13 @@ export function resolveUpdateLocale(options?: {
   humaHome?: string;
   env?: Record<string, string | undefined>;
 }): UpdateLocale {
-  const explicit = normalizeUpdateLocale(options?.locale);
+  const explicit = normalizeLocale(options?.locale);
   if (explicit) {
     return explicit;
   }
 
   const env = options?.env ?? process.env;
-  const fromHumaLang = normalizeUpdateLocale(env.HUMA_LANG);
+  const fromHumaLang = normalizeLocale(env.HUMA_LANG);
   if (fromHumaLang) {
     return fromHumaLang;
   }
@@ -266,29 +221,8 @@ export function resolveUpdateLocale(options?: {
     return customI18nAdapter.getLocale();
   }
 
-  const fromConfig = readConfigLanguage(options?.humaHome ?? env.HUMA_HOME);
-  if (fromConfig) {
-    return fromConfig;
-  }
-
-  for (const key of ["LC_ALL", "LC_MESSAGES", "LANG"] as const) {
-    const fromSystem = normalizeUpdateLocale(env[key]);
-    if (fromSystem) {
-      return fromSystem;
-    }
-  }
-
-  return "en";
-}
-
-function interpolateTemplate(template: string, params?: Record<string, string | number>): string {
-  if (!params) {
-    return template;
-  }
-  return template.replace(/\{\{(\w+)\}\}/g, (_match, key: string) => {
-    const value = params[key];
-    return value === undefined ? "" : String(value);
-  });
+  const configLang = readI18nConfigLanguage(options?.humaHome ?? env.HUMA_HOME);
+  return resolveLocale({ configLang, env });
 }
 
 function translateUpdate(
@@ -300,7 +234,7 @@ function translateUpdate(
   if (typeof custom === "string") {
     return custom;
   }
-  return interpolateTemplate(UPDATE_MESSAGES[locale][key], params);
+  return t(UPDATE_MESSAGE_KEY_MAP[key], params, locale);
 }
 
 export function getCurrentVersion(env: Record<string, string | undefined> = process.env): string {
@@ -414,124 +348,8 @@ export function compareSemver(a: string, b: string): -1 | 0 | 1 {
 // Release notes extraction & terminal formatting
 // ---------------------------------------------------------------------------
 
-function extractCommentLocaleBlocks(body: string, locale: UpdateLocale): string | null {
-  const markerRegex = /<!--\s*lang:([A-Za-z0-9_-]+)\s*-->([\s\S]*?)<!--\s*\/lang(?::\1)?\s*-->/gi;
-  const matchedBlocks: string[] = [];
-  const allBlocks: Array<{ locale: UpdateLocale; content: string }> = [];
-
-  for (const match of body.matchAll(markerRegex)) {
-    const rawTag = match[1];
-    const content = (match[2] ?? "").trim();
-    const normalized = normalizeUpdateLocale(rawTag);
-    if (!normalized || !content) {
-      continue;
-    }
-    allBlocks.push({ locale: normalized, content });
-    if (normalized === locale) {
-      matchedBlocks.push(content);
-    }
-  }
-
-  if (matchedBlocks.length > 0) {
-    return matchedBlocks.join("\n\n").trim();
-  }
-  if (allBlocks.length > 0) {
-    // Markers were present, fall back to English block or first available block
-    const enBlock = allBlocks.find((b) => b.locale === "en");
-    return (enBlock ?? allBlocks[0]!).content;
-  }
-  return null;
-}
-
-function classifyBilingualHeading(headingText: string): UpdateLocale | null {
-  const cleaned = headingText.trim().toLowerCase();
-  if (
-    cleaned === "中文" ||
-    cleaned.includes("中文更新") ||
-    cleaned.includes("更新说明") ||
-    cleaned.includes("更新内容") ||
-    cleaned.includes("更新日志")
-  ) {
-    return "zh-CN";
-  }
-  if (
-    cleaned === "english" ||
-    cleaned === "what's new" ||
-    cleaned === "whats new" ||
-    cleaned === "what's changed" ||
-    cleaned === "release notes"
-  ) {
-    return "en";
-  }
-  return null;
-}
-
-function extractHeadingLocaleSection(body: string, locale: UpdateLocale): string | null {
-  const lines = body.split(/\r?\n/);
-  const sections: Array<{ locale: UpdateLocale; headingLine: string; lines: string[]; level: number }> = [];
-  let current: { locale: UpdateLocale; headingLine: string; lines: string[]; level: number } | null = null;
-  let inCodeBlock = false;
-
-  for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inCodeBlock = !inCodeBlock;
-      if (current) current.lines.push(line);
-      continue;
-    }
-    if (!inCodeBlock) {
-      const headingMatch = /^(#{1,3})\s+(.+?)\s*$/.exec(line);
-      if (headingMatch) {
-        const level = headingMatch[1]!.length;
-        const detected = classifyBilingualHeading(headingMatch[2]!);
-        if (detected) {
-          current = { locale: detected, headingLine: line, lines: [], level };
-          sections.push(current);
-          continue;
-        }
-        if (current && level <= current.level) {
-          current = null;
-        }
-      }
-    }
-    if (current) {
-      current.lines.push(line);
-    }
-  }
-
-  const hasEn = sections.some((s) => s.locale === "en");
-  const hasZh = sections.some((s) => s.locale === "zh-CN");
-  if (!hasEn || !hasZh) {
-    return null;
-  }
-
-  const targetSections = sections.filter((s) => s.locale === locale);
-  if (targetSections.length === 0) {
-    return null;
-  }
-  return targetSections
-    .map((s) => s.lines.join("\n").trim())
-    .filter(Boolean)
-    .join("\n\n")
-    .trim();
-}
-
-export function extractLocalizedReleaseNotes(body: string, locale: UpdateLocale = "en"): string {
-  const trimmed = body.trim();
-  if (!trimmed) {
-    return "";
-  }
-
-  const fromComments = extractCommentLocaleBlocks(trimmed, locale);
-  if (fromComments !== null) {
-    return fromComments;
-  }
-
-  const fromHeadings = extractHeadingLocaleSection(trimmed, locale);
-  if (fromHeadings !== null) {
-    return fromHeadings;
-  }
-
-  return trimmed.replace(/<!--[\s\S]*?-->/g, "").trim();
+export function extractLocalizedReleaseNotes(body: string, locale: UpdateLocale = getLocale()): string {
+  return i18nExtractLocalizedReleaseNotes(body, locale);
 }
 
 function stripInlineMarkdown(text: string): string {
@@ -559,7 +377,7 @@ function styleInlineMarkdown(text: string): string {
 export function extractReleaseHighlights(
   body: string,
   maxBullets: number = 3,
-  locale: UpdateLocale = "en",
+  locale: UpdateLocale = getLocale(),
 ): string[] {
   if (maxBullets <= 0) {
     return [];
@@ -613,7 +431,7 @@ export function formatReleaseNotesForTerminal(
   body: string,
   options?: { locale?: UpdateLocale; indent?: string; maxLines?: number },
 ): string {
-  const locale = options?.locale ?? "en";
+  const locale = options?.locale ?? getLocale();
   const indent = options?.indent ?? "  ";
   const localized = extractLocalizedReleaseNotes(body, locale);
   if (!localized) {
@@ -1308,7 +1126,7 @@ export function formatUpdateBanner(options: {
   readonly cache: UpdateCheckCache;
   readonly locale?: UpdateLocale;
 }): string {
-  const locale = options.locale ?? "en";
+  const locale = options.locale ?? getLocale();
   const current = normalizeVersion(options.currentVersion);
   const latest = normalizeVersion(options.cache.latestVersion);
   const dynamicHighlights = options.cache.releaseNotes
@@ -1727,7 +1545,7 @@ function formatDateShort(iso: string | null): string {
 
 export function formatSelfUpdateOutput(
   result: SelfUpdateResult,
-  locale: UpdateLocale = "en",
+  locale: UpdateLocale = getLocale(),
 ): string {
   const lines: string[] = [];
   const current = result.currentVersion;

@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.1 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.2 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译（需 Bun >= 1.3）
@@ -261,6 +261,27 @@ huma checkout my-session-slug --mode native      # 实验性 Antigravity Desktop
 huma checkout v1-spec:my-session-slug --handoff-only
 ```
 
+### 自更新、更新说明与多语言切换
+
+```bash
+# 检查新版本并直接查看当前语言的更新内容（不安装）
+huma update --check
+
+# 一键原地升级（强制校验 checksums.txt 的 SHA-256 哈希并原子替换）
+huma update
+huma update --version v0.2.2   # 查看或安装指定发布版本
+huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
+huma update --force            # 已是最新版本时强制重新安装
+
+# 切换 CLI 显示语言（en / zh-CN）
+huma --lang zh-CN status       # 单次命令指定语言
+HUMA_LANG=zh-CN huma list      # 通过环境变量指定语言
+huma lang zh-CN                # 持久化保存语言偏好至 ~/.huma/config.json
+huma lang auto                 # 恢复跟随系统区域自动检测
+```
+
+日常交互式命令还会读取 24 小时本地缓存（`~/.huma/update-check.json`），在检测到新版本时向 `stderr` 输出简洁的新版本提醒与核心变更摘要；设置 `HUMA_NO_UPDATE_CHECK=1` 可关闭提醒（在 `--json`、`CI` 及非 TTY 环境下自动静默）。
+
 <details>
 <summary>完整命令速查表</summary>
 
@@ -282,8 +303,10 @@ huma checkout v1-spec:my-session-slug --handoff-only
 | `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Git / WebDAV / S3 / R2 / rclone 后端（支持 `--passphrase`） |
 | `huma push / pull / sync [--passphrase <secret>]` | 推送、拉取或双向同步（内置自动压缩与可选端到端加密） |
 | `huma daemon [start \| stop \| status \| tick]` | 启停后台守护进程或执行单次 Hook 同步 |
+| `huma update [--check \| --version <tag> \| --dry-run \| --force]` | 自更新 `huma`（别名 `upgrade`），强制 SHA-256 校验并展示双语更新说明 |
+| `huma lang [en \| zh-CN \| auto]` | 查看或保存 CLI 显示语言（别名 `huma config lang`） |
 
-所有命令均支持 `--json`、`--home <dir>`（或 `HUMA_HOME`）和 `--cwd <dir>`。
+所有命令均支持 `--lang <en|zh-CN>`（或 `HUMA_LANG`）、`--json`、`--home <dir>`（或 `HUMA_HOME`）和 `--cwd <dir>`。
 
 </details>
 
@@ -328,16 +351,6 @@ flowchart LR
 ```
 
 </details>
-
----
-
-## 路线图
-
-- [x] **Phase 1 — Core Git IR 引擎与 CLI**：Canonical IR (Zod)、跨设备项目指纹、`~/.huma/` 隔离、语义 Diff、`init / status / commit / checkpoint / branch / log / diff`
-- [x] **Phase 2 — Antigravity Adapter**：只读解析 `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + Artifacts，打通增量 `list / commit / checkout`
-- [x] **Phase 3 — 零服务端多存储后端、自动压缩与端到端加密**：`huma mount cloudflare` 浏览器 OAuth 直连 R2、原生 Git、零依赖原生 WebDAV（`ETag` 原子锁）& 原生 S3/R2（`Bun.S3Client`）、可选 `rclone://`、默认 gzip 无损压缩（`HUMACMP1`）、可选客户端 `AES-256-GCM` 端到端加密（`HUMAENC1`）、Blob 分离与 `huma daemon`
-- [ ] **Phase 4 — 双层 3-Way `huma merge`**：Layer 1 无损结构合并 + Layer 2 可插拔 LLM（Gemini / Anthropic / OpenAI / Ollama）语义整合与冲突裁决（支持 `--no-llm` 回退）
-- [x] **Phase 5 — 多 Harness 原生双向同步与写回**：原生支持 **Antigravity Desktop**、**Antigravity CLI（`agy-cli`）**、**Claude Code**、**Codex CLI**、**Kimi CLI**、**ZCode**、**Pi Coding Agent**、**Pi Desktop** 与 **WorkBuddy** 双向解析及原生可回翻写回，并内置 `huma setup antigravity` Skill
 
 完整技术设计详见 [DESIGN.md](./DESIGN.md)。
 
