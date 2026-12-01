@@ -1,13 +1,19 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { z } from "zod";
 import { type HumaRepository, shortHash } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
-import { syncBlobsDown, syncBlobsUp } from "./blobs.ts";
+import {
+  resolveSyncConcurrency,
+  runWithConcurrency,
+  syncBlobsDown,
+  syncBlobsUp,
+} from "./blobs.ts";
 import {
   createManifestKeyHint,
-  decodeStoragePayload,
-  encodeStoragePayload,
+  decodeStorageObjectAsync,
+  encodeStorageObjectAsync,
   type EncryptionSecretInput,
   MissingEncryptionKeyError,
   resolveRemoteEncryptionSecret,
@@ -43,6 +49,12 @@ export const BundleManifestEntrySchema = z.object({
 });
 export type BundleManifestEntry = z.infer<typeof BundleManifestEntrySchema>;
 
+export const BundleManifestBlobSchema = z.object({
+  sizeBytes: z.number().int().nonnegative(),
+  uploadedAt: z.string().datetime(),
+});
+export type BundleManifestBlob = z.infer<typeof BundleManifestBlobSchema>;
+
 export const BundleManifestSchema = z.object({
   schemaVersion: z.literal(1).default(1),
   generation: z.number().int().nonnegative(),
@@ -53,6 +65,7 @@ export const BundleManifestSchema = z.object({
   keyHint: z.string().optional(),
   refs: z.record(z.string(), BundleManifestRefSchema).default({}),
   bundles: z.array(BundleManifestEntrySchema).default([]),
+  blobs: z.record(z.string(), BundleManifestBlobSchema).default({}),
 });
 export type BundleManifest = z.infer<typeof BundleManifestSchema>;
 
@@ -75,6 +88,8 @@ export interface ObjectBundleTransportOptions {
   encryptionPassphrase?: string;
   /** Explicit 32-byte key (hex, base64, or `Uint8Array`) or passphrase for `HUMAENC1` encryption. */
   encryptionKey?: EncryptionSecretInput;
+  /** Bounded concurrency for parallel blob/bundle transfers (default 6 or HUMA_SYNC_CONCURRENCY). */
+  concurrency?: number;
 }
 
 export interface ObjectBlobStoreOptions {
@@ -108,6 +123,22 @@ export class ObjectBlobStore implements BlobStore {
     return posix.join("blobs", "sha256", sha256.slice(0, 2), sha256);
   }
 
+  /**
+   * Seeds the in-memory `knownPresent` set from remote `manifest.json` blob index so
+   * already-uploaded blobs take zero remote `exists()` / `get` calls.
+   */
+  seedKnownPresent(sha256s: Iterable<string>): void {
+    for (const sha of sha256s) {
+      if (sha) {
+        this.knownPresent.add(sha);
+      }
+    }
+  }
+
+  isKnownPresent(sha256: string): boolean {
+    return this.knownPresent.has(sha256);
+  }
+
   async has(sha256: string): Promise<boolean> {
     if (this.knownPresent.has(sha256)) {
       return true;
@@ -119,8 +150,11 @@ export class ObjectBlobStore implements BlobStore {
     return present;
   }
 
-  async put(sha256: string, content: Uint8Array): Promise<void> {
-    const encoded = encodeStoragePayload(content, {
+  async putWithMetrics(
+    sha256: string,
+    content: Uint8Array,
+  ): Promise<{ rawBytes: number; wireBytes: number }> {
+    const encoded = await encodeStorageObjectAsync(content, {
       compress: this.compress,
       secret: this.activeSecret(),
     });
@@ -128,6 +162,11 @@ export class ObjectBlobStore implements BlobStore {
       contentType: "application/octet-stream",
     });
     this.knownPresent.add(sha256);
+    return { rawBytes: content.byteLength, wireBytes: encoded.byteLength };
+  }
+
+  async put(sha256: string, content: Uint8Array): Promise<void> {
+    await this.putWithMetrics(sha256, content);
   }
 
   async get(sha256: string): Promise<Uint8Array | null> {
@@ -135,7 +174,7 @@ export class ObjectBlobStore implements BlobStore {
     if (!res) {
       return null;
     }
-    const plain = decodeStoragePayload(res.bytes, {
+    const plain = await decodeStorageObjectAsync(res.bytes, {
       secret: this.activeSecret(),
     });
     this.knownPresent.add(sha256);
@@ -165,6 +204,7 @@ export class ObjectBundleTransport implements StorageTransport {
   protected readonly maxLockRetries: number;
   protected readonly compress: boolean;
   protected readonly explicitSecret?: EncryptionSecretInput;
+  protected readonly concurrency?: number;
   private activeSyncOptions?: StorageSyncOptions;
 
   constructor(
@@ -182,6 +222,7 @@ export class ObjectBundleTransport implements StorageTransport {
     this.compress = options?.compress !== false;
     this.explicitSecret =
       options?.encryptionKey ?? options?.encryptionPassphrase ?? options?.passphrase;
+    this.concurrency = options?.concurrency;
     this.blobStore = new ObjectBlobStore(store, {
       compress: this.compress,
       resolveSecret: () => this.resolveActiveSecret(this.activeSyncOptions),
@@ -258,22 +299,38 @@ export class ObjectBundleTransport implements StorageTransport {
   private async fetchManifestBundles(
     manifest: BundleManifest,
     secret: EncryptionSecretInput | null,
+    concurrency: number,
   ): Promise<void> {
     const cacheDir = join(this.repo.paths.bundlesCacheDir, this.remoteName);
-    mkdirSync(cacheDir, { recursive: true });
+    await mkdir(cacheDir, { recursive: true });
 
+    // Phase 1: Download & decode all uncached bundles in parallel
+    const missingBundles: Array<{ key: string; localPath: string }> = [];
+    const seenMissing = new Set<string>();
     for (const bundle of manifest.bundles) {
       const localName = bundle.key.replace(/^bundles\//, "").replace(/\//g, "_");
       const localPath = join(cacheDir, localName);
-
-      if (!existsSync(localPath)) {
-        const res = await this.store.read(bundle.key);
-        if (!res) {
-          throw new Error(`Failed to download remote bundle "${bundle.key}" from ${this.url}.`);
-        }
-        const rawBundleBytes = decodeStoragePayload(res.bytes, { secret });
-        writeFileSync(localPath, rawBundleBytes);
+      if (!existsSync(localPath) && !seenMissing.has(bundle.key)) {
+        seenMissing.add(bundle.key);
+        missingBundles.push({ key: bundle.key, localPath });
       }
+    }
+
+    if (missingBundles.length > 0) {
+      await runWithConcurrency(missingBundles, concurrency, async ({ key, localPath }) => {
+        const res = await this.store.read(key);
+        if (!res) {
+          throw new Error(`Failed to download remote bundle "${key}" from ${this.url}.`);
+        }
+        const rawBundleBytes = await decodeStorageObjectAsync(res.bytes, { secret });
+        await writeFile(localPath, rawBundleBytes);
+      });
+    }
+
+    // Phase 2: Sequentially fetch cached bundles in manifest order so incremental bundle prerequisites resolve cleanly
+    for (const bundle of manifest.bundles) {
+      const localName = bundle.key.replace(/^bundles\//, "").replace(/\//g, "_");
+      const localPath = join(cacheDir, localName);
 
       const refspecs: string[] = [];
       for (const ref of bundle.refs) {
@@ -387,6 +444,8 @@ export class ObjectBundleTransport implements StorageTransport {
   async push(options?: StorageSyncOptions): Promise<StorageSyncResult> {
     this.repo.ensureInitialized();
     this.activeSyncOptions = options;
+    const startedAt = Date.now();
+    const concurrency = resolveSyncConcurrency(options?.concurrency ?? this.concurrency);
     try {
       const config = this.repo.loadConfig();
       const branch =
@@ -398,14 +457,25 @@ export class ObjectBundleTransport implements StorageTransport {
 
       const secret = this.resolveActiveSecret(options);
 
-      // Check remote manifest encryption state BEFORE uploading any blobs so an unconfigured
-      // client never leaks plaintext blobs into an encrypted remote bucket.
+      // Check remote manifest encryption state AND seed blob index BEFORE uploading any blobs:
+      // 1. Ensures an unconfigured client never leaks plaintext blobs into an encrypted remote bucket.
+      // 2. Seeds `ObjectBlobStore.knownPresent` from `manifest.blobs` so already-uploaded blobs
+      //    take ZERO remote `exists()` / `get` calls!
       const initialRead = await this.readManifestWithEtag();
       this.validateManifestEncryption(initialRead?.manifest ?? null, secret);
+      if (initialRead?.manifest?.blobs) {
+        this.blobStore.seedKnownPresent(Object.keys(initialRead.manifest.blobs));
+      }
 
-      // Upload content-addressed blobs (compressed & optionally encrypted)
-      const up = await syncBlobsUp(this.repo, localCommit, this.blobStore);
+      // Upload missing content-addressed blobs concurrently (async compress + encrypt + put)
+      const up = await syncBlobsUp(this.repo, localCommit, this.blobStore, { concurrency });
       const blobsUploaded = up.uploaded;
+      const blobMetrics = {
+        blobsUploaded,
+        blobsSkippedExisting: up.blobsSkippedExisting,
+        rawBytesUploaded: up.rawBytesUploaded,
+        wireBytesUploaded: up.wireBytesUploaded,
+      };
 
       for (let attempt = 0; attempt <= this.maxLockRetries; attempt += 1) {
         const readRes = attempt === 0 ? initialRead : await this.readManifestWithEtag();
@@ -414,9 +484,12 @@ export class ObjectBundleTransport implements StorageTransport {
         const expectedGeneration = manifest?.generation ?? 0;
 
         this.validateManifestEncryption(manifest, secret);
+        if (manifest?.blobs) {
+          this.blobStore.seedKnownPresent(Object.keys(manifest.blobs));
+        }
 
         if (manifest && manifest.bundles.length > 0) {
-          await this.fetchManifestBundles(manifest, secret);
+          await this.fetchManifestBundles(manifest, secret, concurrency);
         }
 
         const branchRefName = `refs/heads/${branch}`;
@@ -440,7 +513,8 @@ export class ObjectBundleTransport implements StorageTransport {
             localCommit,
             remoteCommit,
             diverged: false,
-            blobsUploaded,
+            ...blobMetrics,
+            durationMs: Date.now() - startedAt,
             manifestGeneration: expectedGeneration,
             encrypted: Boolean(secret || manifest?.encrypted),
             message: "Already up to date.",
@@ -467,7 +541,8 @@ export class ObjectBundleTransport implements StorageTransport {
             localCommit,
             remoteCommit,
             diverged: false,
-            blobsUploaded,
+            ...blobMetrics,
+            durationMs: Date.now() - startedAt,
             manifestGeneration: expectedGeneration,
             encrypted: Boolean(secret || manifest?.encrypted),
             message: `Local branch "${branch}" is behind ${this.remoteName}/${branch}; run pull first.`,
@@ -486,7 +561,7 @@ export class ObjectBundleTransport implements StorageTransport {
           baseSha = await this.repo.git.mergeBase(localCommit, remoteCommit);
         }
 
-        // Create immutable Git bundle locally, then frame with compression + optional encryption for wire storage
+        // Create immutable Git bundle locally, then frame with async compression + optional encryption for wire storage
         const bundleId = `${localCommit.slice(0, 12)}-${shortHash(`${targetRefName}:${Date.now()}:${attempt}`, 6)}`;
         const bundleKey = `bundles/${bundleId}.bundle`;
         const cacheDir = join(this.repo.paths.bundlesCacheDir, this.remoteName);
@@ -500,8 +575,8 @@ export class ObjectBundleTransport implements StorageTransport {
             : [...bundleRefs];
 
         await this.repo.git.createBundle(localBundlePath, revArgs);
-        const rawBundleBytes = new Uint8Array(readFileSync(localBundlePath));
-        const wireBundleBytes = encodeStoragePayload(rawBundleBytes, {
+        const rawBundleBytes = new Uint8Array(await readFile(localBundlePath));
+        const wireBundleBytes = await encodeStorageObjectAsync(rawBundleBytes, {
           compress: this.compress,
           secret,
         });
@@ -544,6 +619,24 @@ export class ObjectBundleTransport implements StorageTransport {
             },
           ];
 
+          const nextBlobs: Record<string, BundleManifestBlob> = {
+            ...(base?.blobs ?? {}),
+          };
+          for (const existingBlob of up.confirmedExistingBlobs) {
+            if (!nextBlobs[existingBlob.sha256]) {
+              nextBlobs[existingBlob.sha256] = {
+                sizeBytes: existingBlob.sizeBytes,
+                uploadedAt: now,
+              };
+            }
+          }
+          for (const uploadedBlob of up.uploadedBlobs) {
+            nextBlobs[uploadedBlob.sha256] = {
+              sizeBytes: uploadedBlob.sizeBytes,
+              uploadedAt: uploadedBlob.uploadedAt,
+            };
+          }
+
           const encryptionFields =
             secret !== null
               ? {
@@ -564,6 +657,7 @@ export class ObjectBundleTransport implements StorageTransport {
             ...encryptionFields,
             refs: nextRefs,
             bundles: nextBundles,
+            blobs: nextBlobs,
           });
         };
 
@@ -611,7 +705,8 @@ export class ObjectBundleTransport implements StorageTransport {
             remoteCommit: diverged ? remoteCommit : localCommit,
             diverged,
             deviceBranchCreated,
-            blobsUploaded,
+            ...blobMetrics,
+            durationMs: Date.now() - startedAt,
             manifestGeneration: nextManifest.generation,
             encrypted: Boolean(nextManifest.encrypted),
             message: diverged
@@ -659,7 +754,8 @@ export class ObjectBundleTransport implements StorageTransport {
             remoteCommit: diverged ? remoteCommit : localCommit,
             diverged,
             deviceBranchCreated,
-            blobsUploaded,
+            ...blobMetrics,
+            durationMs: Date.now() - startedAt,
             manifestGeneration: nextManifest.generation,
             encrypted: Boolean(nextManifest.encrypted),
             message: diverged
@@ -684,6 +780,8 @@ export class ObjectBundleTransport implements StorageTransport {
   async pull(options?: StorageSyncOptions): Promise<StorageSyncResult> {
     this.repo.ensureInitialized();
     this.activeSyncOptions = options;
+    const startedAt = Date.now();
+    const concurrency = resolveSyncConcurrency(options?.concurrency ?? this.concurrency);
     try {
       const config = this.repo.loadConfig();
       const branch =
@@ -701,6 +799,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit: null,
           diverged: false,
           blobsDownloaded: 0,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: 0,
           encrypted: Boolean(secret),
           message: `Remote "${this.url}" is empty (no manifest.json yet).`,
@@ -708,7 +807,10 @@ export class ObjectBundleTransport implements StorageTransport {
       }
 
       this.validateManifestEncryption(manifest, secret);
-      await this.fetchManifestBundles(manifest, secret);
+      if (manifest.blobs) {
+        this.blobStore.seedKnownPresent(Object.keys(manifest.blobs));
+      }
+      await this.fetchManifestBundles(manifest, secret, concurrency);
 
       const remoteEntry = manifest.refs[`refs/heads/${branch}`] ?? null;
       const remoteCommit = remoteEntry?.commitSha ?? null;
@@ -724,13 +826,14 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit: null,
           diverged: false,
           blobsDownloaded: 0,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: `Branch "${branch}" not found on remote "${this.remoteName}".`,
         };
       }
 
-      const down = await syncBlobsDown(this.repo, remoteCommit, this.blobStore);
+      const down = await syncBlobsDown(this.repo, remoteCommit, this.blobStore, { concurrency });
       const blobsDownloaded = down.downloaded;
 
       if (!localCommit) {
@@ -744,6 +847,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: `Checked out "${branch}" (${remoteCommit.slice(0, 7)}) from ${this.url}.`,
@@ -760,6 +864,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: "Already up to date.",
@@ -776,6 +881,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: `Local "${branch}" is ahead of ${this.remoteName}/${branch}.`,
@@ -798,6 +904,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: `Fast-forwarded "${branch}" to ${remoteCommit.slice(0, 7)} from ${this.url} (gen ${manifest.generation}).`,
@@ -816,6 +923,7 @@ export class ObjectBundleTransport implements StorageTransport {
           remoteCommit,
           diverged: false,
           blobsDownloaded,
+          durationMs: Date.now() - startedAt,
           manifestGeneration: manifest.generation,
           encrypted: Boolean(manifest.encrypted),
           message: `Joined remote repository: adopted ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}, gen ${manifest.generation}).`,
@@ -831,6 +939,7 @@ export class ObjectBundleTransport implements StorageTransport {
         remoteCommit,
         diverged: true,
         blobsDownloaded,
+        durationMs: Date.now() - startedAt,
         manifestGeneration: manifest.generation,
         encrypted: Boolean(manifest.encrypted),
         message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "huma merge ${this.remoteName}/${branch}".`,

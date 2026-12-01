@@ -8,6 +8,7 @@ export * from "./pi/index.ts";
 export * from "./pi-desktop/index.ts";
 export * from "./registry.ts";
 export * from "./sync.ts";
+export * from "./triage.ts";
 export * from "./types.ts";
 export * from "./workbuddy/index.ts";
 export * from "./zcode/index.ts";
