@@ -265,7 +265,9 @@ const enMessages = {
   "sync.deviceBranch": "  Device branch: ",
   "sync.extra.encrypted": "encrypted",
   "sync.extra.blobsUp": "blobs up: {{count}}",
+  "sync.extra.blobsCached": "blobs cached: {{count}}",
   "sync.extra.blobsDown": "blobs down: {{count}}",
+  "sync.extra.transfer": "transfer: {{raw}} -> {{wire}}",
   "sync.extra.manifestGen": "manifest gen: {{gen}}",
   "sync.divergedHint":
     'Heads diverged — local work is safely backed up on "{{branch}}". Run "huma merge" to reconcile.',
@@ -698,7 +700,9 @@ const zhCNMessages: Record<MessageKey, string> = {
   "sync.deviceBranch": "  设备分支：",
   "sync.extra.encrypted": "已加密",
   "sync.extra.blobsUp": "上传产物块：{{count}}",
+  "sync.extra.blobsCached": "跳过已有产物块：{{count}}",
   "sync.extra.blobsDown": "下载产物块：{{count}}",
+  "sync.extra.transfer": "传输压缩：{{raw}} -> {{wire}}",
   "sync.extra.manifestGen": "清单代际：{{gen}}",
   "sync.divergedHint":
     '分支出现分叉 — 本地提交已安全备份至 "{{branch}}"，请运行 "huma merge" 合并。',

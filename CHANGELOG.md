@@ -2,6 +2,28 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.2.3] - 2026-12-01
+
+<!-- lang:en -->
+### What's New
+
+- **Antigravity Desktop and `agy-cli` SQLite WAL `.db` native mirror support**: Captures modern per-conversation `conversations/<id>.db` (+ `-wal`/`-shm`) safely in an isolated temporary snapshot via `VACUUM INTO` (with `wal_checkpoint(TRUNCATE)` fallback) without touching live files, restores cleanly with automatic `.huma-backups/` pre-write backups, WAL-aware `--force` collision protection, and stale `-wal`/`-shm` cleanup, populates `last_user_input_time` for modern `conversation_summaries.db` schemas, keeps full backward compatibility with legacy `.pb` mirrors and bidirectional cross-surface portability (`antigravity` <-> `agy-cli`), and matches already-tracked sessions when a local project directory is renamed.
+- **Parallel multi-core compression, upload, and smart content triage**: Indexes uploaded blobs in `manifest.json` (`manifest.blobs`) to eliminate redundant remote existence checks, runs async multi-core gzip (`level: 4`) and scrypt/AES-256-GCM framing with magic-byte raw bypass for incompressible binaries (`HUMACMP1` `0x00`), executes 6-way parallel transfers (`HUMA_SYNC_CONCURRENCY`), filters non-essential cache/media/oversized artifacts (`HUMA_MAX_ARTIFACT_BYTES`, `HUMA_SYNC_FULL_TRANSCRIPT`), and fast-skips provably unchanged live sessions.
+- **Idle-aware incremental daemon and native macOS Menu Bar (`huma bar`)**: Upgraded `huma daemon` to a two-phase idle-aware workflow combining real-time `fs.watch` local snapshots with macOS `HIDIdleTime` / harness-quiet deferred cloud uploads (`--idle-seconds`), live control commands (`pause`, `resume`, `sync-now`), macOS LaunchAgent login autostart (`huma daemon autostart`), and a native Swift/AppKit macOS Menu Bar companion (`huma bar start` / `huma daemon start --menubar`).
+- **Short version flag (`huma -v`)**: Added `-v` alongside `-V` and `--version` at the root CLI while preserving `huma update --version <tag>`.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新内容
+
+- **Antigravity Desktop 与 `agy-cli` 原生 SQLite WAL（`.db`）镜像支持**：优先捕获新版单会话 `conversations/<id>.db`（含 `-wal`/`-shm`），在隔离临时目录通过 `VACUUM INTO`（及 `wal_checkpoint(TRUNCATE)` 回退）安全压缩而不触碰活跃源库；写回时自动执行 `.huma-backups/` 备份、WAL 感知的 `--force` 冲突检查与过期 `-wal`/`-shm` 清理，补全真实 `conversation_summaries.db` 所需的 `last_user_input_time` 字段，完全兼容旧版 `.pb` 镜像与 `antigravity` / `agy-cli` 双向跨端互迁，并支持本地项目目录重命名后复用既有追踪会话。
+- **多核并行压缩上传与智能内容分拣**：在 `manifest.json` 中建立 `manifest.blobs` 索引以彻底消除重复的远端存在性探测，引入异步多核 gzip（`level: 4`）与 scrypt/AES-256-GCM 帧编码（对 PNG/JPEG/ZIP/MP4 等不可压缩二进制按魔数直通 `HUMACMP1` `0x00` 零膨胀），支持默认 6 路并发传输（`HUMA_SYNC_CONCURRENCY`），内置产物分拣过滤冗余缓存/大媒体/超大文件（`HUMA_MAX_ARTIFACT_BYTES`、`HUMA_SYNC_FULL_TRANSCRIPT`），并对确认未变更的实时会话执行快速跳过。
+- **空闲感知增量守护进程与原生 macOS 菜单栏（`huma bar`）**：升级 `huma daemon` 为双阶段空闲感知架构，结合 `fs.watch` 实时本地快照与 macOS `HIDIdleTime` / 静默期延迟云端上传（`--idle-seconds`），新增热控制命令（`pause`、`resume`、`sync-now`）、macOS LaunchAgent 开机自启动（`huma daemon autostart`），以及原生 Swift/AppKit 菜单栏常驻应用（`huma bar start` / `huma daemon start --menubar`）。
+- **新增短版本参数（`huma -v`）**：根命令同时支持 `-v`、`-V` 与 `--version`，并完整兼容 `huma update --version <tag>`。
+<!-- /lang:zh-CN -->
+
 ## [v0.2.2] - 2026-12-01
 
 <!-- lang:en -->

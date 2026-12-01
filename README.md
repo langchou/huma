@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.2 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.3 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -140,7 +140,7 @@ huma daemon start
 
 Every backend speaks huma's Git-native bundle + content-addressed blob protocol with zero server required — hot-switch anytime with `huma remote set-url origin <url>`. Secrets stay isolated in `~/.huma/credentials.json` (`0600`).
 
-- **Built-in lossless compression**: Git bundles and large blobs (`>1 MiB`, such as `.pb` snapshots or JSON transcripts) are automatically gzip-compressed (`HUMACMP1`) before upload, with transparent backward compatibility for uncompressed objects.
+- **Parallel lossless compression and smart triage**: Git bundles and large blobs (`>1 MiB`, such as `.db` / `.pb` mirrors or long transcripts) are compressed across worker threads (`HUMACMP1` gzip level 4, with automatic raw `0x00` bypass for already-compressed media/archives), indexed in `manifest.blobs` to eliminate redundant remote checks, and transferred in parallel (`HUMA_SYNC_CONCURRENCY`, default `6`). Built-in content triage keeps essential mirrors while skipping cache/junk directories, large archives/videos, non-essential artifacts over `10 MiB` (`HUMA_MAX_ARTIFACT_BYTES`), and bloated `transcript_full.jsonl` files over `512 KiB` (`HUMA_SYNC_FULL_TRANSCRIPT=1` to include).
 - **Optional client-side E2E encryption (`AES-256-GCM`)**: Pass `--passphrase <secret>` (on `mount`, `clone`, `remote add/set-url`, or one-off `push`/`pull`/`sync`) or set `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY` to encrypt bundles and blobs (`HUMAENC1` with `scrypt` key derivation + authenticated GCM headers) before anything leaves your machine.
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
@@ -175,8 +175,8 @@ huma remote verify origin
 
 | Harness | `--harness` / `--to` ID | Local Session Store | Native Restore & Resume (`huma checkout --to <id>`) |
 | :--- | :--- | :--- | :--- |
-| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` sidebar restore (`huma setup antigravity`) or `--mode native` `.pb` + SQLite mirror |
-| **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | Isolated CLI `.pb` + `brain/` + SQLite mirror (`agy --resume <id>`) |
+| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` sidebar restore (`huma setup antigravity`) or `--mode native` `.db` / `.pb` + SQLite mirror |
+| **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | Isolated CLI `.db` / `.pb` + `brain/` + SQLite mirror (`agy --resume <id>`, cross-portable with Desktop) |
 | **Claude Code** | `claude-code` | `~/.claude/projects/` | Native project JSONL writeback (`claude --resume <id>`) |
 | **Codex CLI** | `codex` | `~/.codex/sessions/` | Native rollout JSONL writeback (`codex resume <id>`) |
 | **Kimi CLI** | `kimi` | `~/.kimi/sessions/` | Native `context.jsonl` + `wire.jsonl` + `state.json` (`kimi --work-dir <cwd> --session <id>`) |
@@ -220,11 +220,19 @@ huma list --all            # Every project + _global sessions
 huma commit -m "Capture auth refactor discussion"
 huma commit --all          # Snapshot across all projects
 
-# Sync manually or turn on the background daemon
-huma sync                  # Ingest → Commit → Pull (FF) → Push (auto-fork on diverge)
-huma daemon start          # Auto-watch + auto-snapshot + auto-sync every 30s
+# Sync manually or turn on the idle-aware background daemon & macOS Menu Bar
+huma sync                                 # Ingest → Commit → Pull (FF) → Push (parallel, auto-fork on diverge)
+huma daemon start --idle-seconds 60       # Two-phase fs.watch local snapshot + idle-time cloud upload
+huma daemon start --menubar               # Start daemon + native macOS Menu Bar companion together
+huma daemon pause                         # Pause auto-sync without stopping the daemon
+huma daemon resume                        # Resume auto-sync
+huma daemon sync-now                      # Trigger immediate ingest & cloud upload (bypassing idle wait)
+huma daemon autostart install --menubar   # Install macOS LaunchAgent login autostart
 huma daemon status
 huma daemon stop
+huma bar start                            # Launch standalone native macOS Menu Bar app (alias: huma menubar)
+huma bar status
+huma bar stop
 ```
 
 ### Branching, Checkpoints, Semantic Diff & Time-Travel Checkout
@@ -252,7 +260,7 @@ huma checkout my-session-slug --to zcode         # Native ~/.zcode/ SQLite write
 huma checkout my-session-slug --to pi            # Native ~/.pi/agent/sessions/ v3 tree JSONL writeback
 huma checkout my-session-slug --to pi-desktop    # Native ~/.pi-desktop/ JSONL + SQLite writeback
 huma checkout my-session-slug --to workbuddy     # Native ~/.workbuddy/ JSONL + SQLite writeback
-huma checkout my-session-slug --mode native      # Experimental Antigravity Desktop `.pb` + SQLite mirror restore
+huma checkout my-session-slug --mode native      # Antigravity Desktop `.db` / `.pb` + SQLite mirror restore (with automatic WAL cleanup & backup)
 huma checkout v1-spec:my-session-slug --handoff-only
 ```
 
@@ -263,8 +271,9 @@ huma checkout v1-spec:my-session-slug --handoff-only
 huma update --check
 
 # Upgrade in place (mandatory SHA-256 verification against checksums.txt + atomic replacement)
+huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.2.2   # Inspect or install a specific release tag
+huma update --version v0.2.3   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -288,20 +297,21 @@ Normal interactive CLI commands also check a local 24-hour cache (`~/.huma/updat
 | `huma init` | Initialize `~/.huma/` and detect installed local AI harnesses |
 | `huma status [--all] [--no-live]` | Show project fingerprint, pending repo changes, and live harness deltas |
 | `huma list [--all \| --project <fp>]` | List tracked and live sessions aggregated by project |
-| `huma commit [-m "..."] [--all \| --conversation <id>]` | Incrementally ingest live harness deltas and commit to `~/.huma/repo/` |
+| `huma commit [-m "..."] [--all \| --conversation <id>] [--force-reingest]` | Incrementally ingest live harness deltas (with smart triage; opt-in `--include-full-transcript` / `--include-large-artifacts`) and commit to `~/.huma/repo/` |
 | `huma checkpoint [name] [-m "..."]` | Create a named milestone commit and `checkpoint/<name>` annotated tag |
 | `huma branch [name] [fromRef] [-c \| -s \| -d]` | List, create, switch, or delete session branches |
 | `huma diff [refA] [refB] [--raw] [--project]` | Semantic diff of projects, sessions, turns, artifacts, and `context.md` |
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
-| `huma checkout <target> [--to <harness>] [--exec]` | Restore a session into Antigravity sidebar / terminal (`--exec`) or switch branches |
+| `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | Restore a session (`.db`/`.pb` mirror, native harness, or handoff) or switch branches |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
-| `huma push / pull / sync [--passphrase <secret>]` | Push, pull, or bidirectionally sync compressed/encrypted commits, tags, and blobs |
-| `huma daemon [start \| stop \| status \| tick]` | Manage background auto-snapshot and auto-sync daemon |
+| `huma push / pull / sync [--passphrase <secret>]` | Push, pull, or bidirectionally sync compressed/encrypted commits, tags, and blobs in parallel |
+| `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | Manage idle-aware incremental background daemon, live controls, and macOS LaunchAgent autostart |
+| `huma bar [start \| stop \| status]` | Manage native Swift/AppKit macOS Menu Bar companion app (alias `menubar`) |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | Self-update `huma` (alias `upgrade`) with SHA-256 checksum verification and localized What's New notes |
 | `huma lang [en \| zh-CN \| auto]` | View or persist CLI display language (`huma config lang` alias) |
 
-All commands support `--lang <en|zh-CN>` (or `HUMA_LANG`), `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`.
+All commands support `-v` / `-V` / `--version`, `--lang <en|zh-CN>` (or `HUMA_LANG`), `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>`. Sync tuning env vars: `HUMA_SYNC_CONCURRENCY` (default `6`), `HUMA_MAX_ARTIFACT_BYTES` (default `10485760`), and `HUMA_SYNC_FULL_TRANSCRIPT=1`.
 
 </details>
 

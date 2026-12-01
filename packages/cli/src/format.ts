@@ -400,8 +400,24 @@ export function formatSyncResultOutput(
   if (res.blobsUploaded && res.blobsUploaded > 0) {
     extras.push(tr("sync.extra.blobsUp", { count: res.blobsUploaded }));
   }
+  if (res.blobsSkippedExisting && res.blobsSkippedExisting > 0) {
+    extras.push(tr("sync.extra.blobsCached", { count: res.blobsSkippedExisting }));
+  }
   if (res.blobsDownloaded && res.blobsDownloaded > 0) {
     extras.push(tr("sync.extra.blobsDown", { count: res.blobsDownloaded }));
+  }
+  if (
+    res.rawBytesUploaded &&
+    res.rawBytesUploaded > 0 &&
+    res.wireBytesUploaded !== undefined &&
+    res.wireBytesUploaded >= 0
+  ) {
+    extras.push(
+      tr("sync.extra.transfer", {
+        raw: formatBytes(res.rawBytesUploaded),
+        wire: formatBytes(res.wireBytesUploaded),
+      }),
+    );
   }
   if (res.manifestGeneration !== undefined) {
     extras.push(tr("sync.extra.manifestGen", { gen: res.manifestGeneration }));

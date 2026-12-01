@@ -121,13 +121,36 @@ export async function discoverLiveSessions(
 
     for (const summary of rawSessions) {
       const identity = await resolveCached(summary.projectPath);
-      if (filterFingerprint && identity.fingerprint !== filterFingerprint) {
-        continue;
-      }
+      let effectiveFingerprint = identity.fingerprint;
+      let effectiveProjectName = identity.name;
 
-      const tracked = repo.isInitialized()
+      let tracked = repo.isInitialized()
         ? repo.findSessionBySource(identity.fingerprint, adapter.id, summary.conversationId)
         : null;
+
+      // If the session's recorded local directory no longer exists (e.g. directory renamed),
+      // map back to an already-tracked project for this (sourceHarness, sourceConversationId).
+      if (
+        !tracked &&
+        repo.isInitialized() &&
+        summary.projectPath &&
+        !existsSync(summary.projectPath)
+      ) {
+        const relocated = repo.findSessionBySourceAcrossProjects(
+          adapter.id,
+          summary.conversationId,
+        );
+        if (relocated) {
+          tracked = relocated;
+          effectiveFingerprint = relocated.projectFingerprint;
+          effectiveProjectName =
+            repo.getProject(relocated.projectFingerprint)?.name ?? relocated.projectFingerprint;
+        }
+      }
+
+      if (filterFingerprint && effectiveFingerprint !== filterFingerprint) {
+        continue;
+      }
 
       let syncState: LiveSyncState = "untracked";
       if (tracked) {
@@ -142,8 +165,8 @@ export async function discoverLiveSessions(
 
       results.push({
         summary,
-        projectFingerprint: identity.fingerprint,
-        projectName: identity.name,
+        projectFingerprint: effectiveFingerprint,
+        projectName: effectiveProjectName,
         syncState,
         trackedSlug: tracked?.meta.slug ?? null,
         trackedTurnCount: tracked?.turns.length ?? 0,

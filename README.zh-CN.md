@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.2 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.3 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译（需 Bun >= 1.3）
@@ -145,7 +145,7 @@ huma daemon start
 
 所有存储后端均为零服务端架构，直接基于 Git Bundle + 内容寻址大文件 Blob 同步；随时通过 `huma remote set-url origin <url>` 无缝切换。凭据严格保存在本机 `~/.huma/credentials.json`（权限 `0600`），绝不入库。
 
-- **内置无损压缩**：上传前默认对 Git Bundle 与大文件 Blob（`>1 MiB`，如 `.pb` 状态镜像或长 JSON 日志）执行自动 gzip 帧压缩（`HUMACMP1`），读取时完全向后兼容未压缩旧对象。
+- **多核并行无损压缩与智能内容分拣**：上传前对 Git Bundle 与大文件 Blob（`>1 MiB`，如 `.db` / `.pb` 状态镜像或长 JSON 日志）使用多核异步 gzip（`HUMACMP1` level 4，对 PNG/JPEG/ZIP/MP4 等已压缩二进制按魔数直通 `0x00` 零膨胀），通过 `manifest.blobs` 索引消除重复远端探测，默认 6 路并行传输（`HUMA_SYNC_CONCURRENCY`）；内置内容分拣保留核心状态镜像，自动跳过缓存/构建垃圾目录、大体积音视频与压缩包、超过 `10 MiB` 的非核心产物（`HUMA_MAX_ARTIFACT_BYTES`）及超过 `512 KiB` 的冗余 `transcript_full.jsonl`（可通过 `HUMA_SYNC_FULL_TRANSCRIPT=1` 开启保留）。
 - **可选客户端端到端加密（`AES-256-GCM`）**：在 `mount`、`clone`、`remote add/set-url` 或单次 `push`/`pull`/`sync` 时传入 `--passphrase <secret>`（或设置环境变量 `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY`），即可在本机完成 `scrypt` 密钥派生与 `HUMAENC1` 认证加密后再上传云端。
 
 | 后端 | URL 格式 | 外部依赖 | 特性与并发控制 |
@@ -180,8 +180,8 @@ huma remote verify origin
 
 | AI 工具 | `--harness` / `--to` 标识 | 本机存储目录 | 原生写回与续聊（`huma checkout --to <id>`） |
 | :--- | :--- | :--- | :--- |
-| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` 侧边栏直通恢复（`huma setup antigravity`）或 `--mode native` `.pb` + SQLite 镜像 |
-| **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | 独立隔离 CLI `.pb` + `brain/` + SQLite 镜像写回（`agy --resume <id>`） |
+| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` 侧边栏直通恢复（`huma setup antigravity`）或 `--mode native` `.db` / `.pb` + SQLite 镜像 |
+| **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | 独立隔离 CLI `.db` / `.pb` + `brain/` + SQLite 镜像写回（`agy --resume <id>`，与 Desktop 双向互迁） |
 | **Claude Code** | `claude-code` | `~/.claude/projects/` | 原生项目 JSONL 写回（`claude --resume <id>` 直接往回翻） |
 | **Codex CLI** | `codex` | `~/.codex/sessions/` | 原生 rollout JSONL 写回（`codex resume <id>` 直接往回翻） |
 | **Kimi CLI** | `kimi` | `~/.kimi/sessions/` | 原生 `context.jsonl` + `wire.jsonl` + `state.json` 写回（`kimi --work-dir <cwd> --session <id>`） |
@@ -225,11 +225,19 @@ huma list --all            # 跨项目所有会话 + _global
 huma commit -m "备份重构讨论"
 huma commit --all          # 全项目快照
 
-# 手动双向同步或开启后台守护进程
-huma sync                  # 摄取 → 提交 → pull 快进 → push（分叉自动建设备分支）
-huma daemon start          # 启动后台自动监听、快照与同步（默认每 30s）
+# 手动双向同步或开启空闲感知后台守护进程与 macOS 原生菜单栏
+huma sync                                 # 摄取 → 提交 → pull 快进 → 并行 push（分叉自动建设备分支）
+huma daemon start --idle-seconds 60       # 双阶段 fs.watch 本地快照 + 空闲静默期自动云端上传
+huma daemon start --menubar               # 一键同时启动后台守护进程与 macOS 原生菜单栏常驻图标
+huma daemon pause                         # 暂停自动同步（不停止后台进程）
+huma daemon resume                        # 恢复自动同步
+huma daemon sync-now                      # 跳过空闲等待，立即触发本地摄取与云端同步
+huma daemon autostart install --menubar   # 安装 macOS LaunchAgent 开机自启动
 huma daemon status
 huma daemon stop
+huma bar start                            # 单独启动原生 Swift/AppKit macOS 菜单栏（别名 huma menubar）
+huma bar status
+huma bar stop
 ```
 
 ### 分支、里程碑、语义 Diff 与历史还原续聊
@@ -257,7 +265,7 @@ huma checkout my-session-slug --to zcode         # 原生写回 ~/.zcode/ SQLite
 huma checkout my-session-slug --to pi            # 原生写回 ~/.pi/agent/sessions/ v3 树状 JSONL
 huma checkout my-session-slug --to pi-desktop    # 原生写回 ~/.pi-desktop/ JSONL + SQLite
 huma checkout my-session-slug --to workbuddy     # 原生写回 ~/.workbuddy/ JSONL + SQLite
-huma checkout my-session-slug --mode native      # 实验性 Antigravity Desktop .pb + SQLite 镜像恢复
+huma checkout my-session-slug --mode native      # Antigravity Desktop `.db` / `.pb` + SQLite 镜像恢复（自动清理过期 WAL 并备份）
 huma checkout v1-spec:my-session-slug --handoff-only
 ```
 
@@ -268,8 +276,9 @@ huma checkout v1-spec:my-session-slug --handoff-only
 huma update --check
 
 # 一键原地升级（强制校验 checksums.txt 的 SHA-256 哈希并原子替换）
+huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.2.2   # 查看或安装指定发布版本
+huma update --version v0.2.3   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -293,20 +302,21 @@ huma lang auto                 # 恢复跟随系统区域自动检测
 | `huma init` | 初始化 `~/.huma/` 并自动探测本机 AI Harness |
 | `huma status [--all] [--no-live]` | 查看项目指纹、待提交更改与实时 Harness 增量 |
 | `huma list [--all \| --project <fp>]` | 按项目聚合列出已追踪与实时会话 |
-| `huma commit [-m "..."] [--all \| --conversation <id>]` | 增量摄取实时会话并提交快照 |
+| `huma commit [-m "..."] [--all \| --conversation <id>] [--force-reingest]` | 增量摄取实时会话并提交快照（内置智能分拣，支持 `--include-full-transcript` / `--include-large-artifacts`） |
 | `huma checkpoint [name] [-m "..."]` | 打命名里程碑并创建 `checkpoint/<name>` 标签 |
 | `huma branch [name] [fromRef] [-c \| -s \| -d]` | 列举、创建、切换或删除会话分支 |
 | `huma diff [refA] [refB] [--raw] [--project]` | 语义对比 Project / Session / Turns / Artifacts / `context.md` |
 | `huma log [--graph] [--all] [--project] [--oneline]` | 查看提交历史与里程碑 |
 | `huma setup antigravity` | 安装内置 Antigravity Skill（`~/.gemini/config/skills/huma/`），在 Antigravity 内一句话直接把会话恢复到左侧栏 |
-| `huma checkout <target> [--to <harness>] [--exec]` | 还原会话到 Antigravity 左侧栏 / 终端直接续聊（`--exec`），或切换分支 |
+| `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | 还原会话（`.db`/`.pb` 镜像、原生 Harness 写回或便携交接）或切换分支 |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Git / WebDAV / S3 / R2 / rclone 后端（支持 `--passphrase`） |
-| `huma push / pull / sync [--passphrase <secret>]` | 推送、拉取或双向同步（内置自动压缩与可选端到端加密） |
-| `huma daemon [start \| stop \| status \| tick]` | 启停后台守护进程或执行单次 Hook 同步 |
+| `huma push / pull / sync [--passphrase <secret>]` | 并行推送、拉取或双向同步（内置多核压缩与可选端到端加密） |
+| `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | 管理空闲感知增量后台守护进程、热控制与 macOS LaunchAgent 开机自启 |
+| `huma bar [start \| stop \| status]` | 管理原生 Swift/AppKit macOS 菜单栏常驻应用（别名 `menubar`） |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | 自更新 `huma`（别名 `upgrade`），强制 SHA-256 校验并展示双语更新说明 |
 | `huma lang [en \| zh-CN \| auto]` | 查看或保存 CLI 显示语言（别名 `huma config lang`） |
 
-所有命令均支持 `--lang <en|zh-CN>`（或 `HUMA_LANG`）、`--json`、`--home <dir>`（或 `HUMA_HOME`）和 `--cwd <dir>`。
+所有命令均支持 `-v` / `-V` / `--version`、`--lang <en|zh-CN>`（或 `HUMA_LANG`）、`--json`、`--home <dir>`（或 `HUMA_HOME`）和 `--cwd <dir>`。同步与分拣调优环境变量：`HUMA_SYNC_CONCURRENCY`（默认 `6`）、`HUMA_MAX_ARTIFACT_BYTES`（默认 `10485760`）以及 `HUMA_SYNC_FULL_TRANSCRIPT=1`。
 
 </details>
 

@@ -557,6 +557,9 @@ export function createProgram(): Command {
     )
     .option("--no-sync", "Do not ingest live harness sessions before committing")
     .option("--include-tool-results", "Include raw tool execution outputs when ingesting transcripts")
+    .option("--include-full-transcript", "Include large raw transcript_full.jsonl mirrors (>512 KiB)")
+    .option("--include-large-artifacts", "Include non-essential artifacts larger than 10 MiB")
+    .option("--force-reingest", "Re-export and re-ingest live sessions even when unchanged")
     .option("--note <text>", "Append a manual user turn note before committing")
     .option("-a, --all", "Ingest and commit changes across all projects")
     .option("--allow-empty", "Allow creating an empty commit")
@@ -577,6 +580,9 @@ export function createProgram(): Command {
           harness: harnessFilter,
           conversationId: options.conversation,
           includeToolResults: Boolean(options.includeToolResults),
+          includeFullTranscript: options.includeFullTranscript ? true : undefined,
+          includeLargeArtifacts: options.includeLargeArtifacts ? true : undefined,
+          forceReingest: Boolean(options.forceReingest),
         });
       }
 
@@ -1903,7 +1909,7 @@ export function createProgram(): Command {
     .alias("upgrade")
     .description(t("cmd.update.desc"))
     .option("--check", "Check for updates and display What's New release notes without installing")
-    .option("--version <tag>", "Install or inspect a specific release tag (e.g. v0.2.2)")
+    .option("--version <tag>", "Install or inspect a specific release tag (e.g. v0.2.3)")
     .option("-f, --force", "Reinstall even if already on the latest version")
     .option("--dry-run", "Download and verify SHA-256 checksum without replacing the binary")
     .action(async (options, cmd) => {
