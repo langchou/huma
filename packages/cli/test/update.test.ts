@@ -1047,6 +1047,7 @@ describe("non-intrusive cached update reminder notifier", () => {
       isTTY: true,
       apiBase: serverBaseUrl,
       currentVersion: "0.2.1",
+      env: {},
     });
     expect(skippedUpdate.notified).toBe(false);
     expect(skippedUpdate.skippedReason).toBe("command");
@@ -1057,6 +1058,7 @@ describe("non-intrusive cached update reminder notifier", () => {
       isTTY: true,
       apiBase: serverBaseUrl,
       currentVersion: "0.2.1",
+      env: {},
     });
     expect(skippedDaemon.notified).toBe(false);
     expect(skippedDaemon.skippedReason).toBe("command");
