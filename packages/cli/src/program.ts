@@ -51,6 +51,12 @@ import {
   formatSyncResultOutput,
 } from "./format.ts";
 import { installAntigravitySkill, uninstallAntigravitySkill } from "./setup.ts";
+import {
+  formatSelfUpdateOutput,
+  maybeNotifyUpdate,
+  performSelfUpdate,
+  resolveUpdateLocale,
+} from "./update.ts";
 
 export interface GlobalCliOptions {
   home?: string;
@@ -1277,6 +1283,115 @@ export function createProgram(): Command {
 
       emitOutput(detail, lines.join("\n"), globals.json);
     });
+
+  // Allow `huma update --version <tag>` (and `upgrade`) without root `-V, --version` intercepting it,
+  // while keeping `huma --version` and global flags after subcommands (`--json`, `--home`, etc.) intact.
+  const originalParseOptions = program.parseOptions.bind(program);
+  program.parseOptions = (argv: string[]) => {
+    let subcmdIndex = -1;
+    for (let i = 0; i < argv.length; i += 1) {
+      const token = argv[i]!;
+      if (token === "--") break;
+      if (token.startsWith("-") && token.length > 1) {
+        if (!token.includes("=")) {
+          const matched = program.options.find((opt) => opt.short === token || opt.long === token);
+          if (matched && (matched.required || matched.optional)) {
+            i += 1;
+          }
+        }
+        continue;
+      }
+      subcmdIndex = i;
+      break;
+    }
+
+    const subcmd = subcmdIndex >= 0 ? argv[subcmdIndex] : undefined;
+    if (subcmd !== "update" && subcmd !== "upgrade") {
+      return originalParseOptions(argv);
+    }
+
+    const SENTINEL = "--__huma_subcmd_version__";
+    let rewrittenAny = false;
+    let pastLiteral = false;
+    const rewritten = argv.map((token, idx) => {
+      if (idx <= subcmdIndex || pastLiteral) return token;
+      if (token === "--") {
+        pastLiteral = true;
+        return token;
+      }
+      if (token === "--version") {
+        rewrittenAny = true;
+        return SENTINEL;
+      }
+      if (token.startsWith("--version=")) {
+        rewrittenAny = true;
+        return `${SENTINEL}${token.slice("--version".length)}`;
+      }
+      return token;
+    });
+
+    if (!rewrittenAny) {
+      return originalParseOptions(argv);
+    }
+
+    const parsed = originalParseOptions(rewritten);
+    return {
+      operands: parsed.operands,
+      unknown: parsed.unknown.map((token) => {
+        if (token === SENTINEL) return "--version";
+        if (token.startsWith(`${SENTINEL}=`)) return `--version${token.slice(SENTINEL.length)}`;
+        return token;
+      }),
+    };
+  };
+
+  // huma update (alias: upgrade)
+  program
+    .command("update")
+    .alias("upgrade")
+    .description("Check for and install the latest huma release with release notes and SHA-256 verification")
+    .option("--check", "Check for updates and display What's New release notes without installing")
+    .option("--version <tag>", "Install or inspect a specific release tag (e.g. v0.2.2)")
+    .option("-f, --force", "Reinstall even if already on the latest version")
+    .option("--dry-run", "Download and verify SHA-256 checksum without replacing the binary")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const locale = resolveUpdateLocale({
+        locale: (globals as GlobalCliOptions & { lang?: string }).lang,
+        humaHome: globals.home,
+      });
+
+      const result = await performSelfUpdate({
+        checkOnly: Boolean(options.check),
+        version: options.version,
+        force: Boolean(options.force),
+        dryRun: Boolean(options.dryRun),
+        humaHome: globals.home,
+        locale,
+      });
+
+      emitOutput(result, formatSelfUpdateOutput(result, locale), globals.json);
+    });
+
+  // Non-intrusive cached update reminder after normal CLI commands
+  program.hook("postAction", async (_thisCommand, actionCommand) => {
+    try {
+      const globals = getGlobalOptions(actionCommand);
+      const fullCommandName =
+        actionCommand.parent && actionCommand.parent !== program
+          ? `${actionCommand.parent.name()} ${actionCommand.name()}`
+          : actionCommand.name();
+
+      await maybeNotifyUpdate({
+        humaHome: globals.home,
+        commandName: fullCommandName,
+        json: Boolean(globals.json),
+        locale: (globals as GlobalCliOptions & { lang?: string }).lang,
+      });
+    } catch {
+      // Update notifier must never interrupt or fail CLI commands
+    }
+  });
 
   return program;
 }
