@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   type BlobPointer,
@@ -9,39 +10,136 @@ import {
 } from "@huma/core";
 import {
   CiphertextIntegrityError,
-  decodeStoragePayload,
-  encodeStoragePayload,
+  decodeStorageObjectAsync,
+  encodeStorageObjectAsync,
   type EncryptionSecretInput,
 } from "./crypto-codec.ts";
 import type { BlobStore } from "./types.ts";
+
+export const DEFAULT_SYNC_CONCURRENCY = 6;
+
+export function resolveSyncConcurrency(explicit?: number): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 1) {
+    return Math.floor(explicit);
+  }
+  const envRaw = Number(process.env.HUMA_SYNC_CONCURRENCY);
+  if (Number.isFinite(envRaw) && envRaw >= 1) {
+    return Math.floor(envRaw);
+  }
+  return DEFAULT_SYNC_CONCURRENCY;
+}
+
+/**
+ * Runs an async worker over `items` with bounded concurrency, preserving output order
+ * and stopping new dispatches on the first error.
+ */
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const limit = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let aborted = false;
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (!aborted) {
+      const current = nextIndex;
+      if (current >= items.length) {
+        return;
+      }
+      nextIndex += 1;
+      try {
+        results[current] = await fn(items[current]!, current);
+      } catch (err) {
+        aborted = true;
+        throw err;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
 
 export interface ReferencedBlob {
   pointer: BlobPointer;
   repoRelPath: string;
 }
 
+export interface SyncBlobsOptions {
+  concurrency?: number;
+}
+
+export interface UploadedBlobRecord {
+  sha256: string;
+  sizeBytes: number;
+  wireBytes: number;
+  uploadedAt: string;
+}
+
+export interface ConfirmedBlobRecord {
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface SyncBlobsUpResult {
+  uploaded: number;
+  blobsSkippedExisting: number;
+  rawBytesUploaded: number;
+  wireBytesUploaded: number;
+  durationMs: number;
+  uploadedBlobs: UploadedBlobRecord[];
+  confirmedExistingBlobs: ConfirmedBlobRecord[];
+  missingLocal: string[];
+}
+
+export interface SyncBlobsDownResult {
+  downloaded: number;
+  skippedLocal: number;
+  durationMs: number;
+  missingRemote: string[];
+}
+
 export async function collectBlobPointersAtRef(
   repo: HumaRepository,
   ref: string,
+  options?: SyncBlobsOptions,
 ): Promise<ReferencedBlob[]> {
   const treeFiles = await repo.git.listTreeFiles(ref, "projects");
+  const blobFiles = treeFiles.filter((file) => file.endsWith(".huma-blob.json"));
+  if (blobFiles.length === 0) {
+    return [];
+  }
+
+  const concurrency = resolveSyncConcurrency(options?.concurrency);
+  const parsedEntries = await runWithConcurrency(
+    blobFiles,
+    concurrency,
+    async (file): Promise<ReferencedBlob | null> => {
+      const raw = await repo.git.showFileText(ref, file);
+      if (!raw) return null;
+      try {
+        const pointer = BlobPointerSchema.parse(JSON.parse(raw));
+        return { pointer, repoRelPath: file };
+      } catch {
+        // ignore malformed blob pointer files
+        return null;
+      }
+    },
+  );
+
   const pointers: ReferencedBlob[] = [];
   const seenSha = new Set<string>();
-
-  for (const file of treeFiles) {
-    if (!file.endsWith(".huma-blob.json")) {
-      continue;
-    }
-    const raw = await repo.git.showFileText(ref, file);
-    if (!raw) continue;
-    try {
-      const pointer = BlobPointerSchema.parse(JSON.parse(raw));
-      if (!seenSha.has(pointer.sha256)) {
-        seenSha.add(pointer.sha256);
-        pointers.push({ pointer, repoRelPath: file });
-      }
-    } catch {
-      // ignore malformed blob pointer files
+  for (const entry of parsedEntries) {
+    if (!entry) continue;
+    if (!seenSha.has(entry.pointer.sha256)) {
+      seenSha.add(entry.pointer.sha256);
+      pointers.push(entry);
     }
   }
 
@@ -52,47 +150,93 @@ export async function syncBlobsUp(
   repo: HumaRepository,
   ref: string,
   blobStore: BlobStore,
-): Promise<{ uploaded: number; missingLocal: string[] }> {
-  const refs = await collectBlobPointersAtRef(repo, ref);
+  options?: SyncBlobsOptions,
+): Promise<SyncBlobsUpResult> {
+  const startedAt = Date.now();
+  const concurrency = resolveSyncConcurrency(options?.concurrency);
+  const refs = await collectBlobPointersAtRef(repo, ref, { concurrency });
+
   let uploaded = 0;
+  let blobsSkippedExisting = 0;
+  let rawBytesUploaded = 0;
+  let wireBytesUploaded = 0;
+  const uploadedBlobs: UploadedBlobRecord[] = [];
+  const confirmedExistingBlobs: ConfirmedBlobRecord[] = [];
   const missingLocal: string[] = [];
 
-  for (const { pointer } of refs) {
+  await runWithConcurrency(refs, concurrency, async ({ pointer }) => {
     const existsRemote = await blobStore.has(pointer.sha256);
     if (existsRemote) {
-      continue;
+      blobsSkippedExisting += 1;
+      confirmedExistingBlobs.push({
+        sha256: pointer.sha256,
+        sizeBytes: pointer.sizeBytes,
+      });
+      return;
     }
+
     const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
     if (!existsSync(localAbs)) {
       missingLocal.push(pointer.sha256);
-      continue;
+      return;
     }
-    const bytes = new Uint8Array(readFileSync(localAbs));
-    await blobStore.put(pointer.sha256, bytes);
-    uploaded += 1;
-  }
 
-  return { uploaded, missingLocal };
+    const bytes = new Uint8Array(await readFile(localAbs));
+    let wireBytes = bytes.byteLength;
+    if (blobStore.putWithMetrics) {
+      const metrics = await blobStore.putWithMetrics(pointer.sha256, bytes);
+      wireBytes = metrics.wireBytes;
+    } else {
+      await blobStore.put(pointer.sha256, bytes);
+    }
+
+    uploaded += 1;
+    rawBytesUploaded += bytes.byteLength;
+    wireBytesUploaded += wireBytes;
+    uploadedBlobs.push({
+      sha256: pointer.sha256,
+      sizeBytes: bytes.byteLength,
+      wireBytes,
+      uploadedAt: new Date().toISOString(),
+    });
+  });
+
+  return {
+    uploaded,
+    blobsSkippedExisting,
+    rawBytesUploaded,
+    wireBytesUploaded,
+    durationMs: Date.now() - startedAt,
+    uploadedBlobs,
+    confirmedExistingBlobs,
+    missingLocal,
+  };
 }
 
 export async function syncBlobsDown(
   repo: HumaRepository,
   ref: string,
   blobStore: BlobStore,
-): Promise<{ downloaded: number; missingRemote: string[] }> {
-  const refs = await collectBlobPointersAtRef(repo, ref);
+  options?: SyncBlobsOptions,
+): Promise<SyncBlobsDownResult> {
+  const startedAt = Date.now();
+  const concurrency = resolveSyncConcurrency(options?.concurrency);
+  const refs = await collectBlobPointersAtRef(repo, ref, { concurrency });
+
   let downloaded = 0;
+  let skippedLocal = 0;
   const missingRemote: string[] = [];
 
-  for (const { pointer } of refs) {
+  await runWithConcurrency(refs, concurrency, async ({ pointer }) => {
     const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
     if (existsSync(localAbs)) {
-      continue;
+      skippedLocal += 1;
+      return;
     }
     const bytes = await blobStore.get(pointer.sha256);
     if (!bytes) {
       missingRemote.push(pointer.sha256);
-      continue;
+      return;
     }
     const actualSha = sha256Hex(bytes);
     if (actualSha !== pointer.sha256) {
@@ -100,12 +244,17 @@ export async function syncBlobsDown(
         `Downloaded blob "${pointer.sha256}" failed SHA-256 integrity verification (got "${actualSha}").`,
       );
     }
-    mkdirSync(dirname(localAbs), { recursive: true });
-    writeFileSync(localAbs, bytes);
+    await mkdir(dirname(localAbs), { recursive: true });
+    await writeFile(localAbs, bytes);
     downloaded += 1;
-  }
+  });
 
-  return { downloaded, missingRemote };
+  return {
+    downloaded,
+    skippedLocal,
+    durationMs: Date.now() - startedAt,
+    missingRemote,
+  };
 }
 
 export interface LocalDirectoryBlobStoreOptions {
@@ -142,14 +291,22 @@ export class LocalDirectoryBlobStore implements BlobStore {
     return existsSync(this.blobPath(sha256));
   }
 
-  async put(sha256: string, content: Uint8Array): Promise<void> {
+  async putWithMetrics(
+    sha256: string,
+    content: Uint8Array,
+  ): Promise<{ rawBytes: number; wireBytes: number }> {
     const target = this.blobPath(sha256);
-    const encoded = encodeStoragePayload(content, {
+    const encoded = await encodeStorageObjectAsync(content, {
       compress: this.compress,
       secret: this.activeSecret(),
     });
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, encoded);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, encoded);
+    return { rawBytes: content.byteLength, wireBytes: encoded.byteLength };
+  }
+
+  async put(sha256: string, content: Uint8Array): Promise<void> {
+    await this.putWithMetrics(sha256, content);
   }
 
   async get(sha256: string): Promise<Uint8Array | null> {
@@ -157,8 +314,8 @@ export class LocalDirectoryBlobStore implements BlobStore {
     if (!existsSync(target)) {
       return null;
     }
-    const raw = new Uint8Array(readFileSync(target));
-    return decodeStoragePayload(raw, {
+    const raw = new Uint8Array(await readFile(target));
+    return decodeStorageObjectAsync(raw, {
       secret: this.activeSecret(),
     });
   }

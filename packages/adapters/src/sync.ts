@@ -1,15 +1,29 @@
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 import {
   type BranchInfo,
+  getSessionMetaRelPath,
   GLOBAL_PROJECT_FINGERPRINT,
   type HarnessType,
   type HistoricalSessionSnapshot,
   type ImportSessionResult,
   type ProjectIdentity,
   resolveProjectIdentity,
+  toRepoAbsPath,
   type HumaRepository,
 } from "@huma/core";
 import type { AdapterRegistry } from "./registry.ts";
+import {
+  DEFAULT_MAX_ARTIFACT_BYTES,
+  DEFAULT_MAX_FULL_TRANSCRIPT_BYTES,
+  filterTriagedArtifacts,
+  isJunkDirectoryName,
+  type ResolvedTriagePolicy,
+  resolveTriagePolicy,
+  type TriagePolicy,
+} from "./triage.ts";
 import type {
+  HarnessAdapter,
   RawHarnessSessionSummary,
   RestoreSessionOptions,
   RestoreSessionResult,
@@ -39,6 +53,16 @@ export interface IngestLiveSessionsOptions extends DiscoverLiveSessionsOptions {
   conversationId?: string;
   includeToolResults?: boolean;
   includeSystemMessages?: boolean;
+  /** Force re-exporting and re-ingesting sessions even when they appear unchanged. */
+  forceReingest?: boolean;
+  /** Include bloated `.huma-native/<harness>/transcript_full.jsonl` files (or set HUMA_SYNC_FULL_TRANSCRIPT=1). */
+  includeFullTranscript?: boolean;
+  /** Include non-essential artifacts exceeding `maxArtifactBytes`. */
+  includeLargeArtifacts?: boolean;
+  /** Override non-essential artifact size cap in bytes (default 10 MiB / HUMA_MAX_ARTIFACT_BYTES). */
+  maxArtifactBytes?: number;
+  /** Optional full content triage policy override. */
+  triagePolicy?: TriagePolicy;
 }
 
 export interface IngestLiveSessionsResult {
@@ -48,6 +72,7 @@ export interface IngestLiveSessionsResult {
   unchanged: number;
   totalTurnsAdded: number;
   totalArtifactsWritten: number;
+  artifactsSkipped: number;
 }
 
 export async function discoverLiveSessions(
@@ -130,6 +155,199 @@ export async function discoverLiveSessions(
   return results.sort((a, b) => b.summary.updatedAt.localeCompare(a.summary.updatedAt));
 }
 
+function resolveAntigravityBaseDir(adapter: HarnessAdapter, harness: HarnessType): string | null {
+  if (
+    harness === "antigravity" &&
+    "antigravityDir" in adapter &&
+    typeof (adapter as { antigravityDir?: unknown }).antigravityDir === "string"
+  ) {
+    return (adapter as { antigravityDir: string }).antigravityDir;
+  }
+  if (
+    harness === "agy-cli" &&
+    "agyCliDir" in adapter &&
+    typeof (adapter as { agyCliDir?: unknown }).agyCliDir === "string"
+  ) {
+    return (adapter as { agyCliDir: string }).agyCliDir;
+  }
+  return null;
+}
+
+/**
+ * Checks whether `brain/<convId>` or any non-hidden, non-junk user artifact inside it
+ * was modified after `metaMtimeMs` (catches direct edits to e.g. `design.md` that do not
+ * bump `conversation_summaries.db`).
+ */
+function hasNewerBrainUserEntry(brainConvDir: string, metaMtimeMs: number): boolean {
+  if (!existsSync(brainConvDir)) {
+    return false;
+  }
+  try {
+    if (statSync(brainConvDir).mtimeMs > metaMtimeMs) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+
+  const walk = (dir: string): boolean => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return true;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name.endsWith(".metadata.json")) {
+        continue;
+      }
+      if (entry.isDirectory() && isJunkDirectoryName(entry.name)) {
+        continue;
+      }
+      const absPath = join(dir, entry.name);
+      try {
+        if (statSync(absPath).mtimeMs > metaMtimeMs) {
+          return true;
+        }
+      } catch {
+        return true;
+      }
+      if (entry.isDirectory() && walk(absPath)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return walk(brainConvDir);
+}
+
+/**
+ * Determines whether a tracked live session is provably unchanged so `ingestLiveSessions` can
+ * skip expensive `adapter.exportSession()` parsing and binary mirror reads.
+ *
+ * Conservative guards ensure active/same-second edits, policy/env opt-ins, brain artifact edits,
+ * and missing primary `.db`/`.pb` native mirrors are never skipped.
+ */
+function canFastSkipUnchangedSession(
+  repo: HumaRepository,
+  adapter: HarnessAdapter,
+  item: LiveSessionStatus,
+  resolvedPolicy: ResolvedTriagePolicy,
+  options?: IngestLiveSessionsOptions,
+): boolean {
+  if (
+    options?.forceReingest ||
+    options?.includeFullTranscript ||
+    options?.includeLargeArtifacts ||
+    options?.includeToolResults ||
+    options?.includeSystemMessages ||
+    options?.triagePolicy !== undefined ||
+    options?.maxArtifactBytes !== undefined ||
+    resolvedPolicy.includeFullTranscript ||
+    resolvedPolicy.includeLargeArtifacts ||
+    resolvedPolicy.maxArtifactBytes !== DEFAULT_MAX_ARTIFACT_BYTES ||
+    resolvedPolicy.maxFullTranscriptBytes !== DEFAULT_MAX_FULL_TRANSCRIPT_BYTES
+  ) {
+    return false;
+  }
+
+  if (item.syncState !== "synced" || !item.trackedSlug || !item.trackedUpdatedAt) {
+    return false;
+  }
+
+  if (item.trackedTurnCount <= 0) {
+    return false;
+  }
+
+  const liveMs = Date.parse(item.summary.updatedAt);
+  const trackedMs = Date.parse(item.trackedUpdatedAt);
+  if (Number.isNaN(liveMs) || Number.isNaN(trackedMs)) {
+    return false;
+  }
+
+  // Never fast-skip if live session timestamp is even slightly newer than tracked timestamp
+  if (liveMs > trackedMs) {
+    return false;
+  }
+
+  // Never fast-skip sessions modified within the last 3 seconds (active chats or rapid test edits)
+  if (liveMs > Date.now() - 3_000) {
+    return false;
+  }
+
+  const tracked = repo.getSession(item.projectFingerprint, item.trackedSlug);
+  if (!tracked) {
+    return false;
+  }
+
+  const metaAbsPath = toRepoAbsPath(
+    repo.paths,
+    getSessionMetaRelPath(item.projectFingerprint, item.trackedSlug),
+  );
+  let metaMtimeMs: number;
+  try {
+    metaMtimeMs = statSync(metaAbsPath).mtimeMs;
+  } catch {
+    return false;
+  }
+
+  // For Antigravity / agy-cli, verify primary `.db`/`.pb` mirror presence and live file mtimes on disk
+  // (catches v0.2.2 summary-only -> v0.2.3 .db upgrades, direct transcript/WAL edits, and brain artifact edits)
+  if (item.summary.harness === "antigravity" || item.summary.harness === "agy-cli") {
+    const baseDir = resolveAntigravityBaseDir(adapter, item.summary.harness);
+    if (baseDir) {
+      const convId = item.summary.conversationId;
+      const pbPath = join(baseDir, "conversations", `${convId}.pb`);
+      const dbPath = join(baseDir, "conversations", `${convId}.db`);
+      const dbWalPath = `${dbPath}-wal`;
+      const brainConvDir = join(baseDir, "brain", convId);
+      const transcriptPath = join(brainConvDir, ".system_generated", "logs", "transcript.jsonl");
+
+      const hasDiskDb = existsSync(dbPath);
+      const hasDiskPb = existsSync(pbPath);
+
+      if (hasDiskDb) {
+        const hasTrackedDb = tracked.artifacts.some(
+          (a) =>
+            a.startsWith(".huma-native/") &&
+            (a.endsWith("/conversation.db") || a.endsWith("/conversation.db.huma-blob.json")),
+        );
+        if (!hasTrackedDb) {
+          return false;
+        }
+      } else if (hasDiskPb) {
+        const hasTrackedPb = tracked.artifacts.some(
+          (a) =>
+            a.startsWith(".huma-native/") &&
+            (a.endsWith("/conversation.pb") || a.endsWith("/conversation.pb.huma-blob.json")),
+        );
+        if (!hasTrackedPb) {
+          return false;
+        }
+      }
+
+      for (const candidatePath of [transcriptPath, pbPath, dbPath, dbWalPath]) {
+        if (existsSync(candidatePath)) {
+          try {
+            if (statSync(candidatePath).mtimeMs > metaMtimeMs) {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+      }
+
+      if (hasNewerBrainUserEntry(brainConvDir, metaMtimeMs)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 export async function ingestLiveSessions(
   registry: AdapterRegistry,
   repo: HumaRepository,
@@ -158,12 +376,27 @@ export async function ingestLiveSessions(
     }
   }
 
+  const effectiveTriagePolicy: TriagePolicy = {
+    ...options?.triagePolicy,
+    ...(options?.includeFullTranscript !== undefined
+      ? { includeFullTranscript: options.includeFullTranscript }
+      : {}),
+    ...(options?.includeLargeArtifacts !== undefined
+      ? { includeLargeArtifacts: options.includeLargeArtifacts }
+      : {}),
+    ...(options?.maxArtifactBytes !== undefined
+      ? { maxArtifactBytes: options.maxArtifactBytes }
+      : {}),
+  };
+  const resolvedTriagePolicy = resolveTriagePolicy(effectiveTriagePolicy);
+
   const imported: ImportSessionResult[] = [];
   let created = 0;
   let updated = 0;
   let unchanged = 0;
   let totalTurnsAdded = 0;
   let totalArtifactsWritten = 0;
+  let artifactsSkipped = 0;
 
   for (const item of candidates) {
     const adapter = registry.get(item.summary.harness);
@@ -171,10 +404,18 @@ export async function ingestLiveSessions(
       continue;
     }
 
+    if (canFastSkipUnchangedSession(repo, adapter, item, resolvedTriagePolicy, options)) {
+      unchanged += 1;
+      continue;
+    }
+
     const exported = await adapter.exportSession(item.summary.conversationId, {
       includeToolResults: options?.includeToolResults,
       includeSystemMessages: options?.includeSystemMessages,
     });
+
+    const triaged = filterTriagedArtifacts(exported.artifacts, effectiveTriagePolicy);
+    artifactsSkipped += triaged.skipped.length;
 
     const result = await repo.importSession({
       cwd: exported.projectPath,
@@ -187,7 +428,7 @@ export async function ingestLiveSessions(
       createdAt: exported.meta.createdAt,
       updatedAt: exported.meta.updatedAt,
       turns: exported.turns,
-      artifacts: exported.artifacts,
+      artifacts: triaged.included,
       contextMarkdown: exported.contextMarkdown,
     });
 
@@ -207,6 +448,7 @@ export async function ingestLiveSessions(
     unchanged,
     totalTurnsAdded,
     totalArtifactsWritten,
+    artifactsSkipped,
   };
 }
 

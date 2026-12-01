@@ -1,14 +1,8 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, posix } from "node:path";
+import { isJunkDirectoryName, shouldIncludeArtifact, type TriagePolicy } from "../triage.ts";
 import type { ExportedArtifact } from "../types.ts";
 import type { ParsedTranscriptResult } from "./transcript.ts";
-
-const EXCLUDED_TOP_LEVEL_DIRS = new Set([
-  "scratch",
-  "browser_sandbox",
-  "browser_evidence",
-  "node_modules",
-]);
 
 const MIME_BY_EXT: Record<string, string> = {
   ".md": "text/markdown",
@@ -36,20 +30,15 @@ export function inferMimeType(filename: string): string | undefined {
   return MIME_BY_EXT[extname(filename).toLowerCase()];
 }
 
-function isExcludedEntry(name: string, isRootLevel: boolean): boolean {
+function isExcludedEntry(name: string, isDirectory: boolean): boolean {
   if (name.startsWith(".")) {
     return true;
   }
   if (name.endsWith(".metadata.json")) {
     return true;
   }
-  if (isRootLevel) {
-    if (EXCLUDED_TOP_LEVEL_DIRS.has(name)) {
-      return true;
-    }
-    if (/^task-\d+$/i.test(name)) {
-      return true;
-    }
+  if (isDirectory && isJunkDirectoryName(name)) {
+    return true;
   }
   return false;
 }
@@ -69,24 +58,38 @@ function readMetadataSummary(fileAbsPath: string): string | undefined {
   }
 }
 
-export function collectAntigravityArtifacts(brainConvDir: string): ExportedArtifact[] {
+export function collectAntigravityArtifacts(
+  brainConvDir: string,
+  triagePolicy?: TriagePolicy,
+): ExportedArtifact[] {
   if (!existsSync(brainConvDir)) {
     return [];
   }
 
   const artifacts: ExportedArtifact[] = [];
 
-  const walk = (currentDir: string, relPrefix: string, isRootLevel: boolean): void => {
+  const walk = (currentDir: string, relPrefix: string): void => {
     for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
-      if (isExcludedEntry(entry.name, isRootLevel)) {
+      const isDir = entry.isDirectory();
+      if (isExcludedEntry(entry.name, isDir)) {
         continue;
       }
       const absPath = join(currentDir, entry.name);
       const relPath = relPrefix ? posix.join(relPrefix, entry.name) : entry.name;
 
-      if (entry.isDirectory()) {
-        walk(absPath, relPath, false);
+      if (isDir) {
+        walk(absPath, relPath);
       } else if (entry.isFile()) {
+        // Check triage rules using file metadata BEFORE reading potentially huge media/archives into RAM
+        let sizeBytes: number;
+        try {
+          sizeBytes = statSync(absPath).size;
+        } catch {
+          continue;
+        }
+        if (!shouldIncludeArtifact(relPath, sizeBytes, triagePolicy)) {
+          continue;
+        }
         const content = new Uint8Array(readFileSync(absPath));
         artifacts.push({
           relativeName: relPath,
@@ -98,7 +101,7 @@ export function collectAntigravityArtifacts(brainConvDir: string): ExportedArtif
     }
   };
 
-  walk(brainConvDir, "", true);
+  walk(brainConvDir, "");
   return artifacts.sort((a, b) => a.relativeName.localeCompare(b.relativeName));
 }
 

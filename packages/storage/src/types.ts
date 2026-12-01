@@ -248,6 +248,8 @@ export interface StorageSyncOptions {
   passphrase?: string;
   encryptionPassphrase?: string;
   encryptionKey?: string | Uint8Array;
+  /** Bounded worker-pool concurrency for parallel blob & bundle transfers (default 6 or HUMA_SYNC_CONCURRENCY). */
+  concurrency?: number;
 }
 
 export interface StorageSyncResult {
@@ -261,6 +263,10 @@ export interface StorageSyncResult {
   deviceBranchCreated?: string;
   blobsUploaded?: number;
   blobsDownloaded?: number;
+  blobsSkippedExisting?: number;
+  rawBytesUploaded?: number;
+  wireBytesUploaded?: number;
+  durationMs?: number;
   manifestGeneration?: number;
   encrypted?: boolean;
   message?: string;
@@ -281,4 +287,11 @@ export interface BlobStore {
   get(sha256: string): Promise<Uint8Array | null>;
   has(sha256: string): Promise<boolean>;
   delete(sha256: string): Promise<void>;
+  /** Seed known-present blob SHA-256s (e.g. from manifest.json) so redundant remote exists() calls are avoided. */
+  seedKnownPresent?(sha256s: Iterable<string>): void;
+  /** Upload blob and return raw + wire byte sizes for transfer metrics. */
+  putWithMetrics?(
+    sha256: string,
+    content: Uint8Array,
+  ): Promise<{ rawBytes: number; wireBytes: number }>;
 }

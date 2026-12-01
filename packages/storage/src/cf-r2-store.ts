@@ -1,4 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import type { HumaRepository } from "@huma/core";
@@ -139,7 +140,7 @@ export class CfR2ObjectStore implements RemoteObjectStore {
 
   async read(key: string): Promise<ObjectReadResult | null> {
     const cmd = this.getCmd();
-    const tmpDir = mkdtempSync(join(tmpdir(), "huma-cfr2-get-"));
+    const tmpDir = await mkdtemp(join(tmpdir(), "huma-cfr2-get-"));
     const outFile = join(tmpDir, "object.bin");
     try {
       const res = await execWrangler(cmd, [
@@ -169,9 +170,9 @@ export class CfR2ObjectStore implements RemoteObjectStore {
       if (!existsSync(outFile)) {
         return null;
       }
-      return { bytes: new Uint8Array(readFileSync(outFile)) };
+      return { bytes: new Uint8Array(await readFile(outFile)) };
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
+      await rm(tmpDir, { recursive: true, force: true });
     }
   }
 
@@ -181,10 +182,10 @@ export class CfR2ObjectStore implements RemoteObjectStore {
     options?: ObjectWriteOptions,
   ): Promise<{ etag?: string }> {
     const cmd = this.getCmd();
-    const tmpDir = mkdtempSync(join(tmpdir(), "huma-cfr2-put-"));
+    const tmpDir = await mkdtemp(join(tmpdir(), "huma-cfr2-put-"));
     const inFile = join(tmpDir, "object.bin");
     try {
-      writeFileSync(inFile, bytes);
+      await writeFile(inFile, bytes);
       const args = [
         "r2",
         "object",
@@ -211,10 +212,15 @@ export class CfR2ObjectStore implements RemoteObjectStore {
       }
       return {};
     } finally {
-      rmSync(tmpDir, { recursive: true, force: true });
+      await rm(tmpDir, { recursive: true, force: true });
     }
   }
 
+  /**
+   * Checks remote object existence. Because Wrangler CLI does not expose an R2 HEAD command,
+   * this falls back to GET; `ObjectBundleTransport` avoids calling `exists()` for already-indexed
+   * blobs by seeding `ObjectBlobStore.knownPresent` from `manifest.json` (`manifest.blobs`).
+   */
   async exists(key: string): Promise<boolean> {
     const result = await this.read(key);
     return result !== null;
