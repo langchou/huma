@@ -79,7 +79,7 @@ describe("Project fingerprinting", () => {
 
   test("resolves identical project identity across two local clones in different directories", async () => {
     const originBare = createTempDir("sgit-fp-origin-");
-    await runGit(originBare, ["init", "--bare"]);
+    await runGit(originBare, ["init", "--bare", "-b", "main"]);
 
     const machineA = createTempDir("sgit-fp-macA-");
     const repoA = join(machineA, "workspace-a");
