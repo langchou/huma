@@ -92,7 +92,7 @@ export function createProgram(): Command {
   program
     .name("huma")
     .description("Git-Native Zero-Server Multi-Harness AI Coding Session Version Control")
-    .version("0.2.0")
+    .version("0.2.1")
     .option("--home <path>", "Override ~/.huma home directory (or set HUMA_HOME)")
     .option("--harness-home <path>", "Override user home for harness discovery (or set HUMA_HARNESS_HOME)")
     .option("--cwd <path>", "Run as if invoked inside the given project directory")
@@ -418,7 +418,10 @@ export function createProgram(): Command {
     .description("List sessions aggregated across tracked repo and live harnesses")
     .option("-a, --all", "List sessions across all projects")
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")
-    .option("--harness <harness>", "Filter by harness (antigravity|claude-code|codex|gemini-cli|manual)")
+    .option(
+      "--harness <harness>",
+      "Filter by harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|manual)",
+    )
     .option("--live-only", "Show only live harness sessions")
     .option("--repo-only", "Show only sessions already recorded in ~/.huma/repo/")
     .option("--include-subagents", "Include child/subagent conversations from harnesses")
@@ -488,7 +491,10 @@ export function createProgram(): Command {
     .option("-p, --project <fingerprint>", "Scope commit to a specific project fingerprint")
     .option("-s, --session <slug>", "Scope commit to a specific session slug")
     .option("--conversation <id>", "Ingest and commit a specific harness conversation ID (or prefix)")
-    .option("--harness <harness>", "Restrict live harness ingestion to a specific harness")
+    .option(
+      "--harness <harness>",
+      "Restrict live harness ingestion to a specific harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|manual)",
+    )
     .option("--no-sync", "Do not ingest live harness sessions before committing")
     .option("--include-tool-results", "Include raw tool execution outputs when ingesting transcripts")
     .option("--note <text>", "Append a manual user turn note before committing")
@@ -590,7 +596,10 @@ export function createProgram(): Command {
     .command("checkout")
     .argument("<target>", "Session slug, <ref>:<slug>, conversation ID, branch, or checkpoint")
     .description("Restore a session into a target harness (or switch session branches)")
-    .option("--to <harness>", "Target harness (antigravity|claude-code|codex|gemini-cli|handoff)")
+    .option(
+      "--to <harness>",
+      "Target harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|handoff)",
+    )
     .option("-s, --session <slug>", "Session slug to restore when <target> is a Git ref")
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")
     .option("--handoff-only", "Materialize portable HANDOFF.md bundle without calling live harness APIs")
@@ -599,7 +608,7 @@ export function createProgram(): Command {
     .option("--project-id <id>", "Antigravity projectId override for ConversationService")
     .option("--out-dir <dir>", "Custom output directory for materialized handoff bundle")
     .option("--no-prompt", "Create empty conversation without submitting the initial handoff prompt")
-    .option("-f, --force", "Overwrite existing native session files (.pb / .jsonl) if present")
+    .option("-f, --force", "Overwrite existing native session files (.pb / .jsonl / .sqlite) if present")
     .option("--exec", "Immediately execute the launch command in this terminal after checkout")
     .option("--dry-run", "Materialize handoff bundle locally without calling external APIs")
     .action(async (target, options, cmd) => {

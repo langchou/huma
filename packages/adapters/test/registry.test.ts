@@ -38,4 +38,39 @@ describe("AdapterRegistry harness detection", () => {
     expect(configEntries["pi-desktop"]?.detected).toBe(false);
     expect(configEntries.workbuddy?.detected).toBe(false);
   });
+
+  test("detects all 10 registered harnesses when their data directories exist", async () => {
+    const fakeHome = mkdtempSync(join(tmpdir(), "huma-fake-home-all-"));
+    tempDirs.push(fakeHome);
+
+    mkdirSync(join(fakeHome, ".gemini", "antigravity", "brain"), { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini", "antigravity-cli", "brain"), { recursive: true });
+    mkdirSync(join(fakeHome, ".claude", "projects"), { recursive: true });
+    mkdirSync(join(fakeHome, ".codex", "sessions"), { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini", "tmp"), { recursive: true });
+    mkdirSync(join(fakeHome, ".kimi", "sessions"), { recursive: true });
+    mkdirSync(join(fakeHome, ".zcode", "cli"), { recursive: true });
+    mkdirSync(join(fakeHome, ".pi", "agent", "sessions"), { recursive: true });
+    mkdirSync(join(fakeHome, ".pi-desktop", "sessions"), { recursive: true });
+    mkdirSync(join(fakeHome, ".workbuddy", "projects"), { recursive: true });
+
+    const registry = createDefaultAdapterRegistry({ homeDir: fakeHome });
+    const { results, configEntries } = await registry.detectAll();
+
+    expect(results).toHaveLength(10);
+    for (const id of [
+      "antigravity",
+      "agy-cli",
+      "claude-code",
+      "codex",
+      "gemini-cli",
+      "kimi",
+      "zcode",
+      "pi",
+      "pi-desktop",
+      "workbuddy",
+    ] as const) {
+      expect(configEntries[id]?.detected).toBe(true);
+    }
+  });
 });

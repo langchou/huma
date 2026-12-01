@@ -12,7 +12,7 @@
 
 [English](./README.md) · **简体中文**
 
-[快速安装](#快速安装) · [浏览器一键挂载 R2](#零服务端一键挂载-cloudflare-r2) · [第二台电脑一键接入](#第二台电脑一键克隆接入) · [自由选择存储后端](#自由选择存储后端) · [使用指南](#使用指南) · [架构设计](#架构设计)
+[快速安装](#快速安装) · [浏览器一键挂载 R2](#零服务端一键挂载-cloudflare-r2) · [支持的 AI Harness](#支持的-ai-harness) · [第二台电脑一键接入](#第二台电脑一键克隆接入) · [自由选择存储后端](#自由选择存储后端) · [使用指南](#使用指南) · [架构设计](#架构设计)
 
 </div>
 
@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.0 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.1 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译（需 Bun >= 1.3）
@@ -174,9 +174,28 @@ huma remote verify origin
 
 ---
 
+## 支持的 AI Harness
+
+`huma` 原生支持 9 款主流 AI 编程工具的双向增量摄取与原生可回翻会话写回（内置 SQLite 写入前自动备份 `.huma-backups/`、`--force` 覆盖保护以及跨工具便携 `HANDOFF.md` 兜底），并支持 Gemini CLI 自动探测：
+
+| AI 工具 | `--harness` / `--to` 标识 | 本机存储目录 | 原生写回与续聊（`huma checkout --to <id>`） |
+| :--- | :--- | :--- | :--- |
+| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` 侧边栏直通恢复（`huma setup antigravity`）或 `--mode native` `.pb` + SQLite 镜像 |
+| **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | 独立隔离 CLI `.pb` + `brain/` + SQLite 镜像写回（`agy --resume <id>`） |
+| **Claude Code** | `claude-code` | `~/.claude/projects/` | 原生项目 JSONL 写回（`claude --resume <id>` 直接往回翻） |
+| **Codex CLI** | `codex` | `~/.codex/sessions/` | 原生 rollout JSONL 写回（`codex resume <id>` 直接往回翻） |
+| **Kimi CLI** | `kimi` | `~/.kimi/sessions/` | 原生 `context.jsonl` + `wire.jsonl` + `state.json` 写回（`kimi --work-dir <cwd> --session <id>`） |
+| **ZCode** | `zcode` | `~/.zcode/cli/db/db.sqlite` | 事务级 SQLite `session`/`message`/`part` + v2 索引同步（`zcode --resume <id>`） |
+| **Pi Coding Agent** | `pi` | `~/.pi/agent/sessions/` | 原生 v3 树状 JSONL 会话写回（`pi --session <path>`） |
+| **Pi Desktop** | `pi-desktop` | `~/.pi-desktop/pi.sqlite` | 原生 `sessions/<id>.jsonl` + `pi.sqlite` 项目/会话/轮次同步 |
+| **WorkBuddy** | `workbuddy` | `~/.workbuddy/` | 原生 `projects/<cwd>/<id>.jsonl` + `workbuddy.db` 工作区与会话写回 |
+| **Gemini CLI** | `gemini-cli` | `~/.gemini/` | 自动探测 + 便携 `HANDOFF.md` 一键续聊（`gemini -i ...`） |
+
+---
+
 ## AI Agent Quick Start
 
-直接把下面这段 Prompt 发给 **Antigravity**、**Claude Code**、**Codex CLI** 或 **Cursor**，让 AI 自动帮你安装并接入：
+直接把下面这段 Prompt 发给 **Antigravity**、**Claude Code**、**Codex CLI**、**Kimi CLI**、**ZCode**、**Pi** 或 **WorkBuddy**，让 AI 自动帮你安装并接入：
 
 ```text
 请帮我安装并配置 huma（零服务端 Git-Native AI Coding Session 版本控制工具）：
@@ -229,10 +248,16 @@ huma diff main exp/graphql --raw
 # 查看分支树与里程碑历史
 huma log --graph --all
 
-# 还原当前或历史 Checkpoint 会话（支持原生可回翻历史记录）
+# 还原当前或历史 Checkpoint 会话到任意 AI Harness（支持原生可回翻历史记录）
 huma checkout my-session-slug --to claude-code   # 原生写回 ~/.claude/projects/ JSONL（claude --resume 直接往回翻）
 huma checkout my-session-slug --to codex         # 原生写回 ~/.codex/sessions/ rollout（codex resume 直接往回翻）
-huma checkout my-session-slug --mode native      # 实验性 Antigravity 原生 .pb + SQLite 镜像恢复（自动备份 + 路径重映射）
+huma checkout my-session-slug --to agy-cli       # 原生写回 ~/.gemini/antigravity-cli/（agy --resume）
+huma checkout my-session-slug --to kimi          # 原生写回 ~/.kimi/sessions/（kimi --session）
+huma checkout my-session-slug --to zcode         # 原生写回 ~/.zcode/ SQLite（zcode --resume）
+huma checkout my-session-slug --to pi            # 原生写回 ~/.pi/agent/sessions/ v3 树状 JSONL
+huma checkout my-session-slug --to pi-desktop    # 原生写回 ~/.pi-desktop/ JSONL + SQLite
+huma checkout my-session-slug --to workbuddy     # 原生写回 ~/.workbuddy/ JSONL + SQLite
+huma checkout my-session-slug --mode native      # 实验性 Antigravity Desktop .pb + SQLite 镜像恢复
 huma checkout v1-spec:my-session-slug --handoff-only
 ```
 
@@ -268,10 +293,10 @@ huma checkout v1-spec:my-session-slug --handoff-only
 
 ```mermaid
 flowchart LR
-    H["AI Harnesses\n(Antigravity · Claude Code · Codex · Gemini CLI)"] --> A["@huma/adapters\n转录与产物解析器"]
+    H["AI Harnesses\n(Antigravity · agy-cli · Claude Code · Codex · Kimi · ZCode · Pi · Pi Desktop · WorkBuddy)"] --> A["@huma/adapters\n双向转录与原生状态适配器"]
     A --> C["@huma/core\nCanonical IR (Zod) · 项目指纹 · Git 引擎 · 语义 Diff"]
     C --> R["~/.huma/repo/\n独立托管 Git 仓库"]
-    R --> S["@huma/storage\nCloudflare R2 OAuth · 原生 Git · WebDAV · S3/R2 · rclone"]
+    R --> S["@huma/storage\nCloudflare R2 OAuth · 原生 Git · WebDAV · S3/R2 · rclone · 端到端加密"]
     S --> B["零服务端云存储\nR2 存储桶 · Git 远端 · WebDAV · S3 · rclone"]
     D["huma daemon\nfs.watch + 定时轮询"] -. 自动快照与同步 .-> A
     D -.-> S
@@ -310,9 +335,9 @@ flowchart LR
 
 - [x] **Phase 1 — Core Git IR 引擎与 CLI**：Canonical IR (Zod)、跨设备项目指纹、`~/.huma/` 隔离、语义 Diff、`init / status / commit / checkpoint / branch / log / diff`
 - [x] **Phase 2 — Antigravity Adapter**：只读解析 `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + Artifacts，打通增量 `list / commit / checkout`
-- [x] **Phase 3 — 零服务端多存储后端 & 后台 Daemon**：`huma mount cloudflare` 浏览器 OAuth 直连 R2、原生 Git、零依赖原生 WebDAV（`ETag` 原子锁）& 原生 S3/R2（`Bun.S3Client`）、可选 `rclone://`、Blob 分离与 `huma daemon`
+- [x] **Phase 3 — 零服务端多存储后端、自动压缩与端到端加密**：`huma mount cloudflare` 浏览器 OAuth 直连 R2、原生 Git、零依赖原生 WebDAV（`ETag` 原子锁）& 原生 S3/R2（`Bun.S3Client`）、可选 `rclone://`、默认 gzip 无损压缩（`HUMACMP1`）、可选客户端 `AES-256-GCM` 端到端加密（`HUMAENC1`）、Blob 分离与 `huma daemon`
 - [ ] **Phase 4 — 双层 3-Way `huma merge`**：Layer 1 无损结构合并 + Layer 2 可插拔 LLM（Gemini / Anthropic / OpenAI / Ollama）语义整合与冲突裁决（支持 `--no-llm` 回退）
-- [x] **Phase 5 — 多 Harness 原生双向同步与写回**：原生接入 **Claude Code**（`~/.claude/projects/`）与 **Codex CLI**（`~/.codex/sessions/`）双向解析及原生可回翻写回，并支持 **Antigravity** 实验性原生 `.pb` + SQLite 镜像恢复（`--mode native`）与 `huma setup antigravity` Skill
+- [x] **Phase 5 — 多 Harness 原生双向同步与写回**：原生支持 **Antigravity Desktop**、**Antigravity CLI（`agy-cli`）**、**Claude Code**、**Codex CLI**、**Kimi CLI**、**ZCode**、**Pi Coding Agent**、**Pi Desktop** 与 **WorkBuddy** 双向解析及原生可回翻写回，并内置 `huma setup antigravity` Skill
 
 完整技术设计详见 [DESIGN.md](./DESIGN.md)。
 

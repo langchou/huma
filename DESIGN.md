@@ -7,7 +7,7 @@
 ## 已敲定的核心技术决策
 
 1. **技术栈**：**TypeScript (Bun)** — CLI、本地 Git 引擎与零外部依赖存储层均运行在 Bun 上，可编译为跨平台单文件可执行程序。
-2. **多 Harness 原生适配**：标准 `HarnessAdapter` 接口对接 **Antigravity**、**Claude Code**、**Codex CLI**、**Gemini CLI** 等多种 AI 编程代理，支持双向增量摄取与原生可回翻历史写回 + 便携 `HANDOFF.md` 兜底。
+2. **多 Harness 原生双向适配**：标准 `HarnessAdapter` 接口对接 **Antigravity Desktop**（`antigravity`）、**Antigravity CLI**（`agy-cli`）、**Claude Code**（`claude-code`）、**Codex CLI**（`codex`）、**Kimi CLI**（`kimi`）、**ZCode**（`zcode`）、**Pi Coding Agent**（`pi`）、**Pi Desktop**（`pi-desktop`）、**WorkBuddy**（`workbuddy`）以及 **Gemini CLI**（`gemini-cli`），支持双向增量摄取与原生可回翻历史写回 + 便携 `HANDOFF.md` 兜底。
 3. **零 Server 云端存储模型**：
    - **浏览器一键挂载 Cloudflare R2（默认推荐）**：`huma mount cloudflare` 自动弹开浏览器通过 Cloudflare OAuth（`wrangler login`）完成授权 → 自动创建/复用 `huma-storage` R2 桶 → 绑定 `cf-r2://huma-storage` → 若桶内已有历史会话则自动拉取（新电脑零密钥、零部署、零记 URL）；
    - **Bring Your Own Storage（自由切换存储后端）**：原生 Git Remote、零依赖原生 WebDAV（HTTP `ETag`/`If-Match` 原子 CAS）、原生 S3 / Cloudflare R2 / MinIO（`Bun.S3Client` SigV4）以及可选 `rclone://`，随时通过 `huma remote set-url` 热切换。
@@ -29,8 +29,8 @@ huma CLI            (TypeScript / Bun 命令行，含浏览器 Cloudflare R2 一
         │
         ▼
 packages/core       (Canonical IR Schema、Git 引擎、Project Fingerprint、语义 Diff)
-   ├── packages/adapters  (HarnessAdapter: antigravity / claude-code / codex / gemini-cli)
-   ├── packages/storage   (Cloudflare R2 OAuth + Native Git + WebDAV + S3/R2 + rclone + Blob Store)
+   ├── packages/adapters  (HarnessAdapter: antigravity / agy-cli / claude-code / codex / kimi / zcode / pi / pi-desktop / workbuddy / gemini-cli)
+   ├── packages/storage   (Cloudflare R2 OAuth + Native Git + WebDAV + S3/R2 + rclone + Blob Store + E2E Crypto)
    └── packages/llm       (Pluggable Semantic Merge: Gemini / Anthropic / OpenAI / Ollama)
 ```
 
@@ -79,4 +79,4 @@ packages/core       (Canonical IR Schema、Git 引擎、Project Fingerprint、�
 - [x] **Phase 2 — Antigravity Adapter**：只读解析 `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + Artifacts，打通增量 `list / commit / checkout`。
 - [x] **Phase 3 — 零服务端多存储后端 & 后台 Daemon**：`huma mount cloudflare` 浏览器 OAuth 直连 R2、Native Git、零依赖 Native WebDAV & S3/R2、可选 `rclone://` Bundle Transport、大文件 Blob Store 与 `huma daemon`。
 - [ ] **Phase 4 — 双层 3-Way `huma merge`**：结构合并 + 共同祖先增量提取 + 可插拔 LLM 语义整合与冲突裁决。
-- [x] **Phase 5 — 多 Harness 扩展**：原生接入 Claude Code（`~/.claude/projects/`）、Codex CLI（`~/.codex/sessions/`）双向解析与可回翻写回，以及 Antigravity 原生镜像恢复与 Skill。
+- [x] **Phase 5 — 多 Harness 扩展**：原生双向接入 Antigravity Desktop、Antigravity CLI（`~/.gemini/antigravity-cli`）、Claude Code（`~/.claude/projects/`）、Codex CLI（`~/.codex/sessions/`）、Kimi CLI（`~/.kimi`）、ZCode（`~/.zcode`）、Pi Coding Agent（`~/.pi/agent/sessions`）、Pi Desktop（`~/.pi-desktop`）与 WorkBuddy（`~/.workbuddy`）。

@@ -12,7 +12,7 @@ Branch, checkpoint, diff, sync, and hand off AI coding conversations across mach
 
 **English** · [简体中文](./README.zh-CN.md)
 
-[Install](#installation) · [1-Command Cloud Mount](#zero-server-cloudflare-r2-mount) · [Connect a Second Device](#connect-a-second-computer-in-1-command) · [BYO Storage](#bring-your-own-storage) · [CLI Usage](#usage) · [Architecture](#architecture)
+[Install](#installation) · [1-Command Cloud Mount](#zero-server-cloudflare-r2-mount) · [Supported Harnesses](#supported-harnesses) · [Connect a Second Device](#connect-a-second-computer-in-1-command) · [BYO Storage](#bring-your-own-storage) · [CLI Usage](#usage) · [Architecture](#architecture)
 
 </div>
 
@@ -73,7 +73,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.0 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.1 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -169,9 +169,28 @@ huma remote verify origin
 
 ---
 
+## Supported Harnesses
+
+`huma` provides native bidirectional transcript ingestion and native resumable writeback (with automatic `.huma-backups/` SQLite backups, `--force` collision protection, and portable `HANDOFF.md` fallback) across 9 AI coding harnesses plus Gemini CLI detection:
+
+| Harness | `--harness` / `--to` ID | Local Session Store | Native Restore & Resume (`huma checkout --to <id>`) |
+| :--- | :--- | :--- | :--- |
+| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` sidebar restore (`huma setup antigravity`) or `--mode native` `.pb` + SQLite mirror |
+| **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | Isolated CLI `.pb` + `brain/` + SQLite mirror (`agy --resume <id>`) |
+| **Claude Code** | `claude-code` | `~/.claude/projects/` | Native project JSONL writeback (`claude --resume <id>`) |
+| **Codex CLI** | `codex` | `~/.codex/sessions/` | Native rollout JSONL writeback (`codex resume <id>`) |
+| **Kimi CLI** | `kimi` | `~/.kimi/sessions/` | Native `context.jsonl` + `wire.jsonl` + `state.json` (`kimi --work-dir <cwd> --session <id>`) |
+| **ZCode** | `zcode` | `~/.zcode/cli/db/db.sqlite` | Transactional SQLite `session`/`message`/`part` + v2 task index (`zcode --resume <id>`) |
+| **Pi Coding Agent** | `pi` | `~/.pi/agent/sessions/` | Native v3 tree-structured JSONL writeback (`pi --session <path>`) |
+| **Pi Desktop** | `pi-desktop` | `~/.pi-desktop/pi.sqlite` | Native `sessions/<id>.jsonl` + `pi.sqlite` project/session/turn sync |
+| **WorkBuddy** | `workbuddy` | `~/.workbuddy/` | Native `projects/<cwd>/<id>.jsonl` + `workbuddy.db` workspace/session upsert |
+| **Gemini CLI** | `gemini-cli` | `~/.gemini/` | Auto-detection + portable `HANDOFF.md` launch (`gemini -i ...`) |
+
+---
+
 ## AI Agent Quick Start
 
-Paste this prompt into **Antigravity**, **Claude Code**, **Codex CLI**, or **Cursor** to let your coding agent set everything up for you:
+Paste this prompt into **Antigravity**, **Claude Code**, **Codex CLI**, **Kimi CLI**, **ZCode**, **Pi**, or **WorkBuddy** to let your coding agent set everything up for you:
 
 ```text
 Please install and set up huma (Git-native zero-server AI coding session version control) on my machine:
@@ -224,10 +243,16 @@ huma diff main exp/graphql --raw
 # Inspect commit tree & milestones
 huma log --graph --all
 
-# Restore any current or historical session with full scrollable history
+# Restore any current or historical session into any supported harness
 huma checkout my-session-slug --to claude-code   # Native ~/.claude/projects/ JSONL writeback (`claude --resume`)
 huma checkout my-session-slug --to codex         # Native ~/.codex/sessions/ rollout writeback (`codex resume`)
-huma checkout my-session-slug --mode native      # Experimental Antigravity native `.pb` + SQLite mirror restore
+huma checkout my-session-slug --to agy-cli       # Native ~/.gemini/antigravity-cli/ writeback (`agy --resume`)
+huma checkout my-session-slug --to kimi          # Native ~/.kimi/sessions/ writeback (`kimi --session`)
+huma checkout my-session-slug --to zcode         # Native ~/.zcode/ SQLite writeback (`zcode --resume`)
+huma checkout my-session-slug --to pi            # Native ~/.pi/agent/sessions/ v3 tree JSONL writeback
+huma checkout my-session-slug --to pi-desktop    # Native ~/.pi-desktop/ JSONL + SQLite writeback
+huma checkout my-session-slug --to workbuddy     # Native ~/.workbuddy/ JSONL + SQLite writeback
+huma checkout my-session-slug --mode native      # Experimental Antigravity Desktop `.pb` + SQLite mirror restore
 huma checkout v1-spec:my-session-slug --handoff-only
 ```
 
@@ -263,10 +288,10 @@ All commands support `--json`, `--home <dir>` (or `HUMA_HOME`), and `--cwd <dir>
 
 ```mermaid
 flowchart LR
-    H["AI Harnesses\n(Antigravity · Claude Code · Codex · Gemini CLI)"] --> A["@huma/adapters\nTranscript & Artifact Parsers"]
+    H["AI Harnesses\n(Antigravity · agy-cli · Claude Code · Codex · Kimi · ZCode · Pi · Pi Desktop · WorkBuddy)"] --> A["@huma/adapters\nBidirectional Transcript & State Adapters"]
     A --> C["@huma/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
     C --> R["~/.huma/repo/\nIsolated Git Repository"]
-    R --> S["@huma/storage\nCloudflare R2 OAuth · Native Git · WebDAV · S3/R2 · rclone"]
+    R --> S["@huma/storage\nCloudflare R2 OAuth · Native Git · WebDAV · S3/R2 · rclone · E2E Crypto"]
     S --> B["Zero-Server Cloud Storage\nR2 Bucket · Git Remote · WebDAV · S3 · rclone"]
     D["huma daemon\nfs.watch + Poll Loop"] -. auto-snapshot & sync .-> A
     D -.-> S
@@ -305,9 +330,9 @@ flowchart LR
 
 - [x] **Phase 1 — Core Git IR Engine & CLI**: Canonical IR (Zod), cross-machine Git project fingerprinting, `~/.huma/` isolation, semantic IR diff, `init / status / commit / checkpoint / branch / log / diff`
 - [x] **Phase 2 — Antigravity Adapter**: Read-only `conversation_summaries.db` + `transcript.jsonl` / `transcript_full.jsonl` + artifact sync, incremental `list / commit / checkout` (`ConversationService` / `agy` / portable Handoff)
-- [x] **Phase 3 — Zero-Server Storage Backends & Daemon**: `huma mount cloudflare` browser OAuth R2 mount, Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://` Bundle Transport, large-file Blob Store, and `huma daemon`
+- [x] **Phase 3 — Zero-Server Storage Backends, Compression & E2E Encryption**: `huma mount cloudflare` browser OAuth R2 mount, Native Git, zero-dependency Native WebDAV (`ETag` CAS) & Native S3/R2 (`Bun.S3Client`), optional `rclone://`, automatic gzip framing (`HUMACMP1`), optional client-side `AES-256-GCM` encryption (`HUMAENC1`), large-file Blob Store, and `huma daemon`
 - [ ] **Phase 4 — Dual-Layer 3-Way `huma merge`**: Layer 1 lossless structural turn/artifact merge + Layer 2 pluggable LLM (Gemini / Anthropic / OpenAI / Ollama) semantic synthesis & conflict resolution (`--no-llm` fallback)
-- [x] **Phase 5 — Multi-Harness Native Sync & Writeback**: Bidirectional transcript ingestion & native scrollable-history writeback for **Claude Code** (`~/.claude/projects/`), **Codex CLI** (`~/.codex/sessions/`), plus experimental **Antigravity** native `.pb` + SQLite mirror (`--mode native`) and `huma setup antigravity` Skill
+- [x] **Phase 5 — Multi-Harness Native Sync & Writeback**: Bidirectional transcript ingestion & native resumable writeback across **Antigravity Desktop**, **Antigravity CLI (`agy-cli`)**, **Claude Code**, **Codex CLI**, **Kimi CLI**, **ZCode**, **Pi Coding Agent**, **Pi Desktop**, and **WorkBuddy**, plus `huma setup antigravity` Skill
 
 See [DESIGN.md](./DESIGN.md) for the full architecture specification.
 
