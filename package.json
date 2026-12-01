@@ -1,7 +1,7 @@
 {
   "name": "sgit-monorepo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Git-Native Multi-Harness Session Version Control",
   "workspaces": [
     "packages/*"

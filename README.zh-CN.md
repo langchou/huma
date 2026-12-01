@@ -181,6 +181,11 @@ sgit sync                  # 摄取 → 提交 → pull 快进 → push（分叉
 sgit daemon start          # 启动后台自动监听、快照与同步（默认每 30s）
 sgit daemon status
 sgit daemon stop
+
+# 5. 在第二台电脑上一行命令接入已有云端会话
+sgit clone webdavs://dav.jianguoyun.com/dav/sgit --username your@email.com --password your-app-password
+sgit list --all
+sgit checkout <session-slug>
 ```
 
 ### 分支、里程碑、语义 Diff 与历史还原续聊

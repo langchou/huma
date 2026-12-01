@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { join, posix } from "node:path";
 import { z } from "zod";
 import { type SgitRepository, shortHash } from "@sgit/core";
+import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import { syncBlobsDown, syncBlobsUp } from "./blobs.ts";
 import {
   type BlobStore,
@@ -662,6 +663,23 @@ export class ObjectBundleTransport implements StorageTransport {
         blobsDownloaded,
         manifestGeneration: manifest.generation,
         message: `Fast-forwarded "${branch}" to ${remoteCommit.slice(0, 7)} from ${this.url} (gen ${manifest.generation}).`,
+      };
+    }
+
+    // Pristine empty device joining an existing remote repository -> safely adopt remote tip
+    if (await canSafelyAdoptRemoteHistory(this.repo, localCommit, remoteCommit)) {
+      await adoptRemoteBranchTip(this.repo, branch, remoteCommit);
+      return {
+        remoteName: this.remoteName,
+        transportKind: this.kind,
+        branch,
+        updated: true,
+        localCommit: remoteCommit,
+        remoteCommit,
+        diverged: false,
+        blobsDownloaded,
+        manifestGeneration: manifest.generation,
+        message: `Joined remote repository: adopted ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}, gen ${manifest.generation}).`,
       };
     }
 

@@ -87,7 +87,7 @@ export function createProgram(): Command {
   program
     .name("sgit")
     .description("Git-Native Multi-Harness AI Coding Session Version Control")
-    .version("0.1.0")
+    .version("0.1.1")
     .option("--home <path>", "Override ~/.sgit home directory (or set SGIT_HOME)")
     .option("--harness-home <path>", "Override user home for harness discovery (or set SGIT_HARNESS_HOME)")
     .option("--cwd <path>", "Run as if invoked inside the given project directory")
@@ -132,6 +132,82 @@ export function createProgram(): Command {
       ];
 
       emitOutput({ ...initResult, scannedHarnesses: results }, lines.join("\n"), globals.json);
+    });
+
+  // sgit clone
+  program
+    .command("clone")
+    .argument(
+      "<url>",
+      "Remote storage URL (webdavs://..., r2://..., s3://..., git@..., rclone://..., or local path)",
+    )
+    .description("Initialize ~/.sgit/ on a new machine and pull existing sessions from a remote")
+    .option("-r, --remote <name>", "Remote name", "origin")
+    .option("-b, --branch <name>", "Branch name to pull", "main")
+    .option("--device-id <id>", "Explicit device identifier")
+    .option("--username <user>", "WebDAV Basic Auth username")
+    .option("--password <pass>", "WebDAV Basic Auth password / app password")
+    .option("--token <bearer>", "WebDAV Bearer token")
+    .option("--access-key <id>", "S3 / R2 Access Key ID")
+    .option("--secret-key <secret>", "S3 / R2 Secret Access Key")
+    .option("--session-token <token>", "Optional temporary S3 session token")
+    .option("--endpoint <url>", "Custom S3-compatible endpoint (MinIO, OSS, R2, B2)")
+    .option("--region <region>", "S3 region")
+    .option("--account-id <id>", "Cloudflare Account ID for r2:// remotes")
+    .action(async (url, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const registry = getRegistry(globals);
+      const { results, configEntries } = await registry.detectAll();
+
+      const initResult = await repo.init({
+        defaultBranch: options.branch,
+        deviceId: options.deviceId,
+        detectedHarnesses: configEntries,
+      });
+
+      const remote = await setRemoteUrl(repo, options.remote, url, {
+        username: options.username,
+        password: options.password,
+        bearerToken: options.token,
+        accessKeyId: options.accessKey,
+        secretAccessKey: options.secretKey,
+        sessionToken: options.sessionToken,
+        endpoint: options.endpoint,
+        region: options.region,
+        accountId: options.accountId,
+      });
+
+      const transport = createStorageTransport(repo, remote.name);
+      const pullResult = await transport.pull({ branch: options.branch });
+      const projects = repo.listProjects();
+      const sessions = repo.listSessions({ all: true });
+
+      const lines = [
+        `${pc.green("Cloned sgit sessions")} into ${pc.bold(initResult.paths.home)}`,
+        `  Remote:    ${pc.bold(remote.name)} [${remote.kind}] → ${remote.url}`,
+        `  Device ID: ${pc.cyan(initResult.config.deviceId)}`,
+        `  Pull:      ${pullResult.diverged ? pc.yellow(pullResult.message ?? "Diverged") : pc.green(pullResult.message ?? "Done")}`,
+        `  Synced:    ${projects.length} project(s), ${sessions.length} session(s)${pullResult.blobsDownloaded ? `, ${pullResult.blobsDownloaded} blob(s) fetched` : ""}`,
+        "",
+        pc.bold("Next steps:"),
+        "  sgit list --all                  # Inspect synced sessions",
+        "  sgit checkout <session-slug>     # Resume any session on this machine",
+        "  sgit daemon start                # Enable automatic background sync",
+      ];
+
+      emitOutput(
+        {
+          init: initResult,
+          remote,
+          pull: pullResult,
+          projectsCount: projects.length,
+          sessionsCount: sessions.length,
+          scannedHarnesses: results,
+        },
+        lines.join("\n"),
+        globals.json,
+      );
     });
 
   // sgit status

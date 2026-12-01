@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { SgitRepository } from "@sgit/core";
+import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import { LocalDirectoryBlobStore, syncBlobsDown, syncBlobsUp } from "./blobs.ts";
 import {
   type BlobStore,
@@ -286,6 +287,22 @@ export class GitStorageTransport implements StorageTransport {
         diverged: false,
         blobsDownloaded,
         message: `Fast-forwarded "${branch}" to ${remoteCommit.slice(0, 7)}.`,
+      };
+    }
+
+    // Pristine empty device joining an existing remote repository -> safely adopt remote tip
+    if (await canSafelyAdoptRemoteHistory(this.repo, localCommit, remoteCommit)) {
+      await adoptRemoteBranchTip(this.repo, branch, remoteCommit);
+      return {
+        remoteName: this.remoteName,
+        transportKind: "git",
+        branch,
+        updated: true,
+        localCommit: remoteCommit,
+        remoteCommit,
+        diverged: false,
+        blobsDownloaded,
+        message: `Joined remote repository: adopted ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}).`,
       };
     }
 

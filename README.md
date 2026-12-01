@@ -181,6 +181,11 @@ sgit sync                  # Ingest → Commit → Pull (FF) → Push (or auto-f
 sgit daemon start          # Auto-watch + auto-snapshot + auto-sync every 30s
 sgit daemon status
 sgit daemon stop
+
+# 5. Join from a second computer in one command
+sgit clone webdavs://dav.example.com/dav/sgit --username alice --password app-password
+sgit list --all
+sgit checkout <session-slug>
 ```
 
 ### Branching, Checkpoints, Semantic Diff & Time-Travel Checkout

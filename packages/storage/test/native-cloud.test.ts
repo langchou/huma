@@ -300,10 +300,11 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     expect(webdav.files.has("/dav/sgit/locks/sync.lock.json")).toBe(false);
     expect(webdav.files.has("/dav/sgit/manifest.json")).toBe(true);
 
-    // Mac B joins and pulls session + large blob
-    await transportB.pull();
-    await repoB.git.exec(["reset", "--hard", "refs/remotes/origin/main"]);
-    await transportB.pull();
+    // Mac B joins directly with plain pull() (auto-adopts remote history without manual git reset!)
+    const pullB1 = await transportB.pull();
+    expect(pullB1.updated).toBe(true);
+    expect(pullB1.diverged).toBe(false);
+    expect(pullB1.blobsDownloaded).toBe(1);
     expect(repoB.getSession("_global", "webdav-native-sync")?.turns).toHaveLength(1);
     expect(repoB.readArtifact("_global", "webdav-native-sync", "report.pdf")?.content.byteLength).toBe(
       bigBlob.byteLength,
@@ -387,10 +388,11 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     expect(s3.objects.has("sgit-sessions/work/manifest.json")).toBe(true);
     expect(s3.objects.has("sgit-sessions/work/locks/sync.lock.json")).toBe(false);
 
-    // Mac B joins & pulls from R2
-    await transportB.pull();
-    await repoB.git.exec(["reset", "--hard", "refs/remotes/origin/main"]);
-    await transportB.pull();
+    // Mac B joins directly with plain pull() (auto-adopts remote R2 history cleanly!)
+    const pullB1 = await transportB.pull();
+    expect(pullB1.updated).toBe(true);
+    expect(pullB1.diverged).toBe(false);
+    expect(pullB1.blobsDownloaded).toBe(1);
 
     expect(repoB.getSession("_global", "r2-native-sync")?.turns).toHaveLength(1);
     expect(repoB.readArtifact("_global", "r2-native-sync", "arch.png")?.content.byteLength).toBe(

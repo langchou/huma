@@ -244,5 +244,18 @@ describe("sgit CLI Phase 3 remote, sync, and daemon", () => {
     const afterStop = await runSgit(["daemon", "status", "--json"], ctx);
     expect(afterStop.exitCode).toBe(0);
     expect(JSON.parse(afterStop.stdout).running).toBe(false);
-  });
+
+    // 6. Second machine onboarding via one-command `sgit clone rclone://gdrive/sgit`
+    const sgitHomeB = createTempDir("sgit-p3-homeB-");
+    const harnessHomeB = createTempDir("sgit-p3-harnessB-");
+    const cloneRes = await runSgit(
+      ["clone", "rclone://gdrive/sgit", "--device-id", "mac-b", "--json"],
+      { sgitHome: sgitHomeB, harnessHome: harnessHomeB, cwd: projectDir, rcloneBin },
+    );
+    expect(cloneRes.exitCode).toBe(0);
+    const cloneJson = JSON.parse(cloneRes.stdout);
+    expect(cloneJson.pull.updated).toBe(true);
+    expect(cloneJson.pull.diverged).toBe(false);
+    expect(cloneJson.sessionsCount).toBe(1);
+  }, 15_000);
 });

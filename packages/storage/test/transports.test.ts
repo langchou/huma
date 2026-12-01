@@ -191,10 +191,9 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     await addRemote(repoB2, "origin", bareRemote);
     const transportB2 = createStorageTransport(repoB2, "origin");
 
-    // Reset B2's main to match remote (simulating first-time join onto existing remote repo)
-    await repoB2.git.exec(["fetch", "origin", "--tags"]);
-    await repoB2.git.exec(["reset", "--hard", "origin/main"]);
+    // Fresh Device B2 joins directly via plain pull() (auto-adopts remote history!)
     const pullB2 = await transportB2.pull();
+    expect(pullB2.updated).toBe(true);
     expect(pullB2.diverged).toBe(false);
     expect(pullB2.blobsDownloaded).toBe(1);
 
@@ -283,14 +282,13 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     expect(pushNoop.updated).toBe(false);
     expect(pushNoop.manifestGeneration).toBe(1);
 
-    // Mac B joins the remote repository and pulls
+    // Mac B joins the remote repository directly via plain pull()!
     const manifest1 = await transportB.readManifest();
     expect(manifest1?.generation).toBe(1);
-    // Align B onto remote main (first-device onboarding)
-    await transportB.pull();
-    await repoB.git.exec(["reset", "--hard", "refs/remotes/origin/main"]);
     const pullB = await transportB.pull();
+    expect(pullB.updated).toBe(true);
     expect(pullB.diverged).toBe(false);
+    expect(pullB.blobsDownloaded).toBe(1);
 
     const bSess = repoB.getSession("_global", "gdrive-bundle-sync");
     expect(bSess?.turns).toHaveLength(1);
