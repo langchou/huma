@@ -18,7 +18,9 @@ import type {
   HarnessDetectionResult,
   LiveSessionStatus,
 } from "@huma/adapters";
-import { createTranslator, getLocale } from "./i18n.ts";
+import type { AutostartStatusResult } from "./autostart.ts";
+import { createTranslator, getLocale, type MessageKey } from "./i18n.ts";
+import type { MenubarStatusReport } from "./menubar-macos.ts";
 
 export function formatBytes(bytes: number | null): string {
   if (bytes === null) {
@@ -435,14 +437,35 @@ export function formatDaemonStatusOutput(
 ): string {
   const tr = createTranslator(locale ?? getLocale());
   const statusBadge = report.running
-    ? pc.green(tr("daemon.running"))
+    ? report.state?.paused
+      ? pc.yellow(tr("daemon.paused"))
+      : pc.green(tr("daemon.running"))
     : pc.dim(tr("daemon.stopped"));
   const lines = [`${pc.bold("huma daemon")}: ${statusBadge}`];
   if (report.pid !== null) {
     lines.push(`${tr("daemon.pid")}${pc.cyan(String(report.pid))}`);
   }
   if (report.state) {
+    if (report.state.phase) {
+      const phaseKey = `daemon.phase.${report.state.phase}` as MessageKey;
+      const phaseText = tr(phaseKey);
+      const coloredPhase =
+        report.state.phase === "error"
+          ? pc.red(phaseText)
+          : report.state.phase === "paused"
+            ? pc.yellow(phaseText)
+            : report.state.phase === "uploading" || report.state.phase === "snapshotting"
+              ? pc.cyan(phaseText)
+              : pc.dim(phaseText);
+      lines.push(tr("daemon.phase", { phase: coloredPhase }));
+    }
     lines.push(tr("daemon.interval", { seconds: Math.round(report.state.intervalMs / 1000) }));
+    const idleSec = report.state.idleSeconds ?? 60;
+    lines.push(
+      idleSec > 0
+        ? tr("daemon.idleThreshold", { seconds: idleSec })
+        : tr("daemon.idleImmediate"),
+    );
     lines.push(
       tr("daemon.remote", {
         remote: report.state.remoteName
@@ -451,6 +474,18 @@ export function formatDaemonStatusOutput(
         autoPush: report.state.autoPush ? tr("common.on") : tr("common.off"),
       }),
     );
+    if (report.state.pendingUpload || (report.state.pendingUploadCommits ?? 0) > 0) {
+      lines.push(
+        pc.yellow(
+          tr("daemon.pendingUpload", {
+            commits: Math.max(1, report.state.pendingUploadCommits ?? 1),
+          }),
+        ),
+      );
+    }
+    if ((report.state.trackedSessionsCount ?? 0) > 0) {
+      lines.push(tr("daemon.sessionsTracked", { count: report.state.trackedSessionsCount }));
+    }
     lines.push(
       tr("daemon.stats", {
         ticks: report.state.totalTicks,
@@ -461,11 +496,81 @@ export function formatDaemonStatusOutput(
     if (report.state.lastTickAt) {
       lines.push(tr("daemon.lastTick", { time: report.state.lastTickAt }));
     }
+    if (report.state.lastUploadAt) {
+      lines.push(tr("daemon.lastUpload", { time: report.state.lastUploadAt }));
+    }
     if (report.state.lastError) {
       lines.push(`  ${pc.red(tr("daemon.lastError"))} ${report.state.lastError}`);
     }
   }
   lines.push(`${tr("daemon.logFile")}${pc.dim(report.logPath)}`);
+  return lines.join("\n");
+}
+
+export function formatAutostartStatusOutput(
+  status: AutostartStatusResult,
+  locale?: HumaLocale,
+): string {
+  const tr = createTranslator(locale ?? getLocale());
+  const lines = [pc.bold(tr("autostart.statusHeading"))];
+  if (!status.supported) {
+    lines.push(`  ${pc.yellow(tr("autostart.unsupported", { platform: status.platform }))}`);
+  }
+
+  const formatEntry = (
+    labelPrefix: string,
+    entry: {
+      installed: boolean;
+      loaded: boolean | null;
+      plistPath: string;
+      idleSeconds?: number | null;
+    },
+  ): string => {
+    const instBadge = entry.installed
+      ? pc.green(tr("autostart.stateInstalled"))
+      : pc.dim(tr("autostart.stateNotInstalled"));
+    const loadedPart =
+      entry.loaded === true
+        ? ` (${pc.green(tr("autostart.stateLoaded"))})`
+        : entry.loaded === false
+          ? ` (${pc.yellow(tr("autostart.stateNotLoaded"))})`
+          : "";
+    const idlePart =
+      entry.idleSeconds !== undefined && entry.idleSeconds !== null
+        ? pc.dim(` · idle=${entry.idleSeconds}s`)
+        : "";
+    const pathPart = entry.installed ? pc.dim(` · ${entry.plistPath}`) : "";
+    return `${labelPrefix}${instBadge}${loadedPart}${idlePart}${pathPart}`;
+  };
+
+  lines.push(formatEntry(tr("autostart.daemonLabel"), status.daemon));
+  lines.push(formatEntry(tr("autostart.menubarLabel"), status.menubar));
+  return lines.join("\n");
+}
+
+export function formatMenubarStatusOutput(
+  report: MenubarStatusReport,
+  locale?: HumaLocale,
+  extra?: { compiled?: boolean },
+): string {
+  const tr = createTranslator(locale ?? getLocale());
+  const statusBadge = !report.supported
+    ? pc.yellow(tr("bar.unsupported", { platform: process.platform }))
+    : report.running
+      ? pc.green(tr("bar.running"))
+      : pc.dim(tr("bar.stopped"));
+  const lines = [`${pc.bold(tr("bar.heading"))}: ${statusBadge}`];
+  if (report.pid !== null) {
+    lines.push(`${tr("bar.pid")}${pc.cyan(String(report.pid))}`);
+  }
+  if (extra?.compiled) {
+    lines.push(pc.cyan(tr("bar.compiledFresh")));
+  }
+  const cacheLabel = report.binaryCached
+    ? pc.green(tr("bar.cached"))
+    : pc.dim(tr("bar.notCompiled"));
+  lines.push(`${tr("bar.binary")}${pc.dim(report.binaryPath)} (${cacheLabel})`);
+  lines.push(`${tr("bar.logFile")}${pc.dim(report.logPath)}`);
   return lines.join("\n");
 }
 

@@ -1,38 +1,73 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { z } from "zod";
 import type { HumaPaths } from "../utils/paths.ts";
 
-export interface DaemonSyncSummary {
-  at: string;
-  ingestedCreated: number;
-  ingestedUpdated: number;
-  turnsAdded: number;
-  artifactsWritten: number;
-  committed: boolean;
-  commitSha: string | null;
-  remoteName: string | null;
-  pushed: boolean;
-  pulled: boolean;
-  diverged: boolean;
-  deviceBranchCreated?: string;
-  error?: string;
-}
+export const DEFAULT_DAEMON_IDLE_SECONDS = 60;
 
-export interface DaemonState {
-  status: "running" | "stopped";
-  pid: number | null;
-  startedAt: string | null;
-  stoppedAt: string | null;
-  intervalMs: number;
-  remoteName: string | null;
-  autoPush: boolean;
-  totalTicks: number;
-  totalCommits: number;
-  totalSyncs: number;
-  lastTickAt: string | null;
-  lastSync: DaemonSyncSummary | null;
-  lastError: string | null;
-}
+export const DaemonPhaseSchema = z.enum([
+  "idle",
+  "watching",
+  "snapshotting",
+  "uploading",
+  "paused",
+  "error",
+]);
+export type DaemonPhase = z.infer<typeof DaemonPhaseSchema>;
+
+export const DaemonSyncSummarySchema = z.object({
+  at: z.string(),
+  ingestedCreated: z.number().int().nonnegative(),
+  ingestedUpdated: z.number().int().nonnegative(),
+  turnsAdded: z.number().int().nonnegative(),
+  artifactsWritten: z.number().int().nonnegative(),
+  committed: z.boolean(),
+  commitSha: z.string().nullable(),
+  remoteName: z.string().nullable(),
+  pushed: z.boolean(),
+  pulled: z.boolean(),
+  diverged: z.boolean(),
+  deviceBranchCreated: z.string().optional(),
+  error: z.string().optional(),
+});
+export type DaemonSyncSummary = z.infer<typeof DaemonSyncSummarySchema>;
+
+export const DaemonStateSchema = z.object({
+  status: z.enum(["running", "stopped"]),
+  pid: z.number().int().positive().nullable(),
+  startedAt: z.string().nullable(),
+  stoppedAt: z.string().nullable(),
+  intervalMs: z.number().nonnegative(),
+  remoteName: z.string().nullable(),
+  autoPush: z.boolean(),
+  totalTicks: z.number().int().nonnegative(),
+  totalCommits: z.number().int().nonnegative(),
+  totalSyncs: z.number().int().nonnegative(),
+  lastTickAt: z.string().nullable(),
+  lastSync: DaemonSyncSummarySchema.nullable(),
+  lastError: z.string().nullable(),
+  // Extended telemetry fields (all defaulted for 100% backward compatibility)
+  phase: DaemonPhaseSchema.default("idle"),
+  paused: z.boolean().default(false),
+  idleSeconds: z.number().nonnegative().default(DEFAULT_DAEMON_IDLE_SECONDS),
+  pendingUpload: z.boolean().default(false),
+  pendingUploadCommits: z.number().int().nonnegative().default(0),
+  lastActivityAt: z.string().nullable().default(null),
+  lastUploadAt: z.string().nullable().default(null),
+  trackedSessionsCount: z.number().int().nonnegative().default(0),
+  lastSyncNowNonce: z.string().nullable().default(null),
+});
+export type DaemonState = z.infer<typeof DaemonStateSchema>;
+export type DaemonStateInput = z.input<typeof DaemonStateSchema>;
+
+export const DaemonControlSchema = z.object({
+  paused: z.boolean().default(false),
+  syncNowRequestedAt: z.string().nullable().default(null),
+  syncNowNonce: z.string().nullable().default(null),
+  updatedAt: z.string().nullable().default(null),
+});
+export type DaemonControl = z.infer<typeof DaemonControlSchema>;
+export type DaemonControlInput = z.input<typeof DaemonControlSchema>;
 
 export interface DaemonStatusReport {
   running: boolean;
@@ -40,6 +75,13 @@ export interface DaemonStatusReport {
   pid: number | null;
   state: DaemonState | null;
   logPath: string;
+}
+
+function writeJsonAtomically(filePath: string, payload: unknown): void {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf-8");
+  renameSync(tmpPath, filePath);
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -56,12 +98,12 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export function readDaemonPid(paths: HumaPaths): number | null {
-  if (!existsSync(paths.daemonPidPath)) {
+export function readPidFile(pidPath: string): number | null {
+  if (!existsSync(pidPath)) {
     return null;
   }
   try {
-    const text = readFileSync(paths.daemonPidPath, "utf-8").trim();
+    const text = readFileSync(pidPath, "utf-8").trim();
     const pid = Number.parseInt(text, 10);
     return Number.isInteger(pid) && pid > 0 ? pid : null;
   } catch {
@@ -69,15 +111,27 @@ export function readDaemonPid(paths: HumaPaths): number | null {
   }
 }
 
+export function writePidFile(pidPath: string, pid: number): void {
+  mkdirSync(dirname(pidPath), { recursive: true });
+  writeFileSync(pidPath, `${pid}\n`, "utf-8");
+}
+
+export function clearPidFile(pidPath: string): void {
+  if (existsSync(pidPath)) {
+    rmSync(pidPath, { force: true });
+  }
+}
+
+export function readDaemonPid(paths: HumaPaths): number | null {
+  return readPidFile(paths.daemonPidPath);
+}
+
 export function writeDaemonPid(paths: HumaPaths, pid: number): void {
-  mkdirSync(dirname(paths.daemonPidPath), { recursive: true });
-  writeFileSync(paths.daemonPidPath, `${pid}\n`, "utf-8");
+  writePidFile(paths.daemonPidPath, pid);
 }
 
 export function clearDaemonPid(paths: HumaPaths): void {
-  if (existsSync(paths.daemonPidPath)) {
-    rmSync(paths.daemonPidPath, { force: true });
-  }
+  clearPidFile(paths.daemonPidPath);
 }
 
 export function readDaemonState(paths: HumaPaths): DaemonState | null {
@@ -85,17 +139,52 @@ export function readDaemonState(paths: HumaPaths): DaemonState | null {
     return null;
   }
   try {
-    return JSON.parse(readFileSync(paths.daemonStatePath, "utf-8")) as DaemonState;
+    const raw = JSON.parse(readFileSync(paths.daemonStatePath, "utf-8"));
+    const parsed = DaemonStateSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
   } catch {
     return null;
   }
 }
 
-export function writeDaemonState(paths: HumaPaths, state: DaemonState): void {
-  mkdirSync(dirname(paths.daemonStatePath), { recursive: true });
-  const tmpPath = `${paths.daemonStatePath}.tmp.${process.pid}`;
-  writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, "utf-8");
-  renameSync(tmpPath, paths.daemonStatePath);
+export function writeDaemonState(paths: HumaPaths, state: DaemonStateInput): DaemonState {
+  const parsed = DaemonStateSchema.parse(state);
+  writeJsonAtomically(paths.daemonStatePath, parsed);
+  return parsed;
+}
+
+export function readDaemonControl(paths: HumaPaths): DaemonControl {
+  if (!existsSync(paths.daemonControlPath)) {
+    return DaemonControlSchema.parse({});
+  }
+  try {
+    const raw = JSON.parse(readFileSync(paths.daemonControlPath, "utf-8"));
+    const parsed = DaemonControlSchema.safeParse(raw);
+    return parsed.success ? parsed.data : DaemonControlSchema.parse({});
+  } catch {
+    return DaemonControlSchema.parse({});
+  }
+}
+
+export function writeDaemonControl(paths: HumaPaths, control: DaemonControlInput): DaemonControl {
+  const parsed = DaemonControlSchema.parse({
+    ...control,
+    updatedAt: control.updatedAt ?? new Date().toISOString(),
+  });
+  writeJsonAtomically(paths.daemonControlPath, parsed);
+  return parsed;
+}
+
+export function updateDaemonControl(
+  paths: HumaPaths,
+  patch: Partial<DaemonControlInput>,
+): DaemonControl {
+  const current = readDaemonControl(paths);
+  return writeDaemonControl(paths, {
+    ...current,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  });
 }
 
 export function getDaemonStatus(paths: HumaPaths): DaemonStatusReport {
@@ -121,6 +210,7 @@ export function getDaemonStatus(paths: HumaPaths): DaemonStatusReport {
         ...state,
         status: "stopped",
         pid: null,
+        phase: state.paused ? "paused" : "idle",
         stoppedAt: new Date().toISOString(),
       });
     }
@@ -162,6 +252,7 @@ export async function stopDaemonProcess(
           ...state,
           status: "stopped",
           pid: null,
+          phase: state.paused ? "paused" : "idle",
           stoppedAt: new Date().toISOString(),
         });
       }
@@ -183,6 +274,7 @@ export async function stopDaemonProcess(
       ...state,
       status: "stopped",
       pid: null,
+      phase: state.paused ? "paused" : "idle",
       stoppedAt: new Date().toISOString(),
     });
   }
