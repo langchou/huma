@@ -117,3 +117,43 @@ export function createZcodeDetector(options?: DetectorOptions): HarnessAdapter {
     homeDir: options?.homeDir,
   });
 }
+
+export function createPiDetector(options?: DetectorOptions): HarnessAdapter {
+  return createDirectoryDetectorAdapter({
+    id: "pi",
+    displayName: "Pi Coding Agent",
+    candidateRelDirs: [".pi/agent/sessions", ".pi/agent", ".pi"],
+    homeDir: options?.homeDir,
+  });
+}
+
+export function createPiDesktopDetector(options?: DetectorOptions): HarnessAdapter {
+  return createDirectoryDetectorAdapter({
+    id: "pi-desktop",
+    displayName: "Pi Desktop",
+    candidateRelDirs: [
+      ".pi-desktop/pi.sqlite",
+      ".pi-desktop/sessions",
+      ".pi-desktop",
+      "Library/Application Support/pi-desktop",
+      ".config/pi-desktop",
+    ],
+    homeDir: options?.homeDir,
+  });
+}
+
+export function createWorkBuddyDetector(options?: DetectorOptions): HarnessAdapter {
+  return createDirectoryDetectorAdapter({
+    id: "workbuddy",
+    displayName: "WorkBuddy",
+    candidateRelDirs: [
+      ".workbuddy/projects",
+      ".workbuddy/workbuddy.db",
+      ".workbuddy",
+      ".workbuddy-ai",
+      "Library/Application Support/WorkBuddy",
+      ".config/workbuddy",
+    ],
+    homeDir: options?.homeDir,
+  });
+}

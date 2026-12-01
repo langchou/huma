@@ -23,7 +23,7 @@ describe("AdapterRegistry harness detection", () => {
     const registry = createDefaultAdapterRegistry({ homeDir: fakeHome });
     const { results, configEntries } = await registry.detectAll();
 
-    expect(results).toHaveLength(7);
+    expect(results).toHaveLength(10);
     expect(configEntries.antigravity?.detected).toBe(true);
     expect(configEntries.antigravity?.dataDir).toBe(
       join(fakeHome, ".gemini", "antigravity", "brain"),
@@ -34,5 +34,8 @@ describe("AdapterRegistry harness detection", () => {
     expect(configEntries["agy-cli"]?.detected).toBe(false);
     expect(configEntries.kimi?.detected).toBe(false);
     expect(configEntries.zcode?.detected).toBe(false);
+    expect(configEntries.pi?.detected).toBe(false);
+    expect(configEntries["pi-desktop"]?.detected).toBe(false);
+    expect(configEntries.workbuddy?.detected).toBe(false);
   });
 });

@@ -8,11 +8,14 @@ import {
   type DetectorOptions,
 } from "./detectors.ts";
 import { createKimiAdapter } from "./kimi/adapter.ts";
+import { createPiAdapter } from "./pi/adapter.ts";
+import { createPiDesktopAdapter } from "./pi-desktop/adapter.ts";
 import {
   detectionToConfigEntry,
   type HarnessAdapter,
   type HarnessDetectionResult,
 } from "./types.ts";
+import { createWorkBuddyAdapter } from "./workbuddy/adapter.ts";
 import { createZcodeAdapter } from "./zcode/adapter.ts";
 
 export class AdapterRegistry {
@@ -52,5 +55,8 @@ export function createDefaultAdapterRegistry(options?: DetectorOptions): Adapter
     .register(createCodexAdapter({ homeDir: options?.homeDir }))
     .register(createGeminiCliDetector(options))
     .register(createKimiAdapter({ homeDir: options?.homeDir }))
-    .register(createZcodeAdapter({ homeDir: options?.homeDir }));
+    .register(createZcodeAdapter({ homeDir: options?.homeDir }))
+    .register(createPiAdapter({ homeDir: options?.homeDir }))
+    .register(createPiDesktopAdapter({ homeDir: options?.homeDir }))
+    .register(createWorkBuddyAdapter({ homeDir: options?.homeDir }));
 }

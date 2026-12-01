@@ -11,6 +11,9 @@ export const HarnessTypeSchema = z.enum([
   "gemini-cli",
   "kimi",
   "zcode",
+  "pi",
+  "pi-desktop",
+  "workbuddy",
   "manual",
 ]);
 export type HarnessType = z.infer<typeof HarnessTypeSchema>;
