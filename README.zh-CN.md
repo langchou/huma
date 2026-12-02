@@ -48,7 +48,7 @@ AI 辅助开发过程中沉淀了最宝贵的工程上下文（架构取舍、�
 | :--- | :--- |
 | **多台电脑同步会话还要自己搭服务或抄一堆密钥太折腾** | `huma mount cloudflare` 自动弹开浏览器完成 Cloudflare OAuth（`wrangler login`），零服务端、零手动 API Key，自动创建/复用 R2 存储桶并在新电脑自动克隆全部会话。 |
 | **不想污染公司或开源项目的业务代码仓库** | 业务目录零侵入。自动通过 **Git Root Commit + 标准化 Remote URL 指纹** 将会话归档到隔离的 `~/.huma/repo/` 真 Git 仓库。 |
-| **两台电脑离线并行开发容易覆盖冲突** | 每轮对话拆为独立文件（`0001_<device>_<hash>.json`），远端分叉自动落入 `device/<deviceId>/<branch>`，绝不强推覆盖。 |
+| **两台电脑离线并行开发容易覆盖或产生冲突** | 每轮对话拆为独立文件（`0001_<device>_<hash>.json`）；`huma pull` / `huma sync` / `huma daemon` 内置客户端无损结构化三方自动合并（零冲突标记）、自动合拢远端 `device/*` 分支并写入结构化 `MergeRecord`，绝不强推覆盖另一台设备的工作。 |
 | **不想被单一云厂商或网盘锁定** | 随时用 `huma remote set-url` 热切换至 **Cloudflare R2（浏览器直连）**、**原生 Git**、**原生 WebDAV**（坚果云/Nextcloud/群晖 NAS/Alist）、**原生 S3 / R2 / MinIO** 或 **rclone://**（70+ 云盘）。 |
 | **想把历史节点带到另一个 AI 工具原生续聊** | `huma checkout <ref>:<session> --to <harness>` 可从任意历史 Commit/Checkpoint 还原原生可回翻会话文件或跨工具便携 `HANDOFF.md`。 |
 
@@ -56,13 +56,20 @@ AI 辅助开发过程中沉淀了最宝贵的工程上下文（架构取舍、�
 
 ## 快速安装
 
-### 独立二进制一键安装（macOS / Linux — 推荐，无需 Node 或 Bun）
+### 独立二进制一键安装（macOS / Linux — CLI 推荐，无需 Node 或 Bun）
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 ```
 
 脚本自动识别系统与架构（`darwin-arm64` / `darwin-x64` / `linux-x64` / `linux-arm64`），下载 GitHub Releases 预编译单文件二进制并校验 SHA-256，安装至 `~/.local/bin/huma`（未命中 Release 时自动回退源码编译）。
+
+### macOS 独立菜单栏应用（`Huma.app`）
+
+前往 [GitHub Releases](https://github.com/langchou/huma/releases/latest) 下载 **`Huma-darwin-arm64.dmg`**（Apple Silicon）或 **`Huma-darwin-x64.dmg`**（Intel）（亦提供 `.zip` 压缩包），打开 `.dmg` 后将 **`Huma.app`** 拖入 `/Applications` 即可使用。
+
+- **零依赖原生 Swift/AppKit 桌面伴侣**：`Huma.app` 内置独立 `huma` CLI 二进制（菜单内支持一键原子安装至 `~/.local/bin/huma`），无需先配置终端环境即可开箱即用。
+- **自动拉起同步与开机自启**：启动即自动拉起空闲感知后台守护进程，提供一键挂载 Cloudflare R2（`huma mount cloudflare`）、实时同步状态、最近会话快捷还原、版本更新提醒以及独立的开机自启管理（`~/Library/LaunchAgents/dev.huma.menubar.plist`）。
 
 <details>
 <summary>其他安装方式（Bun / npm / 源码编译）</summary>
@@ -73,7 +80,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.4 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.5 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译（需 Bun >= 1.3）
@@ -82,6 +89,9 @@ cd huma
 bun install
 bun run build:binary
 install -m 755 dist/huma ~/.local/bin/huma
+
+# 从源码打包独立 macOS Huma.app 与 DMG/ZIP（需 macOS >= 13）
+bun run build:macos-app -- --arch=arm64
 ```
 
 </details>
@@ -225,22 +235,21 @@ huma list --all            # 跨项目所有会话 + _global
 huma commit -m "备份重构讨论"
 huma commit --all          # 全项目快照
 
-# 手动双向同步或开启空闲感知后台守护进程与 macOS 原生菜单栏
-huma sync                                 # 摄取 → 提交 → pull 快进 → 并行 push（分叉自动建设备分支）
-huma daemon start --idle-seconds 60       # 双阶段 fs.watch 本地快照 + 空闲静默期自动云端上传
-huma daemon start --menubar               # 一键同时启动后台守护进程与 macOS 原生菜单栏常驻图标
-huma daemon pause                         # 暂停自动同步（不停止后台进程）
-huma daemon resume                        # 恢复自动同步
-huma daemon sync-now                      # 跳过空闲等待，立即触发本地摄取与云端同步
-huma daemon autostart install --menubar   # 安装 macOS LaunchAgent 开机自启动
+# 手动双向同步（自动三方合并冲突并合拢远端 device/* 分支）或开启空闲感知后台守护进程
+huma sync                           # 摄取 → 提交 → pull 自动三方合并 → 并行 push
+huma sync --no-auto-merge           # 仅严格快进拉取；分叉时自动备份至 device/<id>/<branch>
+huma daemon start --idle-seconds 60 # 双阶段 fs.watch 本地快照 + 空闲静默期自动云端上传
+huma daemon pause                   # 暂停自动同步（不停止后台进程）
+huma daemon resume                  # 恢复自动同步
+huma daemon sync-now                # 跳过空闲等待，立即触发本地摄取与云端同步
+huma daemon autostart install       # 安装 macOS LaunchAgent 守护进程开机自启动
 huma daemon status
 huma daemon stop
-huma bar start                            # 单独启动原生 Swift/AppKit macOS 菜单栏（别名 huma menubar）
-huma bar status
-huma bar stop
 ```
 
-### 分支、里程碑、语义 Diff 与历史还原续聊
+> 在 macOS 上，你也可以直接运行 `/Applications/Huma.app` 使用独立原生菜单栏应用（内置 CLI、自动拉起守护进程与独立开机自启开关）。
+
+### 分支、合并、里程碑、语义 Diff 与历史还原续聊
 
 ```bash
 # 创建命名里程碑（生成 checkpoint/<name> 注释标签）
@@ -248,6 +257,11 @@ huma checkpoint v1-spec -m "接口契约定稿"
 
 # 基于里程碑开实验分支并切换
 huma branch exp/graphql v1-spec -c
+
+# 无损结构化三方合并（pull / sync / daemon 默认也会自动执行）
+huma merge exp/graphql                       # 合并其他分支、远端追踪分支、提交或里程碑
+huma merge device/laptop-b/main --dry-run    # 演练预览结构化冲突解析结果，不修改仓库
+huma merge origin/main -m "合并多端会话历史"
 
 # 语义级对比 Turn / Artifact / Metadata / context.md 差异
 huma diff main exp/graphql
@@ -278,7 +292,7 @@ huma update --check
 # 一键原地升级（强制校验 checksums.txt 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.2.4   # 查看或安装指定发布版本
+huma update --version v0.2.5   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -305,14 +319,14 @@ huma lang auto                 # 恢复跟随系统区域自动检测
 | `huma commit [-m "..."] [--all \| --conversation <id>] [--force-reingest]` | 增量摄取实时会话并提交快照（内置智能分拣，支持 `--include-full-transcript` / `--include-large-artifacts`） |
 | `huma checkpoint [name] [-m "..."]` | 打命名里程碑并创建 `checkpoint/<name>` 标签 |
 | `huma branch [name] [fromRef] [-c \| -s \| -d]` | 列举、创建、切换或删除会话分支 |
+| `huma merge <ref> [-m "..."] [--dry-run]` | 对分支、远端追踪分支、提交或里程碑执行无损结构化三方合并（零冲突标记） |
 | `huma diff [refA] [refB] [--raw] [--project]` | 语义对比 Project / Session / Turns / Artifacts / `context.md` |
 | `huma log [--graph] [--all] [--project] [--oneline]` | 查看提交历史与里程碑 |
 | `huma setup antigravity` | 安装内置 Antigravity Skill（`~/.gemini/config/skills/huma/`），在 Antigravity 内一句话直接把会话恢复到左侧栏 |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | 还原会话（`.db`/`.pb` 镜像、原生 Harness 写回或便携交接）或切换分支 |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Git / WebDAV / S3 / R2 / rclone 后端（支持 `--passphrase`） |
-| `huma push / pull / sync [--passphrase <secret>]` | 并行推送、拉取或双向同步（内置多核压缩与可选端到端加密） |
+| `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | 并行推送、拉取或双向同步（内置多核压缩、可选端到端加密、自动三方合并与 `device/*` 分支自动合拢） |
 | `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | 管理空闲感知增量后台守护进程、热控制与 macOS LaunchAgent 开机自启 |
-| `huma bar [start \| stop \| status]` | 管理原生 Swift/AppKit macOS 菜单栏常驻应用（别名 `menubar`） |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | 自更新 `huma`（别名 `upgrade`），强制 SHA-256 校验并展示双语更新说明 |
 | `huma lang [en \| zh-CN \| auto]` | 查看或保存 CLI 显示语言（别名 `huma config lang`） |
 
@@ -374,8 +388,9 @@ cd huma
 bun install
 bun run typecheck    # 全仓 TypeScript 严格检查
 bun test             # 完整隔离单元测试与集成测试
-bun run build:binary # 编译当前平台单文件二进制 (dist/huma)
-bun run build:npm    # 生成可发布的 huma-git npm 包 (dist/npm)
+bun run build:binary             # 编译当前平台单文件二进制 (dist/huma)
+bun run build:macos-app -- --arch=arm64 # 打包独立 macOS Huma.app 与 DMG/ZIP
+bun run build:npm                # 生成可发布的 huma-git npm 包 (dist/npm)
 ```
 
 欢迎提交 Issue 和 Pull Request！

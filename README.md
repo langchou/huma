@@ -48,7 +48,7 @@ AI-assisted coding produces high-value engineering context — architectural tra
 | :--- | :--- |
 | **Hard to sync & clone sessions across machines without running a server** | `huma mount cloudflare` mounts Cloudflare R2 directly via browser OAuth (`wrangler login`) — zero server to deploy or maintain, zero manual API keys, and automatic session clone on every new laptop. |
 | **Sessions shouldn't clutter your business code repo** | Zero files written inside your project directory. `huma` links sessions to projects automatically via **Git Root Commit + normalized Remote URL fingerprint** inside isolated `~/.huma/repo/`. |
-| **Concurrent work across two laptops causes overwrites** | Every turn is an individual file (`0001_<device>_<hash>.json`), and divergent pushes auto-fork to `device/<deviceId>/<branch>` — never force-overwriting another machine's work. |
+| **Concurrent work across two laptops causes overwrites or broken conflicts** | Every turn is an individual file (`0001_<device>_<hash>.json`). `huma pull` / `huma sync` / `huma daemon` perform automatic lossless structural 3-way merges with zero conflict markers, auto-fold remote `device/*` branches, and record structured `MergeRecord` metadata — never force-overwriting another machine's work. |
 | **Locked into one cloud vendor or sync protocol** | Hot-switch anytime between **Cloudflare R2 (Browser OAuth)**, **Native Git**, **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist), **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
 | **Want to continue an old checkpoint in another AI harness** | `huma checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into native resumable transcripts or a portable `HANDOFF.md` bundle. |
 
@@ -56,13 +56,20 @@ AI-assisted coding produces high-value engineering context — architectural tra
 
 ## Installation
 
-### Standalone Binary (macOS / Linux — Recommended)
+### Standalone Binary (macOS / Linux — Recommended for CLI)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 ```
 
 Automatically detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies SHA-256 checksums against GitHub Releases, and installs into `~/.local/bin/huma` (with automatic source-build fallback).
+
+### macOS Menu Bar App (`Huma.app`)
+
+Download **`Huma-darwin-arm64.dmg`** (Apple Silicon) or **`Huma-darwin-x64.dmg`** (Intel) — or the `.zip` archive — from [GitHub Releases](https://github.com/langchou/huma/releases/latest), open the `.dmg`, and drag **`Huma.app`** into `/Applications`.
+
+- **Zero-dependency native Swift/AppKit app**: Bundles the standalone `huma` CLI inside `Huma.app` (with one-click atomic install to `~/.local/bin/huma` from the menu) so you can use Huma immediately without opening a terminal.
+- **Automatic background sync & Login Autostart**: Automatically launches the idle-aware sync daemon on startup, offers one-click Cloudflare R2 setup (`huma mount cloudflare`), live sync status, recent session quick-checkout, update notifications, and built-in Login Autostart (`~/Library/LaunchAgents/dev.huma.menubar.plist`).
 
 <details>
 <summary>Alternative: Bun / npm or build from source</summary>
@@ -73,7 +80,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.4 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.5 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -82,6 +89,9 @@ cd huma
 bun install
 bun run build:binary
 install -m 755 dist/huma ~/.local/bin/huma
+
+# Build standalone macOS Huma.app + DMG/ZIP from source (macOS >= 13)
+bun run build:macos-app -- --arch=arm64
 ```
 
 </details>
@@ -220,22 +230,21 @@ huma list --all            # Every project + _global sessions
 huma commit -m "Capture auth refactor discussion"
 huma commit --all          # Snapshot across all projects
 
-# Sync manually or turn on the idle-aware background daemon & macOS Menu Bar
-huma sync                                 # Ingest → Commit → Pull (FF) → Push (parallel, auto-fork on diverge)
-huma daemon start --idle-seconds 60       # Two-phase fs.watch local snapshot + idle-time cloud upload
-huma daemon start --menubar               # Start daemon + native macOS Menu Bar companion together
-huma daemon pause                         # Pause auto-sync without stopping the daemon
-huma daemon resume                        # Resume auto-sync
-huma daemon sync-now                      # Trigger immediate ingest & cloud upload (bypassing idle wait)
-huma daemon autostart install --menubar   # Install macOS LaunchAgent login autostart
+# Sync manually (auto-merges concurrent edits & folds remote device/* branches) or run the idle-aware daemon
+huma sync                           # Ingest → Commit → Pull (auto 3-way merge) → Push (parallel)
+huma sync --no-auto-merge           # Strict fast-forward pull; auto-fork to device/<id>/<branch> on diverge
+huma daemon start --idle-seconds 60 # Two-phase fs.watch local snapshot + idle-time cloud upload
+huma daemon pause                   # Pause auto-sync without stopping the daemon
+huma daemon resume                  # Resume auto-sync
+huma daemon sync-now                # Trigger immediate ingest & cloud upload (bypassing idle wait)
+huma daemon autostart install       # Install macOS LaunchAgent login autostart for the CLI daemon
 huma daemon status
 huma daemon stop
-huma bar start                            # Launch standalone native macOS Menu Bar app (alias: huma menubar)
-huma bar status
-huma bar stop
 ```
 
-### Branching, Checkpoints, Semantic Diff & Time-Travel Checkout
+> On macOS, you can also run `/Applications/Huma.app` for a native Menu Bar interface with bundled CLI, automatic daemon startup, and built-in Login Autostart.
+
+### Branching, Merging, Checkpoints, Semantic Diff & Time-Travel Checkout
 
 ```bash
 # Tag a named milestone (creates annotated tag checkpoint/<name>)
@@ -243,6 +252,11 @@ huma checkpoint v1-spec -m "API contract approved"
 
 # Fork a session branch from a checkpoint
 huma branch exp/graphql v1-spec -c
+
+# Lossless structural 3-way merge (also runs automatically during pull/sync/daemon)
+huma merge exp/graphql                       # Merge another branch, remote ref, commit, or checkpoint
+huma merge device/laptop-b/main --dry-run    # Preview structural conflict resolution without modifying repo
+huma merge origin/main -m "Reconcile sessions"
 
 # Inspect structured semantic diff (turns, artifacts, metadata, context.md)
 huma diff main exp/graphql
@@ -273,7 +287,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against checksums.txt + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.2.4   # Inspect or install a specific release tag
+huma update --version v0.2.5   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -300,14 +314,14 @@ Normal interactive CLI commands also check a local 24-hour cache (`~/.huma/updat
 | `huma commit [-m "..."] [--all \| --conversation <id>] [--force-reingest]` | Incrementally ingest live harness deltas (with smart triage; opt-in `--include-full-transcript` / `--include-large-artifacts`) and commit to `~/.huma/repo/` |
 | `huma checkpoint [name] [-m "..."]` | Create a named milestone commit and `checkpoint/<name>` annotated tag |
 | `huma branch [name] [fromRef] [-c \| -s \| -d]` | List, create, switch, or delete session branches |
+| `huma merge <ref> [-m "..."] [--dry-run]` | Lossless structural 3-way merge of another branch, remote ref, commit, or checkpoint (zero conflict markers) |
 | `huma diff [refA] [refB] [--raw] [--project]` | Semantic diff of projects, sessions, turns, artifacts, and `context.md` |
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | Restore a session (`.db`/`.pb` mirror, native harness, or handoff) or switch branches |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
-| `huma push / pull / sync [--passphrase <secret>]` | Push, pull, or bidirectionally sync compressed/encrypted commits, tags, and blobs in parallel |
+| `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | Push, pull, or bidirectionally sync commits, tags, and blobs in parallel with automatic 3-way conflict merge & `device/*` branch auto-folding |
 | `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | Manage idle-aware incremental background daemon, live controls, and macOS LaunchAgent autostart |
-| `huma bar [start \| stop \| status]` | Manage native Swift/AppKit macOS Menu Bar companion app (alias `menubar`) |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | Self-update `huma` (alias `upgrade`) with SHA-256 checksum verification and localized What's New notes |
 | `huma lang [en \| zh-CN \| auto]` | View or persist CLI display language (`huma config lang` alias) |
 
@@ -369,8 +383,9 @@ cd huma
 bun install
 bun run typecheck    # Strict TypeScript check across all workspaces
 bun test             # Full hermetic unit & integration test suite
-bun run build:binary # Compile standalone single-file executable (dist/huma)
-bun run build:npm    # Stage publishable huma-git npm package (dist/npm)
+bun run build:binary             # Compile standalone single-file executable (dist/huma)
+bun run build:macos-app -- --arch=arm64 # Package standalone macOS Huma.app + DMG/ZIP
+bun run build:npm                # Stage publishable huma-git npm package (dist/npm)
 ```
 
 Issues and PRs are welcome!

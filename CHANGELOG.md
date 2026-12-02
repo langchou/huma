@@ -2,6 +2,28 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.2.5] - 2026-12-02
+
+<!-- lang:en -->
+### What's New
+
+- **Standalone macOS Menu Bar app (`Huma.app`) with DMG & ZIP installers**: Moved the native Swift/AppKit Menu Bar companion out of the CLI into a dedicated `apps/menubar-macos/` bundle packaged as `Huma-darwin-arm64.dmg` / `Huma-darwin-x64.dmg` (and `.zip` archives with `checksums-macos-app.txt`) on GitHub Releases. `Huma.app` bundles the standalone `huma` CLI inside the app (with one-click atomic install to `~/.local/bin/huma`), enforces native single-instance launch, auto-starts the idle-aware sync daemon, adds prominent one-click Cloudflare R2 setup (`huma mount cloudflare`), manages self-contained Login Autostart (`~/Library/LaunchAgents/dev.huma.menubar.plist`), and ships a native macOS `AppIcon.icns`. Removed `huma bar`, `huma menubar`, and `--menubar` from the CLI so the CLI and desktop companion stay cleanly decoupled.
+- **Automatic lossless structural 3-way conflict merge (`pull`, `sync`, `daemon`)**: Added `reconcileBranches` in `@huma/core` so concurrent edits across multiple machines merge cleanly without conflict markers or unnecessary `device/*` forks across both `ObjectBundleTransport` (Cloudflare R2 / WebDAV / S3 / rclone) and `GitStorageTransport`. Deterministically merges `huma.json`, `project.yaml`, `meta.yaml`, `context.md` (with `<!-- merged-from -->` provenance), turns, and artifacts while preserving inline vs `.huma-blob.json` exclusivity, records validated JSON `MergeRecord` entries under `merges/`, rolls back cleanly on any mid-merge error, and automatically folds fetched remote `device/*` branches whose blobs are locally cached back into `main`.
+- **Manual `huma merge <ref>` CLI command and `--no-auto-merge` control**: Added `huma merge <ref> [--message "..."] [--dry-run]` with full `en` and `zh-CN` output formatting for manual branch, remote ref, commit, or checkpoint reconciliation, plus `--no-auto-merge` on `huma pull` and `huma sync` when strict fast-forward behavior and `device/<id>/<branch>` auto-forking are preferred.
+- **Automated macOS installer release pipeline**: Added a `build-macos-app` job on `macos-14` in `.github/workflows/release.yml` (and `bun run build:macos-app`) that builds, ad-hoc signs (`codesign --verify --deep --strict`), verifies (`hdiutil verify`), and attaches both Apple Silicon (`arm64`) and Intel (`x64`) `.dmg` / `.zip` bundles alongside CLI binaries and the `huma-git` npm package.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新内容
+
+- **独立 macOS 菜单栏应用（`Huma.app`）与 DMG / ZIP 安装包**：将原生 Swift/AppKit 菜单栏伴侣从 CLI 中独立至 `apps/menubar-macos/`，并在 GitHub Releases 提供 `Huma-darwin-arm64.dmg` / `Huma-darwin-x64.dmg`（以及 `.zip` 与 `checksums-macos-app.txt`），拖入 `/Applications` 即可使用。`Huma.app` 内置独立 `huma` CLI（支持一键原子安装至 `~/.local/bin/huma`）、原生单实例保护、启动自动拉起空闲感知守护进程、一键挂载 Cloudflare R2（`huma mount cloudflare`）、独立开机自启（`~/Library/LaunchAgents/dev.huma.menubar.plist`）与原生 `AppIcon.icns` 图标；同时从 CLI 中彻底移除 `huma bar`、`huma menubar` 与 `--menubar` 参数，实现 CLI 与桌面应用完全解耦。
+- **客户端自动无损结构化三方冲突合并（`pull`、`sync`、`daemon`）**：在 `@huma/core` 新增 `reconcileBranches` 引擎，在 `ObjectBundleTransport`（Cloudflare R2 / WebDAV / S3 / rclone）与 `GitStorageTransport` 下自动合并多设备并发修改且不产生任何冲突标记，避免不必要的 `device/*` 分叉；确定性合并 `huma.json`、`project.yaml`、`meta.yaml`、`context.md`（保留 `<!-- merged-from -->` 来源注释）、对话轮次与产物，严格维护内联文件与 `.huma-blob.json` 指针的互斥不变量，在 `merges/` 目录写入校验通过的 JSON `MergeRecord`，遇到异常时完整原子回滚，并在拉取时自动将本地 Blob 就绪的远端 `device/*` 分支合拢回 `main`。
+- **新增 `huma merge <ref>` 命令与 `--no-auto-merge` 开关**：新增 `huma merge <ref> [--message "..."] [--dry-run]` 手动合并任意分支、远端追踪分支、提交或里程碑（支持完整中英文输出与无副作用演练预览），并在 `huma pull` 与 `huma sync` 上提供 `--no-auto-merge` 以按需保持严格快进与 `device/<id>/<branch>` 自动分叉策略。
+- **自动化 macOS 安装包发布流水线**：在 `.github/workflows/release.yml` 新增基于 `macos-14` 的 `build-macos-app` 任务（及本地 `bun run build:macos-app` 脚本），自动构建、临时签名校验（`codesign --verify --deep --strict`）、镜像校验（`hdiutil verify`）并上传 Apple Silicon（`arm64`）与 Intel（`x64`）双架构 `.dmg` / `.zip` 安装包。
+<!-- /lang:zh-CN -->
+
 ## [v0.2.4] - 2026-12-02
 
 <!-- lang:en -->
