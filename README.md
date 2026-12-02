@@ -75,7 +75,8 @@ Automatically detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `
 Download **`Huma-darwin-arm64.dmg`** (Apple Silicon) or **`Huma-darwin-x64.dmg`** (Intel) — or the `.zip` archive — from [GitHub Releases](https://github.com/langchou/huma/releases/latest), open the `.dmg`, and drag **`Huma.app`** into `/Applications`.
 
 - **Zero-dependency native Swift/AppKit app**: Bundles the standalone `huma` CLI inside `Huma.app` (with one-click atomic install to `~/.local/bin/huma` from the menu) so you can use Huma immediately without opening a terminal.
-- **Automatic background sync & Login Autostart**: Automatically launches the idle-aware sync daemon on startup, offers one-click Cloudflare R2 setup (`huma mount cloudflare`), live sync status, recent session quick-checkout, update notifications, and built-in Login Autostart (`~/Library/LaunchAgents/dev.huma.menubar.plist`).
+- **One-click native in-app self-update**: Dedicated Update Window with bilingual What's New notes, live download progress and speed, background staging, quit-time silent install, 3-day snooze and skip-version controls, configurable auto-check / auto-download / mirror preferences, automatic CLI/daemon sync, and fail-closed SHA-256 + `codesign` verification.
+- **Automatic background sync & Login Autostart**: Automatically launches the idle-aware sync daemon on startup, offers one-click Cloudflare R2 setup (`huma mount cloudflare`), live sync status, recent session quick-checkout, and built-in Login Autostart (`~/Library/LaunchAgents/dev.huma.menubar.plist`).
 
 <details>
 <summary>Alternative: Bun / npm or build from source</summary>
@@ -86,7 +87,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.6 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.7 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -290,10 +291,10 @@ huma checkout v1-spec:my-session-slug --handoff-only
 # Check for new releases and inspect localized What's New notes without installing
 huma update --check
 
-# Upgrade in place (mandatory SHA-256 verification against checksums.txt + atomic replacement)
+# Upgrade in place (mandatory SHA-256 verification against SHA256SUMS + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.2.6   # Inspect or install a specific release tag
+huma update --version v0.2.7   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -304,7 +305,7 @@ huma lang zh-CN                # Persist language preference in ~/.huma/config.j
 huma lang auto                 # Reset to system locale auto-detection
 ```
 
-Normal interactive CLI commands also check a local 24-hour cache (`~/.huma/update-check.json`) and print a concise non-intrusive update reminder with changelog highlights on `stderr` when a newer version is available. Set `HUMA_NO_UPDATE_CHECK=1` to silence it (it is automatically suppressed under `--json`, `CI`, and non-TTY streams).
+`huma update` fetches rate-limit-free `latest.json` release manifests (with seamless GitHub Releases API fallback), auto-discovers macOS system proxies via `scutil --proxy` (supporting HTTP, HTTPS, and SOCKS5 via automatic `curl` fallback), resumes interrupted transfers via HTTP `Range` with live download progress, and supports optional mirror/proxy settings in `~/.huma/config.json` (`update.mirror`, `update.proxy`) or `HUMA_UPDATE_MIRROR` / `HUMA_UPDATE_PROXY` while always fetching integrity metadata (`latest.json` and `SHA256SUMS`) directly from GitHub. Normal interactive CLI commands also check a local 24-hour cache (`~/.huma/update-check.json`) and print a concise non-intrusive update reminder with changelog highlights on `stderr` when a newer version is available. Set `HUMA_NO_UPDATE_CHECK=1` to silence it (it is automatically suppressed under `--json`, `CI`, and non-TTY streams).
 
 <details>
 <summary>Full CLI Command Reference</summary>

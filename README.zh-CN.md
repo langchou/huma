@@ -75,7 +75,8 @@ curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 前往 [GitHub Releases](https://github.com/langchou/huma/releases/latest) 下载 **`Huma-darwin-arm64.dmg`**（Apple Silicon）或 **`Huma-darwin-x64.dmg`**（Intel）（亦提供 `.zip` 压缩包），打开 `.dmg` 后将 **`Huma.app`** 拖入 `/Applications` 即可使用。
 
 - **零依赖原生 Swift/AppKit 桌面伴侣**：`Huma.app` 内置独立 `huma` CLI 二进制（菜单内支持一键原子安装至 `~/.local/bin/huma`），无需先配置终端环境即可开箱即用。
-- **自动拉起同步与开机自启**：启动即自动拉起空闲感知后台守护进程，提供一键挂载 Cloudflare R2（`huma mount cloudflare`）、实时同步状态、最近会话快捷还原、版本更新提醒以及独立的开机自启管理（`~/Library/LaunchAgents/dev.huma.menubar.plist`）。
+- **应用内原生一键自更新**：配备独立更新窗口，支持双语更新说明、实时下载进度与速率、后台静默暂存、退出时无感安装、3 天稍后提醒与跳过版本、自动检查/下载与镜像偏好设置、CLI 与守护进程同步交接，以及强制 SHA-256 与 `codesign` 校验。
+- **自动拉起同步与开机自启**：启动即自动拉起空闲感知后台守护进程，提供一键挂载 Cloudflare R2（`huma mount cloudflare`）、实时同步状态、最近会话快捷还原以及独立的开机自启管理（`~/Library/LaunchAgents/dev.huma.menubar.plist`）。
 
 <details>
 <summary>其他安装方式（Bun / npm / 源码编译）</summary>
@@ -86,7 +87,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.6 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.7 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译（需 Bun >= 1.3）
@@ -295,10 +296,10 @@ huma checkout v1-spec:my-session-slug --handoff-only
 # 检查新版本并直接查看当前语言的更新内容（不安装）
 huma update --check
 
-# 一键原地升级（强制校验 checksums.txt 的 SHA-256 哈希并原子替换）
+# 一键原地升级（强制校验 SHA256SUMS 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.2.6   # 查看或安装指定发布版本
+huma update --version v0.2.7   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -309,7 +310,7 @@ huma lang zh-CN                # 持久化保存语言偏好至 ~/.huma/config.j
 huma lang auto                 # 恢复跟随系统区域自动检测
 ```
 
-日常交互式命令还会读取 24 小时本地缓存（`~/.huma/update-check.json`），在检测到新版本时向 `stderr` 输出简洁的新版本提醒与核心变更摘要；设置 `HUMA_NO_UPDATE_CHECK=1` 可关闭提醒（在 `--json`、`CI` 及非 TTY 环境下自动静默）。
+`huma update` 优先拉取免 API 限流的 `latest.json` 发布清单（无缝回退 GitHub Releases API），自动通过 `scutil --proxy` 发现 macOS 系统代理（支持 HTTP、HTTPS 及基于 `curl` 回退的 SOCKS5 代理），支持 HTTP `Range` 断点续传与实时下载进度显示，并可通过 `~/.huma/config.json`（`update.mirror`、`update.proxy`）或环境变量 `HUMA_UPDATE_MIRROR` / `HUMA_UPDATE_PROXY` 配置下载镜像与代理（同时始终直连 GitHub 获取 `latest.json` 与 `SHA256SUMS` 以保证校验安全）。日常交互式命令还会读取 24 小时本地缓存（`~/.huma/update-check.json`），在检测到新版本时向 `stderr` 输出简洁的新版本提醒与核心变更摘要；设置 `HUMA_NO_UPDATE_CHECK=1` 可关闭提醒（在 `--json`、`CI` 及非 TTY 环境下自动静默）。
 
 <details>
 <summary>完整命令速查表</summary>

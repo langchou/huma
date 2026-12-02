@@ -2,6 +2,26 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.2.7] - 2026-12-02
+
+<!-- lang:en -->
+### What's New
+
+- **One-click native in-app self-update for macOS (`Huma.app`)**: Added a dedicated Swift/AppKit Update Window displaying bilingual What's New release notes, live download progress and rolling transfer speed, background staging, quit-time silent installation, 3-day snooze and skip-version controls, configurable auto-check / auto-download / mirror preferences persisted in `~/.huma/config.json`, automatic CLI sync (`~/.local/bin/huma`), clean daemon handoff, fail-closed `SHA256SUMS` and `codesign --verify --deep --strict` validation, detached `posix_spawn` atomic bundle swapping with retire-not-delete cleanup, and Rosetta arm64 upgrade detection.
+- **Resilient `huma update` networking and download engine**: Added macOS system proxy auto-discovery via `scutil --proxy` (HTTP, HTTPS, SOCKS5, and bypass rules), transparent `/usr/bin/curl` fallback for SOCKS5 proxies and network resets, rate-limit-free `latest.json` manifest discovery with seamless GitHub Releases API fallback, HTTP `Range` (`206 Partial Content`) resume with `416` recovery and 30-second idle-stall watchdog, live TTY/non-TTY download progress, and optional HTTPS mirror/proxy preferences with automatic direct-GitHub failover while keeping integrity metadata (`latest.json` and `SHA256SUMS`) pinned strictly to canonical GitHub.
+- **Atomic draft-then-publish release pipeline with SLSA provenance**: Upgraded `.github/workflows/release.yml` to build all CLI and macOS app artifacts before creating a draft release, publish unified `SHA256SUMS` and `latest.json` manifests alongside legacy checksums, attach SLSA build provenance attestations, and promote `Latest` strictly by SemVer precedence.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新内容
+
+- **macOS 原生应用内一键自更新（`Huma.app`）**：新增独立 Swift/AppKit 更新窗口，内置双语更新说明展示、实时下载进度与滑动传输速率、后台静默暂存、退出时无感安装、3 天稍后提醒与跳过版本、自动检查/自动下载/镜像地址偏好设置（持久化至 `~/.huma/config.json`）、同步升级 `~/.local/bin/huma` CLI、守护进程平滑交接、严格失败关闭的 `SHA256SUMS` 与 `codesign --verify --deep --strict` 校验、基于 `posix_spawn` 独立会话的原子替换与旧包退役清理，以及 Rosetta 下自动迁移至原生 arm64 安装包。
+- **高可靠 `huma update` 网络与断点续传引擎**：新增基于 macOS `scutil --proxy` 的系统代理自动发现（支持 HTTP、HTTPS、SOCKS5 与绕过列表）、面向 SOCKS5 与断连恢复的 `/usr/bin/curl` 透明回退、免 API 限流的 `latest.json` 静态清单优先探测（无缝回退 GitHub Releases API）、HTTP `Range`（`206 Partial Content`）断点续传与 30 秒空闲停滞看门狗、实时 TTY/非 TTY 进度显示，以及可选 HTTPS 镜像与代理配置（支持自动回退直连 GitHub，同时强制清单与校验文件直连官方 GitHub 以防止镜像篡改）。
+- **原子草稿发布流水线与 SLSA 构建溯源**：升级 `.github/workflows/release.yml`，全部 CLI 与 macOS 安装包构建校验完成后再原子发布正式 Release，统一生成 `SHA256SUMS` 与 `latest.json`（保留旧版校验文件兼容），附带 SLSA 构建溯源证明，并按 SemVer 优先级安全维护 `Latest` 标记。
+<!-- /lang:zh-CN -->
+
 ## [v0.2.6] - 2026-12-02
 
 <!-- lang:en -->

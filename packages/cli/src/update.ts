@@ -637,6 +637,28 @@ interface ReleaseManifestPayload {
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SAFE_CHECKSUMS_FILENAME_REGEX = /^[A-Za-z0-9._-]+$/;
 const SHA256_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
+const CANONICAL_GITHUB_ASSET_HOSTS = new Set([
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "api.github.com",
+]);
+
+function validateManifestAssetUrl(urlString: string, assetName: string, manifestUrl: string): string {
+  const parsed = validateReleaseUrl(urlString, `release manifest asset "${assetName}"`);
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new Error(
+      `Refusing release manifest asset "${assetName}" URL with embedded credentials from ${manifestUrl}.`,
+    );
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!CANONICAL_GITHUB_ASSET_HOSTS.has(hostname) && !LOOPBACK_HOSTS.has(hostname)) {
+    throw new Error(
+      `Refusing untrusted release manifest asset host "${hostname}" for "${assetName}" from ${manifestUrl}.`,
+    );
+  }
+  return parsed.href;
+}
 
 export function validateRepoSlug(raw: string): string {
   const trimmed = raw.trim();
@@ -818,7 +840,9 @@ export function parseReleaseManifest(
       const originalUrl = typeof entry.url === "string" ? entry.url.trim() : "";
       const browserDownloadUrl = context.downloadBase
         ? `${context.downloadBase}/${encodeURIComponent(assetName)}`
-        : originalUrl;
+        : originalUrl
+          ? validateManifestAssetUrl(originalUrl, assetName, context.manifestUrl)
+          : "";
       if (!browserDownloadUrl) {
         continue;
       }
@@ -853,7 +877,11 @@ export function parseReleaseManifest(
       if (parsedManifestUrl && parsedManifestUrl.hostname.toLowerCase() === "github.com") {
         checksumsUrl = `https://github.com/${context.repo}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(checksumsFile)}`;
       } else if (parsedManifestUrl) {
-        checksumsUrl = new URL(encodeURIComponent(checksumsFile), parsedManifestUrl).href;
+        checksumsUrl = validateManifestAssetUrl(
+          new URL(encodeURIComponent(checksumsFile), parsedManifestUrl).href,
+          checksumsFile,
+          context.manifestUrl,
+        );
       } else {
         checksumsUrl = `https://github.com/${context.repo}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(checksumsFile)}`;
       }
@@ -911,55 +939,44 @@ async function tryFetchReleaseManifest(params: {
   readonly locale: UpdateLocale;
   readonly env: Record<string, string | undefined>;
   readonly updateProxy?: string;
-  readonly mirror?: string;
   readonly fetchImpl?: typeof fetch;
 }): Promise<ReleaseInfo | null> {
+  // Security invariant: NEVER route integrity metadata (latest.json) through a third-party mirror.
+  // Always fetch directly from canonical github.com (or explicit test manifestUrl).
   validateReleaseUrl(params.manifestUrl, "release manifest");
-
-  const candidateUrls: string[] = [];
-  if (params.mirror) {
-    const mirrored = rewriteUrlWithMirror(params.manifestUrl, params.mirror);
-    if (mirrored) {
-      candidateUrls.push(mirrored);
-    }
-  }
-  candidateUrls.push(params.manifestUrl);
 
   const headers: Record<string, string> = {
     Accept: "application/json",
     "User-Agent": `huma-cli/${params.currentVersion}`,
   };
 
-  for (const candidateUrl of candidateUrls) {
-    try {
-      const response = await fetchWithSafeRedirects(candidateUrl, {
-        label: "release manifest",
-        headers,
-        timeoutMs: params.timeoutMs,
-        fetchImpl: params.fetchImpl,
-        env: params.env,
-        updateProxy: params.updateProxy,
-        locale: params.locale,
-      });
-      if (!response.ok) {
-        continue;
-      }
-      const rawJson = (await response.json()) as unknown;
-      const parsed = parseReleaseManifest(rawJson, {
-        repo: params.repo,
-        downloadBase: params.downloadBase,
-        manifestUrl: params.manifestUrl,
-      });
-      if (params.requestedTag && normalizeVersion(parsed.version) !== normalizeVersion(params.requestedTag)) {
-        continue;
-      }
-      return parsed;
-    } catch {
-      // Fall through to next candidate or GitHub API fallback
+  try {
+    const response = await fetchWithSafeRedirects(params.manifestUrl, {
+      label: "release manifest",
+      headers,
+      timeoutMs: params.timeoutMs,
+      fetchImpl: params.fetchImpl,
+      env: params.env,
+      updateProxy: params.updateProxy,
+      locale: params.locale,
+    });
+    if (!response.ok) {
+      return null;
     }
+    const rawJson = (await response.json()) as unknown;
+    const parsed = parseReleaseManifest(rawJson, {
+      repo: params.repo,
+      downloadBase: params.downloadBase,
+      manifestUrl: params.manifestUrl,
+    });
+    if (params.requestedTag && normalizeVersion(parsed.version) !== normalizeVersion(params.requestedTag)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    // Fall through to GitHub API fallback
+    return null;
   }
-
-  return null;
 }
 
 export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<ReleaseInfo> {
@@ -977,7 +994,8 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     validateReleaseUrl(downloadBase, "releases download base");
   }
 
-  const explicitManifestRaw = options?.manifestUrl ?? env.HUMA_RELEASES_MANIFEST_URL;
+  const explicitManifestRaw =
+    options?.manifestUrl ?? env.HUMA_RELEASES_MANIFEST_URL ?? env.HUMA_LATEST_MANIFEST_URL;
   const explicitManifestUrl = explicitManifestRaw?.trim() ? explicitManifestRaw.trim() : undefined;
   if (explicitManifestUrl) {
     validateReleaseUrl(explicitManifestUrl, "release manifest");
@@ -1000,7 +1018,7 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     const trimmedVersion = options.version.trim();
     if (!isValidSemver(trimmedVersion)) {
       throw new Error(
-        `Invalid release version "${options.version}": expected a valid semver tag such as v0.2.6.`,
+        `Invalid release version "${options.version}": expected a valid semver tag such as v0.2.7.`,
       );
     }
     requestedTag = toReleaseTag(trimmedVersion);
@@ -1025,7 +1043,6 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
       locale,
       env,
       updateProxy: prefs.proxy,
-      mirror: prefs.mirror,
       fetchImpl,
     });
     if (manifestRelease) {
@@ -1077,7 +1094,6 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
         locale,
         env,
         updateProxy: prefs.proxy,
-        mirror: prefs.mirror,
         fetchImpl,
       });
       if (fallbackRelease) {
@@ -1333,6 +1349,7 @@ async function downloadBytes(
     locale: UpdateLocale;
     onProgress?: (receivedBytes: number, totalBytes: number | null) => void;
     onResetProgress?: () => void;
+    onResolvedSource?: (source: "mirror" | "direct") => void;
   },
 ): Promise<Uint8Array> {
   validateReleaseUrl(url, "asset download");
@@ -1353,6 +1370,7 @@ async function downloadBytes(
     networkErrorHint: translateUpdate("networkErrorHint", options.locale),
     onProgress: options.onProgress,
     onResetProgress: options.onResetProgress,
+    onResolvedSource: options.onResolvedSource,
   });
 
   if (bytes.byteLength === 0) {
@@ -2021,6 +2039,8 @@ export async function performSelfUpdate(
 
   const downloadIdleTimeoutMs = options?.downloadIdleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_STALL_MS;
   let binaryBytes: Uint8Array;
+  const downloadSourceState: { source: "mirror" | "direct" } = { source: "direct" };
+  let actualSha256: string;
   try {
     binaryBytes = await downloadBytes(binaryAsset.browserDownloadUrl, {
       fetchImpl,
@@ -2034,7 +2054,88 @@ export async function performSelfUpdate(
       locale,
       onProgress: (received, total) => progressReporter.update(received, total),
       onResetProgress: () => progressReporter.reset(),
+      onResolvedSource: (source) => {
+        downloadSourceState.source = source;
+      },
     });
+
+    // Security invariant: NEVER fetch checksums manifests (SHA256SUMS / checksums.txt)
+    // through a third-party mirror — always fetch directly from canonical GitHub (or explicit test downloadBase).
+    let usedChecksumsAsset: ReleaseAsset | null = null;
+    let expectedSha256: string | null = null;
+    let lastChecksumsError: unknown = null;
+    for (const candidate of checksumsCandidates) {
+      try {
+        const checksumsBytes = await downloadBytes(candidate.browserDownloadUrl, {
+          fetchImpl,
+          idleTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+          connectTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+          currentVersion,
+          env,
+          updateProxy: prefs.proxy,
+          locale,
+        });
+        const checksumsText = new TextDecoder("utf-8").decode(checksumsBytes);
+        const checksumsMap = parseChecksumsFile(checksumsText);
+        const foundSha = checksumsMap.get(assetName);
+        usedChecksumsAsset = candidate;
+        if (foundSha) {
+          expectedSha256 = foundSha;
+          break;
+        }
+        lastChecksumsError = new Error(
+          `SHA-256 checksum entry for "${assetName}" was not found in ${candidate.name}.`,
+        );
+      } catch (err) {
+        lastChecksumsError = err;
+      }
+    }
+    if (!expectedSha256 || !usedChecksumsAsset) {
+      throw lastChecksumsError instanceof Error
+        ? lastChecksumsError
+        : new Error(`Failed to download checksums file for ${release.tagName}.`);
+    }
+
+    if (binaryAsset.sha256 && binaryAsset.sha256 !== expectedSha256) {
+      throw new Error(
+        `SHA-256 checksum mismatch for ${assetName}: manifest expected ${binaryAsset.sha256}, ${usedChecksumsAsset.name} expected ${expectedSha256}. Aborting update.`,
+      );
+    }
+
+    actualSha256 = computeSha256(binaryBytes);
+
+    // If a third-party mirror returned corrupt/HTML/stale bytes, retry once directly from canonical GitHub.
+    if (expectedSha256 !== actualSha256 && downloadSourceState.source === "mirror") {
+      progressReporter.reset();
+      binaryBytes = await downloadBytes(binaryAsset.browserDownloadUrl, {
+        fetchImpl,
+        idleTimeoutMs: downloadIdleTimeoutMs,
+        connectTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+        expectedSize: binaryAsset.size > 0 ? binaryAsset.size : undefined,
+        currentVersion,
+        env,
+        updateProxy: prefs.proxy,
+        locale,
+        onProgress: (received, total) => progressReporter.update(received, total),
+        onResetProgress: () => progressReporter.reset(),
+        onResolvedSource: (source) => {
+          downloadSourceState.source = source;
+        },
+      });
+      actualSha256 = computeSha256(binaryBytes);
+    }
+
+    if (expectedSha256 !== actualSha256) {
+      throw new Error(
+        `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}. Aborting update.`,
+      );
+    }
+    if (binaryAsset.sha256 && binaryAsset.sha256 !== actualSha256) {
+      throw new Error(
+        `SHA-256 checksum mismatch for ${assetName}: expected ${binaryAsset.sha256}, got ${actualSha256}. Aborting update.`,
+      );
+    }
+
     progressReporter.finish(
       true,
       binaryBytes.byteLength,
@@ -2043,52 +2144,6 @@ export async function performSelfUpdate(
   } catch (err) {
     progressReporter.finish(false);
     throw err;
-  }
-
-  const actualSha256 = computeSha256(binaryBytes);
-
-  let usedChecksumsAsset: ReleaseAsset | null = null;
-  let checksumsBytes: Uint8Array | null = null;
-  let lastChecksumsError: unknown = null;
-  for (const candidate of checksumsCandidates) {
-    try {
-      checksumsBytes = await downloadBytes(candidate.browserDownloadUrl, {
-        fetchImpl,
-        idleTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
-        connectTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
-        currentVersion,
-        env,
-        updateProxy: prefs.proxy,
-        mirrorUrl: prefs.mirror,
-        locale,
-      });
-      usedChecksumsAsset = candidate;
-      break;
-    } catch (err) {
-      lastChecksumsError = err;
-    }
-  }
-  if (!checksumsBytes || !usedChecksumsAsset) {
-    throw lastChecksumsError instanceof Error
-      ? lastChecksumsError
-      : new Error(`Failed to download checksums file for ${release.tagName}.`);
-  }
-
-  const checksumsText = new TextDecoder("utf-8").decode(checksumsBytes);
-  const checksumsMap = parseChecksumsFile(checksumsText);
-  const expectedSha256 = checksumsMap.get(assetName);
-  if (!expectedSha256) {
-    throw new Error(`SHA-256 checksum entry for "${assetName}" was not found in ${usedChecksumsAsset.name}.`);
-  }
-  if (expectedSha256 !== actualSha256) {
-    throw new Error(
-      `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}. Aborting update.`,
-    );
-  }
-  if (binaryAsset.sha256 && binaryAsset.sha256 !== actualSha256) {
-    throw new Error(
-      `SHA-256 checksum mismatch for ${assetName}: expected ${binaryAsset.sha256}, got ${actualSha256}. Aborting update.`,
-    );
   }
   const checksumVerified = true;
 

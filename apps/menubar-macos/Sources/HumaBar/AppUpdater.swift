@@ -21,6 +21,7 @@ struct AppUpdateReleaseInfo: Sendable, Equatable {
     let prerelease: Bool
     let assets: [AppUpdateReleaseAsset]
     let manifestAssetSha256: [String: String]
+    let checksumsFile: String?
 
     init(
         tagName: String,
@@ -31,7 +32,8 @@ struct AppUpdateReleaseInfo: Sendable, Equatable {
         htmlUrl: String,
         prerelease: Bool,
         assets: [AppUpdateReleaseAsset],
-        manifestAssetSha256: [String: String] = [:]
+        manifestAssetSha256: [String: String] = [:],
+        checksumsFile: String? = nil
     ) {
         self.tagName = tagName
         self.version = version
@@ -42,6 +44,7 @@ struct AppUpdateReleaseInfo: Sendable, Equatable {
         self.prerelease = prerelease
         self.assets = assets
         self.manifestAssetSha256 = manifestAssetSha256
+        self.checksumsFile = checksumsFile
     }
 
     func assetSize(for name: String) -> Int64? {
@@ -732,6 +735,8 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
 
     private var redirectCount = 0
     private var rejectionError: AppUpdateError?
+    private var rejectedHttpStatus: Int?
+    private var rejectedHttpUrl: String?
     private var fileHandle: FileHandle?
     private var bytesDownloaded: Int64
     private var totalBytes: Int64?
@@ -808,22 +813,43 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         stallTimer = nil
     }
 
-    private static func parseContentRangeStartAndTotal(_ header: String?) -> (start: Int64, total: Int64?)? {
+    static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64?)? {
         guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
               raw.lowercased().hasPrefix("bytes ") else {
             return nil
         }
         let body = String(raw.dropFirst(6)).trimmingCharacters(in: .whitespaces)
-        let slashParts = body.split(separator: "/", maxSplits: 1)
+        let slashParts = body.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
         guard slashParts.count == 2 else { return nil }
         let rangePart = String(slashParts[0])
         let totalPart = String(slashParts[1])
-        let dashParts = rangePart.split(separator: "-", maxSplits: 1)
-        guard dashParts.count == 2, let start = Int64(dashParts[0]) else {
+        let dashParts = rangePart.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard dashParts.count == 2 else { return nil }
+        let startStr = String(dashParts[0])
+        let endStr = String(dashParts[1])
+        let isAsciiDigits: (String) -> Bool = { str in
+            !str.isEmpty && str.unicodeScalars.allSatisfy { $0.value >= 0x30 && $0.value <= 0x39 }
+        }
+        guard isAsciiDigits(startStr),
+              isAsciiDigits(endStr),
+              let start = Int64(startStr),
+              let end = Int64(endStr),
+              start >= 0,
+              end >= start else {
             return nil
         }
-        let total = (totalPart == "*") ? nil : Int64(totalPart)
-        return (start, total)
+        let total: Int64?
+        if totalPart == "*" {
+            total = nil
+        } else {
+            guard isAsciiDigits(totalPart),
+                  let parsedTotal = Int64(totalPart),
+                  parsedTotal > end else {
+                return nil
+            }
+            total = parsedTotal
+        }
+        return (start, end, total)
     }
 
     func urlSession(
@@ -896,9 +922,27 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         }
 
         guard http.statusCode == 200 || http.statusCode == 206 else {
+            rejectedHttpStatus = http.statusCode
+            rejectedHttpUrl = http.url?.absoluteString ?? dataTask.originalRequest?.url?.absoluteString ?? ""
             lock.unlock()
             completionHandler(.cancel)
             return
+        }
+
+        // Strictly validate HTTP 206 Content-Range BEFORE opening or mutating `.part` on disk.
+        // If initialOffset == 0 or Content-Range fails validation, cancel and trigger a clean retry from byte 0.
+        var validatedRange: (start: Int64, end: Int64, total: Int64?)? = nil
+        if http.statusCode == 206 {
+            let crHeader = http.value(forHTTPHeaderField: "Content-Range")
+            guard initialOffset > 0,
+                  let parsed = Self.parseContentRange(crHeader),
+                  parsed.start == initialOffset else {
+                rangeNotSatisfiable = true
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            validatedRange = parsed
         }
 
         let fm = FileManager.default
@@ -908,24 +952,15 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
 
         do {
             let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: partFilePath))
-            if http.statusCode == 206 && initialOffset > 0 {
-                let crHeader = http.value(forHTTPHeaderField: "Content-Range")
-                if let parsed = Self.parseContentRangeStartAndTotal(crHeader), parsed.start == initialOffset {
-                    try handle.seekToEnd()
-                    bytesDownloaded = initialOffset
-                    if let t = parsed.total, t > 0 {
-                        totalBytes = t
-                    } else if http.expectedContentLength > 0 {
-                        totalBytes = initialOffset + http.expectedContentLength
-                    }
+            if let parsed = validatedRange {
+                try handle.seekToEnd()
+                bytesDownloaded = initialOffset
+                if let t = parsed.total {
+                    totalBytes = t
+                } else if http.expectedContentLength > 0 {
+                    totalBytes = initialOffset + http.expectedContentLength
                 } else {
-                    // Server returned unexpected Content-Range; restart cleanly from 0
-                    try handle.truncate(atOffset: 0)
-                    try handle.seek(toOffset: 0)
-                    bytesDownloaded = 0
-                    if http.expectedContentLength > 0 {
-                        totalBytes = http.expectedContentLength
-                    }
+                    totalBytes = parsed.end + 1
                 }
             } else {
                 // 200 OK (fresh or server ignored Range) -> overwrite from 0
@@ -1007,6 +1042,8 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         let handle = fileHandle
         fileHandle = nil
         let rejected = rejectionError
+        let rejectedStatus = rejectedHttpStatus
+        let rejectedUrl = rejectedHttpUrl
         let wasStalled = stalled
         let was416 = rangeNotSatisfiable
         let ioError = writeError
@@ -1043,6 +1080,22 @@ private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate,
         }
         if let ioErr = ioError {
             onComplete(.fatalFailure(ioErr))
+            return
+        }
+        // Check non-200/206 HTTP response rejection BEFORE `if let err = error`, because
+        // `completionHandler(.cancel)` in `didReceive response` always delivers `NSURLErrorCancelled`.
+        if let statusCode = rejectedStatus {
+            let urlStr = rejectedUrl ?? http?.url?.absoluteString ?? task.originalRequest?.url?.absoluteString ?? ""
+            let httpErr = AppUpdateError.httpError(
+                statusCode: statusCode,
+                detail: HTTPURLResponse.localizedString(forStatusCode: statusCode),
+                url: urlStr
+            )
+            if statusCode == 429 || (500...599).contains(statusCode) {
+                onComplete(.retryableFailure(httpErr, downloaded))
+            } else {
+                onComplete(.fatalFailure(httpErr))
+            }
             return
         }
         if let err = error {
@@ -1193,7 +1246,9 @@ struct AppUpdaterEnvironment: Sendable {
         let rawApiBase = env["HUMA_RELEASES_API_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCustomApi = (rawApiBase?.isEmpty == false)
         let downloadBase = env["HUMA_RELEASES_DOWNLOAD_BASE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let manifestUrl = env["HUMA_LATEST_MANIFEST_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferredManifestUrl = env["HUMA_RELEASES_MANIFEST_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyManifestUrl = env["HUMA_LATEST_MANIFEST_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manifestUrl = (preferredManifestUrl?.isEmpty == false) ? preferredManifestUrl : legacyManifestUrl
         let mirrorUrl = env["HUMA_UPDATE_MIRROR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let humaToken = env["HUMA_GITHUB_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let ghToken = env["GITHUB_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1395,6 +1450,12 @@ final class AppUpdater: Sendable {
     // MARK: - Validation & Date Helpers
 
     private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    private static let canonicalGitHubAssetHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "api.github.com",
+    ]
     private static let urlPathSegmentAllowed: CharacterSet =
         CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
 
@@ -1463,13 +1524,43 @@ final class AppUpdater: Sendable {
         throw AppUpdateError.insecureUrl("\(raw) (only https: or loopback http: is allowed for \(label))")
     }
 
+    static func validateManifestAssetUrl(_ raw: String, assetName: String) throws -> URL {
+        let url = try validateUpdaterUrl(raw, label: "release manifest asset '\(assetName)'")
+        guard url.user == nil, url.password == nil else {
+            throw AppUpdateError.insecureUrl("embedded credentials in manifest asset URL for '\(assetName)'")
+        }
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            throw AppUpdateError.insecureUrl("missing host in manifest asset URL for '\(assetName)'")
+        }
+        guard canonicalGitHubAssetHosts.contains(host) || isLoopbackHost(host) else {
+            throw AppUpdateError.insecureUrl(
+                "untrusted manifest asset host '\(host)' for '\(assetName)'"
+            )
+        }
+        return url
+    }
+
+    static func parseContentRange(_ header: String?) -> (start: Int64, end: Int64, total: Int64?)? {
+        return StreamingDownloadDelegate.parseContentRange(header)
+    }
+
     static func validateMirrorUrl(_ raw: String?) -> String? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
+        if raw.contains("?") || raw.contains("#") {
+            return nil
+        }
+        if raw.unicodeScalars.contains(where: {
+            $0.value <= 0x20 || $0.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains($0)
+        }) {
+            return nil
+        }
         guard let url = try? validateUpdaterUrl(raw, label: "download mirror"),
               url.user == nil,
-              url.password == nil else {
+              url.password == nil,
+              url.query == nil,
+              url.fragment == nil else {
             return nil
         }
         return raw.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
@@ -1477,13 +1568,26 @@ final class AppUpdater: Sendable {
 
     static func applyMirrorPrefix(to targetUrlString: String, mirror: String?) -> URL? {
         guard let cleanMirror = validateMirrorUrl(mirror),
-              let targetUrl = URL(string: targetUrlString),
+              !targetUrlString.unicodeScalars.contains(where: {
+                  $0.value <= 0x20 || $0.value == 0x7F || CharacterSet.whitespacesAndNewlines.contains($0)
+              }),
+              let targetUrl = try? validateUpdaterUrl(targetUrlString, label: "mirror target"),
+              targetUrl.user == nil,
+              targetUrl.password == nil,
+              let scheme = targetUrl.scheme?.lowercased(),
               let host = targetUrl.host?.lowercased() else {
             return nil
         }
         let mirrorIsLoopback = (URL(string: cleanMirror)?.host).map { isLoopbackHost($0) } ?? false
-        let isGitHubDownloadHost = host == "github.com" || host == "objects.githubusercontent.com"
-        guard isGitHubDownloadHost || (mirrorIsLoopback && isLoopbackHost(host)) else {
+        let isGitHubDownloadHost =
+            host == "github.com"
+            || host == "objects.githubusercontent.com"
+            || host == "release-assets.githubusercontent.com"
+        if isGitHubDownloadHost {
+            guard scheme == "https" else { return nil }
+        } else if mirrorIsLoopback && isLoopbackHost(host) {
+            guard scheme == "https" || scheme == "http" else { return nil }
+        } else {
             return nil
         }
         let candidate = "\(cleanMirror)/\(targetUrlString)"
@@ -2345,6 +2449,7 @@ final class AppUpdater: Sendable {
         return try outcome.get()
     }
 
+    @discardableResult
     private func downloadFileResilientSync(
         candidateUrls: [URL],
         to destinationPath: String,
@@ -2354,7 +2459,7 @@ final class AppUpdater: Sendable {
         headers: [String: String],
         cancellationToken: UpdateCancellationToken,
         onPhase: @escaping @Sendable (AppUpdateProgressPhase) -> Void
-    ) throws {
+    ) throws -> Int {
         guard !candidateUrls.isEmpty else {
             throw AppUpdateError.networkError("No download URLs available for \(label)")
         }
@@ -2367,6 +2472,7 @@ final class AppUpdater: Sendable {
         var lastError: AppUpdateError = .networkError("Download failed for \(label)")
 
         for (candidateIdx, candidateUrl) in candidateUrls.enumerated() {
+            let isFinalCandidate = (candidateIdx == candidateUrls.count - 1)
             let initialUrl = try Self.validateUpdaterUrl(candidateUrl.absoluteString, label: label)
             if candidateIdx > 0 {
                 // Switching failover source (e.g. mirror -> direct GitHub): clear partial file for clean start
@@ -2448,10 +2554,19 @@ final class AppUpdater: Sendable {
                 switch outcome {
                 case .completed(let http, _):
                     if let finalUrl = http.url {
-                        _ = try Self.validateUpdaterUrl(finalUrl.absoluteString, label: "redirected \(label)")
-                        if initialUrl.scheme?.lowercased() == "https" && finalUrl.scheme?.lowercased() != "https" {
+                        do {
+                            _ = try Self.validateUpdaterUrl(finalUrl.absoluteString, label: "redirected \(label)")
+                            if initialUrl.scheme?.lowercased() == "https" && finalUrl.scheme?.lowercased() != "https" {
+                                throw AppUpdateError.protocolDowngrade(from: initialUrl.absoluteString, to: finalUrl.absoluteString)
+                            }
+                        } catch let err as AppUpdateError {
                             try? fm.removeItem(atPath: partPath)
-                            throw AppUpdateError.protocolDowngrade(from: initialUrl.absoluteString, to: finalUrl.absoluteString)
+                            if isFinalCandidate {
+                                throw err
+                            }
+                            lastError = err
+                            attempt = maxAttempts + 1
+                            break
                         }
                     }
                     var finalStat = stat()
@@ -2459,18 +2574,24 @@ final class AppUpdater: Sendable {
                           (finalStat.st_mode & S_IFMT) == S_IFREG,
                           finalStat.st_size > 0 else {
                         try? fm.removeItem(atPath: partPath)
-                        throw AppUpdateError.emptyDownload(label)
+                        if isFinalCandidate {
+                            throw AppUpdateError.emptyDownload(label)
+                        }
+                        lastError = .emptyDownload(label)
+                        attempt = maxAttempts + 1
+                        break
                     }
                     if fm.fileExists(atPath: destinationPath) {
                         try? fm.removeItem(atPath: destinationPath)
                     }
                     try fm.moveItem(atPath: partPath, toPath: destinationPath)
-                    return
+                    return candidateIdx
 
                 case .rangeNotSatisfiable:
-                    // HTTP 416: truncate partial file and retry immediately from byte 0
+                    // HTTP 416 or invalid/mismatched 206 Content-Range: delete partial file and retry cleanly from byte 0
                     try? fm.removeItem(atPath: partPath)
                     speedTracker.reset()
+                    lastError = .networkError("Invalid or unsatisfiable byte range response for \(label)")
                     if !rangeResetUsed {
                         rangeResetUsed = true
                         continue
@@ -2506,15 +2627,30 @@ final class AppUpdater: Sendable {
                     }
                     if case .protocolDowngrade = err {
                         try? fm.removeItem(atPath: partPath)
-                        throw err
+                        if isFinalCandidate {
+                            throw err
+                        }
+                        lastError = err
+                        attempt = maxAttempts + 1
+                        break
                     }
                     if case .insecureUrl = err {
                         try? fm.removeItem(atPath: partPath)
-                        throw err
+                        if isFinalCandidate {
+                            throw err
+                        }
+                        lastError = err
+                        attempt = maxAttempts + 1
+                        break
                     }
                     if case .tooManyRedirects = err {
                         try? fm.removeItem(atPath: partPath)
-                        throw err
+                        if isFinalCandidate {
+                            throw err
+                        }
+                        lastError = err
+                        attempt = maxAttempts + 1
+                        break
                     }
                     lastError = err
                     attempt = maxAttempts + 1
@@ -2561,15 +2697,31 @@ final class AppUpdater: Sendable {
             throw AppUpdateError.invalidMetadata("Malformed latest.json payload: \(error.localizedDescription)")
         }
 
-        let rawTag = payload.tag?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawVersion = payload.version?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tagOrVersion = (rawTag?.isEmpty == false) ? rawTag! : (rawVersion ?? "")
-        guard !tagOrVersion.isEmpty, isValidSemver(tagOrVersion) else {
-            throw AppUpdateError.invalidMetadata("latest.json missing valid SemVer version/tag")
+        if let schemaVersion = payload.schemaVersion, schemaVersion != 1 {
+            throw AppUpdateError.invalidMetadata("Unsupported latest.json schemaVersion \(schemaVersion)")
         }
 
-        let version = normalizeSemver((rawVersion?.isEmpty == false && isValidSemver(rawVersion!)) ? rawVersion! : tagOrVersion)
-        let tagName = (rawTag?.isEmpty == false) ? rawTag! : "v\(version)"
+        let rawTag = payload.tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawVersion = payload.version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTag = (rawTag?.isEmpty == false)
+        let hasVersion = (rawVersion?.isEmpty == false)
+        guard hasTag || hasVersion else {
+            throw AppUpdateError.invalidMetadata("latest.json missing valid SemVer version/tag")
+        }
+        if hasVersion, !isValidSemver(rawVersion!) {
+            throw AppUpdateError.invalidMetadata("Invalid latest.json version '\(rawVersion!)'")
+        }
+        if hasTag, !isValidSemver(rawTag!) {
+            throw AppUpdateError.invalidMetadata("Invalid latest.json tag '\(rawTag!)'")
+        }
+
+        let version = normalizeSemver(hasVersion ? rawVersion! : rawTag!)
+        if hasTag, normalizeSemver(rawTag!) != version {
+            throw AppUpdateError.invalidMetadata(
+                "Mismatched latest.json version '\(version)' and tag '\(rawTag!)'"
+            )
+        }
+        let tagName = hasTag ? rawTag! : "v\(version)"
         let name = (payload.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? payload.name!.trimmingCharacters(in: .whitespacesAndNewlines)
             : "Huma \(tagName)"
@@ -2621,7 +2773,8 @@ final class AppUpdater: Sendable {
                 }
                 assetUrl = "\(dlBase)/\(encoded)"
             } else if let direct = info.url?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
-                assetUrl = direct
+                let validated = try Self.validateManifestAssetUrl(direct, assetName: assetName)
+                assetUrl = validated.absoluteString
             } else {
                 continue
             }
@@ -2646,17 +2799,29 @@ final class AppUpdater: Sendable {
         }
 
         // Ensure checksums manifest URL (e.g. SHA256SUMS) is wired for fail-closed verification
-        let checksumFile = (payload.checksumsFile?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? payload.checksumsFile!.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSafeChecksumsFilename: (String) -> Bool = { candidate in
+            guard !candidate.isEmpty, candidate != ".", candidate != ".." else { return false }
+            return candidate.unicodeScalars.allSatisfy { s in
+                (s.value >= 0x30 && s.value <= 0x39)
+                    || (s.value >= 0x41 && s.value <= 0x5A)
+                    || (s.value >= 0x61 && s.value <= 0x7A)
+                    || s == "." || s == "_" || s == "-"
+            }
+        }
+        let rawChecksumFile = payload.checksumsFile?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let checksumFile = isSafeChecksumsFilename(rawChecksumFile)
+            ? rawChecksumFile
             : Self.unifiedChecksumsAssetName
-        if !checksumFile.contains("/"), !checksumFile.contains("\\"),
-           !assets.contains(where: { $0.name == checksumFile }),
+        if !assets.contains(where: { $0.name == checksumFile }),
            let encodedChecksum = checksumFile.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) {
             let baseForChecksums = downloadBase
                 ?? sampleAssetParentBase
                 ?? manifestSourceUrl.deletingLastPathComponent().absoluteString
                     .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
             let checksumUrl = "\(baseForChecksums)/\(encodedChecksum)"
+            if downloadBase == nil {
+                _ = try Self.validateManifestAssetUrl(checksumUrl, assetName: checksumFile)
+            }
             assets.append(
                 AppUpdateReleaseAsset(
                     name: checksumFile,
@@ -2667,6 +2832,8 @@ final class AppUpdater: Sendable {
             )
         }
 
+        let isPrerelease = parseSemver(version)?.prerelease.isEmpty == false
+
         return AppUpdateReleaseInfo(
             tagName: tagName,
             version: version,
@@ -2674,9 +2841,10 @@ final class AppUpdater: Sendable {
             body: body,
             publishedAt: publishedAt,
             htmlUrl: htmlUrl,
-            prerelease: false,
+            prerelease: isPrerelease,
             assets: assets,
-            manifestAssetSha256: manifestShaMap
+            manifestAssetSha256: manifestShaMap,
+            checksumsFile: checksumFile
         )
     }
 
@@ -2971,14 +3139,27 @@ final class AppUpdater: Sendable {
     private func fetchExpectedSha256(
         release: AppUpdateReleaseInfo,
         targetAssetName: String,
-        headers: [String: String],
-        mirrorUrl: String?
+        headers: [String: String]
     ) throws -> String {
-        // Support unified SHA256SUMS first, then legacy checksums-macos-app.txt (still strictly fail-closed)
-        let checksumCandidates: [AppUpdateReleaseAsset] = [
-            release.assets.first(where: { $0.name == Self.unifiedChecksumsAssetName }),
-            release.assets.first(where: { $0.name == Self.legacyChecksumsAssetName }),
-        ].compactMap { $0 }
+        // Security invariant: NEVER route integrity metadata (SHA256SUMS / checksums-macos-app.txt /
+        // custom manifest checksumsFile) through third-party download mirrors — always fetch directly
+        // from canonical GitHub (or explicit test downloadBase).
+        var preferredNames: [String] = []
+        if let customChecksums = release.checksumsFile?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customChecksums.isEmpty {
+            preferredNames.append(customChecksums)
+        }
+        preferredNames.append(Self.unifiedChecksumsAssetName)
+        preferredNames.append(Self.legacyChecksumsAssetName)
+
+        var seenNames = Set<String>()
+        var checksumCandidates: [AppUpdateReleaseAsset] = []
+        for name in preferredNames {
+            guard seenNames.insert(name).inserted else { continue }
+            if let asset = release.assets.first(where: { $0.name == name }) {
+                checksumCandidates.append(asset)
+            }
+        }
 
         guard !checksumCandidates.isEmpty else {
             throw AppUpdateError.missingChecksumFile("\(Self.unifiedChecksumsAssetName) / \(Self.legacyChecksumsAssetName)")
@@ -2987,42 +3168,27 @@ final class AppUpdater: Sendable {
         var lastError: AppUpdateError? = nil
         for candidate in checksumCandidates {
             let directUrl = try Self.validateUpdaterUrl(candidate.browserDownloadUrl, label: candidate.name)
-            var urlsToTry: [URL] = []
-            if let mirrored = Self.applyMirrorPrefix(to: directUrl.absoluteString, mirror: mirrorUrl) {
-                urlsToTry.append(mirrored)
-            }
-            urlsToTry.append(directUrl)
-
-            var fetchedText: String? = nil
-            for url in urlsToTry {
-                do {
-                    let (data, http) = try fetchDataSync(
-                        url: url,
-                        label: candidate.name,
-                        headers: headers,
-                        timeout: 30.0,
-                        maxBytes: Self.maxChecksumsFileBytes
-                    )
-                    if (200...299).contains(http.statusCode),
-                       let text = String(data: data, encoding: .utf8),
-                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        fetchedText = text
-                        break
-                    }
+            do {
+                let (data, http) = try fetchDataSync(
+                    url: directUrl,
+                    label: candidate.name,
+                    headers: headers,
+                    timeout: 30.0,
+                    maxBytes: Self.maxChecksumsFileBytes
+                )
+                guard (200...299).contains(http.statusCode) else {
                     lastError = .httpError(
                         statusCode: http.statusCode,
                         detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
-                        url: url.absoluteString
+                        url: directUrl.absoluteString
                     )
-                } catch let err as AppUpdateError {
-                    if case .protocolDowngrade = err { throw err }
-                    if case .insecureUrl = err { throw err }
-                    if case .tooManyRedirects = err { throw err }
-                    lastError = err
+                    continue
                 }
-            }
-
-            if let checksumText = fetchedText {
+                guard let checksumText = String(data: data, encoding: .utf8),
+                      !checksumText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    lastError = .emptyDownload(candidate.name)
+                    continue
+                }
                 let checksums = Self.parseChecksumsFile(checksumText)
                 if let expectedSha256 = checksums[targetAssetName] {
                     // Defense-in-depth: if latest.json also specified a sha256, both must agree
@@ -3033,6 +3199,12 @@ final class AppUpdater: Sendable {
                     return expectedSha256
                 }
                 lastError = .missingChecksumEntry(assetName: targetAssetName)
+            } catch let err as AppUpdateError {
+                if case .protocolDowngrade = err { throw err }
+                if case .insecureUrl = err { throw err }
+                if case .tooManyRedirects = err { throw err }
+                if case .checksumMismatch = err { throw err }
+                lastError = err
             }
         }
 
@@ -3069,12 +3241,11 @@ final class AppUpdater: Sendable {
 
         let baseHeaders = ["User-Agent": "Huma.app/\(config.currentVersion)"]
 
-        // 1. Fail-closed checksum manifest download & lookup (SHA256SUMS or checksums-macos-app.txt)
+        // 1. Fail-closed checksum manifest download & lookup (ALWAYS direct from canonical GitHub, never mirror)
         let expectedSha256 = try fetchExpectedSha256(
             release: release,
             targetAssetName: targetAssetName,
-            headers: baseHeaders,
-            mirrorUrl: effectiveMirror
+            headers: baseHeaders
         )
 
         if cancellationToken.isCancelled {
@@ -3104,7 +3275,7 @@ final class AppUpdater: Sendable {
             maxAttempts: updaterEnv.retryBackoffSeconds.count + 1
         )))
 
-        try downloadFileResilientSync(
+        let winningCandidateIdx = try downloadFileResilientSync(
             candidateUrls: candidateZipUrls,
             to: zipPath,
             label: targetAssetName,
@@ -3120,8 +3291,36 @@ final class AppUpdater: Sendable {
         }
 
         // 4. Streaming SHA-256 verification via CryptoKit.SHA256
+        //    If a third-party mirror returned an HTTP 200 corrupt/HTML page, automatically retry once directly from GitHub.
         onProgress(.verifying(version: release.version))
-        let actualSha256 = try Self.computeStreamingSha256(fileURL: URL(fileURLWithPath: zipPath))
+        var actualSha256 = try Self.computeStreamingSha256(fileURL: URL(fileURLWithPath: zipPath))
+        if actualSha256 != expectedSha256 && winningCandidateIdx < candidateZipUrls.count - 1 {
+            try? FileManager.default.removeItem(atPath: zipPath)
+            try? FileManager.default.removeItem(atPath: zipPath + ".part")
+            onProgress(.downloading(DownloadProgressSnapshot(
+                version: release.version,
+                bytesDownloaded: 0,
+                totalBytes: expectedSize,
+                bytesPerSecond: 0,
+                attempt: 1,
+                maxAttempts: updaterEnv.retryBackoffSeconds.count + 1
+            )))
+            _ = try downloadFileResilientSync(
+                candidateUrls: [directZipUrl],
+                to: zipPath,
+                label: targetAssetName,
+                version: release.version,
+                expectedTotalBytes: expectedSize,
+                headers: baseHeaders,
+                cancellationToken: cancellationToken,
+                onPhase: onProgress
+            )
+            if cancellationToken.isCancelled {
+                throw AppUpdateError.cancelled
+            }
+            onProgress(.verifying(version: release.version))
+            actualSha256 = try Self.computeStreamingSha256(fileURL: URL(fileURLWithPath: zipPath))
+        }
         guard actualSha256 == expectedSha256 else {
             throw AppUpdateError.checksumMismatch(expected: expectedSha256, actual: actualSha256)
         }
@@ -3290,18 +3489,27 @@ final class AppUpdater: Sendable {
         }
         let readFd = pipeFds[0]
         var writeFd = pipeFds[1]
-        if writeFd == 3 {
-            let moved = fcntl(writeFd, F_DUPFD_CLOEXEC, 4)
-            close(writeFd)
-            guard moved >= 4 else {
-                close(readFd)
-                throw AppUpdateError.swapLaunchFailed("fcntl(F_DUPFD_CLOEXEC) failed with errno \(errno)")
-            }
-            writeFd = moved
-        }
         defer {
             if readFd >= 0 { close(readFd) }
             if writeFd >= 0 { close(writeFd) }
+        }
+        guard fcntl(readFd, F_SETFD, FD_CLOEXEC) == 0 else {
+            let err = errno
+            throw AppUpdateError.swapLaunchFailed("fcntl(readFd, F_SETFD, FD_CLOEXEC) failed with errno \(err)")
+        }
+        guard fcntl(writeFd, F_SETFD, FD_CLOEXEC) == 0 else {
+            let err = errno
+            throw AppUpdateError.swapLaunchFailed("fcntl(writeFd, F_SETFD, FD_CLOEXEC) failed with errno \(err)")
+        }
+        if writeFd <= 3 {
+            let moved = fcntl(writeFd, F_DUPFD_CLOEXEC, 4)
+            let dupErr = errno
+            close(writeFd)
+            writeFd = -1
+            guard moved >= 4 else {
+                throw AppUpdateError.swapLaunchFailed("fcntl(F_DUPFD_CLOEXEC) failed with errno \(dupErr)")
+            }
+            writeFd = moved
         }
 
         // Spawn via posix_spawn with POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT so the
@@ -3397,6 +3605,8 @@ final class AppUpdater: Sendable {
         }
 
         _ = kill(childPid, SIGKILL)
+        var killStatus: Int32 = 0
+        while waitpid(childPid, &killStatus, 0) < 0 && errno == EINTR {}
         throw AppUpdateError.swapLaunchFailed("Detached swap helper (pid \(childPid)) failed fd-3 readiness handshake")
     }
 }

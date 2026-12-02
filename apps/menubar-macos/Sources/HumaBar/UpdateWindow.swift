@@ -331,12 +331,16 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate, NSText
 
     func update(state: UpdateWindowState, l10n: L10n, preferences: UpdatePreferences) {
         let localeChanged = (self.l10n.locale != l10n.locale)
+        let stateChanged = (self.currentState != state)
         self.l10n = l10n
-        self.currentState = state
         if self.preferences != preferences || localeChanged {
             self.preferences = preferences
             syncPreferencesUI()
         }
+        if !stateChanged && !localeChanged {
+            return
+        }
+        self.currentState = state
         window?.title = l10n.updateWindowTitle
         if localeChanged {
             renderedBodyKind = ""

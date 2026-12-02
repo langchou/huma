@@ -708,19 +708,114 @@ let parsedManifest = try AppUpdater.parseLatestManifestData(
 )
 assertEq(parsedManifest.version, "0.2.7", "manifest version")
 assertEq(parsedManifest.tagName, "v0.2.7", "manifest tag")
+assertEq(parsedManifest.prerelease, false, "stable manifest prerelease == false")
+assertEq(parsedManifest.checksumsFile, "SHA256SUMS", "manifest checksumsFile preserved")
 assertEq(parsedManifest.manifestAssetSha256["Huma-darwin-arm64.zip"], sampleSha, "manifest sha256 recorded")
 assertTrue(parsedManifest.assets.contains { $0.name == "SHA256SUMS" && $0.browserDownloadUrl.hasSuffix("/SHA256SUMS") }, "SHA256SUMS asset wired")
 assertTrue(AppUpdater.extractLocalizedReleaseNotes(parsedManifest.body, locale: .zhCN).contains("支持静态清单"), "manifest zh-CN notes")
 assertTrue(AppUpdater.extractLocalizedReleaseNotes(parsedManifest.body, locale: .en).contains("Static manifest support"), "manifest en notes")
 
-// 14. Mirror validation & prefix rewriting
+// 13b. P0 #1 + P1 #6: parseLatestManifestData rejects untrusted asset hosts, unsupported schemaVersion, tag/version mismatch, and derives prerelease
+let evilHostManifest = """
+{
+  "schemaVersion": 1,
+  "version": "0.2.7",
+  "tag": "v0.2.7",
+  "assets": {
+    "Huma-darwin-arm64.zip": {
+      "url": "https://evil.example.com/Huma-darwin-arm64.zip",
+      "size": 100
+    }
+  }
+}
+"""
+do {
+    _ = try AppUpdater.parseLatestManifestData(
+        Data(evilHostManifest.utf8),
+        repo: "langchou/huma",
+        manifestSourceUrl: URL(string: "https://github.com/langchou/huma/releases/latest/download/latest.json")!
+    )
+    assertTrue(false, "untrusted manifest asset host must be rejected")
+} catch let err as AppUpdateError {
+    if case .insecureUrl = err {} else { assertTrue(false, "expected insecureUrl for untrusted manifest asset host, got \\(err)") }
+}
+
+let badSchemaManifest = #"{"schemaVersion":2,"version":"0.2.7","tag":"v0.2.7","assets":{}}"#
+do {
+    _ = try AppUpdater.parseLatestManifestData(
+        Data(badSchemaManifest.utf8),
+        repo: "langchou/huma",
+        manifestSourceUrl: URL(string: "https://github.com/langchou/huma/releases/latest/download/latest.json")!
+    )
+    assertTrue(false, "schemaVersion 2 must be rejected")
+} catch let err as AppUpdateError {
+    if case .invalidMetadata = err {} else { assertTrue(false, "expected invalidMetadata for schemaVersion 2, got \\(err)") }
+}
+
+let mismatchManifest = #"{"schemaVersion":1,"version":"0.2.7","tag":"v0.9.9","assets":{}}"#
+do {
+    _ = try AppUpdater.parseLatestManifestData(
+        Data(mismatchManifest.utf8),
+        repo: "langchou/huma",
+        manifestSourceUrl: URL(string: "https://github.com/langchou/huma/releases/latest/download/latest.json")!
+    )
+    assertTrue(false, "mismatched tag/version must be rejected")
+} catch let err as AppUpdateError {
+    if case .invalidMetadata = err {} else { assertTrue(false, "expected invalidMetadata for tag/version mismatch, got \\(err)") }
+}
+
+let prereleaseManifest = #"{"schemaVersion":1,"version":"0.2.8-rc.1","tag":"v0.2.8-rc.1","checksumsFile":"CUSTOM_SUMS","assets":{"Huma-darwin-arm64.zip":{"url":"https://release-assets.githubusercontent.com/langchou/huma/Huma-darwin-arm64.zip","size":100}}}"#
+let parsedPrerelease = try AppUpdater.parseLatestManifestData(
+    Data(prereleaseManifest.utf8),
+    repo: "langchou/huma",
+    manifestSourceUrl: URL(string: "https://github.com/langchou/huma/releases/latest/download/latest.json")!
+)
+assertEq(parsedPrerelease.prerelease, true, "prerelease derived from semver")
+assertEq(parsedPrerelease.checksumsFile, "CUSTOM_SUMS", "custom checksumsFile stored")
+
+// 13c. P0 #3: Strict Content-Range validation
+let validCr = AppUpdater.parseContentRange("bytes 10-19/100")
+assertEq(validCr?.start, 10, "valid CR start")
+assertEq(validCr?.end, 19, "valid CR end")
+assertEq(validCr?.total, 100, "valid CR total")
+let openCr = AppUpdater.parseContentRange("bytes 10-19/*")
+assertEq(openCr?.start, 10, "open CR start")
+assertTrue(openCr?.total == nil, "open CR total nil")
+assertTrue(AppUpdater.parseContentRange("bytes 20-10/100") == nil, "CR end < start rejected")
+assertTrue(AppUpdater.parseContentRange("bytes 10-19/15") == nil, "CR total <= end rejected")
+assertTrue(AppUpdater.parseContentRange("bytes 10-19/abc") == nil, "CR non-numeric total rejected")
+assertTrue(AppUpdater.parseContentRange("bytes -1-10/100") == nil, "CR negative start rejected")
+
+// 13d. P2 #3: HUMA_RELEASES_MANIFEST_URL preferred over HUMA_LATEST_MANIFEST_URL
+let envBoth = AppUpdaterEnvironment.fromProcessEnvironment([
+    "HUMA_RELEASES_MANIFEST_URL": "https://github.com/langchou/huma/releases/download/v0.2.7/latest.json",
+    "HUMA_LATEST_MANIFEST_URL": "https://github.com/langchou/huma/releases/download/v0.2.6/latest.json",
+])
+assertEq(envBoth.latestManifestUrl, "https://github.com/langchou/huma/releases/download/v0.2.7/latest.json", "HUMA_RELEASES_MANIFEST_URL preferred")
+let envLegacy = AppUpdaterEnvironment.fromProcessEnvironment([
+    "HUMA_LATEST_MANIFEST_URL": "https://github.com/langchou/huma/releases/download/v0.2.6/latest.json",
+])
+assertEq(envLegacy.latestManifestUrl, "https://github.com/langchou/huma/releases/download/v0.2.6/latest.json", "HUMA_LATEST_MANIFEST_URL fallback")
+
+// 14. Mirror validation & prefix rewriting (P1 #3 smuggling & targetUrl credentials checks)
 assertTrue(AppUpdater.validateMirrorUrl("http://evil.example.com") == nil, "non-https mirror rejected")
 assertTrue(AppUpdater.validateMirrorUrl("https://user:pass@mirror.example.com") == nil, "credentialed mirror rejected")
+assertTrue(AppUpdater.validateMirrorUrl("https://mirror.example.com/p?") == nil, "bare query mirror rejected")
+assertTrue(AppUpdater.validateMirrorUrl("https://mirror.example.com/p#") == nil, "bare fragment mirror rejected")
+assertTrue(AppUpdater.validateMirrorUrl("https://mirror.example.com/with space") == nil, "space in mirror rejected")
 assertEq(AppUpdater.validateMirrorUrl("https://mirror.example.com/"), "https://mirror.example.com", "https mirror normalized")
 assertEq(
     AppUpdater.applyMirrorPrefix(to: "https://github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip", mirror: "https://mirror.example.com")?.absoluteString,
     "https://mirror.example.com/https://github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip",
     "mirror prefix rewrites github.com URL"
+)
+assertTrue(
+    AppUpdater.applyMirrorPrefix(to: "https://user:pass@github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip", mirror: "https://mirror.example.com") == nil,
+    "mirror prefix rejects credentialed targetUrl"
+)
+assertTrue(
+    AppUpdater.applyMirrorPrefix(to: "http://github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip", mirror: "https://mirror.example.com") == nil,
+    "mirror prefix rejects non-https github targetUrl"
 )
 
 // 15. Preferences persistence (preserves unrelated config.json keys) + 3-day snooze + version skip
@@ -964,6 +1059,8 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
     type ScenarioMode =
       | "valid"
       | "valid-latest-json-sha256sums-range"
+      | "zip-404"
+      | "bad-206-then-200"
       | "bad-sha256"
       | "missing-checksum-file"
       | "missing-checksum-entry"
@@ -978,14 +1075,34 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
     let mode: ScenarioMode = "valid";
     let rangeResumeDropOnce = true;
     let sawRangeRequestHeader = false;
+    let bad206Stage = 0;
+    let sawResetAfterBad206WithoutRange = false;
+    let directZip404Hits = 0;
     let brokenMirrorHits = 0;
+    let brokenMirrorPaths: string[] = [];
+    let mirrorBehavior: "502" | "404" | "corrupt-html-200" | "insecure-redirect" = "502";
 
-    // Broken mirror server returning 502 to prove seamless mirror -> direct failover
+    // Broken/hostile mirror server to prove mirror isolation, immediate 404 failover,
+    // corrupt HTTP 200 HTML failover, and redirect security failover to direct origin.
     const brokenMirrorServer = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      fetch(): Response {
+      fetch(req): Response {
         brokenMirrorHits += 1;
+        brokenMirrorPaths.push(new URL(req.url).pathname);
+        if (mirrorBehavior === "404") {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (mirrorBehavior === "corrupt-html-200") {
+          const html = "<html><body>Mirror blocked</body></html>";
+          return new Response(html, {
+            status: 200,
+            headers: { "Content-Type": "text/html", "Content-Length": String(html.length) },
+          });
+        }
+        if (mirrorBehavior === "insecure-redirect") {
+          return Response.redirect("http://example.com/evil-mirror.zip", 302);
+        }
         return new Response("Bad Gateway", { status: 502 });
       },
     });
@@ -1019,6 +1136,7 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
             return Response.redirect("http://example.com/evil-release.json", 302);
           }
 
+          const realZipSize = readFileSync(validPkg.zipPath).byteLength;
           const assets: Array<{
             name: string;
             browser_download_url: string;
@@ -1028,7 +1146,7 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
             {
               name: targetAssetName,
               browser_download_url: `${origin}/assets/${targetAssetName}`,
-              size: 1024,
+              size: mode === "bad-206-then-200" ? realZipSize : 1024,
               content_type: "application/zip",
             },
           ];
@@ -1107,6 +1225,60 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
         }
 
         if (url.pathname === `/assets/${targetAssetName}`) {
+          if (mode === "zip-404") {
+            directZip404Hits += 1;
+            return new Response("Not Found", { status: 404 });
+          }
+
+          if (mode === "bad-206-then-200") {
+            const fullBytes = readFileSync(validPkg.zipPath);
+            const total = fullBytes.byteLength;
+            const rangeHeader = req.headers.get("range");
+            bad206Stage += 1;
+            if (bad206Stage === 1) {
+              // Drop mid-stream so client retains `.part` and attempts Range resume
+              const half = Math.max(1024, Math.floor(total / 2));
+              const firstHalf = fullBytes.subarray(0, half);
+              const truncatedStream = new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  controller.enqueue(firstHalf);
+                  await Bun.sleep(20);
+                  controller.close();
+                },
+              });
+              return new Response(truncatedStream, {
+                status: 200,
+                headers: {
+                  "Content-Type": "application/zip",
+                  "Content-Length": String(total),
+                },
+              });
+            }
+            if (bad206Stage === 2 && rangeHeader) {
+              // Return HTTP 206 with bogus mismatched Content-Range; client MUST NOT corrupt `.part`
+              // and MUST delete `.part` and retry cleanly from byte 0 without `Range`.
+              const badSlice = fullBytes.subarray(128, 256);
+              return new Response(badSlice, {
+                status: 206,
+                headers: {
+                  "Content-Type": "application/zip",
+                  "Content-Length": String(badSlice.byteLength),
+                  "Content-Range": `bytes 999999-1000126/${total}`,
+                },
+              });
+            }
+            if (!rangeHeader) {
+              sawResetAfterBad206WithoutRange = true;
+            }
+            return new Response(fullBytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/zip",
+                "Content-Length": String(total),
+              },
+            });
+          }
+
           if (mode === "valid-latest-json-sha256sums-range") {
             const fullBytes = readFileSync(validPkg.zipPath);
             const total = fullBytes.byteLength;
@@ -1340,13 +1512,135 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
       expect(runChecked([localCliPath], "local cli untouched").trim()).toBe("0.2.6");
     }
 
+    // --- 3b. Audit P0/P1 regression scenarios ---
+    // (a) P0 #2: Direct HTTP 404 surfaces true `HTTP 404` immediately (NOT retryable `"cancelled"`!)
+    mode = "zip-404";
+    directZip404Hits = 0;
+    const direct404Res = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        targetAppPath,
+        "--no-relaunch",
+      ],
+      {
+        ...baseEnv,
+        HUMA_LANG: "en",
+        HUMA_UPDATE_RETRY_DELAY_MS: "20",
+      },
+    );
+    expect(direct404Res.exitCode).not.toBe(0);
+    expect(direct404Res.stderr).toMatch(/404/);
+    expect(direct404Res.stderr.toLowerCase()).not.toContain("cancelled");
+    expect(directZip404Hits).toBe(1);
+
+    // (b) P0 #1 + P0 #2 + P0 #3: Mirror 404 fails over immediately in 1 hit (never receives SHA256SUMS),
+    //     and bad HTTP 206 Content-Range resets `.part` cleanly and succeeds from byte 0!
+    const bad206Dir = join(workDir, "install-bad206");
+    mkdirSync(bad206Dir, { recursive: true });
+    const bad206Target = buildMockSignedAppBundle({
+      parentDir: bad206Dir,
+      executableSourcePath: compiledBin,
+      version: "0.2.6",
+      bundleId: "dev.huma.menubar",
+    });
+    mode = "bad-206-then-200";
+    mirrorBehavior = "404";
+    brokenMirrorHits = 0;
+    brokenMirrorPaths = [];
+    bad206Stage = 0;
+    sawResetAfterBad206WithoutRange = false;
+    const bad206Res = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        bad206Target.appPath,
+        "--no-relaunch",
+      ],
+      {
+        ...baseEnv,
+        HUMA_LANG: "en",
+        HUMA_UPDATE_MIRROR: `http://127.0.0.1:${brokenMirrorServer.port}`,
+        HUMA_UPDATE_RETRY_DELAY_MS: "20",
+      },
+    );
+    if (bad206Res.exitCode !== 0) {
+      throw new Error(`bad206Res failed (exit ${bad206Res.exitCode}):\nSTDOUT:\n${bad206Res.stdout}\nSTDERR:\n${bad206Res.stderr}`);
+    }
+    expect(bad206Res.exitCode).toBe(0);
+    expect(brokenMirrorHits).toBe(1);
+    expect(brokenMirrorPaths.some((p) => p.includes("checksums") || p.includes("SHA256SUMS") || p.includes("latest.json"))).toBe(false);
+    expect(sawResetAfterBad206WithoutRange).toBe(true);
+
+    // (c) P1 #4: Mirror HTTP 200 corrupt/HTML page triggers SHA-256 failover directly to canonical origin
+    const htmlMirrorDir = join(workDir, "install-html-mirror");
+    mkdirSync(htmlMirrorDir, { recursive: true });
+    const htmlMirrorTarget = buildMockSignedAppBundle({
+      parentDir: htmlMirrorDir,
+      executableSourcePath: compiledBin,
+      version: "0.2.6",
+      bundleId: "dev.huma.menubar",
+    });
+    mode = "valid";
+    mirrorBehavior = "corrupt-html-200";
+    brokenMirrorHits = 0;
+    brokenMirrorPaths = [];
+    const htmlMirrorRes = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        htmlMirrorTarget.appPath,
+        "--no-relaunch",
+      ],
+      {
+        ...baseEnv,
+        HUMA_LANG: "en",
+        HUMA_UPDATE_MIRROR: `http://127.0.0.1:${brokenMirrorServer.port}`,
+        HUMA_UPDATE_RETRY_DELAY_MS: "20",
+      },
+    );
+    expect(htmlMirrorRes.exitCode).toBe(0);
+    expect(brokenMirrorHits).toBe(1);
+    expect(brokenMirrorPaths.some((p) => p.includes("checksums") || p.includes("SHA256SUMS"))).toBe(false);
+
+    // (d) P1 #4: Mirror insecure redirect (302 -> http://example.com) fails over cleanly to direct origin
+    const redirMirrorDir = join(workDir, "install-redir-mirror");
+    mkdirSync(redirMirrorDir, { recursive: true });
+    const redirMirrorTarget = buildMockSignedAppBundle({
+      parentDir: redirMirrorDir,
+      executableSourcePath: compiledBin,
+      version: "0.2.6",
+      bundleId: "dev.huma.menubar",
+    });
+    mode = "valid";
+    mirrorBehavior = "insecure-redirect";
+    brokenMirrorHits = 0;
+    const redirMirrorRes = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        redirMirrorTarget.appPath,
+        "--no-relaunch",
+      ],
+      {
+        ...baseEnv,
+        HUMA_LANG: "en",
+        HUMA_UPDATE_MIRROR: `http://127.0.0.1:${brokenMirrorServer.port}`,
+        HUMA_UPDATE_RETRY_DELAY_MS: "20",
+      },
+    );
+    expect(redirMirrorRes.exitCode).toBe(0);
+    expect(brokenMirrorHits).toBe(1);
+
     // --- 4. Valid end-to-end atomic swap via latest.json fallback (API 403), unified SHA256SUMS,
     //        broken-mirror failover, HTTP Range resume (206), non-.app payload, retire-not-delete,
     //        relaunch.log diagnostics, and next-boot retired bundle cleanup ---
     mode = "valid-latest-json-sha256sums-range";
+    mirrorBehavior = "502";
     rangeResumeDropOnce = true;
     sawRangeRequestHeader = false;
     brokenMirrorHits = 0;
+    brokenMirrorPaths = [];
     const swapRes = await runAsync(
       [
         compiledBin,
@@ -1384,8 +1678,9 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
     // Staged payload MUST live under .huma-update/payload and NEVER end in .app
     expect(swapJson.stagedAppPath.endsWith("/.huma-update/payload")).toBe(true);
     expect(swapJson.stagedAppPath.endsWith(".app")).toBe(false);
-    // Verify mirror failover + HTTP Range 206 resume actually exercised
+    // Verify mirror failover + HTTP Range 206 resume actually exercised AND mirror never received integrity metadata
     expect(brokenMirrorHits).toBeGreaterThanOrEqual(1);
+    expect(brokenMirrorPaths.some((p) => p.includes("SHA256SUMS") || p.includes("latest.json"))).toBe(false);
     expect(sawRangeRequestHeader).toBe(true);
 
     // Wait for detached /bin/sh swap helper to see PID exit, perform atomic swap, and retire old bundle

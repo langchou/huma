@@ -119,6 +119,7 @@ jobs:
           KEYCHAIN_PATH="${RUNNER_TEMP}/huma-signing.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
           CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
           printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"

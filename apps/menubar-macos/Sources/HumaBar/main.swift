@@ -1171,6 +1171,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     private var needsMenuRebuildOnClose = false
     private weak var liveStatusLineItem: NSMenuItem?
     private weak var liveUpdateActionItem: NSMenuItem?
+    private weak var liveQuitItem: NSMenuItem?
     private var temporaryBanner: String?
     private var bannerClearWorkItem: DispatchWorkItem?
 
@@ -1722,6 +1723,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             }
             liveUpdateActionItem?.title = visual.headline
             liveUpdateActionItem?.isEnabled = !isInstallingUpdateNow
+            liveQuitItem?.isEnabled = !isInstallingUpdateNow
         } else {
             scheduleMenuRebuild()
         }
@@ -1764,6 +1766,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.removeAllItems()
         liveStatusLineItem = nil
         liveUpdateActionItem = nil
+        liveQuitItem = nil
 
         // 1. Live Status Header
         let statusLine = NSMenuItem(title: visuals.headline, action: nil, keyEquivalent: "")
@@ -1989,7 +1992,9 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             keyEquivalent: "q"
         )
         quitItem.target = self
+        quitItem.isEnabled = !isInstallingUpdateNow
         menu.addItem(quitItem)
+        liveQuitItem = quitItem
     }
 
     // MARK: - Subprocess & Terminal Actions
@@ -2168,7 +2173,9 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func handleFocusUpdateWindow() {
-        ensureUpdateWindow().showAndFocus()
+        let controller = ensureUpdateWindow()
+        controller.update(state: updateWindowState, l10n: currentL10n(), preferences: updatePreferences)
+        controller.showAndFocus()
     }
 
     @objc private func handleRestartToUpdateFromMenu() {
@@ -2204,7 +2211,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             return
         }
         guard !isUpdateBusy, !isShowingUpdateAlert else {
-            ensureUpdateWindow().showAndFocus()
+            handleFocusUpdateWindow()
             return
         }
         let l10n = currentL10n()
@@ -2946,9 +2953,13 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func handleQuit() {
+        // Never abort an in-flight swap handoff (e.g. while stopRunningDaemonForUpdateHandoff is running)
+        if isInstallingUpdateNow {
+            return
+        }
         // Quit-time silent install: if a verified update is already staged, swap it without relaunching
         // so the next launch starts directly on the new version.
-        if let staged = stagedUpdate, !isInstallingUpdateNow {
+        if let staged = stagedUpdate {
             applyStagedUpdateAndExit(staged: staged, relaunch: false)
             return
         }

@@ -322,7 +322,7 @@ function writeCodexNativeRollout(
         timestamp: createdAt,
         cwd: targetCwd,
         originator: "huma",
-        cli_version: "0.2.6",
+        cli_version: "0.2.7",
         source: "cli",
       },
     }),

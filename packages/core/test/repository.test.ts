@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -387,5 +387,57 @@ describe("HumaRepository core lifecycle", () => {
     expect(reimport.artifactsWritten).toBe(1);
     expect(existsSync(inlineAbs)).toBe(false);
     expect(existsSync(pointerAbs)).toBe(true);
+  });
+
+  test("loadConfig and saveConfig preserve shared config.update preferences and passthrough keys", async () => {
+    const humaHome = createTempDir("huma-home-update-config-");
+    const repo = new HumaRepository({ humaHome });
+    await repo.init({ deviceId: "mac-update-prefs" });
+
+    // Simulate Huma.app / CLI writing shared config.update fields into ~/.huma/config.json
+    const raw = JSON.parse(readFileSync(repo.paths.configPath, "utf-8")) as Record<string, unknown>;
+    raw.update = {
+      mirror: "https://mirror.example.com/gh",
+      proxy: "http://127.0.0.1:7890",
+      autoCheck: true,
+      checkIntervalHours: 6,
+      autoDownload: true,
+      snoozedUntil: "2026-12-05T00:00:00Z",
+      skippedVersion: "0.2.7",
+      futureCustomFlag: "keep-me",
+    };
+    writeFileSync(repo.paths.configPath, `${JSON.stringify(raw, null, 2)}\n`, "utf-8");
+
+    // Round-trip through loadConfig() + saveConfig() (e.g. huma lang / huma remote add / huma init)
+    const loaded = repo.loadConfig();
+    expect(loaded.update).toEqual({
+      mirror: "https://mirror.example.com/gh",
+      proxy: "http://127.0.0.1:7890",
+      autoCheck: true,
+      checkIntervalHours: 6,
+      autoDownload: true,
+      snoozedUntil: "2026-12-05T00:00:00Z",
+      skippedVersion: "0.2.7",
+      futureCustomFlag: "keep-me",
+    });
+
+    loaded.language = "zh-CN";
+    repo.saveConfig(loaded);
+
+    const diskAfterSave = JSON.parse(readFileSync(repo.paths.configPath, "utf-8")) as {
+      language?: string;
+      update?: Record<string, unknown>;
+    };
+    expect(diskAfterSave.language).toBe("zh-CN");
+    expect(diskAfterSave.update).toEqual({
+      mirror: "https://mirror.example.com/gh",
+      proxy: "http://127.0.0.1:7890",
+      autoCheck: true,
+      checkIntervalHours: 6,
+      autoDownload: true,
+      snoozedUntil: "2026-12-05T00:00:00Z",
+      skippedVersion: "0.2.7",
+      futureCustomFlag: "keep-me",
+    });
   });
 });

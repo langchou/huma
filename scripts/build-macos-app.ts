@@ -366,6 +366,30 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
       });
     }
     if (signingConfig) {
+      // Bun standalone executables use JavaScriptCore JIT and require minimal hardened-runtime
+      // JIT entitlements ONLY when signed with Developer ID (--options runtime).
+      // Sign inside-out (bundled CLI first with entitlements, then outer Huma.app WITHOUT --deep
+      // so the nested CLI's entitlements are preserved).
+      const bunEntitlementsPath = join(stagingRoot, "bun-cli.entitlements.plist");
+      writeFileSync(
+        bunEntitlementsPath,
+        [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+          '<plist version="1.0">',
+          "<dict>",
+          "  <key>com.apple.security.cs.allow-jit</key>",
+          "  <true/>",
+          "  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>",
+          "  <true/>",
+          "  <key>com.apple.security.cs.disable-library-validation</key>",
+          "  <true/>",
+          "</dict>",
+          "</plist>",
+          "",
+        ].join("\n"),
+        "utf-8",
+      );
       runChecked(
         [
           codesign,
@@ -373,6 +397,8 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
           "--options",
           "runtime",
           "--timestamp",
+          "--entitlements",
+          bunEntitlementsPath,
           "--sign",
           signingConfig.signIdentity,
           bundledCliPath,
@@ -383,7 +409,6 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
         [
           codesign,
           "--force",
-          "--deep",
           "--options",
           "runtime",
           "--timestamp",

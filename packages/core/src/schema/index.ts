@@ -201,6 +201,19 @@ export type CredentialsFile = z.infer<typeof CredentialsFileSchema>;
 export const LocaleSchema = z.enum(["en", "zh-CN"]);
 export type HumaLocale = z.infer<typeof LocaleSchema>;
 
+export const HumaUpdateConfigSchema = z
+  .object({
+    mirror: z.string().nullable().optional(),
+    proxy: z.string().nullable().optional(),
+    autoCheck: z.boolean().optional(),
+    checkIntervalHours: z.number().int().positive().optional(),
+    autoDownload: z.boolean().optional(),
+    snoozedUntil: z.string().nullable().optional(),
+    skippedVersion: z.string().nullable().optional(),
+  })
+  .passthrough();
+export type HumaUpdateConfig = z.infer<typeof HumaUpdateConfigSchema>;
+
 export const HumaConfigSchema = z.object({
   schemaVersion: z.literal(HUMA_SCHEMA_VERSION).default(HUMA_SCHEMA_VERSION),
   deviceId: z.string().min(1),
@@ -209,6 +222,7 @@ export const HumaConfigSchema = z.object({
   autoSync: z.boolean().default(false),
   defaultRemote: z.string().nullable().default(null),
   language: LocaleSchema.optional(),
+  update: HumaUpdateConfigSchema.optional(),
   harnesses: z.record(HarnessTypeSchema, HarnessConfigEntrySchema).default({}),
   remotes: z.record(z.string(), RemoteConfigEntrySchema).default({}),
   createdAt: z.string().datetime(),

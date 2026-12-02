@@ -159,6 +159,7 @@ export interface ResilientDownloadOptions {
   readonly retryDelayMs?: (retryIndex: number) => number;
   readonly onProgress?: (receivedBytes: number, totalBytes: number | null) => void;
   readonly onResetProgress?: () => void;
+  readonly onResolvedSource?: (source: "mirror" | "direct") => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -349,7 +350,12 @@ export function validateMirrorUrl(raw: string): string | null {
     return null;
   }
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || CONTROL_CHAR_OR_WHITESPACE_RE.test(trimmed)) {
+  if (
+    trimmed.length === 0 ||
+    CONTROL_CHAR_OR_WHITESPACE_RE.test(trimmed) ||
+    trimmed.includes("?") ||
+    trimmed.includes("#")
+  ) {
     return null;
   }
 
@@ -383,17 +389,23 @@ export function validateMirrorUrl(raw: string): string | null {
 /**
  * Rewrites an `https://github.com/...` release download URL through a validated mirror prefix
  * (`<mirrorPrefix>/https://github.com/...`). Returns `null` if the target is not an HTTPS
- * `github.com` URL or if the mirror prefix fails validation.
+ * `github.com` URL, contains embedded credentials or control characters, or if the mirror prefix fails validation.
  */
 export function rewriteUrlWithMirror(targetUrl: string, mirrorRaw: string): string | null {
   const normalizedMirror = validateMirrorUrl(mirrorRaw);
   if (!normalizedMirror) {
     return null;
   }
+  if (typeof targetUrl !== "string" || CONTROL_CHAR_OR_WHITESPACE_RE.test(targetUrl)) {
+    return null;
+  }
   let target: URL;
   try {
     target = new URL(targetUrl);
   } catch {
+    return null;
+  }
+  if (target.username.length > 0 || target.password.length > 0) {
     return null;
   }
   if (target.protocol.toLowerCase() !== "https:" || target.hostname.toLowerCase() !== "github.com") {
@@ -1781,20 +1793,32 @@ async function runCurlDownloadHop(params: {
     let lastActivityAt = Date.now();
     let stalled = false;
     let dynamicTotalBytes = params.knownTotalBytes;
+    let effectiveBaseOffset = params.baseOffset;
+    let finalizedHeaderProgress = false;
     const pollIntervalMs = Math.min(100, Math.max(20, Math.floor(params.idleTimeoutMs / 4)));
 
     pollTimer = setInterval(() => {
       try {
-        if (dynamicTotalBytes === null && existsSync(headerFile)) {
+        if (!finalizedHeaderProgress && existsSync(headerFile)) {
           const parsedSoFar = parseCurlHeaderDump(readFileSync(headerFile, "utf-8"));
-          const rangeInfo = parseContentRange(parsedSoFar.headers);
-          if (rangeInfo?.total !== null && rangeInfo?.total !== undefined) {
-            dynamicTotalBytes = rangeInfo.total;
-          } else if (parsedSoFar.status === 200) {
-            const cl = parseContentLength(parsedSoFar.headers);
-            if (cl !== null && cl > 0) {
-              dynamicTotalBytes = cl;
+          if (parsedSoFar.status === 200) {
+            effectiveBaseOffset = 0;
+          } else if (parsedSoFar.status === 206) {
+            effectiveBaseOffset = params.baseOffset;
+          }
+          if (dynamicTotalBytes === null) {
+            const rangeInfo = parseContentRange(parsedSoFar.headers);
+            if (rangeInfo?.total !== null && rangeInfo?.total !== undefined) {
+              dynamicTotalBytes = rangeInfo.total;
+            } else if (parsedSoFar.status === 200) {
+              const cl = parseContentLength(parsedSoFar.headers);
+              if (cl !== null && cl > 0) {
+                dynamicTotalBytes = cl;
+              }
             }
+          }
+          if (lastFileSize > 0) {
+            finalizedHeaderProgress = true;
           }
         }
       } catch {
@@ -1807,7 +1831,7 @@ async function runCurlDownloadHop(params: {
           if (currentSize > lastFileSize) {
             lastFileSize = currentSize;
             lastActivityAt = Date.now();
-            params.onProgress?.(params.baseOffset + currentSize, dynamicTotalBytes);
+            params.onProgress?.(effectiveBaseOffset + currentSize, dynamicTotalBytes);
           }
         }
       } catch {
@@ -1922,6 +1946,9 @@ async function downloadSingleUrlWithResume(
     const hopHeaders: Record<string, string> = { ...options.headers };
     if (stripSensitiveHeaders) {
       stripAuthorizationHeaders(hopHeaders);
+    }
+    if (!Object.keys(hopHeaders).some((k) => k.toLowerCase() === "accept-encoding")) {
+      hopHeaders["Accept-Encoding"] = "identity";
     }
     if (receivedBytes > 0) {
       hopHeaders.Range = `bytes=${receivedBytes}-`;
@@ -2102,8 +2129,11 @@ async function downloadSingleUrlWithResume(
             if (receivedBytes > 0) {
               resetAccumulator();
             }
+            const contentEncoding = headers.get("content-encoding")?.trim().toLowerCase() ?? "";
+            const isCompressedFetchStream =
+              Boolean(fetchRes) && contentEncoding.length > 0 && contentEncoding !== "identity";
             const cl = parseContentLength(headers);
-            if (cl !== null) {
+            if (cl !== null && !isCompressedFetchStream) {
               expectedWireTotalBytes = cl;
               totalBytes = cl > 0 ? cl : null;
             } else {
@@ -2256,12 +2286,21 @@ export async function downloadBytesResilient(
     if (mirroredUrl) {
       try {
         // Keep mirror retry budget tight so dead mirrors fail over quickly to direct GitHub
-        return await downloadSingleUrlWithResume(mirroredUrl, options, Math.min(1, maxResumeRetries), true);
+        const mirroredBytes = await downloadSingleUrlWithResume(
+          mirroredUrl,
+          options,
+          Math.min(1, maxResumeRetries),
+          true,
+        );
+        options.onResolvedSource?.("mirror");
+        return mirroredBytes;
       } catch {
         options.onResetProgress?.();
       }
     }
   }
 
-  return downloadSingleUrlWithResume(urlString, options, maxResumeRetries, false);
+  const directBytes = await downloadSingleUrlWithResume(urlString, options, maxResumeRetries, false);
+  options.onResolvedSource?.("direct");
+  return directBytes;
 }

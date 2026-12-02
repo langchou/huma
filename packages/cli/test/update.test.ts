@@ -2805,4 +2805,184 @@ describe("Magpie-grade updater: latest.json manifest, SHA256SUMS, mirror/proxy p
     expect(parsedDry.status).toBe("dry-run");
     expect(parsedDry.checksumVerified).toBe(true);
   });
+
+  test("audit regression suite: mirror integrity isolation, manifest host validation, mirror SHA-256 failover, compressed Content-Length, and mirror smuggling checks", async () => {
+    // 1. P1 #3: Bare trailing '?' / '#' / spaces in mirror URL and embedded credentials in targetUrl must be rejected
+    expect(validateMirrorUrl("https://mirror.example.com/p?")).toBeNull();
+    expect(validateMirrorUrl("https://mirror.example.com/p#")).toBeNull();
+    expect(validateMirrorUrl("https://mirror.example.com/with space")).toBeNull();
+    expect(
+      rewriteUrlWithMirror(
+        "https://user:pass@github.com/langchou/huma/releases/download/v0.2.7/huma-darwin-arm64",
+        "https://mirror.example.com/gh",
+      ),
+    ).toBeNull();
+
+    // 2. P0 #1: parseReleaseManifest rejects untrusted asset hosts when downloadBase is unset
+    expect(() =>
+      parseReleaseManifest(
+        {
+          schemaVersion: 1,
+          version: "0.2.7",
+          tag: "v0.2.7",
+          assets: {
+            "huma-darwin-arm64": {
+              url: "https://evil.example.com/huma-darwin-arm64",
+              size: 100,
+            },
+          },
+        },
+        {
+          repo: "langchou/huma",
+          manifestUrl: "https://github.com/langchou/huma/releases/latest/download/latest.json",
+        },
+      ),
+    ).toThrow(/untrusted release manifest asset host/i);
+
+    // Canonical GitHub hosts are accepted
+    const validHostsManifest = parseReleaseManifest(
+      {
+        schemaVersion: 1,
+        version: "0.2.7",
+        tag: "v0.2.7",
+        assets: {
+          "huma-darwin-arm64": {
+            url: "https://release-assets.githubusercontent.com/langchou/huma/huma-darwin-arm64",
+            size: 100,
+          },
+          "huma-linux-x64": {
+            url: "https://objects.githubusercontent.com/langchou/huma/huma-linux-x64",
+            size: 100,
+          },
+        },
+      },
+      {
+        repo: "langchou/huma",
+        manifestUrl: "https://github.com/langchou/huma/releases/latest/download/latest.json",
+      },
+    );
+    expect(validHostsManifest.assets.some((a) => a.name === "huma-darwin-arm64")).toBe(true);
+    expect(validHostsManifest.assets.some((a) => a.name === "huma-linux-x64")).toBe(true);
+
+    // 3. P1 #2: Accept-Encoding: identity is sent by default, and compressed Content-Length does not fail decompressed fetch stream
+    const observedHeaders: { acceptEncoding: string | null } = { acceptEncoding: null };
+    const uncompressedText = "a".repeat(2_048);
+    const compressedResBytes = await downloadBytesResilient(
+      "https://github.com/langchou/huma/releases/download/v0.2.7/SHA256SUMS",
+      {
+        label: "checksums",
+        headers: { "User-Agent": "huma-cli/test" },
+        validateUrl: validateReleaseUrl,
+        env: {},
+        retryDelayMs: () => 5,
+        fetchImpl: (async (_input: string | URL | Request, init?: RequestInit) => {
+          const hdrs = new Headers(init?.headers);
+          observedHeaders.acceptEncoding = hdrs.get("accept-encoding");
+          // Simulate transparent fetch decompression where wire Content-Length (120) < decompressed body (2048)
+          return new Response(uncompressedText, {
+            status: 200,
+            headers: {
+              "Content-Encoding": "gzip",
+              "Content-Length": "120",
+            },
+          });
+        }) as unknown as typeof fetch,
+      },
+    );
+    expect(observedHeaders.acceptEncoding).toBe("identity");
+    expect(new TextDecoder().decode(compressedResBytes)).toBe(uncompressedText);
+
+    // 4. P0 #1 + P1 #4: Integrity metadata (latest.json & SHA256SUMS) NEVER hits third-party mirror,
+    //    AND when mirror returns HTTP 200 corrupt/HTML page for the binary, CLI fails over directly to GitHub!
+    const goodBin = new TextEncoder().encode("#!/bin/sh\necho 'authentic-v0.4.5'\n");
+    const goodSha = computeSha256(goodBin);
+    const forgedMirrorHtml = new TextEncoder().encode("<html><body>Mirror blocked</body></html>");
+    const targetBinDir = createTempDir("huma-audit-mirror-bin-");
+    const targetBinPath = join(targetBinDir, "huma");
+    writeFileSync(targetBinPath, "#!/bin/sh\necho '0.2.6'\n");
+    chmodSync(targetBinPath, 0o755);
+
+    const requestedUrls: string[] = [];
+    const mirrorBase = "https://untrusted-mirror.example.com/gh";
+    const { assetName } = detectTargetAsset("darwin", "arm64");
+    const canonicalBinUrl = `https://github.com/langchou/huma/releases/download/v0.4.5/${assetName}`;
+    const canonicalChecksumsUrl = "https://github.com/langchou/huma/releases/download/v0.4.5/SHA256SUMS";
+    const canonicalManifestUrl = "https://github.com/langchou/huma/releases/latest/download/latest.json";
+
+    const updateRes = await performSelfUpdate({
+      currentVersion: "0.2.6",
+      platform: "darwin",
+      arch: "arm64",
+      installMethod: "standalone-binary",
+      binaryPath: targetBinPath,
+      manifestUrl: canonicalManifestUrl,
+      mirror: mirrorBase,
+      dryRun: true,
+      json: true,
+      restartServices: false,
+      env: {},
+      fetchImpl: (async (input: string | URL | Request) => {
+        const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        requestedUrls.push(href);
+
+        if (href === canonicalManifestUrl) {
+          return Response.json({
+            schemaVersion: 1,
+            version: "0.4.5",
+            tag: "v0.4.5",
+            checksumsFile: "SHA256SUMS",
+            assets: {
+              [assetName]: { url: canonicalBinUrl, size: goodBin.byteLength, sha256: goodSha },
+            },
+          });
+        }
+        if (href === canonicalChecksumsUrl) {
+          return new Response(`${goodSha}  ${assetName}\n`, { status: 200 });
+        }
+        if (href === `${mirrorBase}/${canonicalBinUrl}`) {
+          // Compromised/broken mirror returns HTTP 200 HTML block page
+          return new Response(forgedMirrorHtml, {
+            status: 200,
+            headers: { "Content-Length": String(forgedMirrorHtml.byteLength) },
+          });
+        }
+        if (href === canonicalBinUrl) {
+          return new Response(goodBin, {
+            status: 200,
+            headers: { "Content-Length": String(goodBin.byteLength) },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+
+    expect(updateRes.status).toBe("dry-run");
+    expect(updateRes.sha256).toBe(goodSha);
+    // Integrity metadata (latest.json and SHA256SUMS) MUST NEVER be requested via mirror!
+    expect(requestedUrls.some((u) => u.startsWith(mirrorBase) && u.includes("latest.json"))).toBe(false);
+    expect(requestedUrls.some((u) => u.startsWith(mirrorBase) && u.includes("SHA256SUMS"))).toBe(false);
+    // Binary tried mirror first, failed SHA-256 verification, and automatically failed over to direct GitHub
+    expect(requestedUrls).toContain(`${mirrorBase}/${canonicalBinUrl}`);
+    expect(requestedUrls).toContain(canonicalBinUrl);
+
+    // 5. P2 #3: HUMA_LATEST_MANIFEST_URL fallback works and HUMA_RELEASES_MANIFEST_URL takes precedence
+    const envManifestCalls: string[] = [];
+    const envRelease = await fetchReleaseInfo({
+      env: {
+        HUMA_LATEST_MANIFEST_URL: "https://github.com/langchou/huma/releases/download/v0.4.6/latest.json",
+      },
+      fetchImpl: (async (input: string | URL | Request) => {
+        const href = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        envManifestCalls.push(href);
+        return Response.json({
+          schemaVersion: 1,
+          version: "0.4.6",
+          tag: "v0.4.6",
+          assets: {},
+        });
+      }) as unknown as typeof fetch,
+    });
+    expect(envRelease.version).toBe("0.4.6");
+    expect(envManifestCalls[0]).toBe("https://github.com/langchou/huma/releases/download/v0.4.6/latest.json");
+  });
 });
