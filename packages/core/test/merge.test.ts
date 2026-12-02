@@ -681,4 +681,84 @@ describe("Lossless Structural 3-Way Merge Engine (reconcileBranches)", () => {
     expect((await repo.git.status()).isClean).toBe(true);
     expect(repo.getSession("_global", "other-only")).toBeNull();
   });
+
+  test("rolls back cleanly (including HEAD-tracked RC-4 deleted files and untracked MergeRecords) if an error occurs mid-merge", async () => {
+    const home = createTempDir("huma-merge-rollback-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+
+    const sess = await repo.createSession({
+      projectFingerprint: "_global",
+      title: "Rollback RC-4 Test",
+      slug: "rollback-rc4",
+    });
+    await repo.commit({ all: true, message: "Base" });
+    await repo.createBranch("other", { checkout: false });
+
+    const setUpdatedAt = (iso: string) => {
+      const abs = toRepoAbsPath(repo.paths, getSessionMetaRelPath("_global", sess.slug));
+      const meta = parseYamlWithSchema(readFileSync(abs, "utf-8"), SessionMetaSchema);
+      writeFileSync(abs, stringifyYaml({ ...meta, updatedAt: iso }), "utf-8");
+    };
+
+    // Ours adds inline new.db (older) -> HEAD-tracked file that RC-4 sweep deletes before stageAll()
+    await repo.writeArtifact("_global", sess.slug, "new.db", "ours-inline-must-survive");
+    setUpdatedAt("2026-12-01T10:00:00.000Z");
+    const oursCommit = (await repo.commit({ all: true, message: "Ours inline new.db" })).sha!;
+
+    // Theirs adds blob pointer new.db.huma-blob.json (newer)
+    await repo.switchBranch("other");
+    const bigDb = new Uint8Array(300).fill(0x5a);
+    const wrote = await repo.writeArtifact("_global", sess.slug, "new.db", bigDb);
+    expect(wrote.storedAsBlobPointer).toBe(true);
+    setUpdatedAt("2026-12-01T14:00:00.000Z");
+    await repo.commit({ all: true, message: "Theirs blob new.db" });
+
+    await repo.switchBranch("main");
+
+    // Simulate a failure inside stageAll() AFTER RC-4 sweep deleted ours's HEAD-tracked new.db and MergeRecord JSON was written
+    const origStageAll = repo.git.stageAll.bind(repo.git);
+    repo.git.stageAll = async () => {
+      throw new Error("Simulated stageAll failure mid-merge");
+    };
+
+    try {
+      await expect(reconcileBranches(repo, "other")).rejects.toThrow(
+        "Simulated stageAll failure mid-merge",
+      );
+    } finally {
+      repo.git.stageAll = origStageAll;
+    }
+
+    // Repository MUST be 100% clean, not mid-merge, at oursCommit, with ours's new.db intact and zero leftover MergeRecords
+    expect(await repo.git.isMergeInProgress()).toBe(false);
+    expect(await repo.git.getHeadCommit()).toBe(oursCommit);
+    expect((await repo.git.status()).isClean).toBe(true);
+    const directAbs = toRepoAbsPath(
+      repo.paths,
+      posix.join(getSessionArtifactsRelDir("_global", sess.slug), "new.db"),
+    );
+    expect(existsSync(directAbs)).toBe(true);
+    expect(existsSync(`${directAbs}.huma-blob.json`)).toBe(false);
+    expect(readFileSync(directAbs, "utf-8")).toBe("ours-inline-must-survive");
+    expect(repo.getSession("_global", sess.slug)?.merges).toHaveLength(0);
+  });
+
+  test("rejects detached HEAD when explicit oursBranch option is required", async () => {
+    const home = createTempDir("huma-merge-detached-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-a" });
+    await repo.createBranch("other", { checkout: false });
+    await repo.createSession({
+      projectFingerprint: "_global",
+      title: "Detached Test",
+      slug: "detached-test",
+    });
+    const headSha = (await repo.commit({ all: true, message: "Main commit" })).sha!;
+    await repo.git.exec(["checkout", "--detach", headSha]);
+
+    await expect(reconcileBranches(repo, "other", { oursBranch: "main" })).rejects.toThrow(
+      /detached HEAD/,
+    );
+  });
 });

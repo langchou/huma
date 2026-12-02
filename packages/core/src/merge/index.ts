@@ -248,9 +248,9 @@ export async function reconcileBranches(
 
   const currentBranch = gitStatus.branch;
   const oursBranch = options?.oursBranch ?? currentBranch ?? "HEAD";
-  if (options?.oursBranch && currentBranch !== null && currentBranch !== options.oursBranch) {
+  if (options?.oursBranch && currentBranch !== options.oursBranch) {
     throw new Error(
-      `Repository is currently on branch "${currentBranch}", expected "${options.oursBranch}".`,
+      `Repository is currently on "${currentBranch ?? "detached HEAD"}", expected branch "${options.oursBranch}".`,
     );
   }
 
@@ -1068,6 +1068,13 @@ export async function reconcileBranches(
       message: `Merged ${theirsLabel} (${theirsCommit.slice(0, 7)}) into "${oursBranch}" (${committed.shortSha})${conflictSuffix}.`,
     };
   } catch (err) {
+    await repo.git.abortMerge();
+    if (!dryRun) {
+      // Entry verified gitStatus.isClean === true, so hard-resetting to oursCommit safely
+      // restores any HEAD-tracked files modified/deleted during resolution (e.g. RC-4 sweep)
+      // that `git merge --abort` intentionally leaves dirty.
+      await repo.git.exec(["reset", "--hard", oursCommit], { allowFailure: true });
+    }
     for (const filePath of createdFiles) {
       try {
         if (existsSync(filePath)) {
@@ -1077,7 +1084,6 @@ export async function reconcileBranches(
         // best-effort cleanup
       }
     }
-    await repo.git.abortMerge();
     throw err;
   } finally {
     if (dryRun) {
