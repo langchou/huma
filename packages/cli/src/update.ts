@@ -34,6 +34,52 @@ import {
   resolveLocale,
   t,
 } from "./i18n.ts";
+import {
+  clearScutilProxyCache,
+  DEFAULT_DOWNLOAD_IDLE_STALL_MS,
+  downloadBytesResilient,
+  LOOPBACK_HOSTS,
+  parseScutilProxyOutput,
+  readUpdatePreferences,
+  type ResolvedProxy,
+  resilientFetchWithRedirects,
+  resolveProxyForUrl,
+  rewriteUrlWithMirror,
+  type ScutilProxyConfig,
+  shouldBypassProxy,
+  type UpdatePreferences,
+  validateMirrorUrl,
+  validateProxyUrl,
+} from "./update-network.ts";
+import {
+  createDownloadProgressReporter,
+  type DownloadProgressSnapshot,
+  formatDownloadProgressLine,
+  formatMegabytes,
+  formatTransferRate,
+  RollingSpeedTracker,
+} from "./update-progress.ts";
+
+export {
+  clearScutilProxyCache,
+  createDownloadProgressReporter,
+  DEFAULT_DOWNLOAD_IDLE_STALL_MS,
+  type DownloadProgressSnapshot,
+  formatDownloadProgressLine,
+  formatMegabytes,
+  formatTransferRate,
+  parseScutilProxyOutput,
+  readUpdatePreferences,
+  type ResolvedProxy,
+  resolveProxyForUrl,
+  rewriteUrlWithMirror,
+  RollingSpeedTracker,
+  type ScutilProxyConfig,
+  shouldBypassProxy,
+  type UpdatePreferences,
+  validateMirrorUrl,
+  validateProxyUrl,
+};
 
 export type UpdateLocale = HumaLocale;
 
@@ -61,6 +107,7 @@ export interface ReleaseAsset {
   readonly browserDownloadUrl: string;
   readonly size: number;
   readonly contentType: string;
+  readonly sha256?: string;
 }
 
 export interface ReleaseInfo {
@@ -72,6 +119,7 @@ export interface ReleaseInfo {
   readonly htmlUrl: string;
   readonly prerelease: boolean;
   readonly assets: readonly ReleaseAsset[];
+  readonly checksumsFile?: string;
 }
 
 export type InstallMethod = "standalone-binary" | "bun" | "npm" | "source";
@@ -162,7 +210,8 @@ export type UpdateMessageKey =
   | "runWithForce"
   | "bannerUpgradeHint"
   | "bannerSilenceHint"
-  | "packageManagerUpdated";
+  | "packageManagerUpdated"
+  | "networkErrorHint";
 
 const UPDATE_MESSAGE_KEY_MAP: Record<UpdateMessageKey, MessageKey> = {
   updateAvailable: "update.banner.available",
@@ -185,6 +234,7 @@ const UPDATE_MESSAGE_KEY_MAP: Record<UpdateMessageKey, MessageKey> = {
   bannerUpgradeHint: "update.banner.action",
   bannerSilenceHint: "update.banner.silence",
   packageManagerUpdated: "update.packageManagerUpdated",
+  networkErrorHint: "update.error.networkHint",
 };
 
 export interface UpdateI18nAdapter {
@@ -533,10 +583,15 @@ export interface FetchReleaseOptions {
   readonly repo?: string;
   readonly apiBase?: string;
   readonly downloadBase?: string;
+  readonly manifestUrl?: string;
   readonly version?: string;
   readonly timeoutMs?: number;
   readonly token?: string;
   readonly currentVersion?: string;
+  readonly locale?: string | null;
+  readonly humaHome?: string;
+  readonly mirror?: string;
+  readonly proxy?: string;
   readonly env?: Record<string, string | undefined>;
   readonly fetchImpl?: typeof fetch;
 }
@@ -559,10 +614,29 @@ interface GitHubReleasePayload {
   message?: unknown;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+interface ReleaseManifestAssetPayload {
+  url?: unknown;
+  size?: unknown;
+  sha256?: unknown;
+  contentType?: unknown;
+}
+
+interface ReleaseManifestPayload {
+  schemaVersion?: unknown;
+  version?: unknown;
+  tag?: unknown;
+  name?: unknown;
+  publishedAt?: unknown;
+  releaseUrl?: unknown;
+  notes?: unknown;
+  notesByLocale?: unknown;
+  checksumsFile?: unknown;
+  assets?: unknown;
+}
+
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const MAX_REDIRECTS = 5;
+const SAFE_CHECKSUMS_FILENAME_REGEX = /^[A-Za-z0-9._-]+$/;
+const SHA256_HEX_REGEX = /^[0-9a-fA-F]{64}$/;
 
 export function validateRepoSlug(raw: string): string {
   const trimmed = raw.trim();
@@ -595,75 +669,28 @@ export function validateReleaseUrl(urlString: string, label: string): URL {
   );
 }
 
-function validateRedirectResponseUrl(requestUrl: URL, responseUrl: string | undefined, label: string): void {
-  if (!responseUrl || responseUrl.trim().length === 0) {
-    return;
-  }
-  const finalUrl = validateReleaseUrl(responseUrl, `redirected ${label}`);
-  if (requestUrl.protocol === "https:" && finalUrl.protocol !== "https:") {
-    throw new Error(
-      `Refusing protocol downgrade on ${label} redirect from ${requestUrl.href} to ${finalUrl.href}.`,
-    );
-  }
-}
-
 async function fetchWithSafeRedirects(
   urlString: string,
   options: {
     label: string;
     headers: Record<string, string>;
     timeoutMs: number;
-    fetchImpl: typeof fetch;
+    fetchImpl?: typeof fetch;
+    env?: Record<string, string | undefined>;
+    updateProxy?: string;
+    locale: UpdateLocale;
   },
 ): Promise<Response> {
-  let currentUrl = validateReleaseUrl(urlString, options.label);
-  const hopHeaders: Record<string, string> = { ...options.headers };
-
-  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
-    let response: Response;
-    try {
-      response = await options.fetchImpl(currentUrl.href, {
-        headers: hopHeaders,
-        redirect: "manual",
-        signal: AbortSignal.timeout(options.timeoutMs),
-      });
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`Failed to fetch ${options.label} from ${currentUrl.href}: ${detail}`);
-    }
-
-    if (REDIRECT_STATUSES.has(response.status)) {
-      const location = response.headers.get("location");
-      if (!location) {
-        return response;
-      }
-      if (redirects >= MAX_REDIRECTS) {
-        throw new Error(`Too many redirects while fetching ${options.label} from ${urlString}.`);
-      }
-      let nextUrl: URL;
-      try {
-        nextUrl = new URL(location, currentUrl);
-      } catch {
-        throw new Error(`Invalid redirect location "${location}" while fetching ${options.label}.`);
-      }
-      validateReleaseUrl(nextUrl.href, `redirected ${options.label}`);
-      if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
-        throw new Error(
-          `Refusing protocol downgrade on ${options.label} redirect from ${currentUrl.href} to ${nextUrl.href}.`,
-        );
-      }
-      if (nextUrl.origin !== currentUrl.origin) {
-        delete hopHeaders.Authorization;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    validateRedirectResponseUrl(currentUrl, response.url, options.label);
-    return response;
-  }
-
-  throw new Error(`Too many redirects while fetching ${options.label} from ${urlString}.`);
+  return resilientFetchWithRedirects(urlString, {
+    label: options.label,
+    headers: options.headers,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+    env: options.env,
+    updateProxy: options.updateProxy,
+    validateUrl: validateReleaseUrl,
+    networkErrorHint: translateUpdate("networkErrorHint", options.locale),
+  });
 }
 
 function isGitHubApiHost(urlString: string): boolean {
@@ -675,9 +702,270 @@ function isGitHubApiHost(urlString: string): boolean {
   }
 }
 
+export function buildDefaultManifestUrl(repo: string, requestedTag?: string): string {
+  const safeRepo = validateRepoSlug(repo);
+  if (requestedTag) {
+    return `https://github.com/${safeRepo}/releases/download/${encodeURIComponent(requestedTag)}/latest.json`;
+  }
+  return `https://github.com/${safeRepo}/releases/latest/download/latest.json`;
+}
+
+function synthesizeBilingualNotesFromMap(rawMap: unknown): string {
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) {
+    return "";
+  }
+  const record = rawMap as Record<string, unknown>;
+  const enNotes = typeof record.en === "string" ? record.en.trim() : "";
+  const zhNotes = typeof record["zh-CN"] === "string" ? record["zh-CN"].trim() : "";
+  const sections: string[] = [];
+  if (enNotes) {
+    sections.push(`<!-- lang:en -->\n${enNotes}\n<!-- /lang:en -->`);
+  }
+  if (zhNotes) {
+    sections.push(`<!-- lang:zh-CN -->\n${zhNotes}\n<!-- /lang:zh-CN -->`);
+  }
+  return sections.join("\n\n");
+}
+
+function resolveChecksumsFilename(raw: unknown): string {
+  if (
+    typeof raw === "string" &&
+    SAFE_CHECKSUMS_FILENAME_REGEX.test(raw.trim()) &&
+    raw.trim() !== "." &&
+    raw.trim() !== ".."
+  ) {
+    return raw.trim();
+  }
+  return "SHA256SUMS";
+}
+
+/**
+ * Pure parser for static `latest.json` release manifests produced by CI.
+ */
+export function parseReleaseManifest(
+  rawPayload: unknown,
+  context: {
+    readonly repo: string;
+    readonly downloadBase?: string;
+    readonly manifestUrl: string;
+  },
+): ReleaseInfo {
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    throw new Error(`Invalid release manifest returned by ${context.manifestUrl}: expected JSON object.`);
+  }
+  const payload = rawPayload as ReleaseManifestPayload;
+
+  if (payload.schemaVersion !== undefined && payload.schemaVersion !== 1) {
+    throw new Error(
+      `Unsupported release manifest schemaVersion "${String(payload.schemaVersion)}" from ${context.manifestUrl}.`,
+    );
+  }
+
+  const rawTag = typeof payload.tag === "string" ? payload.tag.trim() : "";
+  const rawVersion = typeof payload.version === "string" ? payload.version.trim() : "";
+  if (!rawTag && !rawVersion) {
+    throw new Error(`Invalid release manifest returned by ${context.manifestUrl}: missing version/tag.`);
+  }
+
+  const versionCandidate = rawVersion || rawTag;
+  if (!isValidSemver(versionCandidate)) {
+    throw new Error(
+      `Invalid release manifest version "${versionCandidate}" returned by ${context.manifestUrl}.`,
+    );
+  }
+  if (rawTag && !isValidSemver(rawTag)) {
+    throw new Error(`Invalid release manifest tag "${rawTag}" returned by ${context.manifestUrl}.`);
+  }
+  const version = normalizeVersion(versionCandidate);
+  if (rawTag && normalizeVersion(rawTag) !== version) {
+    throw new Error(
+      `Mismatched release manifest version "${version}" and tag "${rawTag}" from ${context.manifestUrl}.`,
+    );
+  }
+
+  const tagName = rawTag ? toReleaseTag(rawTag) : toReleaseTag(version);
+  const name =
+    typeof payload.name === "string" && payload.name.trim().length > 0 ? payload.name.trim() : tagName;
+  const notesRaw = typeof payload.notes === "string" ? payload.notes.trim() : "";
+  const body = notesRaw.length > 0 ? notesRaw : synthesizeBilingualNotesFromMap(payload.notesByLocale);
+  const publishedAt =
+    typeof payload.publishedAt === "string" && payload.publishedAt.trim().length > 0
+      ? payload.publishedAt.trim()
+      : null;
+
+  const fallbackHtmlUrl = `https://github.com/${context.repo}/releases/tag/${encodeURIComponent(tagName)}`;
+  let htmlUrl = fallbackHtmlUrl;
+  if (typeof payload.releaseUrl === "string" && payload.releaseUrl.trim().length > 0) {
+    const candidateHtmlUrl = payload.releaseUrl.trim();
+    try {
+      validateReleaseUrl(candidateHtmlUrl, "release page");
+      htmlUrl = candidateHtmlUrl;
+    } catch {
+      htmlUrl = fallbackHtmlUrl;
+    }
+  }
+
+  const checksumsFile = resolveChecksumsFilename(payload.checksumsFile);
+  const assets: ReleaseAsset[] = [];
+
+  if (payload.assets && typeof payload.assets === "object" && !Array.isArray(payload.assets)) {
+    for (const [rawName, rawEntry] of Object.entries(payload.assets as Record<string, unknown>)) {
+      const assetName = rawName.trim();
+      if (!assetName || !rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+        continue;
+      }
+      const entry = rawEntry as ReleaseManifestAssetPayload;
+      const originalUrl = typeof entry.url === "string" ? entry.url.trim() : "";
+      const browserDownloadUrl = context.downloadBase
+        ? `${context.downloadBase}/${encodeURIComponent(assetName)}`
+        : originalUrl;
+      if (!browserDownloadUrl) {
+        continue;
+      }
+      const sha256 =
+        typeof entry.sha256 === "string" && SHA256_HEX_REGEX.test(entry.sha256.trim())
+          ? entry.sha256.trim().toLowerCase()
+          : undefined;
+      assets.push({
+        name: assetName,
+        browserDownloadUrl,
+        size: typeof entry.size === "number" && Number.isFinite(entry.size) && entry.size >= 0 ? entry.size : 0,
+        contentType:
+          typeof entry.contentType === "string" && entry.contentType.trim()
+            ? entry.contentType.trim()
+            : "application/octet-stream",
+        ...(sha256 !== undefined ? { sha256 } : {}),
+      });
+    }
+  }
+
+  if (!assets.some((a) => a.name === checksumsFile)) {
+    let checksumsUrl: string;
+    if (context.downloadBase) {
+      checksumsUrl = `${context.downloadBase}/${encodeURIComponent(checksumsFile)}`;
+    } else {
+      let parsedManifestUrl: URL | null = null;
+      try {
+        parsedManifestUrl = new URL(context.manifestUrl);
+      } catch {
+        parsedManifestUrl = null;
+      }
+      if (parsedManifestUrl && parsedManifestUrl.hostname.toLowerCase() === "github.com") {
+        checksumsUrl = `https://github.com/${context.repo}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(checksumsFile)}`;
+      } else if (parsedManifestUrl) {
+        checksumsUrl = new URL(encodeURIComponent(checksumsFile), parsedManifestUrl).href;
+      } else {
+        checksumsUrl = `https://github.com/${context.repo}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(checksumsFile)}`;
+      }
+    }
+    assets.push({
+      name: checksumsFile,
+      browserDownloadUrl: checksumsUrl,
+      size: 0,
+      contentType: "text/plain",
+    });
+  }
+
+  return {
+    tagName,
+    version,
+    name,
+    body,
+    publishedAt,
+    htmlUrl,
+    prerelease: parseSemver(version).prerelease.length > 0,
+    assets,
+    checksumsFile,
+  };
+}
+
+function resolveEffectiveUpdatePreferences(options?: {
+  humaHome?: string;
+  mirror?: string;
+  proxy?: string;
+  env?: Record<string, string | undefined>;
+}): { readonly mirror?: string; readonly proxy?: string } {
+  const env = options?.env ?? process.env;
+  const humaHome = options?.humaHome ?? env.HUMA_HOME;
+  const fromConfig = readUpdatePreferences(humaHome);
+
+  const rawMirror = options?.mirror ?? env.HUMA_UPDATE_MIRROR ?? fromConfig.mirror;
+  const mirror = typeof rawMirror === "string" && rawMirror.trim().length > 0 ? rawMirror.trim() : undefined;
+
+  const rawProxy = options?.proxy ?? env.HUMA_UPDATE_PROXY ?? fromConfig.proxy;
+  const proxy = typeof rawProxy === "string" && rawProxy.trim().length > 0 ? rawProxy.trim() : undefined;
+
+  return {
+    ...(mirror !== undefined ? { mirror } : {}),
+    ...(proxy !== undefined ? { proxy } : {}),
+  };
+}
+
+async function tryFetchReleaseManifest(params: {
+  readonly manifestUrl: string;
+  readonly repo: string;
+  readonly requestedTag?: string;
+  readonly downloadBase?: string;
+  readonly timeoutMs: number;
+  readonly currentVersion: string;
+  readonly locale: UpdateLocale;
+  readonly env: Record<string, string | undefined>;
+  readonly updateProxy?: string;
+  readonly mirror?: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<ReleaseInfo | null> {
+  validateReleaseUrl(params.manifestUrl, "release manifest");
+
+  const candidateUrls: string[] = [];
+  if (params.mirror) {
+    const mirrored = rewriteUrlWithMirror(params.manifestUrl, params.mirror);
+    if (mirrored) {
+      candidateUrls.push(mirrored);
+    }
+  }
+  candidateUrls.push(params.manifestUrl);
+
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": `huma-cli/${params.currentVersion}`,
+  };
+
+  for (const candidateUrl of candidateUrls) {
+    try {
+      const response = await fetchWithSafeRedirects(candidateUrl, {
+        label: "release manifest",
+        headers,
+        timeoutMs: params.timeoutMs,
+        fetchImpl: params.fetchImpl,
+        env: params.env,
+        updateProxy: params.updateProxy,
+        locale: params.locale,
+      });
+      if (!response.ok) {
+        continue;
+      }
+      const rawJson = (await response.json()) as unknown;
+      const parsed = parseReleaseManifest(rawJson, {
+        repo: params.repo,
+        downloadBase: params.downloadBase,
+        manifestUrl: params.manifestUrl,
+      });
+      if (params.requestedTag && normalizeVersion(parsed.version) !== normalizeVersion(params.requestedTag)) {
+        continue;
+      }
+      return parsed;
+    } catch {
+      // Fall through to next candidate or GitHub API fallback
+    }
+  }
+
+  return null;
+}
+
 export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<ReleaseInfo> {
   const env = options?.env ?? process.env;
   const repo = validateRepoSlug(options?.repo ?? env.HUMA_REPO ?? DEFAULT_HUMA_REPO);
+  const hasCustomApiBase = Boolean(options?.apiBase ?? env.HUMA_RELEASES_API_URL);
   const apiBase = (options?.apiBase ?? env.HUMA_RELEASES_API_URL ?? DEFAULT_GITHUB_API_BASE)
     .trim()
     .replace(/\/+$/, "");
@@ -689,9 +977,23 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     validateReleaseUrl(downloadBase, "releases download base");
   }
 
+  const explicitManifestRaw = options?.manifestUrl ?? env.HUMA_RELEASES_MANIFEST_URL;
+  const explicitManifestUrl = explicitManifestRaw?.trim() ? explicitManifestRaw.trim() : undefined;
+  if (explicitManifestUrl) {
+    validateReleaseUrl(explicitManifestUrl, "release manifest");
+  }
+
   const timeoutMs = options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = options?.fetchImpl;
+  const isDefaultFetch = !fetchImpl || fetchImpl === globalThis.fetch;
   const currentVersion = options?.currentVersion ?? getCurrentVersion(env);
+  const locale = resolveUpdateLocale({ locale: options?.locale, humaHome: options?.humaHome, env });
+  const prefs = resolveEffectiveUpdatePreferences({
+    humaHome: options?.humaHome,
+    mirror: options?.mirror,
+    proxy: options?.proxy,
+    env,
+  });
 
   let requestedTag: string | undefined;
   if (options?.version !== undefined) {
@@ -702,6 +1004,33 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
       );
     }
     requestedTag = toReleaseTag(trimmedVersion);
+  }
+
+  const defaultManifestUrl = buildDefaultManifestUrl(repo, requestedTag);
+  const manifestUrlToTry = explicitManifestUrl ?? defaultManifestUrl;
+
+  // Prefer rate-limit-free `latest.json` manifest when using default GitHub host (or explicit manifestUrl).
+  // Falls back cleanly to GitHub Releases API when 404 (e.g. older releases like v0.2.6) or unavailable.
+  const shouldTryManifestFirst = Boolean(explicitManifestUrl) || (!hasCustomApiBase && isDefaultFetch);
+  let triedManifest = false;
+  if (shouldTryManifestFirst) {
+    triedManifest = true;
+    const manifestRelease = await tryFetchReleaseManifest({
+      manifestUrl: manifestUrlToTry,
+      repo,
+      requestedTag,
+      downloadBase,
+      timeoutMs: timeoutMs <= 2_500 ? Math.max(400, Math.floor(timeoutMs * 0.6)) : Math.min(timeoutMs, 10_000),
+      currentVersion,
+      locale,
+      env,
+      updateProxy: prefs.proxy,
+      mirror: prefs.mirror,
+      fetchImpl,
+    });
+    if (manifestRelease) {
+      return manifestRelease;
+    }
   }
 
   const endpoint = requestedTag
@@ -726,9 +1055,36 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     headers,
     timeoutMs,
     fetchImpl,
+    env,
+    updateProxy: prefs.proxy,
+    locale,
   });
 
   if (!response.ok) {
+    // Seamless fallback to static `latest.json` when GitHub Releases API hits rate limits (403/429) or 5xx
+    if (
+      !triedManifest &&
+      (response.status === 403 || response.status === 429 || response.status >= 500) &&
+      (isGitHubApiHost(apiBase) || Boolean(explicitManifestUrl))
+    ) {
+      const fallbackRelease = await tryFetchReleaseManifest({
+        manifestUrl: manifestUrlToTry,
+        repo,
+        requestedTag,
+        downloadBase,
+        timeoutMs,
+        currentVersion,
+        locale,
+        env,
+        updateProxy: prefs.proxy,
+        mirror: prefs.mirror,
+        fetchImpl,
+      });
+      if (fallbackRelease) {
+        return fallbackRelease;
+      }
+    }
+
     let apiMessage = "";
     try {
       const errBody = (await response.json()) as { message?: unknown };
@@ -965,24 +1321,40 @@ export function parseChecksumsFile(content: string): Map<string, string> {
 
 async function downloadBytes(
   url: string,
-  options: { fetchImpl: typeof fetch; timeoutMs: number; currentVersion: string },
+  options: {
+    fetchImpl?: typeof fetch;
+    idleTimeoutMs?: number;
+    connectTimeoutMs?: number;
+    expectedSize?: number;
+    currentVersion: string;
+    env?: Record<string, string | undefined>;
+    updateProxy?: string;
+    mirrorUrl?: string;
+    locale: UpdateLocale;
+    onProgress?: (receivedBytes: number, totalBytes: number | null) => void;
+    onResetProgress?: () => void;
+  },
 ): Promise<Uint8Array> {
   validateReleaseUrl(url, "asset download");
 
-  const response = await fetchWithSafeRedirects(url, {
+  const bytes = await downloadBytesResilient(url, {
     label: "asset download",
     headers: {
       "User-Agent": `huma-cli/${options.currentVersion}`,
     },
-    timeoutMs: options.timeoutMs,
+    idleTimeoutMs: options.idleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_STALL_MS,
+    connectTimeoutMs: options.connectTimeoutMs,
+    expectedSize: options.expectedSize,
     fetchImpl: options.fetchImpl,
+    env: options.env,
+    updateProxy: options.updateProxy,
+    mirrorUrl: options.mirrorUrl,
+    validateUrl: validateReleaseUrl,
+    networkErrorHint: translateUpdate("networkErrorHint", options.locale),
+    onProgress: options.onProgress,
+    onResetProgress: options.onResetProgress,
   });
 
-  if (!response.ok) {
-    throw new Error(`Failed to download ${url}: HTTP ${response.status}.`);
-  }
-
-  const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.byteLength === 0) {
     throw new Error(`Downloaded asset from ${url} is empty (0 bytes).`);
   }
@@ -1240,6 +1612,8 @@ export async function maybeNotifyUpdate(
         apiBase: options?.apiBase,
         timeoutMs: options?.timeoutMs ?? DEFAULT_NOTIFY_TIMEOUT_MS,
         currentVersion,
+        locale,
+        humaHome,
         env,
         fetchImpl: options?.fetchImpl,
       });
@@ -1301,12 +1675,16 @@ export interface PerformSelfUpdateOptions {
   readonly version?: string;
   readonly force?: boolean;
   readonly dryRun?: boolean;
+  readonly json?: boolean;
   readonly humaHome?: string;
   readonly currentVersion?: string;
   readonly locale?: string | null;
   readonly repo?: string;
   readonly apiBase?: string;
   readonly downloadBase?: string;
+  readonly manifestUrl?: string;
+  readonly mirror?: string;
+  readonly proxy?: string;
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
   readonly installMethod?: InstallMethod;
@@ -1325,6 +1703,10 @@ export interface PerformSelfUpdateOptions {
   }) => Promise<BackgroundServiceRestartResult>;
   readonly timeoutMs?: number;
   readonly downloadTimeoutMs?: number;
+  readonly downloadIdleTimeoutMs?: number;
+  readonly onProgress?: (snapshot: DownloadProgressSnapshot) => void;
+  readonly writeProgress?: (chunk: string) => void;
+  readonly isProgressTTY?: boolean;
 }
 
 /**
@@ -1417,15 +1799,26 @@ export async function performSelfUpdate(
   const checkOnly = Boolean(options?.checkOnly);
   const force = Boolean(options?.force);
   const dryRun = Boolean(options?.dryRun);
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = options?.fetchImpl;
+  const prefs = resolveEffectiveUpdatePreferences({
+    humaHome,
+    mirror: options?.mirror,
+    proxy: options?.proxy,
+    env,
+  });
 
   const release = await fetchReleaseInfo({
     repo: options?.repo,
     apiBase: options?.apiBase,
     downloadBase: options?.downloadBase,
+    manifestUrl: options?.manifestUrl,
     version: options?.version,
     timeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
     currentVersion,
+    locale,
+    humaHome,
+    mirror: prefs.mirror,
+    proxy: prefs.proxy,
     env,
     fetchImpl,
   });
@@ -1586,39 +1979,115 @@ export async function performSelfUpdate(
     );
   }
 
-  const checksumsAsset = release.assets.find((a) => a.name === "checksums.txt");
-  if (!checksumsAsset) {
+  const checksumsCandidates: ReleaseAsset[] = [];
+  const seenChecksums = new Set<string>();
+  const preferredChecksumsNames = [
+    ...(release.checksumsFile ? [release.checksumsFile] : []),
+    "SHA256SUMS",
+    "checksums.txt",
+  ];
+  for (const name of preferredChecksumsNames) {
+    if (seenChecksums.has(name)) {
+      continue;
+    }
+    const found = release.assets.find((a) => a.name === name);
+    if (found) {
+      seenChecksums.add(name);
+      checksumsCandidates.push(found);
+    }
+  }
+  if (checksumsCandidates.length === 0) {
     throw new Error(
-      `Release ${release.tagName} does not contain checksums.txt; refusing unverified binary update.`,
+      `Release ${release.tagName} does not contain SHA256SUMS or checksums.txt; refusing unverified binary update.`,
     );
   }
 
   // Validate target path (must be writable regular file, not a directory) before downloading
   const writableTarget = resolveWritableBinaryTarget(installInfo.executablePath);
 
-  const downloadTimeoutMs = options?.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
-  const binaryBytes = await downloadBytes(binaryAsset.browserDownloadUrl, {
-    fetchImpl,
-    timeoutMs: downloadTimeoutMs,
-    currentVersion,
+  const isJsonMode = Boolean(options?.json) || process.argv.includes("--json");
+  const isProgressTTY = options?.isProgressTTY ?? Boolean(process.stderr.isTTY && process.stdout.isTTY);
+  const writeProgress =
+    options?.writeProgress ??
+    ((chunk: string) => {
+      process.stderr.write(chunk);
+    });
+  const progressReporter = createDownloadProgressReporter({
+    isTTY: isProgressTTY,
+    silent: isJsonMode,
+    write: writeProgress,
+    onProgress: options?.onProgress,
   });
+
+  const downloadIdleTimeoutMs = options?.downloadIdleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_STALL_MS;
+  let binaryBytes: Uint8Array;
+  try {
+    binaryBytes = await downloadBytes(binaryAsset.browserDownloadUrl, {
+      fetchImpl,
+      idleTimeoutMs: downloadIdleTimeoutMs,
+      connectTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+      expectedSize: binaryAsset.size > 0 ? binaryAsset.size : undefined,
+      currentVersion,
+      env,
+      updateProxy: prefs.proxy,
+      mirrorUrl: prefs.mirror,
+      locale,
+      onProgress: (received, total) => progressReporter.update(received, total),
+      onResetProgress: () => progressReporter.reset(),
+    });
+    progressReporter.finish(
+      true,
+      binaryBytes.byteLength,
+      binaryAsset.size > 0 ? binaryAsset.size : binaryBytes.byteLength,
+    );
+  } catch (err) {
+    progressReporter.finish(false);
+    throw err;
+  }
 
   const actualSha256 = computeSha256(binaryBytes);
 
-  const checksumsBytes = await downloadBytes(checksumsAsset.browserDownloadUrl, {
-    fetchImpl,
-    timeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
-    currentVersion,
-  });
+  let usedChecksumsAsset: ReleaseAsset | null = null;
+  let checksumsBytes: Uint8Array | null = null;
+  let lastChecksumsError: unknown = null;
+  for (const candidate of checksumsCandidates) {
+    try {
+      checksumsBytes = await downloadBytes(candidate.browserDownloadUrl, {
+        fetchImpl,
+        idleTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+        connectTimeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
+        currentVersion,
+        env,
+        updateProxy: prefs.proxy,
+        mirrorUrl: prefs.mirror,
+        locale,
+      });
+      usedChecksumsAsset = candidate;
+      break;
+    } catch (err) {
+      lastChecksumsError = err;
+    }
+  }
+  if (!checksumsBytes || !usedChecksumsAsset) {
+    throw lastChecksumsError instanceof Error
+      ? lastChecksumsError
+      : new Error(`Failed to download checksums file for ${release.tagName}.`);
+  }
+
   const checksumsText = new TextDecoder("utf-8").decode(checksumsBytes);
   const checksumsMap = parseChecksumsFile(checksumsText);
   const expectedSha256 = checksumsMap.get(assetName);
   if (!expectedSha256) {
-    throw new Error(`SHA-256 checksum entry for "${assetName}" was not found in checksums.txt.`);
+    throw new Error(`SHA-256 checksum entry for "${assetName}" was not found in ${usedChecksumsAsset.name}.`);
   }
   if (expectedSha256 !== actualSha256) {
     throw new Error(
       `SHA-256 checksum mismatch for ${assetName}: expected ${expectedSha256}, got ${actualSha256}. Aborting update.`,
+    );
+  }
+  if (binaryAsset.sha256 && binaryAsset.sha256 !== actualSha256) {
+    throw new Error(
+      `SHA-256 checksum mismatch for ${assetName}: expected ${binaryAsset.sha256}, got ${actualSha256}. Aborting update.`,
     );
   }
   const checksumVerified = true;
