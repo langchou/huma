@@ -76,6 +76,61 @@ jobs:
             dist-assets/checksums.txt
             install.sh
 
+  build-macos-app:
+    needs: build-and-release
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile || bun install
+      - name: Determine release version
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);')"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Build standalone Huma.app installers (arm64 & x64)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist-macos-assets
+          for arch in arm64 x64; do
+            echo "Building Huma.app (${arch}, v${RELEASE_VERSION})..."
+            bun run scripts/build-macos-app.ts \
+              --arch="${arch}" \
+              --version="${RELEASE_VERSION}" \
+              --out-dir="dist/macos-app-${arch}"
+            codesign --verify --deep --strict "dist/macos-app-${arch}/Huma.app"
+            hdiutil verify "dist/macos-app-${arch}/Huma-darwin-${arch}.dmg"
+            cp "dist/macos-app-${arch}/Huma-darwin-${arch}.dmg" dist-macos-assets/
+            cp "dist/macos-app-${arch}/Huma-darwin-${arch}.zip" dist-macos-assets/
+          done
+      - name: Smoke test bundled arm64 CLI inside Huma.app
+        run: ./dist/macos-app-arm64/Huma.app/Contents/Resources/bin/huma -v
+      - name: Generate macOS App SHA-256 checksums
+        working-directory: dist-macos-assets
+        run: |
+          shasum -a 256 Huma-darwin-*.dmg Huma-darwin-*.zip > checksums-macos-app.txt
+          cat checksums-macos-app.txt
+      - name: Attach macOS App installers to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-macos-assets/Huma-darwin-arm64.dmg
+            dist-macos-assets/Huma-darwin-arm64.zip
+            dist-macos-assets/Huma-darwin-x64.dmg
+            dist-macos-assets/Huma-darwin-x64.zip
+            dist-macos-assets/checksums-macos-app.txt
+
   publish-npm:
     needs: build-and-release
     runs-on: ubuntu-latest

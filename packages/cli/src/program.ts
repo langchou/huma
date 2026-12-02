@@ -57,18 +57,11 @@ import {
   formatDiffOutput,
   formatHarnessDetections,
   formatLogOutput,
-  formatMenubarStatusOutput,
   formatRemotesOutput,
   formatSessionsOutput,
   formatStatusOutput,
   formatSyncResultOutput,
 } from "./format.ts";
-import {
-  getMenubarStatus,
-  runMenubarForeground,
-  startDetachedMenubar,
-  stopMenubarProcess,
-} from "./menubar-macos.ts";
 import {
   getLocale,
   type MessageKey,
@@ -1202,7 +1195,6 @@ export function createProgram(): Command {
     .option("-r, --remote <name>", "Remote name to sync with automatically")
     .option("--no-push", "Only auto-snapshot locally without pushing to remote")
     .option("--foreground", "Run daemon in the foreground instead of detaching")
-    .option("--menubar", "Also launch the native macOS Menu Bar companion app")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -1222,13 +1214,6 @@ export function createProgram(): Command {
         harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined;
 
       if (options.foreground) {
-        if (options.menubar) {
-          await startDetachedMenubar(repo, {
-            humaHome: repo.paths.home,
-            harnessHome: resolvedHarnessHome,
-            withDaemon: false,
-          });
-        }
         await runDaemonForeground(repo, getRegistry(globals), {
           intervalMs,
           idleSeconds,
@@ -1246,21 +1231,6 @@ export function createProgram(): Command {
         remoteName: options.remote,
         autoPush: options.push !== false,
       });
-
-      if (options.menubar) {
-        const barRes = await startDetachedMenubar(repo, {
-          humaHome: repo.paths.home,
-          harnessHome: resolvedHarnessHome,
-          withDaemon: false,
-        });
-        const text = [
-          formatDaemonStatusOutput(report),
-          "",
-          formatMenubarStatusOutput(barRes.menubar, undefined, { compiled: barRes.compiled }),
-        ].join("\n");
-        emitOutput({ ...report, menubar: barRes.menubar }, text, globals.json);
-        return;
-      }
 
       emitOutput(report, formatDaemonStatusOutput(report), globals.json);
     });
@@ -1406,7 +1376,6 @@ export function createProgram(): Command {
   autostartCmd
     .command("install")
     .description(t("cmd.daemon.autostart.install.desc"))
-    .option("--menubar", "Also install Login Autostart LaunchAgent for the macOS Menu Bar app")
     .option("-i, --interval <seconds>", "Polling interval in seconds", "30")
     .option(
       "--idle-seconds <seconds>",
@@ -1442,7 +1411,6 @@ export function createProgram(): Command {
       const result = installLaunchAgentAutostart({
         humaHome: repo.paths.home,
         harnessHome: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
-        menubar: Boolean(options.menubar),
         intervalMs: Math.round(seconds * 1000),
         idleSeconds,
         remoteName: options.remote,
@@ -1456,9 +1424,6 @@ export function createProgram(): Command {
           : pc.green(pc.bold(t("autostart.installed"))),
         `${t("autostart.daemonLabel")}${result.daemon.plistPath}`,
       ];
-      if (result.menubar) {
-        lines.push(`${t("autostart.menubarLabel")}${result.menubar.plistPath}`);
-      }
       emitOutput(result, lines.join("\n"), globals.json);
     });
 
@@ -1471,18 +1436,12 @@ export function createProgram(): Command {
       const result = uninstallLaunchAgentAutostart({
         dryRun: Boolean(options.dryRun),
       });
-      const anyFound = result.daemon.existed || result.menubar.existed;
       const lines: string[] = [];
-      if (!anyFound) {
+      if (!result.daemon.existed) {
         lines.push(pc.dim(t("autostart.noneInstalled")));
       } else {
         lines.push(pc.green(t("autostart.uninstalled")));
-        if (result.daemon.existed) {
-          lines.push(`${t("autostart.daemonLabel")}${pc.dim(result.daemon.plistPath)}`);
-        }
-        if (result.menubar.existed) {
-          lines.push(`${t("autostart.menubarLabel")}${pc.dim(result.menubar.plistPath)}`);
-        }
+        lines.push(`${t("autostart.daemonLabel")}${pc.dim(result.daemon.plistPath)}`);
       }
       emitOutput(result, lines.join("\n"), globals.json);
     });
@@ -1519,111 +1478,6 @@ export function createProgram(): Command {
         remoteName: options.remote,
         autoPush: options.push !== false,
       });
-    });
-
-  // huma bar (alias: menubar) — Native macOS Menu Bar companion app
-  const barCmd = program
-    .command("bar")
-    .alias("menubar")
-    .description(t("cmd.bar.desc"));
-
-  barCmd
-    .command("start", { isDefault: true })
-    .description(t("cmd.bar.start.desc"))
-    .option("--with-daemon", "Also start the background huma daemon if not running", true)
-    .option("--no-daemon", "Start only the menu bar icon without starting the background daemon")
-    .option("-i, --interval <seconds>", "Daemon polling interval in seconds (if starting daemon)", "30")
-    .option(
-      "--idle-seconds <seconds>",
-      "Daemon idle upload threshold in seconds (if starting daemon)",
-    )
-    .option("-r, --remote <name>", "Remote name (if starting daemon)")
-    .option("--no-push", "Disable remote auto-push (if starting daemon)")
-    .option("--rebuild", "Force recompiling the cached native Swift Menu Bar binary")
-    .action(async (options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const repo = getRepo(globals);
-      const seconds = Number.parseFloat(options.interval);
-      if (!Number.isFinite(seconds) || seconds <= 0) {
-        throw new Error(
-          t("common.invalidOptionValue", {
-            option: "--interval",
-            value: String(options.interval),
-          }),
-        );
-      }
-      const idleSeconds = parseIdleSecondsOption(options.idleSeconds, seconds);
-      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
-      const resolvedHarnessHome =
-        harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined;
-      const withDaemon = options.daemon !== false && options.withDaemon !== false;
-
-      const res = await startDetachedMenubar(repo, {
-        humaHome: repo.paths.home,
-        harnessHome: resolvedHarnessHome,
-        withDaemon,
-        intervalMs: Math.round(seconds * 1000),
-        idleSeconds,
-        remoteName: options.remote,
-        autoPush: options.push !== false,
-        forceRebuild: Boolean(options.rebuild),
-      });
-
-      const blocks = [
-        formatMenubarStatusOutput(res.menubar, undefined, { compiled: res.compiled }),
-      ];
-      if (res.daemon) {
-        blocks.push("", formatDaemonStatusOutput(res.daemon));
-      }
-      emitOutput(res, blocks.join("\n"), globals.json);
-    });
-
-  barCmd
-    .command("stop")
-    .description(t("cmd.bar.stop.desc"))
-    .option("--with-daemon", "Also stop the background huma daemon")
-    .action(async (options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const repo = getRepo(globals);
-      const res = await stopMenubarProcess(repo.paths, {
-        withDaemon: Boolean(options.withDaemon),
-      });
-      const text = res.wasRunning
-        ? `${pc.green(t("bar.stoppedOk"))} ${t("daemon.stoppedPid", { pid: String(res.pid ?? "") })}`
-        : pc.dim(t("bar.notRunning"));
-      emitOutput(res, text, globals.json);
-    });
-
-  barCmd
-    .command("status")
-    .description(t("cmd.bar.status.desc"))
-    .action((_options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const repo = getRepo(globals);
-      const menubar = getMenubarStatus(repo.paths);
-      const daemon = getDaemonStatus(repo.paths);
-      const text = [
-        formatMenubarStatusOutput(menubar),
-        "",
-        formatDaemonStatusOutput(daemon),
-      ].join("\n");
-      emitOutput({ ...menubar, daemon }, text, globals.json);
-    });
-
-  barCmd
-    .command("_run", { hidden: true })
-    .option("--rebuild", "Force recompiling cached Swift binary")
-    .action(async (options, cmd) => {
-      const globals = getGlobalOptions(cmd);
-      const repo = getRepo(globals);
-      const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
-      const code = await runMenubarForeground(repo.paths, {
-        harnessHome: harnessHome && harnessHome.trim().length > 0 ? resolve(harnessHome) : undefined,
-        forceRebuild: Boolean(options.rebuild),
-      });
-      if (code !== 0) {
-        process.exitCode = code;
-      }
     });
 
   // huma session (manual IR authoring/inspection utilities)
@@ -1972,7 +1826,7 @@ export function createProgram(): Command {
           ? `${actionCommand.parent.name()} ${actionCommand.name()}`
           : actionCommand.name();
 
-      if (fullCommandName === "bar _run" || fullCommandName === "daemon _run") {
+      if (fullCommandName === "daemon _run") {
         return;
       }
 

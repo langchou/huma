@@ -3,13 +3,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +22,6 @@ import {
   generateLaunchAgentPlistXml,
   getLaunchAgentAutostartStatus,
   installLaunchAgentAutostart,
-  MENUBAR_LAUNCH_AGENT_LABEL,
   uninstallLaunchAgentAutostart,
 } from "../src/autostart.ts";
 import {
@@ -36,18 +32,22 @@ import {
 import {
   formatAutostartStatusOutput,
   formatDaemonStatusOutput,
-  formatMenubarStatusOutput,
 } from "../src/format.ts";
-import {
-  compileMenubarBinary,
-  getCachedMenubarBinaryPath,
-  getMenubarStatus,
-  MENUBAR_SWIFT_SOURCE,
-  resolveSwiftcPath,
-} from "../src/menubar-macos.ts";
 
+const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const CLI_ENTRY = resolve(import.meta.dir, "../src/index.ts");
+const MACOS_APP_DIR = join(REPO_ROOT, "apps", "menubar-macos");
+const MACOS_APP_PLIST = join(MACOS_APP_DIR, "Info.plist");
+const MACOS_APP_SWIFT_MAIN = join(MACOS_APP_DIR, "Sources", "HumaBar", "main.swift");
+const MACOS_APP_ICON_GEN = join(MACOS_APP_DIR, "scripts", "generate-icon.swift");
 const tempDirs: string[] = [];
+
+function resolveSwiftcBin(): string | null {
+  if (existsSync("/usr/bin/swiftc")) {
+    return "/usr/bin/swiftc";
+  }
+  return Bun.which("swiftc");
+}
 
 function createTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -523,7 +523,7 @@ describe("Two-phase idle-aware daemon & control plane (pause / resume / sync-now
 });
 
 describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
-  test("generates valid XML, installs/inspects/uninstalls daemon + menubar plists without touching ~/Library/LaunchAgents", () => {
+  test("generates valid XML, installs/inspects/uninstalls daemon plist without touching ~/Library/LaunchAgents", () => {
     const launchAgentsDir = createTempDir("huma-launch-agents-");
     const customHome = join(createTempDir("huma-custom-home-"), "my & <huma>");
 
@@ -541,11 +541,10 @@ describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
     expect(xmlSample).toContain("my &amp; &lt;huma&gt;");
     expect(xmlSample).toContain("<key>SuccessfulExit</key>");
 
-    // Install both daemon & menubar into temp dir (never invokes launchctl!)
+    // Install daemon plist into temp dir (never invokes launchctl!)
     const installed = installLaunchAgentAutostart({
       humaHome: customHome,
       launchAgentsDir,
-      menubar: true,
       intervalMs: 20_000,
       idleSeconds: 45,
       remoteName: "origin",
@@ -554,10 +553,7 @@ describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
 
     expect(installed.launchctlInvoked).toBe(false);
     expect(installed.daemon.installed).toBe(true);
-    expect(installed.menubar).not.toBeNull();
-    expect(installed.menubar!.installed).toBe(true);
     expect(existsSync(installed.daemon.plistPath)).toBe(true);
-    expect(existsSync(installed.menubar!.plistPath)).toBe(true);
 
     const daemonXml = readFileSync(installed.daemon.plistPath, "utf-8");
     expect(daemonXml).toContain(`<string>${DAEMON_LAUNCH_AGENT_LABEL}</string>`);
@@ -567,13 +563,6 @@ describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
     expect(daemonXml).toContain("<string>--remote</string>");
     expect(daemonXml).toContain("<string>origin</string>");
 
-    const menubarXml = readFileSync(installed.menubar!.plistPath, "utf-8");
-    expect(menubarXml).toContain(`<string>${MENUBAR_LAUNCH_AGENT_LABEL}</string>`);
-    expect(menubarXml).toContain("<string>bar</string>");
-    expect(menubarXml).toContain("<string>_run</string>");
-    expect(menubarXml).toContain("<string>Aqua</string>");
-    expect(menubarXml).toContain("<string>Interactive</string>");
-
     // Check status
     const status = getLaunchAgentAutostartStatus({
       launchAgentsDir,
@@ -582,29 +571,25 @@ describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
     expect(status.supported).toBe(true);
     expect(status.daemon.installed).toBe(true);
     expect(status.daemon.idleSeconds).toBe(45);
-    expect(status.menubar.installed).toBe(true);
 
     // Formatters render cleanly in both en and zh-CN
     expect(formatAutostartStatusOutput(status, "en")).toContain("installed");
     expect(formatAutostartStatusOutput(status, "zh-CN")).toContain("已安装");
 
-    // Uninstall removes both plists without calling launchctl
+    // Uninstall removes daemon plist without calling launchctl
     const removed = uninstallLaunchAgentAutostart({
       launchAgentsDir,
       platform: "darwin",
     });
     expect(removed.launchctlInvoked).toBe(false);
     expect(removed.daemon.removed).toBe(true);
-    expect(removed.menubar.removed).toBe(true);
     expect(existsSync(installed.daemon.plistPath)).toBe(false);
-    expect(existsSync(installed.menubar!.plistPath)).toBe(false);
 
     const afterStatus = getLaunchAgentAutostartStatus({
       launchAgentsDir,
       platform: "darwin",
     });
     expect(afterStatus.daemon.installed).toBe(false);
-    expect(afterStatus.menubar.installed).toBe(false);
   });
 
   test("CLI `huma daemon autostart install --dry-run` works cleanly and rejects non-macOS when live", async () => {
@@ -617,7 +602,7 @@ describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
     const harnessHome = createTempDir("huma-as-cli-harness-");
 
     const dryRes = await runHuma(
-      ["daemon", "autostart", "install", "--menubar", "--idle-seconds", "90", "--dry-run", "--json"],
+      ["daemon", "autostart", "install", "--idle-seconds", "90", "--dry-run", "--json"],
       { humaHome, harnessHome, cwd: projectDir },
     );
     expect(dryRes.exitCode).toBe(0);
@@ -625,33 +610,38 @@ describe("macOS LaunchAgent autostart (hermetic temp launchAgentsDir)", () => {
     expect(json.dryRun).toBe(true);
     expect(json.launchctlInvoked).toBe(false);
     expect(json.daemon.plistXml).toContain("<string>90</string>");
-    expect(json.menubar.plistXml).toContain("dev.huma.menubar");
+    expect(json.daemon.plistXml).toContain(DAEMON_LAUNCH_AGENT_LABEL);
   });
 });
 
-describe("Native macOS Menu Bar companion (Swift compilation, caching, CLI status & fallbacks)", () => {
-  test("handles non-macOS and missing swiftc errors cleanly, and formats bilingual status output", async () => {
-    const humaHome = createTempDir("huma-bar-fallback-");
+describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () => {
+  test("ships standalone app metadata, Swift source invariants, idle daemon formatting, and removes `huma bar`/`huma menubar` from CLI", async () => {
+    expect(existsSync(MACOS_APP_PLIST)).toBe(true);
+    expect(existsSync(MACOS_APP_SWIFT_MAIN)).toBe(true);
+    expect(existsSync(MACOS_APP_ICON_GEN)).toBe(true);
+
+    const plistXml = readFileSync(MACOS_APP_PLIST, "utf-8");
+    expect(plistXml).toContain("<string>dev.huma.menubar</string>");
+    expect(plistXml).toContain("<string>Huma</string>");
+    expect(plistXml).toContain("<key>LSUIElement</key>");
+    expect(plistXml).toContain("<true/>");
+    expect(plistXml).toContain("<string>13.0</string>");
+    expect(plistXml).toContain("<key>NSHighResolutionCapable</key>");
+
+    const swiftSource = readFileSync(MACOS_APP_SWIFT_MAIN, "utf-8");
+    expect(swiftSource).toContain("runningApplications(withBundleIdentifier:");
+    expect(swiftSource).toContain("DispatchGroup()");
+    expect(swiftSource).toContain("Bundle.main.resourceURL");
+    expect(swiftSource).toContain("buildSafeCheckoutCommand");
+    expect(swiftSource).toContain("appleScriptStringEscape");
+    expect(swiftSource).toContain("safeHttpsReleaseUrl");
+    expect(swiftSource).toContain("buildStandaloneLaunchAgentPlistXml");
+    expect(swiftSource).toContain("installBundledCliAtomically");
+    expect(swiftSource).toContain('"mount", "cloudflare"');
+    expect(swiftSource).toContain("https://github.com/langchou/huma/releases/latest");
+
+    const humaHome = createTempDir("huma-bar-removed-");
     const paths = createHumaPaths(humaHome);
-
-    expect(() =>
-      compileMenubarBinary({ paths, platform: "linux" }),
-    ).toThrow(/only available on macOS/i);
-
-    expect(() =>
-      compileMenubarBinary({
-        paths,
-        platform: "darwin",
-        swiftcBin: "/nonexistent/path/to/swiftc",
-      }),
-    ).toThrow(/swiftc/i);
-
-    const status = getMenubarStatus(paths, "darwin");
-    expect(status.running).toBe(false);
-    expect(status.binaryCached).toBe(false);
-    expect(formatMenubarStatusOutput(status, "en")).toContain("STOPPED");
-    expect(formatMenubarStatusOutput(status, "zh-CN")).toContain("已停止");
-
     const daemonEn = formatDaemonStatusOutput(
       {
         running: true,
@@ -686,115 +676,76 @@ describe("Native macOS Menu Bar companion (Swift compilation, caching, CLI statu
     expect(daemonEn).toContain("waiting for idle upload");
     expect(daemonEn).toContain("4 tracked");
 
-    // Verify `huma bar status --json` and alias `huma menubar status --json`
+    // Verify `huma bar` and `huma menubar` are cleanly removed from the CLI
     const projectDir = createTempDir("huma-bar-cli-proj-");
     const harnessHome = createTempDir("huma-bar-cli-harness-");
-    const barStatusRes = await runHuma(["bar", "status", "--json"], {
+    const barRes = await runHuma(["bar", "status"], {
       humaHome,
       harnessHome,
       cwd: projectDir,
     });
-    expect(barStatusRes.exitCode).toBe(0);
-    expect(JSON.parse(barStatusRes.stdout).running).toBe(false);
+    expect(barRes.exitCode).not.toBe(0);
 
-    const aliasStatusRes = await runHuma(["menubar", "status", "--json"], {
+    const menubarRes = await runHuma(["menubar", "status"], {
       humaHome,
       harnessHome,
       cwd: projectDir,
     });
-    expect(aliasStatusRes.exitCode).toBe(0);
-    expect(JSON.parse(aliasStatusRes.stdout).running).toBe(false);
+    expect(menubarRes.exitCode).not.toBe(0);
   });
 
-  test("compiles and caches native Swift AppKit binary cleanly on macOS (skipped on non-macOS)", () => {
+  test("passes Swift 5 and Swift 6 typechecks and executes compiled Swift security/CLI helpers on macOS (skipped on non-macOS)", () => {
     if (process.platform !== "darwin") {
       return;
     }
-    const swiftc = resolveSwiftcPath();
+    const swiftc = resolveSwiftcBin();
     if (!swiftc) {
       return;
     }
 
-    const humaHome = createTempDir("huma-bar-compile-");
-    const paths = createHumaPaths(humaHome);
-
-    // 1. Verify strict Swift 6 typecheck passes with zero errors
-    const checkDir = createTempDir("huma-bar-swift6-");
-    const checkSrc = join(checkDir, "main.swift");
-    writeFileSync(checkSrc, MENUBAR_SWIFT_SOURCE, "utf-8");
-    const typecheck = Bun.spawnSync(
-      [swiftc, "-swift-version", "6", "-typecheck", "-framework", "AppKit", checkSrc],
+    // 1. Verify strict Swift 5 and Swift 6 typecheck pass with zero errors
+    const swift5Check = Bun.spawnSync(
+      [
+        swiftc,
+        "-swift-version",
+        "5",
+        "-typecheck",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "CoreGraphics",
+        MACOS_APP_SWIFT_MAIN,
+      ],
       { stdout: "pipe", stderr: "pipe" },
     );
-    expect(typecheck.exitCode).toBe(0);
+    expect(swift5Check.exitCode).toBe(0);
 
-    // 2. First compilation produces cached executable binary
-    const first = compileMenubarBinary({ paths, swiftcBin: swiftc });
-    expect(first.cached).toBe(false);
-    expect(existsSync(first.binaryPath)).toBe(true);
-    expect(statSync(first.binaryPath).size).toBeGreaterThan(10_000);
+    const swift6Check = Bun.spawnSync(
+      [
+        swiftc,
+        "-swift-version",
+        "6",
+        "-typecheck",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "CoreGraphics",
+        MACOS_APP_SWIFT_MAIN,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(swift6Check.exitCode).toBe(0);
 
-    // 3. Second call reuses cache immediately
-    const second = compileMenubarBinary({ paths, swiftcBin: swiftc });
-    expect(second.cached).toBe(true);
-    expect(second.binaryPath).toBe(first.binaryPath);
-
-    // 4. Status reports binaryCached = true
-    const status = getMenubarStatus(paths);
-    expect(status.binaryCached).toBe(true);
-    expect(status.binaryPath).toBe(first.binaryPath);
-  }, 30_000);
-
-  test("rejects symlinked binDir, refuses symlink cache hits without clobbering target, and enforces shell/AppleScript/URL safety in Swift helpers", () => {
-    // Structural checks on Swift source (cross-platform)
-    expect(MENUBAR_SWIFT_SOURCE).toContain("DispatchGroup()");
-    expect(MENUBAR_SWIFT_SOURCE).toContain("readPidFromFile(config.pidFile) == myPid");
-
-    if (process.platform !== "darwin") {
-      return;
-    }
-    const swiftc = resolveSwiftcPath();
-    if (!swiftc) {
-      return;
-    }
-
-    // 1. Symlinked binDir must be rejected
-    const symlinkHome = createTempDir("huma-bar-symlink-dir-");
-    const realTargetDir = createTempDir("huma-bar-real-target-");
-    const symlinkPaths = createHumaPaths(symlinkHome);
-    symlinkSync(realTargetDir, symlinkPaths.binDir);
-    expect(() =>
-      compileMenubarBinary({ paths: symlinkPaths, swiftcBin: swiftc }),
-    ).toThrow(/not a regular directory/i);
-
-    // 2. Planted symlink at binaryPath must NOT be treated as cache hit and must NOT overwrite target
-    const homeWithSymlinkBin = createTempDir("huma-bar-symlink-bin-");
-    const symBinPaths = createHumaPaths(homeWithSymlinkBin);
-    mkdirSync(symBinPaths.binDir, { recursive: true });
-    const sentinelTarget = join(createTempDir("huma-bar-sentinel-"), "sentinel.txt");
-    writeFileSync(sentinelTarget, "DO_NOT_OVERWRITE", "utf-8");
-    chmodSync(sentinelTarget, 0o755);
-
-    const cachedPath = getCachedMenubarBinaryPath(symBinPaths);
-    symlinkSync(sentinelTarget, cachedPath);
-
-    expect(getMenubarStatus(symBinPaths).binaryCached).toBe(false);
-
-    const compiled = compileMenubarBinary({ paths: symBinPaths, swiftcBin: swiftc });
-    expect(compiled.cached).toBe(false);
-    expect(readFileSync(sentinelTarget, "utf-8")).toBe("DO_NOT_OVERWRITE");
-    const replacedStat = lstatSync(cachedPath);
-    expect(replacedStat.isSymbolicLink()).toBe(false);
-    expect(replacedStat.isFile()).toBe(true);
-
-    // 3. Extract and execute the exact Swift security helper block to verify quoting, AppleScript escaping, and HTTPS URL checks
-    const helpersStart = MENUBAR_SWIFT_SOURCE.indexOf("// MARK: - Helpers");
-    const controllerStart = MENUBAR_SWIFT_SOURCE.indexOf("// MARK: - Menu Bar Controller");
+    // 2. Extract and execute the exact Swift helper block to verify quoting, AppleScript escaping,
+    // HTTPS URL checks, LaunchAgent XML escaping, CLI resolution priority, and atomic CLI installation
+    const swiftSource = readFileSync(MACOS_APP_SWIFT_MAIN, "utf-8");
+    const helpersStart = swiftSource.indexOf("// MARK: - Helpers");
+    const controllerStart = swiftSource.indexOf("// MARK: - Menu Bar Controller");
     expect(helpersStart).toBeGreaterThan(0);
     expect(controllerStart).toBeGreaterThan(helpersStart);
 
-    const helperSlice = MENUBAR_SWIFT_SOURCE.slice(helpersStart, controllerStart);
-    const harnessDir = createTempDir("huma-bar-swift-helpers-");
+    const helperSlice = swiftSource.slice(helpersStart, controllerStart);
+    const harnessDir = createTempDir("huma-app-swift-helpers-");
     const harnessSrc = join(harnessDir, "main.swift");
     const harnessBin = join(harnessDir, "check-helpers");
     writeFileSync(
@@ -811,6 +762,14 @@ func assertEq(_ actual: String?, _ expected: String?, _ label: String) {
     }
 }
 
+func assertTrue(_ cond: Bool, _ label: String) {
+    if !cond {
+        fputs("FAIL \\(label)\\n", stderr)
+        exit(1)
+    }
+}
+
+// Shell checkout command safety
 assertEq(buildSafeCheckoutCommand(slug: "my-session_1.0", sourceHarness: "codex"), "huma checkout my-session_1.0", "safe bare slug")
 assertEq(buildSafeCheckoutCommand(slug: "my-session_1.0", sourceHarness: "antigravity"), "huma checkout my-session_1.0 --mode native", "safe antigravity slug")
 assertEq(buildSafeCheckoutCommand(slug: "bad$(id)\\nwhoami", sourceHarness: "codex"), "huma checkout 'bad$(id)whoami'", "metachar + newline")
@@ -819,14 +778,98 @@ assertEq(buildSafeCheckoutCommand(slug: "-evil", sourceHarness: "codex"), "huma 
 assertEq(buildSafeCheckoutCommand(slug: "--force-flag", sourceHarness: "antigravity"), "huma checkout --mode native -- '--force-flag'", "leading dash antigravity")
 assertEq(buildSafeCheckoutCommand(slug: "\\r\\n\\t", sourceHarness: "codex"), nil, "control-only slug rejected")
 
+// AppleScript escaping
 let escapedApple = appleScriptStringEscape("foo\\"bar\\\\baz\\nrm -rf /\\r")
 assertEq(escapedApple, "foo\\\\\\"bar\\\\\\\\bazrm -rf /", "applescript escape strips CR/LF")
 
+// Release URL HTTPS validation
 assertEq(safeHttpsReleaseUrl("https://github.com/langchou/huma/releases/tag/v0.3.0")?.absoluteString, "https://github.com/langchou/huma/releases/tag/v0.3.0", "valid https")
 assertEq(safeHttpsReleaseUrl("file:///etc/passwd")?.absoluteString, nil, "reject file://")
 assertEq(safeHttpsReleaseUrl("http://example.com/update")?.absoluteString, nil, "reject http://")
 assertEq(safeHttpsReleaseUrl("javascript:alert(1)")?.absoluteString, nil, "reject javascript:")
 assertEq(safeHttpsReleaseUrl("https://")?.absoluteString, nil, "reject empty host")
+
+// Bundled CLI resolution priority: 1) HUMA_BIN, 2) ~/.local/bin, 3) /usr/local/bin, 4) /opt/homebrew/bin, 5) bundled
+let fakeHome = "/Users/tester"
+let fakeBundled = "/Applications/Huma.app/Contents/Resources/bin/huma"
+assertEq(
+    resolveHumaBinPath(explicitBin: "/custom/huma", homeDir: fakeHome, bundledPath: fakeBundled, isExecutable: { _ in true }),
+    "/custom/huma",
+    "explicit HUMA_BIN wins"
+)
+assertEq(
+    resolveHumaBinPath(explicitBin: nil, homeDir: fakeHome, bundledPath: fakeBundled, isExecutable: { $0 == "/Users/tester/.local/bin/huma" || $0 == fakeBundled }),
+    "/Users/tester/.local/bin/huma",
+    "~/.local/bin/huma beats bundled"
+)
+assertEq(
+    resolveHumaBinPath(explicitBin: nil, homeDir: fakeHome, bundledPath: fakeBundled, isExecutable: { $0 == "/opt/homebrew/bin/huma" || $0 == fakeBundled }),
+    "/opt/homebrew/bin/huma",
+    "/opt/homebrew/bin/huma beats bundled"
+)
+assertEq(
+    resolveHumaBinPath(explicitBin: nil, homeDir: fakeHome, bundledPath: fakeBundled, isExecutable: { $0 == fakeBundled }),
+    fakeBundled,
+    "falls back to bundled CLI inside .app"
+)
+
+// Version parsing & comparison
+assertEq(parseVersionOutput("0.2.4\\n"), "0.2.4", "parse bare semver")
+assertEq(parseVersionOutput("huma v0.3.0\\n"), "0.3.0", "parse prefixed semver")
+assertTrue(isVersionNewer("0.2.5", than: "0.2.4"), "0.2.5 > 0.2.4")
+assertTrue(!isVersionNewer("0.2.4", than: "0.2.4"), "0.2.4 == 0.2.4")
+
+// Self-contained LaunchAgent XML escaping
+let plistXml = buildStandaloneLaunchAgentPlistXml(
+    label: "dev.huma.menubar",
+    executablePath: "/Applications/Huma & Co/Huma.app/Contents/MacOS/Huma",
+    extraArguments: ["--home", "/tmp/a<b&c"],
+    environmentVariables: ["HUMA_HOME": "/tmp/a<b&c"],
+    logPath: "/tmp/huma.log"
+)
+assertTrue(plistXml.contains("<string>dev.huma.menubar</string>"), "plist label")
+assertTrue(plistXml.contains("/Applications/Huma &amp; Co/Huma.app/Contents/MacOS/Huma"), "plist escaped executable")
+assertTrue(plistXml.contains("/tmp/a&lt;b&amp;c"), "plist escaped arg")
+assertTrue(plistXml.contains("<key>SuccessfulExit</key>"), "plist SuccessfulExit")
+
+// Atomic CLI installation rejects symlink dir & safely replaces planted symlink without clobbering target
+let fm = FileManager.default
+let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("huma-cli-install-test-\\(UUID().uuidString)")
+try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+defer { try? fm.removeItem(at: tmpRoot) }
+
+let fakeSrc = tmpRoot.appendingPathComponent("bundled-huma")
+try Data("#!/bin/sh\\necho 0.2.5\\n".utf8).write(to: fakeSrc)
+try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSrc.path)
+
+// Symlinked target directory must be rejected
+let realDir = tmpRoot.appendingPathComponent("real-dir")
+try fm.createDirectory(at: realDir, withIntermediateDirectories: true)
+let symDir = tmpRoot.appendingPathComponent("sym-dir")
+try fm.createSymbolicLink(atPath: symDir.path, withDestinationPath: realDir.path)
+var rejectedSymDir = false
+do {
+    try installBundledCliAtomically(from: fakeSrc.path, to: symDir.appendingPathComponent("huma").path)
+} catch {
+    rejectedSymDir = true
+}
+assertTrue(rejectedSymDir, "symlink target dir rejected")
+
+// Planted symlink at target path must be atomically replaced without clobbering sentinel
+let safeDir = tmpRoot.appendingPathComponent("local-bin")
+try fm.createDirectory(at: safeDir, withIntermediateDirectories: true)
+let sentinel = tmpRoot.appendingPathComponent("sentinel.txt")
+try Data("KEEP_ME".utf8).write(to: sentinel)
+let targetCli = safeDir.appendingPathComponent("huma")
+try fm.createSymbolicLink(atPath: targetCli.path, withDestinationPath: sentinel.path)
+
+try installBundledCliAtomically(from: fakeSrc.path, to: targetCli.path)
+let sentinelAfter = try String(contentsOf: sentinel, encoding: .utf8)
+assertEq(sentinelAfter, "KEEP_ME", "sentinel untouched after atomic install")
+var targetStat = stat()
+assertTrue(lstat(targetCli.path, &targetStat) == 0 && (targetStat.st_mode & S_IFMT) == S_IFREG, "installed CLI is regular file")
+assertTrue(fm.isExecutableFile(atPath: targetCli.path), "installed CLI is executable")
+
 print("ALL_SWIFT_HELPERS_OK")
 `,
       "utf-8",
@@ -836,9 +879,15 @@ print("ALL_SWIFT_HELPERS_OK")
       stdout: "pipe",
       stderr: "pipe",
     });
+    if (buildRes.exitCode !== 0) {
+      throw new Error(`Swift helper harness compile failed:\n${buildRes.stderr.toString()}`);
+    }
     expect(buildRes.exitCode).toBe(0);
 
     const runRes = Bun.spawnSync([harnessBin], { stdout: "pipe", stderr: "pipe" });
+    if (runRes.exitCode !== 0) {
+      throw new Error(`Swift helper harness run failed:\n${runRes.stderr.toString()}`);
+    }
     expect(runRes.exitCode).toBe(0);
     expect(runRes.stdout.toString().trim()).toBe("ALL_SWIFT_HELPERS_OK");
   }, 30_000);

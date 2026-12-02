@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build": "bun build packages/cli/src/index.ts --outdir dist --target bun",
     "build:binary": "bun run scripts/build-binary.ts",
+    "build:macos-app": "bun run scripts/build-macos-app.ts",
     "build:npm": "bun run scripts/prepare-npm.ts"
   },
   "devDependencies": {

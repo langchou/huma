@@ -20,7 +20,6 @@ import type {
 } from "@huma/adapters";
 import type { AutostartStatusResult } from "./autostart.ts";
 import { createTranslator, getLocale, type MessageKey } from "./i18n.ts";
-import type { MenubarStatusReport } from "./menubar-macos.ts";
 
 export function formatBytes(bytes: number | null): string {
   if (bytes === null) {
@@ -575,33 +574,6 @@ export function formatAutostartStatusOutput(
   };
 
   lines.push(formatEntry(tr("autostart.daemonLabel"), status.daemon));
-  lines.push(formatEntry(tr("autostart.menubarLabel"), status.menubar));
-  return lines.join("\n");
-}
-
-export function formatMenubarStatusOutput(
-  report: MenubarStatusReport,
-  locale?: HumaLocale,
-  extra?: { compiled?: boolean },
-): string {
-  const tr = createTranslator(locale ?? getLocale());
-  const statusBadge = !report.supported
-    ? pc.yellow(tr("bar.unsupported", { platform: process.platform }))
-    : report.running
-      ? pc.green(tr("bar.running"))
-      : pc.dim(tr("bar.stopped"));
-  const lines = [`${pc.bold(tr("bar.heading"))}: ${statusBadge}`];
-  if (report.pid !== null) {
-    lines.push(`${tr("bar.pid")}${pc.cyan(String(report.pid))}`);
-  }
-  if (extra?.compiled) {
-    lines.push(pc.cyan(tr("bar.compiledFresh")));
-  }
-  const cacheLabel = report.binaryCached
-    ? pc.green(tr("bar.cached"))
-    : pc.dim(tr("bar.notCompiled"));
-  lines.push(`${tr("bar.binary")}${pc.dim(report.binaryPath)} (${cacheLabel})`);
-  lines.push(`${tr("bar.logFile")}${pc.dim(report.logPath)}`);
   return lines.join("\n");
 }
 

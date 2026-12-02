@@ -34,7 +34,6 @@ import {
   resolveLocale,
   t,
 } from "./i18n.ts";
-import { getMenubarStatus, stopMenubarProcess } from "./menubar-macos.ts";
 
 export type UpdateLocale = HumaLocale;
 
@@ -122,7 +121,6 @@ export interface SelfUpdateResult {
   readonly checksumVerified?: boolean;
   readonly command?: string;
   readonly restartedDaemon?: boolean;
-  readonly restartedMenubar?: boolean;
   readonly restartError?: string;
   readonly dryRun: boolean;
   readonly forced: boolean;
@@ -1295,7 +1293,6 @@ export interface SpawnResultLike {
 
 export interface BackgroundServiceRestartResult {
   readonly restartedDaemon: boolean;
-  readonly restartedMenubar: boolean;
   readonly restartError?: string;
 }
 
@@ -1331,7 +1328,7 @@ export interface PerformSelfUpdateOptions {
 }
 
 /**
- * Restarts any currently running `huma daemon` and/or `huma bar` background process
+ * Restarts any currently running `huma daemon` background process
  * after a self-update so stale binaries do not linger in memory with old capture/sync logic.
  */
 export async function restartBackgroundServicesAfterUpdate(params: {
@@ -1344,10 +1341,9 @@ export async function restartBackgroundServicesAfterUpdate(params: {
   const env = params.env ?? process.env;
   const paths = createHumaPaths(params.humaHome ?? env.HUMA_HOME);
   const daemonStatus = getDaemonStatus(paths);
-  const menubarStatus = getMenubarStatus(paths);
 
-  if (!daemonStatus.running && !menubarStatus.running) {
-    return { restartedDaemon: false, restartedMenubar: false };
+  if (!daemonStatus.running) {
+    return { restartedDaemon: false };
   }
 
   const commandBin =
@@ -1370,63 +1366,43 @@ export async function restartBackgroundServicesAfterUpdate(params: {
     });
 
   let restartedDaemon = false;
-  let restartedMenubar = false;
   const errors: string[] = [];
 
-  if (daemonStatus.running) {
-    try {
-      const prevState = readDaemonState(paths);
-      await stopDaemonProcess(paths);
+  try {
+    const prevState = readDaemonState(paths);
+    await stopDaemonProcess(paths);
 
-      const intervalMs = prevState?.intervalMs ?? 30_000;
-      const idleSeconds = prevState?.idleSeconds ?? DEFAULT_DAEMON_IDLE_SECONDS;
-      const remoteName = prevState?.remoteName ?? null;
-      const autoPush = prevState?.autoPush !== false;
+    const intervalMs = prevState?.intervalMs ?? 30_000;
+    const idleSeconds = prevState?.idleSeconds ?? DEFAULT_DAEMON_IDLE_SECONDS;
+    const remoteName = prevState?.remoteName ?? null;
+    const autoPush = prevState?.autoPush !== false;
 
-      const args = [
-        commandBin,
-        "--home",
-        paths.home,
-        "daemon",
-        "start",
-        "--interval-ms",
-        String(intervalMs),
-        "--idle-seconds",
-        String(idleSeconds),
-        ...(remoteName ? ["--remote", remoteName] : []),
-        ...(autoPush ? [] : ["--no-push"]),
-      ];
-      const res = runCmd(args, env);
-      if (res.exitCode !== 0) {
-        const detail = (res.stderr || res.stdout || "").trim();
-        errors.push(`daemon restart failed (exit ${res.exitCode}${detail ? `: ${detail}` : ""})`);
-      } else {
-        restartedDaemon = true;
-      }
-    } catch (err) {
-      errors.push(`daemon restart failed: ${err instanceof Error ? err.message : String(err)}`);
+    const args = [
+      commandBin,
+      "--home",
+      paths.home,
+      "daemon",
+      "start",
+      "--interval-ms",
+      String(intervalMs),
+      "--idle-seconds",
+      String(idleSeconds),
+      ...(remoteName ? ["--remote", remoteName] : []),
+      ...(autoPush ? [] : ["--no-push"]),
+    ];
+    const res = runCmd(args, env);
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout || "").trim();
+      errors.push(`daemon restart failed (exit ${res.exitCode}${detail ? `: ${detail}` : ""})`);
+    } else {
+      restartedDaemon = true;
     }
-  }
-
-  if (menubarStatus.running) {
-    try {
-      await stopMenubarProcess(paths);
-      const args = [commandBin, "--home", paths.home, "bar", "start", "--no-daemon"];
-      const res = runCmd(args, env);
-      if (res.exitCode !== 0) {
-        const detail = (res.stderr || res.stdout || "").trim();
-        errors.push(`menubar restart failed (exit ${res.exitCode}${detail ? `: ${detail}` : ""})`);
-      } else {
-        restartedMenubar = true;
-      }
-    } catch (err) {
-      errors.push(`menubar restart failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+  } catch (err) {
+    errors.push(`daemon restart failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   return {
     restartedDaemon,
-    restartedMenubar,
     ...(errors.length > 0 ? { restartError: errors.join("; ") } : {}),
   };
 }
@@ -1587,7 +1563,7 @@ export async function performSelfUpdate(
               installMethod: installInfo.method,
               env,
             }))
-      : { restartedDaemon: false, restartedMenubar: false };
+      : { restartedDaemon: false };
 
     return {
       ...baseResult,
@@ -1595,7 +1571,6 @@ export async function performSelfUpdate(
       updated: true,
       command,
       ...(restartInfo.restartedDaemon ? { restartedDaemon: true } : {}),
-      ...(restartInfo.restartedMenubar ? { restartedMenubar: true } : {}),
       ...(restartInfo.restartError ? { restartError: restartInfo.restartError } : {}),
     };
   }
@@ -1681,7 +1656,7 @@ export async function performSelfUpdate(
             installMethod: installInfo.method,
             env,
           }))
-    : { restartedDaemon: false, restartedMenubar: false };
+    : { restartedDaemon: false };
 
   return {
     ...baseResult,
@@ -1693,7 +1668,6 @@ export async function performSelfUpdate(
     sha256: actualSha256,
     checksumVerified,
     ...(restartInfo.restartedDaemon ? { restartedDaemon: true } : {}),
-    ...(restartInfo.restartedMenubar ? { restartedMenubar: true } : {}),
     ...(restartInfo.restartError ? { restartError: restartInfo.restartError } : {}),
   };
 }
@@ -1783,12 +1757,8 @@ export function formatSelfUpdateOutput(
     lines.push(`  ${translateUpdate("releaseLabel", locale)} ${pc.dim(result.releaseUrl)}`);
   }
 
-  if (result.restartedDaemon || result.restartedMenubar) {
-    const restarted = [
-      ...(result.restartedDaemon ? ["daemon"] : []),
-      ...(result.restartedMenubar ? ["menubar"] : []),
-    ].join(" + ");
-    lines.push(`  ${pc.green(`Restarted running ${restarted} with v${latest}.`)}`);
+  if (result.restartedDaemon) {
+    lines.push(`  ${pc.green(`Restarted running daemon with v${latest}.`)}`);
   }
   if (result.restartError) {
     lines.push(
