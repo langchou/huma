@@ -6,6 +6,7 @@ import {
   extractReleaseNotes,
   normalizeReleaseTag,
 } from "./extract-release-notes.ts";
+import { compareSemverTags, parseSemverTag } from "./select-latest-tag.ts";
 export {
   compareSemverTags,
   evaluateLatestTag,
@@ -27,6 +28,7 @@ export const RELEASE_MANIFEST_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_HUMA_REPO = "langchou/huma";
 export const UNIFIED_CHECKSUMS_FILENAME = "SHA256SUMS";
 export const RELEASE_MANIFEST_FILENAME = "latest.json";
+export const DEFAULT_RECENT_RELEASES_LIMIT = 25;
 
 export const DEFAULT_EXCLUDED_ASSET_NAMES: ReadonlySet<string> = new Set([
   RELEASE_MANIFEST_FILENAME,
@@ -58,6 +60,13 @@ export interface ReleaseNotesByLocale {
   readonly "zh-CN": string;
 }
 
+export interface RecentReleaseEntry {
+  readonly version: string;
+  readonly tag: string;
+  readonly date?: string;
+  readonly notesByLocale: ReleaseNotesByLocale;
+}
+
 export interface ReleaseManifest {
   readonly schemaVersion: typeof RELEASE_MANIFEST_SCHEMA_VERSION;
   readonly version: string;
@@ -69,6 +78,7 @@ export interface ReleaseManifest {
   readonly notesByLocale: ReleaseNotesByLocale;
   readonly checksumsFile: string;
   readonly assets: Record<string, ReleaseManifestAsset>;
+  readonly recentReleases: readonly RecentReleaseEntry[];
 }
 
 export interface BuildReleaseManifestInput {
@@ -81,6 +91,7 @@ export interface BuildReleaseManifestInput {
   readonly notes: string;
   readonly checksumsFile?: string;
   readonly artifacts: readonly ReleaseArtifactDigest[];
+  readonly recentReleases?: readonly RecentReleaseEntry[];
 }
 
 export interface GenerateReleaseManifestFilesOptions {
@@ -94,6 +105,8 @@ export interface GenerateReleaseManifestFilesOptions {
   readonly notes?: string;
   readonly notesFile?: string;
   readonly changelogPath?: string;
+  readonly recentReleases?: readonly RecentReleaseEntry[];
+  readonly maxRecentReleases?: number;
   readonly strictNotes?: boolean;
   readonly exclude?: ReadonlySet<string>;
   readonly requireFiles?: readonly string[];
@@ -308,6 +321,122 @@ export function extractNotesByLocale(rawNotes: string): ReleaseNotesByLocale {
 }
 
 // ---------------------------------------------------------------------------
+// Multi-version changelog parser for embedded `recentReleases`
+// ---------------------------------------------------------------------------
+
+function cleanChangelogSectionBody(collected: string[]): string {
+  const lines = [...collected];
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1]!.trim();
+    if (last === "" || last === "---" || /^\[[^\]]+\]:\s+\S+/.test(last)) {
+      lines.pop();
+    } else {
+      break;
+    }
+  }
+  while (lines.length > 0 && lines[0]!.trim() === "") {
+    lines.shift();
+  }
+  return lines.join("\n").trim();
+}
+
+/**
+ * Pure parser that extracts up to `maxCount` recent SemVer releases (<= `upToTag`
+ * when specified), sorted newest-first, with localized `{ en, "zh-CN" }` notes
+ * and optional release date (`YYYY-MM-DD`) parsed from `CHANGELOG.md`.
+ */
+export function parseRecentReleasesFromChangelog(
+  markdown: string,
+  maxCount: number = DEFAULT_RECENT_RELEASES_LIMIT,
+  upToTag?: string,
+): RecentReleaseEntry[] {
+  if (maxCount <= 0 || !markdown || markdown.trim().length === 0) {
+    return [];
+  }
+
+  const upToParsed = upToTag && upToTag.trim().length > 0 ? parseSemverTag(upToTag) : null;
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+
+  let inCodeFence = false;
+  let fenceChar = "";
+  let activeHeader: { version: string; tag: string; date?: string } | null = null;
+  let activeLines: string[] = [];
+
+  const entriesByVersion = new Map<string, RecentReleaseEntry>();
+
+  const flushActive = (): void => {
+    if (!activeHeader) {
+      return;
+    }
+    const body = cleanChangelogSectionBody(activeLines);
+    const notesByLocale = extractNotesByLocale(body);
+    if (!entriesByVersion.has(activeHeader.version)) {
+      entriesByVersion.set(activeHeader.version, {
+        version: activeHeader.version,
+        tag: activeHeader.tag,
+        ...(activeHeader.date ? { date: activeHeader.date } : {}),
+        notesByLocale,
+      });
+    }
+    activeHeader = null;
+    activeLines = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const markerChar = fenceMatch[1]![0]!;
+      if (!inCodeFence) {
+        inCodeFence = true;
+        fenceChar = markerChar;
+      } else if (markerChar === fenceChar) {
+        inCodeFence = false;
+        fenceChar = "";
+      }
+      if (activeHeader) {
+        activeLines.push(line);
+      }
+      continue;
+    }
+
+    if (!inCodeFence) {
+      const headingMatch = /^##\s+(.+)$/.exec(line);
+      if (headingMatch) {
+        flushActive();
+        const headingText = headingMatch[1]!.trim();
+        const tokenMatch = /^\[?([^\]\s]+)\]?(?:\s+(.*))?$/.exec(headingText);
+        const headingToken = tokenMatch?.[1];
+        const remainder = tokenMatch?.[2] ?? "";
+        const parsedSemver = headingToken ? parseSemverTag(headingToken) : null;
+        if (parsedSemver) {
+          const canonicalTag = `v${parsedSemver.normalized}`;
+          if (!upToParsed || compareSemverTags(canonicalTag, upToParsed.raw) <= 0) {
+            const dateMatch = /\b(\d{4}-\d{2}-\d{2})\b/.exec(remainder);
+            activeHeader = {
+              version: parsedSemver.normalized,
+              tag: canonicalTag,
+              ...(dateMatch ? { date: dateMatch[1]! } : {}),
+            };
+            activeLines = [];
+          }
+        }
+        continue;
+      }
+    }
+
+    if (activeHeader) {
+      activeLines.push(line);
+    }
+  }
+
+  flushActive();
+
+  const sorted = [...entriesByVersion.values()].sort((a, b) => compareSemverTags(b.tag, a.tag));
+  return sorted.slice(0, maxCount);
+}
+
+// ---------------------------------------------------------------------------
 // Checksum & artifact discovery helpers
 // ---------------------------------------------------------------------------
 
@@ -438,6 +567,8 @@ export function buildReleaseManifest(input: BuildReleaseManifestInput): ReleaseM
     };
   }
 
+  const recentReleases = input.recentReleases ? [...input.recentReleases] : [];
+
   return {
     schemaVersion: RELEASE_MANIFEST_SCHEMA_VERSION,
     version,
@@ -449,6 +580,7 @@ export function buildReleaseManifest(input: BuildReleaseManifestInput): ReleaseM
     notesByLocale,
     checksumsFile,
     assets,
+    recentReleases,
   };
 }
 
@@ -480,11 +612,82 @@ function resolveReleaseNotesText(options: GenerateReleaseManifestFilesOptions, t
   return buildFallbackReleaseNotes(tag);
 }
 
+function extractIsoDate(iso?: string): string | undefined {
+  if (!iso) return undefined;
+  const candidate = iso.trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(candidate) ? candidate : undefined;
+}
+
+function resolveRecentReleases(
+  options: GenerateReleaseManifestFilesOptions,
+  tag: string,
+  version: string,
+  notes: string,
+  publishedAt?: string,
+): RecentReleaseEntry[] {
+  const maxCount = options.maxRecentReleases ?? DEFAULT_RECENT_RELEASES_LIMIT;
+  if (maxCount <= 0) {
+    return [];
+  }
+  if (options.recentReleases !== undefined) {
+    return options.recentReleases.slice(0, maxCount);
+  }
+
+  let fromChangelog: RecentReleaseEntry[] = [];
+  if (options.changelogPath) {
+    const resolvedChangelog = resolve(options.changelogPath);
+    if (!existsSync(resolvedChangelog)) {
+      throw new Error(`Changelog file not found: ${resolvedChangelog}`);
+    }
+    fromChangelog = parseRecentReleasesFromChangelog(
+      readFileSync(resolvedChangelog, "utf-8"),
+      maxCount,
+      tag,
+    );
+  } else if (existsSync(DEFAULT_CHANGELOG_PATH)) {
+    fromChangelog = parseRecentReleasesFromChangelog(
+      readFileSync(DEFAULT_CHANGELOG_PATH, "utf-8"),
+      maxCount,
+      tag,
+    );
+  }
+
+  const hasExplicitNotes = options.notes !== undefined || options.notesFile !== undefined;
+  const notesByLocale = extractNotesByLocale(notes);
+  const existingIdx = fromChangelog.findIndex((entry) => entry.version === version);
+
+  if (existingIdx >= 0) {
+    if (hasExplicitNotes && (notesByLocale.en.length > 0 || notesByLocale["zh-CN"].length > 0)) {
+      const existing = fromChangelog[existingIdx]!;
+      const updated = [...fromChangelog];
+      updated[existingIdx] = {
+        ...existing,
+        notesByLocale,
+      };
+      return updated;
+    }
+    return fromChangelog;
+  }
+
+  if (notesByLocale.en.length > 0 || notesByLocale["zh-CN"].length > 0) {
+    const date = extractIsoDate(publishedAt);
+    const currentEntry: RecentReleaseEntry = {
+      version,
+      tag,
+      ...(date ? { date } : {}),
+      notesByLocale,
+    };
+    return [currentEntry, ...fromChangelog].slice(0, maxCount);
+  }
+
+  return fromChangelog;
+}
+
 export function generateReleaseManifestFiles(
   options: GenerateReleaseManifestFilesOptions,
 ): GenerateReleaseManifestFilesResult {
   const resolvedDist = resolve(options.distDir);
-  const { tag } = normalizeCanonicalTag(options.tag);
+  const { tag, version } = normalizeCanonicalTag(options.tag);
   const artifacts = collectReleaseArtifacts(resolvedDist, { exclude: options.exclude });
 
   if (artifacts.length === 0) {
@@ -496,16 +699,19 @@ export function generateReleaseManifestFiles(
   }
 
   const notes = resolveReleaseNotesText(options, tag);
+  const publishedAt = options.publishedAt?.trim() || new Date().toISOString();
+  const recentReleases = resolveRecentReleases(options, tag, version, notes, publishedAt);
   const manifest = buildReleaseManifest({
     tag,
     repo: options.repo,
     name: options.name,
-    publishedAt: options.publishedAt,
+    publishedAt,
     releaseUrl: options.releaseUrl,
     downloadBaseUrl: options.downloadBaseUrl,
     notes,
     checksumsFile: UNIFIED_CHECKSUMS_FILENAME,
     artifacts,
+    recentReleases,
   });
 
   const checksumsContent = formatSha256Sums(artifacts);
@@ -548,6 +754,7 @@ interface CliArgs {
   publishedAt?: string;
   notesFile?: string;
   changelogPath?: string;
+  maxRecentReleases?: number;
   strictNotes: boolean;
   verifyLegacyChecksums: boolean;
   requireFiles: string[];
@@ -561,6 +768,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
   let publishedAt: string | undefined;
   let notesFile: string | undefined;
   let changelogPath: string | undefined;
+  let maxRecentReleases: number | undefined;
   let strictNotes = false;
   let verifyLegacyChecksums = false;
   const requireFiles: string[] = [];
@@ -599,6 +807,19 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
       changelogPath = arg.slice("--changelog=".length);
     } else if (arg === "--changelog" && i + 1 < argv.length) {
       changelogPath = argv[++i];
+    } else if (arg.startsWith("--max-recent-releases=")) {
+      const parsed = Number.parseInt(arg.slice("--max-recent-releases=".length), 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid --max-recent-releases value: "${arg}".`);
+      }
+      maxRecentReleases = parsed;
+    } else if (arg === "--max-recent-releases" && i + 1 < argv.length) {
+      const rawVal = argv[++i]!;
+      const parsed = Number.parseInt(rawVal, 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid --max-recent-releases value: "${rawVal}".`);
+      }
+      maxRecentReleases = parsed;
     } else if (arg.startsWith("--require-files=")) {
       requireFiles.push(
         ...arg
@@ -629,6 +850,7 @@ function parseCliArgs(argv: readonly string[]): CliArgs {
     publishedAt,
     notesFile,
     changelogPath,
+    maxRecentReleases,
     strictNotes,
     verifyLegacyChecksums,
     requireFiles,
@@ -639,7 +861,7 @@ if (import.meta.main) {
   const args = parseCliArgs(process.argv.slice(2));
   if (!args.distDir || !args.tag) {
     console.error(
-      "Usage: bun run scripts/generate-release-manifest.ts --dist-dir <dir> --tag <tag> [--repo <owner/repo>] [--notes-file <path>] [--changelog <path>] [--strict-notes] [--verify-legacy-checksums] [--require-files <f1,f2>]",
+      "Usage: bun run scripts/generate-release-manifest.ts --dist-dir <dir> --tag <tag> [--repo <owner/repo>] [--notes-file <path>] [--changelog <path>] [--max-recent-releases <n>] [--strict-notes] [--verify-legacy-checksums] [--require-files <f1,f2>]",
     );
     process.exit(1);
   }
@@ -652,12 +874,13 @@ if (import.meta.main) {
     publishedAt: args.publishedAt,
     notesFile: args.notesFile ? resolve(process.cwd(), args.notesFile) : undefined,
     changelogPath: args.changelogPath ? resolve(process.cwd(), args.changelogPath) : undefined,
+    maxRecentReleases: args.maxRecentReleases,
     strictNotes: args.strictNotes,
     verifyLegacyChecksums: args.verifyLegacyChecksums,
     requireFiles: args.requireFiles,
   });
 
   console.log(
-    `Generated ${result.checksumsPath} and ${result.manifestPath} for ${result.manifest.tag} (${result.artifacts.length} assets).`,
+    `Generated ${result.checksumsPath} and ${result.manifestPath} for ${result.manifest.tag} (${result.artifacts.length} assets, ${result.manifest.recentReleases.length} recent releases).`,
   );
 }

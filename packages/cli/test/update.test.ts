@@ -21,6 +21,7 @@ import {
   writeDaemonState,
 } from "@huma/core";
 import {
+  aggregateReleaseNotesBetween,
   clearScutilProxyCache,
   compareSemver,
   computeSha256,
@@ -32,8 +33,11 @@ import {
   extractLocalizedReleaseNotes,
   extractReleaseHighlights,
   fetchReleaseInfo,
+  formatAggregatedReleaseNotesForTerminal,
   formatDownloadProgressLine,
+  formatMultiVersionWhatsNewHeader,
   formatReleaseNotesForTerminal,
+  formatSelfUpdateOutput,
   getUpdateCheckCachePath,
   maybeNotifyUpdate,
   parseChecksumsFile,
@@ -2984,5 +2988,275 @@ describe("Magpie-grade updater: latest.json manifest, SHA256SUMS, mirror/proxy p
     });
     expect(envRelease.version).toBe("0.4.6");
     expect(envManifestCalls[0]).toBe("https://github.com/langchou/huma/releases/download/v0.4.6/latest.json");
+  });
+
+  test("multi-version recentReleases parsing, aggregation, and Magpie-style CLI What's New output (en & zh-CN)", async () => {
+    const recentReleasesFixture = [
+      {
+        version: "0.3.1",
+        tag: "v0.3.1",
+        date: "2026-12-09",
+        notesByLocale: {
+          en: "### Features\n- Future version above target",
+          "zh-CN": "### 新功能\n- 超出目标版本的未来发布",
+        },
+      },
+      {
+        version: "0.3.0",
+        tag: "v0.3.0",
+        date: "2026-12-02",
+        notesByLocale: {
+          en: [
+            "### Features",
+            "- Cross-platform Tauri v2 desktop app (`Huma.app`)",
+            "### Security",
+            "- Hardened manifest host verification",
+          ].join("\n"),
+          "zh-CN": [
+            "### 新功能",
+            "- 全新跨平台 Tauri v2 桌面端（`Huma.app`）",
+            "### 安全增强",
+            "- 加固清单主机校验",
+          ].join("\n"),
+        },
+      },
+      {
+        version: "0.2.9",
+        tag: "v0.2.9",
+        date: "2026-12-02",
+        notesByLocale: {
+          en: "### Bug Fixes\n- Fixed Range 206 resume offset reset",
+          "zh-CN": "### 问题修复\n- 修复 Range 206 续传偏移重置问题",
+        },
+      },
+      {
+        version: "0.2.8",
+        tag: "v0.2.8",
+        date: "2026-12-02",
+        notesByLocale: {
+          en: "### Improvements\n- Faster session index discovery",
+          "zh-CN": "### 改进与优化\n- 加速会话索引发现",
+        },
+      },
+      {
+        version: "0.2.7",
+        tag: "v0.2.7",
+        date: "2026-12-02",
+        notesByLocale: {
+          en: [
+            "### What's New",
+            "- **Resilient networking**: Added scutil proxy auto-discovery",
+            "- **Security hardening**: Fail-closed SHA256SUMS checks",
+            "```sh",
+            "- ignored-bullet-in-code-fence",
+            "```",
+          ].join("\n"),
+          "zh-CN": [
+            "### 更新内容",
+            "- **高可靠网络引擎**：新增 scutil 系统代理自动发现",
+            "- **安全加固**：强制失败关闭的 SHA256SUMS 校验",
+          ].join("\n"),
+        },
+      },
+      {
+        version: "0.2.6",
+        tag: "v0.2.6",
+        date: "2026-12-02",
+        notesByLocale: {
+          en: "### What's New\n- **Official Huma bird logo**: Added transparent RGBA emblem",
+          "zh-CN": "### 更新内容\n- **全面启用 Huma 专属鸟形 Logo**：新增透明 RGBA 标志",
+        },
+      },
+      {
+        version: "0.2.5",
+        tag: "v0.2.5",
+        date: "2026-12-02",
+        notesByLocale: {
+          en: "### Features\n- Already installed release (should be excluded)",
+          "zh-CN": "### 新功能\n- 当前已安装版本（不应出现）",
+        },
+      },
+    ];
+
+    // 1. parseReleaseManifest preserves recentReleases and ignores malformed entries
+    const parsedManifest = parseReleaseManifest(
+      {
+        schemaVersion: 1,
+        version: "0.3.0",
+        tag: "v0.3.0",
+        name: "Huma v0.3.0",
+        publishedAt: "2026-12-02T18:00:00Z",
+        notesByLocale: recentReleasesFixture[1]!.notesByLocale,
+        assets: {},
+        recentReleases: [
+          ...recentReleasesFixture,
+          { version: "not-a-semver", tag: "bad" },
+          { version: "0.3.0", tag: "v0.2.9" },
+          null,
+        ],
+      },
+      {
+        repo: "langchou/huma",
+        manifestUrl: "https://github.com/langchou/huma/releases/latest/download/latest.json",
+      },
+    );
+    expect(parsedManifest.recentReleases?.map((r) => r.tag)).toEqual([
+      "v0.3.1",
+      "v0.3.0",
+      "v0.2.9",
+      "v0.2.8",
+      "v0.2.7",
+      "v0.2.6",
+      "v0.2.5",
+    ]);
+
+    // 2. Pure aggregateReleaseNotesBetween across 5 releases (v0.2.5 -> v0.3.0) in English
+    const aggEn = aggregateReleaseNotesBetween(parsedManifest.recentReleases, "0.2.5", "0.3.0", "en");
+    expect(aggEn.stackedCount).toBe(5);
+    expect(aggEn.firstNewVersion).toBe("0.2.6");
+    expect(aggEn.latestVersion).toBe("0.3.0");
+    expect(aggEn.versionSpan).toBe("v0.2.6 - v0.3.0");
+    expect(aggEn.sections.map((s) => s.title)).toEqual([
+      "Features",
+      "Improvements",
+      "Bug Fixes",
+      "Security",
+    ]);
+    const featuresEn = aggEn.sections.find((s) => s.key === "features")!;
+    expect(featuresEn.items.map((i) => i.tag)).toEqual(["v0.3.0", "v0.2.6"]);
+    const improvementsEn = aggEn.sections.find((s) => s.key === "improvements")!;
+    expect(improvementsEn.items.map((i) => i.tag)).toEqual(["v0.2.8", "v0.2.7"]);
+    const fixesEn = aggEn.sections.find((s) => s.key === "fixes")!;
+    expect(fixesEn.items.map((i) => i.tag)).toEqual(["v0.2.9"]);
+    const securityEn = aggEn.sections.find((s) => s.key === "security")!;
+    expect(securityEn.items.map((i) => i.tag)).toEqual(["v0.3.0", "v0.2.7"]);
+    const allEnText = aggEn.sections.flatMap((s) => s.items.map((i) => i.text)).join("\n");
+    expect(allEnText).not.toContain("Future version above target");
+    expect(allEnText).not.toContain("Already installed release");
+    expect(allEnText).not.toContain("ignored-bullet-in-code-fence");
+
+    // 3. Pure aggregateReleaseNotesBetween in zh-CN
+    const aggZh = aggregateReleaseNotesBetween(parsedManifest.recentReleases, "0.2.5", "0.3.0", "zh-CN");
+    expect(aggZh.stackedCount).toBe(5);
+    expect(aggZh.versionSpan).toBe("v0.2.6 – v0.3.0");
+    expect(aggZh.sections.map((s) => s.title)).toEqual([
+      "新功能",
+      "改进与优化",
+      "问题修复",
+      "安全增强",
+    ]);
+    expect(
+      formatMultiVersionWhatsNewHeader({
+        currentVersion: "0.2.5",
+        targetVersion: "0.3.0",
+        stackedCount: aggEn.stackedCount,
+        versionSpan: aggEn.versionSpan!,
+        locale: "en",
+      }),
+    ).toContain("v0.2.5 -> v0.3.0 · 5 releases: v0.2.6 - v0.3.0");
+    expect(
+      formatMultiVersionWhatsNewHeader({
+        currentVersion: "0.2.5",
+        targetVersion: "0.3.0",
+        stackedCount: aggZh.stackedCount,
+        versionSpan: aggZh.versionSpan!,
+        locale: "zh-CN",
+      }),
+    ).toContain("5 个版本 · v0.2.6 – v0.3.0");
+    const formattedZhBullets = formatAggregatedReleaseNotesForTerminal(aggZh.sections, { locale: "zh-CN" });
+    expect(formattedZhBullets).toContain("v0.3.0");
+    expect(formattedZhBullets).toContain("v0.2.9");
+    expect(formattedZhBullets).toContain("新功能");
+
+    // 4. End-to-end CLI (`huma update --check` and `--json`) against local manifest server
+    const multiServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/latest.json") {
+          return Response.json({
+            schemaVersion: 1,
+            version: "0.3.0",
+            tag: "v0.3.0",
+            name: "Huma v0.3.0",
+            publishedAt: "2026-12-02T18:00:00Z",
+            releaseUrl: "https://github.com/langchou/huma/releases/tag/v0.3.0",
+            notesByLocale: recentReleasesFixture[1]!.notesByLocale,
+            checksumsFile: "SHA256SUMS",
+            assets: {},
+            recentReleases: recentReleasesFixture.slice(1),
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const humaHome = createTempDir("huma-multi-whatsnew-");
+      const manifestUrl = `http://127.0.0.1:${multiServer.port}/latest.json`;
+
+      const enCli = await runHuma(["update", "--check"], {
+        humaHome,
+        env: {
+          HUMA_LANG: "en",
+          HUMA_CURRENT_VERSION: "0.2.5",
+          HUMA_RELEASES_MANIFEST_URL: manifestUrl,
+        },
+      });
+      expect(enCli.exitCode).toBe(0);
+      expect(enCli.stdout).toContain("v0.2.5 -> v0.3.0 · 5 releases: v0.2.6 - v0.3.0");
+      expect(enCli.stdout).toContain("Features (2)");
+      expect(enCli.stdout).toContain("Bug Fixes (1)");
+      expect(enCli.stdout).toContain("v0.2.9");
+      expect(enCli.stdout).toContain("v0.2.6");
+
+      const zhCli = await runHuma(["update", "--check"], {
+        humaHome,
+        env: {
+          HUMA_LANG: "zh-CN",
+          HUMA_CURRENT_VERSION: "0.2.5",
+          HUMA_RELEASES_MANIFEST_URL: manifestUrl,
+        },
+      });
+      expect(zhCli.exitCode).toBe(0);
+      expect(zhCli.stdout).toContain("5 个版本 · v0.2.6 – v0.3.0");
+      expect(zhCli.stdout).toContain("新功能 (2)");
+      expect(zhCli.stdout).toContain("问题修复 (1)");
+      expect(zhCli.stdout).toContain("安全增强 (2)");
+
+      const jsonCli = await runHuma(["update", "--check", "--json"], {
+        humaHome,
+        env: {
+          HUMA_LANG: "en",
+          HUMA_CURRENT_VERSION: "0.2.5",
+          HUMA_RELEASES_MANIFEST_URL: manifestUrl,
+        },
+      });
+      expect(jsonCli.exitCode).toBe(0);
+      const parsedJson = JSON.parse(jsonCli.stdout);
+      expect(parsedJson.stackedCount).toBe(5);
+      expect(parsedJson.firstNewVersion).toBe("0.2.6");
+      expect(parsedJson.versionSpan).toBe("v0.2.6 - v0.3.0");
+      expect(parsedJson.aggregatedSections).toHaveLength(4);
+
+      // Single-version upgrade (0.2.9 -> 0.3.0) keeps standard single-version header
+      const singleRes = await performSelfUpdate({
+        checkOnly: true,
+        humaHome,
+        currentVersion: "0.2.9",
+        manifestUrl,
+        locale: "en",
+        env: {},
+      });
+      expect(singleRes.stackedCount).toBe(1);
+      expect(singleRes.versionSpan).toBe("v0.3.0");
+      expect(singleRes.aggregatedSections).toBeUndefined();
+      const singleText = formatSelfUpdateOutput(singleRes, "en");
+      expect(singleText).toContain("What's New in v0.3.0:");
+      expect(singleText).not.toContain("releases:");
+    } finally {
+      multiServer.stop(true);
+    }
   });
 });

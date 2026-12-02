@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to publish (e.g. v0.2.7); leave empty for build-only verification"
+        description: "Optional release tag to publish (e.g. v0.3.0); leave empty for build-only verification"
         required: false
         type: string
 
@@ -31,6 +31,11 @@ jobs:
       - run: bun install --frozen-lockfile || bun install
       - run: bun run typecheck
       - run: bun test
+      - name: Validate shell installer scripts
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          sh -n scripts/install-desktop.sh
 
   build-cli:
     needs: test
@@ -71,6 +76,14 @@ jobs:
           set -euo pipefail
           LC_ALL=C sha256sum huma-* > checksums.txt
           cat checksums.txt
+      - name: Stage CLI and Desktop installer scripts
+        run: |
+          set -euo pipefail
+          cp install.sh dist-cli/install.sh
+          cp scripts/install-desktop.sh dist-cli/install-desktop.sh
+          chmod +x dist-cli/install.sh dist-cli/install-desktop.sh
+          sh -n dist-cli/install.sh
+          sh -n dist-cli/install-desktop.sh
       - name: Upload CLI release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -79,9 +92,17 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
-  build-macos-app:
+  build-desktop-macos:
     needs: test
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: x64
+            rust_target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
         with:
@@ -89,6 +110,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+          key: macos-${{ matrix.arch }}
       - run: bun install --frozen-lockfile || bun install
       - name: Determine release version
         id: meta
@@ -103,8 +131,9 @@ jobs:
           elif [ -n "$INPUT_TAG" ]; then
             VERSION="${INPUT_TAG#v}"
           else
-            VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);')"
+            VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);' | tr -d '\r')"
           fi
+          VERSION="$(printf '%s' "$VERSION" | tr -d '\r')"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
       - name: Import macOS signing certificate (optional)
         env:
@@ -131,8 +160,9 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
           echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
-      - name: Build standalone Huma.app installers (arm64 & x64)
+      - name: Build Huma Desktop macOS installers (${{ matrix.arch }})
         env:
+          ARCH: ${{ matrix.arch }}
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
@@ -141,18 +171,18 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
+          OUT_DIR="dist/desktop-macos-${ARCH}"
+          bun run scripts/build-desktop.ts \
+            --platform=darwin \
+            --arch="${ARCH}" \
+            --version="${RELEASE_VERSION}" \
+            --out-dir="${OUT_DIR}"
+          codesign --verify --deep --strict "${OUT_DIR}/Huma.app"
+          hdiutil verify "${OUT_DIR}/Huma-darwin-${ARCH}.dmg"
           mkdir -p dist-macos-assets
-          for arch in arm64 x64; do
-            echo "Building Huma.app (${arch}, v${RELEASE_VERSION})..."
-            bun run scripts/build-macos-app.ts \
-              --arch="${arch}" \
-              --version="${RELEASE_VERSION}" \
-              --out-dir="dist/macos-app-${arch}"
-            codesign --verify --deep --strict "dist/macos-app-${arch}/Huma.app"
-            hdiutil verify "dist/macos-app-${arch}/Huma-darwin-${arch}.dmg"
-            cp "dist/macos-app-${arch}/Huma-darwin-${arch}.dmg" dist-macos-assets/
-            cp "dist/macos-app-${arch}/Huma-darwin-${arch}.zip" dist-macos-assets/
-          done
+          cp "${OUT_DIR}/Huma-darwin-${ARCH}.dmg" dist-macos-assets/
+          cp "${OUT_DIR}/Huma-darwin-${ARCH}.zip" dist-macos-assets/
+          cp "${OUT_DIR}/checksums-macos-app.txt" "dist-macos-assets/checksums-macos-app-${ARCH}.txt"
       - name: Clean up temporary signing keychain
         if: always()
         run: |
@@ -160,23 +190,152 @@ jobs:
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
       - name: Smoke test bundled arm64 CLI inside Huma.app
-        run: ./dist/macos-app-arm64/Huma.app/Contents/Resources/bin/huma -v
-      - name: Generate legacy macOS App SHA-256 checksums (checksums-macos-app.txt)
-        working-directory: dist-macos-assets
-        run: |
-          set -euo pipefail
-          LC_ALL=C shasum -a 256 Huma-darwin-*.dmg Huma-darwin-*.zip > checksums-macos-app.txt
-          cat checksums-macos-app.txt
-      - name: Upload macOS App release artifacts
+        if: matrix.arch == 'arm64'
+        run: ./dist/desktop-macos-arm64/Huma.app/Contents/Resources/bin/huma -v
+      - name: Upload macOS Desktop release artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: macos-app-release-assets
+          name: desktop-macos-${{ matrix.arch }}-assets
           path: dist-macos-assets/*
           if-no-files-found: error
           retention-days: 5
 
+  build-desktop-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+          key: windows-x64
+      - name: Install workspace dependencies
+        shell: bash
+        run: bun install --frozen-lockfile || bun install
+      - name: Determine release version
+        id: meta
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          elif [ -n "$INPUT_TAG" ]; then
+            VERSION="${INPUT_TAG#v}"
+          else
+            VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);' | tr -d '\r')"
+          fi
+          VERSION="$(printf '%s' "$VERSION" | tr -d '\r')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Build Huma Desktop Windows NSIS installer (x64)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          bun run scripts/build-desktop.ts \
+            --platform=win32 \
+            --arch=x64 \
+            --version="${RELEASE_VERSION}" \
+            --out-dir="dist-windows-assets"
+          ls -la dist-windows-assets/
+          test -s dist-windows-assets/Huma-windows-x64-setup.exe
+      - name: Upload Windows Desktop release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-assets
+          path: dist-windows-assets/Huma-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 5
+
+  build-desktop-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install Linux Tauri system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          APPINDICATOR_PKG="libayatana-appindicator3-dev"
+          if apt-cache policy libappindicator3-dev 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^ (]'; then
+            APPINDICATOR_PKG="libappindicator3-dev"
+          fi
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            "$APPINDICATOR_PKG" \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            xdg-utils
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+          key: linux-x64
+      - run: bun install --frozen-lockfile || bun install
+      - name: Determine release version
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            VERSION="${REF_NAME#v}"
+          elif [ -n "$INPUT_TAG" ]; then
+            VERSION="${INPUT_TAG#v}"
+          else
+            VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);' | tr -d '\r')"
+          fi
+          VERSION="$(printf '%s' "$VERSION" | tr -d '\r')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Build Huma Desktop Linux AppImage and .deb (x64)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          NO_STRIP: "true"
+        run: |
+          set -euo pipefail
+          bun run scripts/build-desktop.ts \
+            --platform=linux \
+            --arch=x64 \
+            --version="${RELEASE_VERSION}" \
+            --out-dir="dist-linux-assets"
+          ls -la dist-linux-assets/
+          test -s dist-linux-assets/Huma-linux-x64.AppImage
+          test -s dist-linux-assets/Huma-linux-x64.deb
+      - name: Upload Linux Desktop release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-assets
+          path: |
+            dist-linux-assets/Huma-linux-x64.AppImage
+            dist-linux-assets/Huma-linux-x64.deb
+          if-no-files-found: error
+          retention-days: 5
+
   publish-release:
-    needs: [build-cli, build-macos-app]
+    needs: [build-cli, build-desktop-macos, build-desktop-windows, build-desktop-linux]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -213,13 +372,13 @@ jobs:
             exit 1
           fi
           if [[ "$TAG" != v* ]]; then
-            echo "Invalid release tag format: ${TAG} (must start with 'v', e.g. v0.2.7)" >&2
+            echo "Invalid release tag format: ${TAG} (must start with 'v', e.g. v0.3.0)" >&2
             exit 1
           fi
           META_JSON="$(bun run scripts/select-latest-tag.ts --tag "$TAG" --json)"
           IS_VALID="$(printf '%s' "$META_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isValidSemver ? "true" : "false");')"
           if [ "$IS_VALID" != "true" ]; then
-            echo "Invalid release tag format: ${TAG} (expected SemVer 2.0.0 tag like v0.2.7)" >&2
+            echo "Invalid release tag format: ${TAG} (expected SemVer 2.0.0 tag like v0.3.0)" >&2
             exit 1
           fi
           IS_PRERELEASE="$(printf '%s' "$META_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isPrerelease ? "true" : "false");')"
@@ -231,16 +390,40 @@ jobs:
         with:
           name: cli-release-assets
           path: dist
-      - name: Download macOS App release artifacts
+      - name: Download macOS Desktop release artifacts (arm64)
         uses: actions/download-artifact@v4
         with:
-          name: macos-app-release-assets
+          name: desktop-macos-arm64-assets
           path: dist
-      - name: Stage install.sh and normalize permissions in dist/
+      - name: Download macOS Desktop release artifacts (x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-macos-x64-assets
+          path: dist
+      - name: Download Windows Desktop release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-windows-assets
+          path: dist
+      - name: Download Linux Desktop release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-linux-assets
+          path: dist
+      - name: Assemble legacy macOS checksums and normalize permissions in dist/
         run: |
           set -euo pipefail
-          cp install.sh dist/install.sh
-          chmod +x dist/huma-darwin-arm64 dist/huma-darwin-x64 dist/huma-linux-x64 dist/huma-linux-arm64 dist/install.sh
+          (cd dist && sha256sum -c checksums-macos-app-arm64.txt && sha256sum -c checksums-macos-app-x64.txt)
+          LC_ALL=C sort -k2 dist/checksums-macos-app-arm64.txt dist/checksums-macos-app-x64.txt > dist/checksums-macos-app.txt
+          rm -f dist/checksums-macos-app-arm64.txt dist/checksums-macos-app-x64.txt
+          chmod +x \
+            dist/huma-darwin-arm64 \
+            dist/huma-darwin-x64 \
+            dist/huma-linux-x64 \
+            dist/huma-linux-arm64 \
+            dist/Huma-linux-x64.AppImage \
+            dist/install.sh \
+            dist/install-desktop.sh
           ls -la dist/
       - name: Extract bilingual release notes from CHANGELOG.md
         env:
@@ -251,18 +434,19 @@ jobs:
           bun run scripts/extract-release-notes.ts "$RELEASE_TAG" \
             --out release-meta/release-notes.md \
             --strict
-      - name: Generate unified SHA256SUMS, latest.json, and verify all expected assets
+      - name: Generate unified SHA256SUMS, latest.json (with recentReleases), and verify all expected assets
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          EXPECTED_FILES="huma-darwin-arm64,huma-darwin-x64,huma-linux-x64,huma-linux-arm64,huma-windows-x64.exe,Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,install.sh,checksums.txt,checksums-macos-app.txt,SHA256SUMS,latest.json"
+          EXPECTED_FILES="huma-darwin-arm64,huma-darwin-x64,huma-linux-x64,huma-linux-arm64,huma-windows-x64.exe,Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,install.sh,install-desktop.sh,checksums.txt,checksums-macos-app.txt,SHA256SUMS,latest.json"
           bun run scripts/generate-release-manifest.ts \
             --dist-dir dist \
             --tag "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --notes-file release-meta/release-notes.md \
+            --changelog CHANGELOG.md \
             --verify-legacy-checksums \
             --require-files "$EXPECTED_FILES"
           echo "--- Unified SHA256SUMS ---"
@@ -274,7 +458,7 @@ jobs:
           echo "--- Verifying legacy checksums-macos-app.txt ---"
           (cd dist && sha256sum -c checksums-macos-app.txt)
           echo "--- latest.json summary ---"
-          bun -e 'const m = await Bun.file("dist/latest.json").json(); console.log(JSON.stringify({ schemaVersion: m.schemaVersion, tag: m.tag, version: m.version, checksumsFile: m.checksumsFile, assetCount: Object.keys(m.assets).length, locales: Object.keys(m.notesByLocale) }, null, 2));'
+          bun -e 'const m = await Bun.file("dist/latest.json").json(); console.log(JSON.stringify({ schemaVersion: m.schemaVersion, tag: m.tag, version: m.version, checksumsFile: m.checksumsFile, assetCount: Object.keys(m.assets).length, recentReleasesCount: Array.isArray(m.recentReleases) ? m.recentReleases.length : 0, locales: Object.keys(m.notesByLocale) }, null, 2));'
       - name: Create or update draft GitHub Release with all assets atomically
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -337,7 +521,7 @@ jobs:
           fi
 
   publish-npm:
-    needs: publish-release
+    needs: [publish-release]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:

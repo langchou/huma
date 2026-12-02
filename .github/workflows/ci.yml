@@ -29,3 +29,77 @@ jobs:
 
       - name: Build CLI bundle
         run: bun run build
+
+      - name: Validate shell installer scripts
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          sh -n scripts/install-desktop.sh
+
+  verify-desktop-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install desktop frontend dependencies
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Typecheck desktop frontend
+        run: bun run typecheck
+
+      - name: Build desktop frontend
+        run: bun run build
+
+      - name: Run desktop frontend tests
+        run: bun test
+
+  verify-desktop-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          APPINDICATOR_PKG="libayatana-appindicator3-dev"
+          if apt-cache policy libappindicator3-dev 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^ (]'; then
+            APPINDICATOR_PKG="libappindicator3-dev"
+          fi
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            "$APPINDICATOR_PKG" \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Prepare Tauri frontendDist and resource placeholders
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/dist apps/desktop/src-tauri/resources/bin
+          touch apps/desktop/src-tauri/resources/bin/.gitkeep
+
+      - name: Cargo check desktop backend
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Cargo test desktop backend
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
