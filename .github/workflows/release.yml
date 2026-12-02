@@ -77,7 +77,7 @@ jobs:
             install.sh
 
   build-macos-app:
-    needs: test
+    needs: build-and-release
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -98,13 +98,15 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
       - name: Build standalone Huma.app installers (arm64 & x64)
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           mkdir -p dist-macos-assets
           for arch in arm64 x64; do
-            echo "Building Huma.app (${arch}, v${{ steps.meta.outputs.version }})..."
+            echo "Building Huma.app (${arch}, v${RELEASE_VERSION})..."
             bun run scripts/build-macos-app.ts \
               --arch="${arch}" \
-              --version="${{ steps.meta.outputs.version }}" \
+              --version="${RELEASE_VERSION}" \
               --out-dir="dist/macos-app-${arch}"
             codesign --verify --deep --strict "dist/macos-app-${arch}/Huma.app"
             hdiutil verify "dist/macos-app-${arch}/Huma-darwin-${arch}.dmg"

@@ -1428,10 +1428,11 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
     @objc private func handleRunUpdate() {
         let safeUrl = safeHttpsReleaseUrl(updateCache?.releaseUrl)
-        // If running from the bundled CLI inside Huma.app, direct users to the official HTTPS release page
-        // so downloading the new Huma.dmg does not mutate files inside the signed .app bundle.
-        if config.isUsingBundledCli(), let url = safeUrl {
-            NSWorkspace.shared.open(url)
+        // If running from the bundled CLI inside Huma.app, always direct users to the official HTTPS release page
+        // so updating never mutates files inside the signed .app bundle.
+        if config.isUsingBundledCli() {
+            let releaseUrl = safeUrl ?? URL(string: "https://github.com/langchou/huma/releases/latest")!
+            NSWorkspace.shared.open(releaseUrl)
             return
         }
         openHumaCommandInTerminal(["update"], fallbackUrl: safeUrl) { [weak self] in

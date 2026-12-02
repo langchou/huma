@@ -638,6 +638,7 @@ describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () 
     expect(swiftSource).toContain("buildStandaloneLaunchAgentPlistXml");
     expect(swiftSource).toContain("installBundledCliAtomically");
     expect(swiftSource).toContain('"mount", "cloudflare"');
+    expect(swiftSource).toContain("https://github.com/langchou/huma/releases/latest");
 
     const humaHome = createTempDir("huma-bar-removed-");
     const paths = createHumaPaths(humaHome);
