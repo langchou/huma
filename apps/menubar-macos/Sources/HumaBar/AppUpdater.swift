@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// MARK: - Update Models
+// MARK: - Update Models & Preferences
 
 struct AppUpdateReleaseAsset: Codable, Sendable, Equatable {
     let name: String
@@ -20,6 +20,36 @@ struct AppUpdateReleaseInfo: Sendable, Equatable {
     let htmlUrl: String
     let prerelease: Bool
     let assets: [AppUpdateReleaseAsset]
+    let manifestAssetSha256: [String: String]
+
+    init(
+        tagName: String,
+        version: String,
+        name: String,
+        body: String,
+        publishedAt: String?,
+        htmlUrl: String,
+        prerelease: Bool,
+        assets: [AppUpdateReleaseAsset],
+        manifestAssetSha256: [String: String] = [:]
+    ) {
+        self.tagName = tagName
+        self.version = version
+        self.name = name
+        self.body = body
+        self.publishedAt = publishedAt
+        self.htmlUrl = htmlUrl
+        self.prerelease = prerelease
+        self.assets = assets
+        self.manifestAssetSha256 = manifestAssetSha256
+    }
+
+    func assetSize(for name: String) -> Int64? {
+        guard let asset = assets.first(where: { $0.name == name }), asset.size > 0 else {
+            return nil
+        }
+        return asset.size
+    }
 }
 
 struct AppUpdateCheckResult: Sendable, Equatable {
@@ -30,10 +60,31 @@ struct AppUpdateCheckResult: Sendable, Equatable {
     let highlights: [String]
 }
 
+struct DownloadProgressSnapshot: Sendable, Equatable {
+    let version: String
+    let bytesDownloaded: Int64
+    let totalBytes: Int64?
+    let bytesPerSecond: Double
+    let attempt: Int
+    let maxAttempts: Int
+
+    var fractionCompleted: Double? {
+        guard let total = totalBytes, total > 0 else { return nil }
+        return min(1.0, max(0.0, Double(bytesDownloaded) / Double(total)))
+    }
+
+    var percent: Int? {
+        fractionCompleted.map { Int(($0 * 100.0).rounded()) }
+    }
+}
+
 enum AppUpdateProgressPhase: Sendable, Equatable {
     case checking
-    case downloading(version: String, progress: Double?)
+    case downloading(DownloadProgressSnapshot)
+    case reconnecting(DownloadProgressSnapshot)
     case verifying(version: String)
+    case unpacking(version: String)
+    case readyToRestart(StagedAppUpdate)
     case installing(version: String)
 }
 
@@ -62,6 +113,7 @@ enum AppUpdateError: Error, LocalizedError, Sendable, Equatable {
     case httpError(statusCode: Int, detail: String, url: String)
     case invalidMetadata(String)
     case networkError(String)
+    case cancelled
     case missingArchAsset(String)
     case missingChecksumFile(String)
     case missingChecksumEntry(assetName: String)
@@ -120,6 +172,10 @@ enum AppUpdateError: Error, LocalizedError, Sendable, Equatable {
             return isZh
                 ? "网络请求失败：\(detail)"
                 : "Network request failed: \(detail)"
+        case .cancelled:
+            return isZh
+                ? "已取消更新下载。"
+                : "Update download was cancelled."
         case .missingArchAsset(let assetName):
             return isZh
                 ? "该发布版本缺少当前架构的安装包：\(assetName)。"
@@ -187,6 +243,272 @@ enum AppUpdateError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+struct UpdatePreferences: Sendable, Equatable {
+    static let validIntervals = [1, 6, 24]
+    static let defaultIntervalHours = 6
+
+    var autoCheck: Bool
+    var checkIntervalHours: Int
+    var autoDownload: Bool
+    var mirror: String?
+    var proxy: String?
+    var snoozedUntil: String?
+    var skippedVersion: String?
+
+    init(
+        autoCheck: Bool = true,
+        checkIntervalHours: Int = UpdatePreferences.defaultIntervalHours,
+        autoDownload: Bool = true,
+        mirror: String? = nil,
+        proxy: String? = nil,
+        snoozedUntil: String? = nil,
+        skippedVersion: String? = nil
+    ) {
+        self.autoCheck = autoCheck
+        self.checkIntervalHours = Self.validIntervals.contains(checkIntervalHours)
+            ? checkIntervalHours
+            : Self.defaultIntervalHours
+        self.autoDownload = autoDownload
+        self.mirror = mirror
+        self.proxy = proxy
+        self.snoozedUntil = snoozedUntil
+        self.skippedVersion = skippedVersion
+    }
+
+    var checkIntervalSeconds: TimeInterval {
+        TimeInterval(checkIntervalHours * 3600)
+    }
+
+    func isSnoozed(now: Date = Date()) -> Bool {
+        guard let raw = snoozedUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let date = AppUpdater.parseIso8601Date(raw) else {
+            return false
+        }
+        return date > now
+    }
+
+    func isVersionSkipped(_ version: String) -> Bool {
+        guard let skipped = skippedVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !skipped.isEmpty,
+              isValidSemver(skipped),
+              isValidSemver(version) else {
+            return false
+        }
+        return normalizeSemver(skipped) == normalizeSemver(version)
+    }
+
+    func shouldAutoDownloadOrNotify(version: String, now: Date = Date()) -> Bool {
+        if isVersionSkipped(version) { return false }
+        if isSnoozed(now: now) { return false }
+        return true
+    }
+
+    mutating func snoozeForThreeDays(now: Date = Date()) {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        snoozedUntil = formatter.string(from: now.addingTimeInterval(3 * 24 * 3600))
+    }
+
+    mutating func skipVersion(_ version: String) {
+        if isValidSemver(version) {
+            skippedVersion = normalizeSemver(version)
+        }
+    }
+
+    mutating func clearSnoozeAndSkip() {
+        snoozedUntil = nil
+        skippedVersion = nil
+    }
+}
+
+enum UpdatePreferencesStore {
+    private static let keyAutoCheck = "huma.update.autoCheck"
+    private static let keyIntervalHours = "huma.update.checkIntervalHours"
+    private static let keyAutoDownload = "huma.update.autoDownload"
+    private static let keyMirror = "huma.update.mirror"
+    private static let keySnoozedUntil = "huma.update.snoozedUntil"
+    private static let keySkippedVersion = "huma.update.skippedVersion"
+
+    static func load(
+        configPath: String,
+        defaults: UserDefaults = .standard
+    ) -> UpdatePreferences {
+        var prefs = UpdatePreferences()
+
+        // 1. Seed from UserDefaults fallback
+        if defaults.object(forKey: keyAutoCheck) != nil {
+            prefs.autoCheck = defaults.bool(forKey: keyAutoCheck)
+        }
+        let udInterval = defaults.integer(forKey: keyIntervalHours)
+        if UpdatePreferences.validIntervals.contains(udInterval) {
+            prefs.checkIntervalHours = udInterval
+        }
+        if defaults.object(forKey: keyAutoDownload) != nil {
+            prefs.autoDownload = defaults.bool(forKey: keyAutoDownload)
+        }
+        if let udMirror = defaults.string(forKey: keyMirror)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !udMirror.isEmpty {
+            prefs.mirror = udMirror
+        }
+        if let udSnooze = defaults.string(forKey: keySnoozedUntil)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !udSnooze.isEmpty {
+            prefs.snoozedUntil = udSnooze
+        }
+        if let udSkipped = defaults.string(forKey: keySkippedVersion)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !udSkipped.isEmpty {
+            prefs.skippedVersion = udSkipped
+        }
+
+        // 2. Overlay from ~/.huma/config.json optional "update" object (source of truth when present)
+        var st = stat()
+        if lstat(configPath, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFREG,
+           let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let updateObj = root["update"] as? [String: Any] {
+            if let v = updateObj["autoCheck"] as? Bool {
+                prefs.autoCheck = v
+            }
+            if let v = updateObj["checkIntervalHours"] as? Int,
+               UpdatePreferences.validIntervals.contains(v) {
+                prefs.checkIntervalHours = v
+            } else if let v = updateObj["checkIntervalHours"] as? Double,
+                      UpdatePreferences.validIntervals.contains(Int(v)) {
+                prefs.checkIntervalHours = Int(v)
+            }
+            if let v = updateObj["autoDownload"] as? Bool {
+                prefs.autoDownload = v
+            }
+            if let rawMirror = updateObj["mirror"] as? String {
+                let trimmed = rawMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+                prefs.mirror = trimmed.isEmpty ? nil : trimmed
+            } else if updateObj.keys.contains("mirror") {
+                prefs.mirror = nil
+            }
+            if let rawProxy = updateObj["proxy"] as? String {
+                let trimmed = rawProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+                prefs.proxy = trimmed.isEmpty ? nil : trimmed
+            }
+            if let rawSnooze = updateObj["snoozedUntil"] as? String {
+                let trimmed = rawSnooze.trimmingCharacters(in: .whitespacesAndNewlines)
+                prefs.snoozedUntil = trimmed.isEmpty ? nil : trimmed
+            } else if updateObj.keys.contains("snoozedUntil") {
+                prefs.snoozedUntil = nil
+            }
+            if let rawSkipped = updateObj["skippedVersion"] as? String {
+                let trimmed = rawSkipped.trimmingCharacters(in: .whitespacesAndNewlines)
+                prefs.skippedVersion = trimmed.isEmpty ? nil : trimmed
+            } else if updateObj.keys.contains("skippedVersion") {
+                prefs.skippedVersion = nil
+            }
+        }
+
+        return prefs
+    }
+
+    static func save(
+        _ prefs: UpdatePreferences,
+        configPath: String,
+        defaults: UserDefaults = .standard
+    ) {
+        // Always mirror into UserDefaults
+        defaults.set(prefs.autoCheck, forKey: keyAutoCheck)
+        defaults.set(prefs.checkIntervalHours, forKey: keyIntervalHours)
+        defaults.set(prefs.autoDownload, forKey: keyAutoDownload)
+        if let mirror = prefs.mirror, !mirror.isEmpty {
+            defaults.set(mirror, forKey: keyMirror)
+        } else {
+            defaults.removeObject(forKey: keyMirror)
+        }
+        if let snooze = prefs.snoozedUntil, !snooze.isEmpty {
+            defaults.set(snooze, forKey: keySnoozedUntil)
+        } else {
+            defaults.removeObject(forKey: keySnoozedUntil)
+        }
+        if let skipped = prefs.skippedVersion, !skipped.isEmpty {
+            defaults.set(skipped, forKey: keySkippedVersion)
+        } else {
+            defaults.removeObject(forKey: keySkippedVersion)
+        }
+        defaults.synchronize()
+
+        // Only update ~/.huma/config.json if it already exists as a real regular JSON object file
+        // (never clobber unrelated keys, and never synthesize a partial config.json before `huma init`).
+        var st = stat()
+        guard lstat(configPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: configPath)),
+              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+
+        var updateObj = (root["update"] as? [String: Any]) ?? [:]
+        updateObj["autoCheck"] = prefs.autoCheck
+        updateObj["checkIntervalHours"] = prefs.checkIntervalHours
+        updateObj["autoDownload"] = prefs.autoDownload
+        if let mirror = prefs.mirror, !mirror.isEmpty {
+            updateObj["mirror"] = mirror
+        } else {
+            updateObj.removeValue(forKey: "mirror")
+        }
+        if let proxy = prefs.proxy, !proxy.isEmpty {
+            updateObj["proxy"] = proxy
+        }
+        if let snooze = prefs.snoozedUntil, !snooze.isEmpty {
+            updateObj["snoozedUntil"] = snooze
+        } else {
+            updateObj.removeValue(forKey: "snoozedUntil")
+        }
+        if let skipped = prefs.skippedVersion, !skipped.isEmpty {
+            updateObj["skippedVersion"] = skipped
+        } else {
+            updateObj.removeValue(forKey: "skippedVersion")
+        }
+        root["update"] = updateObj
+
+        guard JSONSerialization.isValidJSONObject(root),
+              var serialized = try? JSONSerialization.data(
+                  withJSONObject: root,
+                  options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+              ) else {
+            return
+        }
+        serialized.append(0x0A)
+
+        let parentDir = (configPath as NSString).deletingLastPathComponent
+        let tmpName = ".config.tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)"
+        let tmpPath = (parentDir as NSString).appendingPathComponent(tmpName)
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+
+        var succeeded = false
+        defer {
+            close(fd)
+            if !succeeded {
+                unlink(tmpPath)
+            }
+        }
+
+        let wroteAll: Bool = serialized.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return false }
+            var total = 0
+            while total < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: total), rawBuf.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                total += n
+            }
+            return true
+        }
+        if wroteAll, fchmod(fd, 0o600) == 0, rename(tmpPath, configPath) == 0 {
+            succeeded = true
+        }
+    }
+}
+
 struct AppUpdateCheckCachePayload: Encodable, Sendable {
     let checkedAt: String
     let latestVersion: String
@@ -222,45 +544,114 @@ struct AppUpdateCheckCachePayload: Encodable, Sendable {
     }
 }
 
-// MARK: - Redirect Policy & URLSession Delegate
+// MARK: - Cancellation Token & Speed Tracker
+
+final class UpdateCancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private weak var activeTask: URLSessionTask?
+    private var sleepSemaphore: DispatchSemaphore?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func setActiveTask(_ task: URLSessionTask?) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        activeTask = task
+        lock.unlock()
+        if alreadyCancelled {
+            task?.cancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = activeTask
+        let sem = sleepSemaphore
+        lock.unlock()
+        task?.cancel()
+        sem?.signal()
+    }
+
+    /// Sleeps up to `seconds`, waking immediately if cancelled. Returns `false` if cancelled.
+    func sleepInterruptibly(seconds: TimeInterval) -> Bool {
+        guard seconds > 0 else { return !isCancelled }
+        let sem = DispatchSemaphore(value: 0)
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            return false
+        }
+        sleepSemaphore = sem
+        lock.unlock()
+
+        _ = sem.wait(timeout: .now() + seconds)
+
+        lock.lock()
+        if sleepSemaphore === sem {
+            sleepSemaphore = nil
+        }
+        let result = !cancelled
+        lock.unlock()
+        return result
+    }
+}
+
+final class RollingSpeedTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let windowSeconds: TimeInterval
+    private var samples: [(time: TimeInterval, bytes: Int64)] = []
+
+    init(windowSeconds: TimeInterval = 3.0) {
+        self.windowSeconds = windowSeconds
+    }
+
+    func record(bytes: Int64, at now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        if bytes > 0 {
+            samples.append((now, bytes))
+        }
+        let cutoff = now - windowSeconds
+        while let first = samples.first, first.time < cutoff {
+            samples.removeFirst()
+        }
+        guard !samples.isEmpty else { return 0 }
+        let total = samples.reduce(Int64(0)) { $0 + $1.bytes }
+        let span = max(now - samples.first!.time, 0.25)
+        return Double(total) / span
+    }
+
+    func reset() {
+        lock.lock()
+        samples.removeAll()
+        lock.unlock()
+    }
+}
+
+// MARK: - Redirect Policy & URLSession Delegates
 
 enum AppUpdaterRedirectDecision: Equatable, Sendable {
     case allow(URLRequest)
     case reject(AppUpdateError)
 }
 
-private final class SafeUpdaterURLSessionDelegate: NSObject, URLSessionTaskDelegate, URLSessionDownloadDelegate, @unchecked Sendable {
+private final class SafeUpdaterURLSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let label: String
     private let maxRedirects: Int
     private var redirectCounts: [Int: Int] = [:]
     private var rejectionErrors: [Int: AppUpdateError] = [:]
-    private var downloadDestinationPath: String?
-    private var downloadMoveError: AppUpdateError?
-    private var downloadCompletion: (@Sendable (Result<HTTPURLResponse, AppUpdateError>) -> Void)?
-    private var progressHandler: (@Sendable (Double?) -> Void)?
-    private var lastReportedPercent: Int = -1
-    private var lastProgressTimestamp: TimeInterval = 0
 
     init(label: String, maxRedirects: Int = AppUpdater.maxRedirects) {
         self.label = label
         self.maxRedirects = maxRedirects
         super.init()
-    }
-
-    func configureDownload(
-        destinationPath: String,
-        onProgress: @escaping @Sendable (Double?) -> Void,
-        onComplete: @escaping @Sendable (Result<HTTPURLResponse, AppUpdateError>) -> Void
-    ) {
-        lock.lock()
-        downloadDestinationPath = destinationPath
-        downloadMoveError = nil
-        progressHandler = onProgress
-        downloadCompletion = onComplete
-        lastReportedPercent = -1
-        lastProgressTimestamp = 0
-        lock.unlock()
     }
 
     func consumeRejectionError(for taskId: Int) -> AppUpdateError? {
@@ -315,123 +706,388 @@ private final class SafeUpdaterURLSessionDelegate: NSObject, URLSessionTaskDeleg
             completionHandler(nil)
         }
     }
+}
+
+private enum StreamAttemptOutcome: Sendable {
+    case completed(HTTPURLResponse, Int64)
+    case rangeNotSatisfiable
+    case retryableFailure(AppUpdateError, Int64)
+    case fatalFailure(AppUpdateError)
+}
+
+private final class StreamingDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let label: String
+    private let version: String
+    private let partFilePath: String
+    private let initialOffset: Int64
+    private let expectedTotalHint: Int64?
+    private let stallTimeoutSeconds: TimeInterval
+    private let attempt: Int
+    private let maxAttempts: Int
+    private let speedTracker: RollingSpeedTracker
+    private let cancellationToken: UpdateCancellationToken
+    private let onProgress: @Sendable (DownloadProgressSnapshot) -> Void
+    private let onComplete: @Sendable (StreamAttemptOutcome) -> Void
+
+    private var redirectCount = 0
+    private var rejectionError: AppUpdateError?
+    private var fileHandle: FileHandle?
+    private var bytesDownloaded: Int64
+    private var totalBytes: Int64?
+    private var httpResponse: HTTPURLResponse?
+    private var stalled = false
+    private var rangeNotSatisfiable = false
+    private var writeError: AppUpdateError?
+    private var stallTimer: DispatchSourceTimer?
+    private var finished = false
+    private var lastEmitTime: TimeInterval = 0
+    private var lastEmitPercent: Int = -1
+    private weak var activeTask: URLSessionTask?
+
+    init(
+        label: String,
+        version: String,
+        partFilePath: String,
+        initialOffset: Int64,
+        expectedTotalHint: Int64?,
+        stallTimeoutSeconds: TimeInterval,
+        attempt: Int,
+        maxAttempts: Int,
+        speedTracker: RollingSpeedTracker,
+        cancellationToken: UpdateCancellationToken,
+        onProgress: @escaping @Sendable (DownloadProgressSnapshot) -> Void,
+        onComplete: @escaping @Sendable (StreamAttemptOutcome) -> Void
+    ) {
+        self.label = label
+        self.version = version
+        self.partFilePath = partFilePath
+        self.initialOffset = initialOffset
+        self.expectedTotalHint = expectedTotalHint
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.attempt = attempt
+        self.maxAttempts = maxAttempts
+        self.speedTracker = speedTracker
+        self.cancellationToken = cancellationToken
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+        self.bytesDownloaded = initialOffset
+        self.totalBytes = expectedTotalHint
+        super.init()
+    }
+
+    func attachTask(_ task: URLSessionTask) {
+        lock.lock()
+        activeTask = task
+        armStallTimerLocked()
+        lock.unlock()
+    }
+
+    private func armStallTimerLocked() {
+        stallTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + stallTimeoutSeconds)
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            if self.finished {
+                self.lock.unlock()
+                return
+            }
+            self.stalled = true
+            let task = self.activeTask
+            self.lock.unlock()
+            task?.cancel()
+        }
+        timer.resume()
+        stallTimer = timer
+    }
+
+    private func cancelStallTimerLocked() {
+        stallTimer?.cancel()
+        stallTimer = nil
+    }
+
+    private static func parseContentRangeStartAndTotal(_ header: String?) -> (start: Int64, total: Int64?)? {
+        guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("bytes ") else {
+            return nil
+        }
+        let body = String(raw.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        let slashParts = body.split(separator: "/", maxSplits: 1)
+        guard slashParts.count == 2 else { return nil }
+        let rangePart = String(slashParts[0])
+        let totalPart = String(slashParts[1])
+        let dashParts = rangePart.split(separator: "-", maxSplits: 1)
+        guard dashParts.count == 2, let start = Int64(dashParts[0]) else {
+            return nil
+        }
+        let total = (totalPart == "*") ? nil : Int64(totalPart)
+        return (start, total)
+    }
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        let now = Date().timeIntervalSinceReferenceDate
-        let handler: (@Sendable (Double?) -> Void)?
-        let progressValue: Double?
-        let shouldEmit: Bool
-
         lock.lock()
-        handler = progressHandler
-        if totalBytesExpectedToWrite > 0 {
-            let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
-            let pct = Int((fraction * 100.0).rounded())
-            progressValue = fraction
-            if pct != lastReportedPercent && (now - lastProgressTimestamp >= 0.08 || pct == 100 || lastReportedPercent < 0) {
-                lastReportedPercent = pct
-                lastProgressTimestamp = now
-                shouldEmit = true
-            } else {
-                shouldEmit = false
-            }
-        } else {
-            progressValue = nil
-            if now - lastProgressTimestamp >= 0.25 || lastProgressTimestamp == 0 {
-                lastProgressTimestamp = now
-                shouldEmit = true
-            } else {
-                shouldEmit = false
-            }
-        }
+        let count = redirectCount
+        armStallTimerLocked()
         lock.unlock()
 
-        if shouldEmit {
-            handler?(progressValue)
+        let originUrl = response.url ?? task.currentRequest?.url ?? task.originalRequest?.url
+        guard let currentUrl = originUrl else {
+            let err = AppUpdateError.insecureUrl("missing origin URL during redirect")
+            lock.lock()
+            rejectionError = err
+            lock.unlock()
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+
+        let decision = AppUpdater.evaluateRedirect(
+            currentUrl: currentUrl,
+            proposedRequest: request,
+            redirectCount: count,
+            maxRedirects: AppUpdater.maxRedirects,
+            label: label
+        )
+
+        switch decision {
+        case .allow(let sanitized):
+            lock.lock()
+            redirectCount = count + 1
+            lock.unlock()
+            completionHandler(sanitized)
+        case .reject(let err):
+            lock.lock()
+            rejectionError = err
+            lock.unlock()
+            task.cancel()
+            completionHandler(nil)
         }
     }
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         lock.lock()
-        let destPath = downloadDestinationPath
-        let existingRejection = rejectionErrors[downloadTask.taskIdentifier]
-        lock.unlock()
-
-        if existingRejection != nil {
-            return
-        }
-
-        if let httpResponse = downloadTask.response as? HTTPURLResponse,
-           !(200...299).contains(httpResponse.statusCode) {
-            return
-        }
-
-        guard let destinationPath = destPath else {
-            lock.lock()
-            downloadMoveError = .stagingError("Missing download destination path")
+        armStallTimerLocked()
+        guard let http = response as? HTTPURLResponse else {
+            writeError = .networkError("Missing HTTP response for \(label)")
             lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        httpResponse = http
+
+        if http.statusCode == 416 {
+            rangeNotSatisfiable = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            lock.unlock()
+            completionHandler(.cancel)
             return
         }
 
         let fm = FileManager.default
-        let destURL = URL(fileURLWithPath: destinationPath)
+        if !fm.fileExists(atPath: partFilePath) {
+            fm.createFile(atPath: partFilePath, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+
         do {
-            if fm.fileExists(atPath: destinationPath) {
-                try fm.removeItem(atPath: destinationPath)
+            let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: partFilePath))
+            if http.statusCode == 206 && initialOffset > 0 {
+                let crHeader = http.value(forHTTPHeaderField: "Content-Range")
+                if let parsed = Self.parseContentRangeStartAndTotal(crHeader), parsed.start == initialOffset {
+                    try handle.seekToEnd()
+                    bytesDownloaded = initialOffset
+                    if let t = parsed.total, t > 0 {
+                        totalBytes = t
+                    } else if http.expectedContentLength > 0 {
+                        totalBytes = initialOffset + http.expectedContentLength
+                    }
+                } else {
+                    // Server returned unexpected Content-Range; restart cleanly from 0
+                    try handle.truncate(atOffset: 0)
+                    try handle.seek(toOffset: 0)
+                    bytesDownloaded = 0
+                    if http.expectedContentLength > 0 {
+                        totalBytes = http.expectedContentLength
+                    }
+                }
+            } else {
+                // 200 OK (fresh or server ignored Range) -> overwrite from 0
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                bytesDownloaded = 0
+                if http.expectedContentLength > 0 {
+                    totalBytes = http.expectedContentLength
+                } else {
+                    totalBytes = expectedTotalHint
+                }
             }
-            try fm.moveItem(at: location, to: destURL)
-        } catch {
-            lock.lock()
-            downloadMoveError = .stagingError(error.localizedDescription)
+            fileHandle = handle
             lock.unlock()
+            completionHandler(.allow)
+        } catch {
+            writeError = .stagingError("Failed to open staging file: \(error.localizedDescription)")
+            lock.unlock()
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if cancellationToken.isCancelled {
+            dataTask.cancel()
+            return
+        }
+
+        lock.lock()
+        armStallTimerLocked()
+        guard let handle = fileHandle else {
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            writeError = .stagingError("Failed writing download chunk: \(error.localizedDescription)")
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+
+        bytesDownloaded += Int64(data.count)
+        let currentBytes = bytesDownloaded
+        let currentTotal = totalBytes
+        let now = Date().timeIntervalSinceReferenceDate
+        let speed = speedTracker.record(bytes: Int64(data.count), at: now)
+        let snapshot = DownloadProgressSnapshot(
+            version: version,
+            bytesDownloaded: currentBytes,
+            totalBytes: currentTotal,
+            bytesPerSecond: speed,
+            attempt: attempt,
+            maxAttempts: maxAttempts
+        )
+        let pct = snapshot.percent ?? -1
+        let shouldEmit = (now - lastEmitTime >= 0.1) || (pct != lastEmitPercent && pct == 100) || lastEmitTime == 0
+        if shouldEmit {
+            lastEmitTime = now
+            lastEmitPercent = pct
+        }
+        lock.unlock()
+
+        if shouldEmit {
+            onProgress(snapshot)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        let taskId = task.taskIdentifier
         lock.lock()
-        guard let finish = downloadCompletion else {
+        guard !finished else {
             lock.unlock()
             return
         }
-        downloadCompletion = nil
-        let moveError = downloadMoveError
-        let rejected = rejectionErrors.removeValue(forKey: taskId)
-        redirectCounts.removeValue(forKey: taskId)
+        finished = true
+        cancelStallTimerLocked()
+        let handle = fileHandle
+        fileHandle = nil
+        let rejected = rejectionError
+        let wasStalled = stalled
+        let was416 = rangeNotSatisfiable
+        let ioError = writeError
+        let http = httpResponse ?? (task.response as? HTTPURLResponse)
+        let downloaded = bytesDownloaded
+        let expectedTotal = totalBytes
         lock.unlock()
 
+        var syncError: Error? = nil
+        if let h = handle {
+            do {
+                try h.synchronize()
+            } catch {
+                syncError = error
+            }
+            try? h.close()
+        }
+
         if let rejected = rejected {
-            finish(.failure(rejected))
+            onComplete(.fatalFailure(rejected))
             return
         }
-        if let error = error {
-            finish(.failure(.networkError(error.localizedDescription)))
+        if cancellationToken.isCancelled {
+            onComplete(.fatalFailure(.cancelled))
             return
         }
-        guard let http = task.response as? HTTPURLResponse else {
-            finish(.failure(.networkError("No HTTP response received for \(label)")))
+        if was416 {
+            onComplete(.rangeNotSatisfiable)
             return
         }
-        if !(200...299).contains(http.statusCode) {
+        if wasStalled {
+            onComplete(.retryableFailure(.networkError("Download stalled for \(Int(stallTimeoutSeconds))s"), downloaded))
+            return
+        }
+        if let ioErr = ioError {
+            onComplete(.fatalFailure(ioErr))
+            return
+        }
+        if let err = error {
+            onComplete(.retryableFailure(.networkError(err.localizedDescription), downloaded))
+            return
+        }
+        if let syncErr = syncError {
+            onComplete(.fatalFailure(.stagingError("fsync failed: \(syncErr.localizedDescription)")))
+            return
+        }
+        guard let http = http else {
+            onComplete(.retryableFailure(.networkError("No HTTP response received for \(label)"), downloaded))
+            return
+        }
+        if http.statusCode == 429 || (500...599).contains(http.statusCode) {
             let urlStr = http.url?.absoluteString ?? task.originalRequest?.url?.absoluteString ?? ""
-            finish(.failure(.httpError(statusCode: http.statusCode, detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode), url: urlStr)))
+            onComplete(.retryableFailure(
+                .httpError(
+                    statusCode: http.statusCode,
+                    detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
+                    url: urlStr
+                ),
+                downloaded
+            ))
             return
         }
-        if let moveError = moveError {
-            finish(.failure(moveError))
+        guard http.statusCode == 200 || http.statusCode == 206 else {
+            let urlStr = http.url?.absoluteString ?? task.originalRequest?.url?.absoluteString ?? ""
+            onComplete(.fatalFailure(
+                .httpError(
+                    statusCode: http.statusCode,
+                    detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
+                    url: urlStr
+                )
+            ))
             return
         }
-        finish(.success(http))
+        if let expected = expectedTotal, expected > 0, downloaded < expected {
+            onComplete(.retryableFailure(
+                .networkError("Truncated download: received \(downloaded) of \(expected) bytes"),
+                downloaded
+            ))
+            return
+        }
+        onComplete(.completed(http, downloaded))
     }
 }
 
@@ -452,7 +1108,7 @@ private final class ResultBox<T>: @unchecked Sendable {
     }
 }
 
-// MARK: - GitHub API Wire Payloads
+// MARK: - GitHub API & Static Manifest Wire Payloads
 
 private struct GitHubReleaseAssetPayload: Decodable {
     let name: String?
@@ -475,27 +1131,101 @@ private struct GitHubErrorPayload: Decodable {
     let message: String?
 }
 
+private struct LatestManifestAssetPayload: Decodable {
+    let url: String?
+    let size: Int64?
+    let sha256: String?
+}
+
+private struct LatestManifestPayload: Decodable {
+    let schemaVersion: Int?
+    let version: String?
+    let tag: String?
+    let name: String?
+    let publishedAt: String?
+    let releaseUrl: String?
+    let notes: String?
+    let notesByLocale: [String: String]?
+    let checksumsFile: String?
+    let assets: [String: LatestManifestAssetPayload]?
+}
+
 // MARK: - Native AppUpdater
 
 struct AppUpdaterEnvironment: Sendable {
     let repo: String
     let apiBase: String
+    let isCustomApiBase: Bool
     let downloadBase: String?
+    let latestManifestUrl: String?
+    let mirrorUrl: String?
     let humaGithubToken: String?
     let githubToken: String?
+    let stallTimeoutSeconds: TimeInterval
+    let retryBackoffSeconds: [TimeInterval]
+
+    init(
+        repo: String = AppUpdater.defaultRepo,
+        apiBase: String = AppUpdater.defaultApiBase,
+        isCustomApiBase: Bool? = nil,
+        downloadBase: String? = nil,
+        latestManifestUrl: String? = nil,
+        mirrorUrl: String? = nil,
+        humaGithubToken: String? = nil,
+        githubToken: String? = nil,
+        stallTimeoutSeconds: TimeInterval = AppUpdater.defaultStallTimeoutSeconds,
+        retryBackoffSeconds: [TimeInterval] = AppUpdater.defaultRetryBackoffSeconds
+    ) {
+        self.repo = repo
+        self.apiBase = apiBase
+        self.isCustomApiBase = isCustomApiBase ?? (apiBase != AppUpdater.defaultApiBase)
+        self.downloadBase = downloadBase
+        self.latestManifestUrl = latestManifestUrl
+        self.mirrorUrl = mirrorUrl
+        self.humaGithubToken = humaGithubToken
+        self.githubToken = githubToken
+        self.stallTimeoutSeconds = stallTimeoutSeconds
+        self.retryBackoffSeconds = retryBackoffSeconds
+    }
 
     static func fromProcessEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> AppUpdaterEnvironment {
         let repo = env["HUMA_REPO"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let apiBase = env["HUMA_RELEASES_API_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawApiBase = env["HUMA_RELEASES_API_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCustomApi = (rawApiBase?.isEmpty == false)
         let downloadBase = env["HUMA_RELEASES_DOWNLOAD_BASE"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let manifestUrl = env["HUMA_LATEST_MANIFEST_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mirrorUrl = env["HUMA_UPDATE_MIRROR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let humaToken = env["HUMA_GITHUB_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let ghToken = env["GITHUB_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let stallSec: TimeInterval
+        if let rawStall = env["HUMA_UPDATE_STALL_TIMEOUT_SEC"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Double(rawStall), parsed > 0 {
+            stallSec = parsed
+        } else {
+            stallSec = AppUpdater.defaultStallTimeoutSeconds
+        }
+
+        let backoffs: [TimeInterval]
+        if let rawDelayMs = env["HUMA_UPDATE_RETRY_DELAY_MS"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsedMs = Double(rawDelayMs), parsedMs >= 0 {
+            let sec = parsedMs / 1000.0
+            backoffs = [sec, sec, sec, sec]
+        } else {
+            backoffs = AppUpdater.defaultRetryBackoffSeconds
+        }
+
         return AppUpdaterEnvironment(
             repo: (repo?.isEmpty == false) ? repo! : AppUpdater.defaultRepo,
-            apiBase: (apiBase?.isEmpty == false) ? apiBase! : AppUpdater.defaultApiBase,
+            apiBase: hasCustomApi ? rawApiBase! : AppUpdater.defaultApiBase,
+            isCustomApiBase: hasCustomApi,
             downloadBase: (downloadBase?.isEmpty == false) ? downloadBase : nil,
+            latestManifestUrl: (manifestUrl?.isEmpty == false) ? manifestUrl : nil,
+            mirrorUrl: (mirrorUrl?.isEmpty == false) ? mirrorUrl : nil,
             humaGithubToken: (humaToken?.isEmpty == false) ? humaToken : nil,
-            githubToken: (ghToken?.isEmpty == false) ? ghToken : nil
+            githubToken: (ghToken?.isEmpty == false) ? ghToken : nil,
+            stallTimeoutSeconds: stallSec,
+            retryBackoffSeconds: backoffs
         )
     }
 }
@@ -503,22 +1233,44 @@ struct AppUpdaterEnvironment: Sendable {
 final class AppUpdater: Sendable {
     static let defaultRepo = "langchou/huma"
     static let defaultApiBase = "https://api.github.com"
-    static let checksumManifestAssetName = "checksums-macos-app.txt"
+    static let unifiedChecksumsAssetName = "SHA256SUMS"
+    static let legacyChecksumsAssetName = "checksums-macos-app.txt"
+    static let stagingDirName = ".huma-update"
+    static let stagedPayloadName = "payload"
     static let maxRedirects = 5
     static let backgroundCheckIntervalSeconds: TimeInterval = 6 * 3600
     static let launchCheckDelaySeconds: TimeInterval = 5.0
+    static let defaultStallTimeoutSeconds: TimeInterval = 30.0
+    static let defaultRetryBackoffSeconds: [TimeInterval] = [2.0, 4.0, 8.0, 16.0]
     static let maxChecksumsFileBytes = 1024 * 1024
+    private static let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+    static func isRunningUnderRosetta() -> Bool {
+        var translated: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let rc = sysctlbyname("sysctl.proc_translated", &translated, &size, nil, 0)
+        return rc == 0 && translated == 1
+    }
+
+    static func resolveTargetZipAssetName(isArm64Build: Bool, isTranslatedUnderRosetta: Bool) -> String {
+        if isArm64Build || isTranslatedUnderRosetta {
+            return "Huma-darwin-arm64.zip"
+        }
+        return "Huma-darwin-x64.zip"
+    }
 
     static var targetZipAssetName: String {
         #if arch(arm64)
-        return "Huma-darwin-arm64.zip"
+        return resolveTargetZipAssetName(isArm64Build: true, isTranslatedUnderRosetta: false)
         #else
-        return "Huma-darwin-x64.zip"
+        return resolveTargetZipAssetName(isArm64Build: false, isTranslatedUnderRosetta: isRunningUnderRosetta())
         #endif
     }
 
     // Strict positional-argument swap helper: ZERO path interpolation inside script code.
-    // $1 = currentPid, $2 = targetAppPath, $3 = stagedAppPath, $4 = stagingRootDir, [$5 = "--no-relaunch"]
+    // fd 3 = readiness pipe back to parent ("READY\n")
+    // $1 = currentPid, $2 = targetAppPath, $3 = stagedPayloadPath, $4 = stagingRootDir,
+    // $5 = relaunchLogPath, [$6 = "--no-relaunch"]
     static let swapHelperScript: String = """
     set -u
     trap '' HUP
@@ -526,7 +1278,22 @@ final class AppUpdater: Sendable {
     TARGET="${2%/}"
     STAGED="${3%/}"
     STAGING_ROOT="${4%/}"
-    NO_RELAUNCH="${5:-}"
+    LOG_FILE="${5:-}"
+    NO_RELAUNCH="${6:-}"
+
+    log_line() {
+      if [ -n "$LOG_FILE" ]; then
+        LOG_DIR="$(dirname "$LOG_FILE")"
+        mkdir -p -- "$LOG_DIR" 2>/dev/null || true
+        printf '%s [swap-helper pid=%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo now)" "$$" "$1" >> "$LOG_FILE" 2>/dev/null || true
+      fi
+    }
+
+    # Signal parent that detached helper is alive in its own session before parent exits
+    printf 'READY\n' >&3 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+
+    log_line "started target=$TARGET staged=$STAGED pid=$PID no_relaunch=$NO_RELAUNCH"
 
     if [ -n "$PID" ] && [ "$PID" != "0" ]; then
       i=0
@@ -538,22 +1305,32 @@ final class AppUpdater: Sendable {
         i=$((i + 1))
       done
       if kill -0 "$PID" 2>/dev/null; then
-        rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
+        log_line "abort: parent pid=$PID still alive after 15s timeout"
         exit 1
       fi
     fi
 
     if [ ! -d "$TARGET" ] || [ -L "$TARGET" ]; then
-      rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
+      log_line "abort: target is not a real directory"
+      exit 1
+    fi
+    if [ ! -d "$STAGED" ] || [ -L "$STAGED" ]; then
+      log_line "abort: staged payload is not a real directory"
       exit 1
     fi
 
-    BACKUP="${TARGET}.backup.$$"
+    PARENT_DIR="$(dirname "$TARGET")"
+    RETIRE_ROOT="${PARENT_DIR}/.huma-update"
+    mkdir -p -- "$RETIRE_ROOT" 2>/dev/null || true
+    chmod 700 -- "$RETIRE_ROOT" 2>/dev/null || true
+    RETIRED="${RETIRE_ROOT}/retired-$$"
+    BACKUP="$RETIRED"
+
     rm -rf -- "$BACKUP" 2>/dev/null || true
     if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
-      rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
+      log_line "abort: retire destination still exists ($BACKUP)"
       if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then
-        /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
+        /usr/bin/open -n "$TARGET" >/dev/null 2>&1 || true
       fi
       exit 1
     fi
@@ -562,19 +1339,40 @@ final class AppUpdater: Sendable {
     if mv -- "$TARGET" "$BACKUP"; then
       if mv -- "$STAGED" "$TARGET"; then
         SWAP_OK=1
+        log_line "swap succeeded; old bundle retired to $BACKUP"
       else
+        log_line "swap move staged->target failed; rolling back from $BACKUP"
         rm -rf -- "$TARGET" 2>/dev/null || true
         mv -- "$BACKUP" "$TARGET" 2>/dev/null || true
       fi
+    else
+      log_line "swap move target->retired failed"
     fi
 
-    if [ "$SWAP_OK" -eq 1 ]; then
-      rm -rf -- "$BACKUP" 2>/dev/null || true
+    # Retire-not-delete: keep $BACKUP (non-.app suffix) on disk until next app boot cleans it up.
+    # Clean separate staging root only if it differs from $RETIRE_ROOT.
+    if [ -n "$STAGING_ROOT" ] && [ "$STAGING_ROOT" != "$RETIRE_ROOT" ]; then
+      rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
     fi
-    rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
 
     if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then
-      /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
+      LAUNCHED=0
+      for delay in 0.5 1 1 2 2 3 4; do
+        if /usr/bin/open -n "$TARGET" >/dev/null 2>&1; then
+          LAUNCHED=1
+          log_line "relaunched via open -n after wait"
+          break
+        fi
+        log_line "open -n failed; retrying in ${delay}s"
+        sleep "$delay"
+      done
+      if [ "$LAUNCHED" -ne 1 ]; then
+        EXEC_BIN="${TARGET}/Contents/MacOS/Huma"
+        if [ -x "$EXEC_BIN" ]; then
+          log_line "open -n exhausted retries; falling back to direct exec $EXEC_BIN"
+          exec "$EXEC_BIN"
+        fi
+      fi
     fi
 
     if [ "$SWAP_OK" -eq 1 ]; then
@@ -594,9 +1392,22 @@ final class AppUpdater: Sendable {
         self.updaterEnv = updaterEnv
     }
 
-    // MARK: - Validation Helpers
+    // MARK: - Validation & Date Helpers
 
     private static let loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1", "[::1]"]
+    private static let urlPathSegmentAllowed: CharacterSet =
+        CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
+    static func parseIso8601Date(_ raw: String?) -> Date? {
+        guard let iso = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !iso.isEmpty else {
+            return nil
+        }
+        let formatterWithFrac = ISO8601DateFormatter()
+        formatterWithFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let formatterBasic = ISO8601DateFormatter()
+        formatterBasic.formatOptions = [.withInternetDateTime]
+        return formatterWithFrac.date(from: iso) ?? formatterBasic.date(from: iso)
+    }
 
     static func validateRepoSlug(_ raw: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -650,6 +1461,33 @@ final class AppUpdater: Sendable {
             return url
         }
         throw AppUpdateError.insecureUrl("\(raw) (only https: or loopback http: is allowed for \(label))")
+    }
+
+    static func validateMirrorUrl(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        guard let url = try? validateUpdaterUrl(raw, label: "download mirror"),
+              url.user == nil,
+              url.password == nil else {
+            return nil
+        }
+        return raw.replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+    }
+
+    static func applyMirrorPrefix(to targetUrlString: String, mirror: String?) -> URL? {
+        guard let cleanMirror = validateMirrorUrl(mirror),
+              let targetUrl = URL(string: targetUrlString),
+              let host = targetUrl.host?.lowercased() else {
+            return nil
+        }
+        let mirrorIsLoopback = (URL(string: cleanMirror)?.host).map { isLoopbackHost($0) } ?? false
+        let isGitHubDownloadHost = host == "github.com" || host == "objects.githubusercontent.com"
+        guard isGitHubDownloadHost || (mirrorIsLoopback && isLoopbackHost(host)) else {
+            return nil
+        }
+        let candidate = "\(cleanMirror)/\(targetUrlString)"
+        return try? validateUpdaterUrl(candidate, label: "mirrored download")
     }
 
     static func urlOrigin(_ url: URL) -> (scheme: String, host: String, port: Int)? {
@@ -737,6 +1575,14 @@ final class AppUpdater: Sendable {
         return URL(string: "https://github.com/\(Self.defaultRepo)/releases/latest")!
     }
 
+    func effectiveMirrorUrl(preferences: UpdatePreferences? = nil) -> String? {
+        if let envMirror = Self.validateMirrorUrl(updaterEnv.mirrorUrl) {
+            return envMirror
+        }
+        let prefs = preferences ?? UpdatePreferencesStore.load(configPath: config.configPath)
+        return Self.validateMirrorUrl(prefs.mirror)
+    }
+
     // MARK: - Release Notes Localization & Highlights
 
     private static func normalizeMarkerLocale(_ raw: String) -> AppLocale? {
@@ -811,7 +1657,7 @@ final class AppUpdater: Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return "" }
 
-        // Strategy 1: Explicit HTML comment blocks (`<!-- lang:en --> ... <!-- /lang:en -->` / `<!-- lang:zh-CN --> ...`)
+        // Strategy 1: Explicit paired HTML comment blocks (`<!-- lang:en --> ... <!-- /lang:en -->`)
         let commentPattern = #"<!--\s*lang\s*:\s*([a-zA-Z0-9_-]+)\s*-->([\s\S]*?)<!--\s*/\s*lang(?:\s*:\s*\1)?\s*-->"#
         if let regex = try? NSRegularExpression(pattern: commentPattern, options: [.caseInsensitive]) {
             let fullRange = NSRange(normalized.startIndex..., in: normalized)
@@ -1046,16 +1892,12 @@ final class AppUpdater: Sendable {
 
     // MARK: - Update Cache Atomic Read/Write & Freshness
 
-    static func isUpdateCacheStale(_ cache: UpdateCheckModel?, now: Date = Date(), interval: TimeInterval = backgroundCheckIntervalSeconds) -> Bool {
-        guard let checkedAt = cache?.checkedAt, !checkedAt.isEmpty else {
-            return true
-        }
-        let formatterWithFrac = ISO8601DateFormatter()
-        formatterWithFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let formatterBasic = ISO8601DateFormatter()
-        formatterBasic.formatOptions = [.withInternetDateTime]
-
-        guard let date = formatterWithFrac.date(from: checkedAt) ?? formatterBasic.date(from: checkedAt) else {
+    static func isUpdateCacheStale(
+        _ cache: UpdateCheckModel?,
+        now: Date = Date(),
+        interval: TimeInterval = backgroundCheckIntervalSeconds
+    ) -> Bool {
+        guard let date = parseIso8601Date(cache?.checkedAt) else {
             return true
         }
         return now.timeIntervalSince(date) >= interval
@@ -1083,7 +1925,7 @@ final class AppUpdater: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try encoder.encode(payload)
-        data.append(0x0A) // trailing newline
+        data.append(0x0A)
 
         let parentDir = (cachePath as NSString).deletingLastPathComponent
         try FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
@@ -1127,7 +1969,7 @@ final class AppUpdater: Sendable {
         succeeded = true
     }
 
-    // MARK: - Bundle Location & Staged App Validation
+    // MARK: - Bundle Location, Staged App Validation & Retired Cleanup
 
     static func validateTargetBundleUpdatable(_ bundleURL: URL) -> Result<String, AppUpdateError> {
         let rawPath = bundleURL.path
@@ -1280,12 +2122,99 @@ final class AppUpdater: Sendable {
         }
     }
 
-    // MARK: - Private Staging Directory
+    static func unregisterFromLaunchServicesBestEffort(_ path: String) {
+        guard FileManager.default.isExecutableFile(atPath: lsregisterPath) else {
+            return
+        }
+        _ = runProcessSync(
+            executablePath: lsregisterPath,
+            arguments: ["-u", path],
+            environment: ProcessInfo.processInfo.environment
+        )
+    }
 
-    static func createPrivateStagingDirectory() throws -> String {
-        let baseTmp = FileManager.default.temporaryDirectory.path
-        let dirName = "huma-app-update-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
-        let path = (baseTmp as NSString).appendingPathComponent(dirName)
+    /// Cleans up retired bundles (`retired-*`) and stale temp staging work dirs (`stage-*`)
+    /// from `<parentDir>/.huma-update/` on next app boot (never follows symlinks).
+    @discardableResult
+    static func cleanupRetiredBundles(forBundleURL bundleURL: URL) -> Int {
+        let parentDir = (bundleURL.standardizedFileURL.path as NSString).deletingLastPathComponent
+        let updateRoot = (parentDir as NSString).appendingPathComponent(stagingDirName)
+
+        var rootStat = stat()
+        guard lstat(updateRoot, &rootStat) == 0,
+              (rootStat.st_mode & S_IFMT) == S_IFDIR,
+              rootStat.st_uid == getuid() else {
+            return 0
+        }
+
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: updateRoot) else {
+            return 0
+        }
+
+        var removedCount = 0
+        let staleCutoff = Date().addingTimeInterval(-3600)
+        for entry in entries {
+            let fullPath = (updateRoot as NSString).appendingPathComponent(entry)
+            var entryStat = stat()
+            guard lstat(fullPath, &entryStat) == 0 else { continue }
+            let isSymlink = (entryStat.st_mode & S_IFMT) == S_IFLNK
+            if isSymlink { continue }
+
+            if entry.hasPrefix("retired-") {
+                try? fm.removeItem(atPath: fullPath)
+                if !fm.fileExists(atPath: fullPath) {
+                    removedCount += 1
+                }
+            } else if entry.hasPrefix("stage-") {
+                let mtime = Date(timeIntervalSince1970: TimeInterval(entryStat.st_mtimespec.tv_sec))
+                if mtime < staleCutoff {
+                    try? fm.removeItem(atPath: fullPath)
+                    if !fm.fileExists(atPath: fullPath) {
+                        removedCount += 1
+                    }
+                }
+            }
+        }
+
+        if let remaining = try? fm.contentsOfDirectory(atPath: updateRoot), remaining.isEmpty {
+            try? fm.removeItem(atPath: updateRoot)
+        }
+        return removedCount
+    }
+
+    // MARK: - Private Staging Directories
+
+    static func ensurePrivateUpdateRoot(forTargetAppPath targetAppPath: String) throws -> String {
+        let parentDir = (targetAppPath as NSString).deletingLastPathComponent
+        let updateRoot = (parentDir as NSString).appendingPathComponent(stagingDirName)
+
+        var st = stat()
+        if lstat(updateRoot, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+                throw AppUpdateError.stagingError("Unsafe update staging root at \(updateRoot)")
+            }
+            _ = chmod(updateRoot, 0o700)
+            return updateRoot
+        }
+
+        if mkdir(updateRoot, 0o700) != 0 {
+            throw AppUpdateError.stagingError("mkdir(\(updateRoot)) failed with errno \(errno)")
+        }
+        _ = chmod(updateRoot, 0o700)
+        guard lstat(updateRoot, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == getuid() else {
+            try? FileManager.default.removeItem(atPath: updateRoot)
+            throw AppUpdateError.stagingError("Staging root verification failed for \(updateRoot)")
+        }
+        return updateRoot
+    }
+
+    static func createPrivateStagingDirectory(under parentPath: String? = nil) throws -> String {
+        let baseDir = parentPath ?? FileManager.default.temporaryDirectory.path
+        let dirName = "stage-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+        let path = (baseDir as NSString).appendingPathComponent(dirName)
 
         if mkdir(path, 0o700) != 0 {
             throw AppUpdateError.stagingError("mkdir(\(path)) failed with errno \(errno)")
@@ -1312,19 +2241,16 @@ final class AppUpdater: Sendable {
             return updaterEnv.humaGithubToken ?? updaterEnv.githubToken
         }
         if let host = apiUrl.host, Self.isLoopbackHost(host) {
-            // Only send explicitly scoped HUMA_GITHUB_TOKEN to loopback test servers, never ambient GITHUB_TOKEN
             return updaterEnv.humaGithubToken
         }
         return nil
     }
 
     private func makeEphemeralSession(
-        delegate: SafeUpdaterURLSessionDelegate,
+        delegate: URLSessionDelegate,
         requestTimeout: TimeInterval,
         resourceTimeout: TimeInterval
     ) -> URLSession {
-        // Ephemeral configuration inherits macOS System Proxy, PAC, SOCKS5, TLS & IPv6 Happy Eyeballs
-        // while keeping zero persistent cache/cookie state on disk.
         let cfg = URLSessionConfiguration.ephemeral
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
@@ -1419,71 +2345,188 @@ final class AppUpdater: Sendable {
         return try outcome.get()
     }
 
-    private func downloadFileSync(
-        url: URL,
+    private func downloadFileResilientSync(
+        candidateUrls: [URL],
         to destinationPath: String,
         label: String,
+        version: String,
+        expectedTotalBytes: Int64?,
         headers: [String: String],
-        timeout: TimeInterval,
-        onProgress: @escaping @Sendable (Double?) -> Void
+        cancellationToken: UpdateCancellationToken,
+        onPhase: @escaping @Sendable (AppUpdateProgressPhase) -> Void
     ) throws {
-        let initialUrl = try Self.validateUpdaterUrl(url.absoluteString, label: label)
-        let delegate = SafeUpdaterURLSessionDelegate(label: label, maxRedirects: Self.maxRedirects)
-        let sem = DispatchSemaphore(value: 0)
-        let resultBox = ResultBox<Result<HTTPURLResponse, AppUpdateError>>()
-
-        delegate.configureDownload(
-            destinationPath: destinationPath,
-            onProgress: onProgress
-        ) { outcome in
-            resultBox.set(outcome)
-            sem.signal()
+        guard !candidateUrls.isEmpty else {
+            throw AppUpdateError.networkError("No download URLs available for \(label)")
         }
 
-        let session = makeEphemeralSession(
-            delegate: delegate,
-            requestTimeout: 30.0,
-            resourceTimeout: timeout
-        )
-        defer { session.finishTasksAndInvalidate() }
+        let partPath = destinationPath + ".part"
+        let fm = FileManager.default
+        let speedTracker = RollingSpeedTracker(windowSeconds: 3.0)
+        let backoffs = updaterEnv.retryBackoffSeconds
+        let maxAttempts = backoffs.count + 1
+        var lastError: AppUpdateError = .networkError("Download failed for \(label)")
 
-        var request = URLRequest(
-            url: initialUrl,
-            cachePolicy: .reloadIgnoringLocalCacheData,
-            timeoutInterval: 30.0
-        )
-        request.httpMethod = "GET"
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
+        for (candidateIdx, candidateUrl) in candidateUrls.enumerated() {
+            let initialUrl = try Self.validateUpdaterUrl(candidateUrl.absoluteString, label: label)
+            if candidateIdx > 0 {
+                // Switching failover source (e.g. mirror -> direct GitHub): clear partial file for clean start
+                try? fm.removeItem(atPath: partPath)
+                speedTracker.reset()
+            }
 
-        let task = session.downloadTask(with: request)
-        task.resume()
-        sem.wait()
+            var attempt = 1
+            var rangeResetUsed = false
+            while attempt <= maxAttempts {
+                if cancellationToken.isCancelled {
+                    try? fm.removeItem(atPath: partPath)
+                    throw AppUpdateError.cancelled
+                }
 
-        guard let outcome = resultBox.get() else {
-            throw AppUpdateError.networkError("No download result received for \(label)")
-        }
-        let http = try outcome.get()
-        if let finalUrl = http.url {
-            _ = try Self.validateUpdaterUrl(finalUrl.absoluteString, label: "redirected \(label)")
-            if initialUrl.scheme?.lowercased() == "https" && finalUrl.scheme?.lowercased() != "https" {
-                throw AppUpdateError.protocolDowngrade(from: initialUrl.absoluteString, to: finalUrl.absoluteString)
+                var currentOffset: Int64 = 0
+                var partStat = stat()
+                if lstat(partPath, &partStat) == 0,
+                   (partStat.st_mode & S_IFMT) == S_IFREG,
+                   partStat.st_size > 0 {
+                    currentOffset = Int64(partStat.st_size)
+                }
+
+                let sem = DispatchSemaphore(value: 0)
+                let outcomeBox = ResultBox<StreamAttemptOutcome>()
+                let delegate = StreamingDownloadDelegate(
+                    label: label,
+                    version: version,
+                    partFilePath: partPath,
+                    initialOffset: currentOffset,
+                    expectedTotalHint: expectedTotalBytes,
+                    stallTimeoutSeconds: updaterEnv.stallTimeoutSeconds,
+                    attempt: attempt,
+                    maxAttempts: maxAttempts,
+                    speedTracker: speedTracker,
+                    cancellationToken: cancellationToken,
+                    onProgress: { snapshot in
+                        onPhase(.downloading(snapshot))
+                    },
+                    onComplete: { outcome in
+                        outcomeBox.set(outcome)
+                        sem.signal()
+                    }
+                )
+
+                // No fixed total resource timeout; idle stall watchdog handles hung streams cleanly
+                let session = makeEphemeralSession(
+                    delegate: delegate,
+                    requestTimeout: max(updaterEnv.stallTimeoutSeconds + 5.0, 35.0),
+                    resourceTimeout: 60 * 60 * 24
+                )
+
+                var request = URLRequest(
+                    url: initialUrl,
+                    cachePolicy: .reloadIgnoringLocalCacheData,
+                    timeoutInterval: max(updaterEnv.stallTimeoutSeconds + 5.0, 35.0)
+                )
+                request.httpMethod = "GET"
+                for (key, value) in headers {
+                    request.setValue(value, forHTTPHeaderField: key)
+                }
+                if currentOffset > 0 {
+                    request.setValue("bytes=\(currentOffset)-", forHTTPHeaderField: "Range")
+                }
+
+                let task = session.dataTask(with: request)
+                delegate.attachTask(task)
+                cancellationToken.setActiveTask(task)
+                task.resume()
+                sem.wait()
+                cancellationToken.setActiveTask(nil)
+                session.finishTasksAndInvalidate()
+
+                guard let outcome = outcomeBox.get() else {
+                    lastError = .networkError("No download outcome received for \(label)")
+                    break
+                }
+
+                switch outcome {
+                case .completed(let http, _):
+                    if let finalUrl = http.url {
+                        _ = try Self.validateUpdaterUrl(finalUrl.absoluteString, label: "redirected \(label)")
+                        if initialUrl.scheme?.lowercased() == "https" && finalUrl.scheme?.lowercased() != "https" {
+                            try? fm.removeItem(atPath: partPath)
+                            throw AppUpdateError.protocolDowngrade(from: initialUrl.absoluteString, to: finalUrl.absoluteString)
+                        }
+                    }
+                    var finalStat = stat()
+                    guard lstat(partPath, &finalStat) == 0,
+                          (finalStat.st_mode & S_IFMT) == S_IFREG,
+                          finalStat.st_size > 0 else {
+                        try? fm.removeItem(atPath: partPath)
+                        throw AppUpdateError.emptyDownload(label)
+                    }
+                    if fm.fileExists(atPath: destinationPath) {
+                        try? fm.removeItem(atPath: destinationPath)
+                    }
+                    try fm.moveItem(atPath: partPath, toPath: destinationPath)
+                    return
+
+                case .rangeNotSatisfiable:
+                    // HTTP 416: truncate partial file and retry immediately from byte 0
+                    try? fm.removeItem(atPath: partPath)
+                    speedTracker.reset()
+                    if !rangeResetUsed {
+                        rangeResetUsed = true
+                        continue
+                    }
+                    attempt += 1
+
+                case .retryableFailure(let err, let downloadedBytes):
+                    lastError = err
+                    if attempt < maxAttempts {
+                        let delay = backoffs[min(attempt - 1, backoffs.count - 1)]
+                        onPhase(.reconnecting(DownloadProgressSnapshot(
+                            version: version,
+                            bytesDownloaded: downloadedBytes,
+                            totalBytes: expectedTotalBytes,
+                            bytesPerSecond: 0,
+                            attempt: attempt,
+                            maxAttempts: maxAttempts
+                        )))
+                        if !cancellationToken.sleepInterruptibly(seconds: delay) {
+                            try? fm.removeItem(atPath: partPath)
+                            throw AppUpdateError.cancelled
+                        }
+                        attempt += 1
+                    } else {
+                        // Exhausted retries on this candidate URL -> try next failover candidate if any
+                        attempt = maxAttempts + 1
+                    }
+
+                case .fatalFailure(let err):
+                    if err == .cancelled {
+                        try? fm.removeItem(atPath: partPath)
+                        throw err
+                    }
+                    if case .protocolDowngrade = err {
+                        try? fm.removeItem(atPath: partPath)
+                        throw err
+                    }
+                    if case .insecureUrl = err {
+                        try? fm.removeItem(atPath: partPath)
+                        throw err
+                    }
+                    if case .tooManyRedirects = err {
+                        try? fm.removeItem(atPath: partPath)
+                        throw err
+                    }
+                    lastError = err
+                    attempt = maxAttempts + 1
+                }
             }
         }
 
-        var st = stat()
-        guard lstat(destinationPath, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_size > 0 else {
-            throw AppUpdateError.emptyDownload(label)
-        }
+        try? fm.removeItem(atPath: partPath)
+        throw lastError
     }
 
-    // MARK: - Release Discovery & Check
-
-    private static let urlPathSegmentAllowed: CharacterSet =
-        CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+    // MARK: - Release Discovery (Dual Feed: latest.json + GitHub Releases API)
 
     static func validateReleaseUpgradeTarget(
         resolved: AppUpdateReleaseInfo,
@@ -1505,22 +2548,177 @@ final class AppUpdater: Sendable {
         }
     }
 
-    func fetchRelease(tag: String? = nil, timeout: TimeInterval = 20.0) throws -> AppUpdateReleaseInfo {
-        let repo = try Self.validateRepoSlug(updaterEnv.repo)
-        let trimmedBase = updaterEnv.apiBase.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
-        let apiBaseUrl = try Self.validateUpdaterUrl(trimmedBase, label: "releases API base")
-
-        var normalizedDownloadBase: String? = nil
-        if let rawDlBase = updaterEnv.downloadBase {
-            let trimmedDl = rawDlBase.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
-            if !trimmedDl.isEmpty {
-                _ = try Self.validateUpdaterUrl(trimmedDl, label: "releases download base")
-                normalizedDownloadBase = trimmedDl
-            }
+    static func parseLatestManifestData(
+        _ data: Data,
+        repo: String,
+        manifestSourceUrl: URL,
+        downloadBase: String? = nil
+    ) throws -> AppUpdateReleaseInfo {
+        let payload: LatestManifestPayload
+        do {
+            payload = try JSONDecoder().decode(LatestManifestPayload.self, from: data)
+        } catch {
+            throw AppUpdateError.invalidMetadata("Malformed latest.json payload: \(error.localizedDescription)")
         }
 
+        let rawTag = payload.tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawVersion = payload.version?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tagOrVersion = (rawTag?.isEmpty == false) ? rawTag! : (rawVersion ?? "")
+        guard !tagOrVersion.isEmpty, isValidSemver(tagOrVersion) else {
+            throw AppUpdateError.invalidMetadata("latest.json missing valid SemVer version/tag")
+        }
+
+        let version = normalizeSemver((rawVersion?.isEmpty == false && isValidSemver(rawVersion!)) ? rawVersion! : tagOrVersion)
+        let tagName = (rawTag?.isEmpty == false) ? rawTag! : "v\(version)"
+        let name = (payload.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? payload.name!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "Huma \(tagName)"
+        let publishedAt = (payload.publishedAt?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? payload.publishedAt!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+
+        let body: String
+        if let rawNotes = payload.notes?.trimmingCharacters(in: .whitespacesAndNewlines), !rawNotes.isEmpty {
+            body = rawNotes
+        } else if let byLocale = payload.notesByLocale, !byLocale.isEmpty {
+            var blocks: [String] = []
+            if let en = byLocale["en"]?.trimmingCharacters(in: .whitespacesAndNewlines), !en.isEmpty {
+                blocks.append("<!-- lang:en -->\n\(en)\n<!-- /lang:en -->")
+            }
+            if let zh = (byLocale["zh-CN"] ?? byLocale["zh"])?.trimmingCharacters(in: .whitespacesAndNewlines), !zh.isEmpty {
+                blocks.append("<!-- lang:zh-CN -->\n\(zh)\n<!-- /lang:zh-CN -->")
+            }
+            body = blocks.joined(separator: "\n\n---\n\n")
+        } else {
+            body = ""
+        }
+
+        let encodedTag = tagName.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) ?? tagName
+        let fallbackHtmlUrl = "https://github.com/\(repo)/releases/tag/\(encodedTag)"
+        let htmlUrl: String
+        if let candidate = payload.releaseUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !candidate.isEmpty,
+           (try? Self.validateUpdaterUrl(candidate, label: "release page")) != nil {
+            htmlUrl = candidate
+        } else {
+            htmlUrl = fallbackHtmlUrl
+        }
+
+        var assets: [AppUpdateReleaseAsset] = []
+        var manifestShaMap: [String: String] = [:]
+        var sampleAssetParentBase: String? = nil
+
+        for (rawName, info) in (payload.assets ?? [:]).sorted(by: { $0.key < $1.key }) {
+            let assetName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !assetName.isEmpty, !assetName.contains("/"), !assetName.contains("\\"),
+                  assetName != ".", assetName != ".." else {
+                continue
+            }
+            let assetUrl: String
+            if let dlBase = downloadBase {
+                guard let encoded = assetName.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) else {
+                    continue
+                }
+                assetUrl = "\(dlBase)/\(encoded)"
+            } else if let direct = info.url?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+                assetUrl = direct
+            } else {
+                continue
+            }
+            if sampleAssetParentBase == nil,
+               let parsed = URL(string: assetUrl) {
+                sampleAssetParentBase = parsed.deletingLastPathComponent().absoluteString
+                    .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+            }
+            if let sha = info.sha256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               sha.count == 64,
+               sha.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) {
+                manifestShaMap[assetName] = sha
+            }
+            assets.append(
+                AppUpdateReleaseAsset(
+                    name: assetName,
+                    browserDownloadUrl: assetUrl,
+                    size: info.size ?? 0,
+                    contentType: assetName.hasSuffix(".zip") ? "application/zip" : "application/octet-stream"
+                )
+            )
+        }
+
+        // Ensure checksums manifest URL (e.g. SHA256SUMS) is wired for fail-closed verification
+        let checksumFile = (payload.checksumsFile?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? payload.checksumsFile!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : Self.unifiedChecksumsAssetName
+        if !checksumFile.contains("/"), !checksumFile.contains("\\"),
+           !assets.contains(where: { $0.name == checksumFile }),
+           let encodedChecksum = checksumFile.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) {
+            let baseForChecksums = downloadBase
+                ?? sampleAssetParentBase
+                ?? manifestSourceUrl.deletingLastPathComponent().absoluteString
+                    .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+            let checksumUrl = "\(baseForChecksums)/\(encodedChecksum)"
+            assets.append(
+                AppUpdateReleaseAsset(
+                    name: checksumFile,
+                    browserDownloadUrl: checksumUrl,
+                    size: 0,
+                    contentType: "text/plain"
+                )
+            )
+        }
+
+        return AppUpdateReleaseInfo(
+            tagName: tagName,
+            version: version,
+            name: name,
+            body: body,
+            publishedAt: publishedAt,
+            htmlUrl: htmlUrl,
+            prerelease: false,
+            assets: assets,
+            manifestAssetSha256: manifestShaMap
+        )
+    }
+
+    private func fetchReleaseFromStaticManifest(
+        url: URL,
+        repo: String,
+        downloadBase: String?,
+        timeout: TimeInterval
+    ) throws -> AppUpdateReleaseInfo {
+        let headers = [
+            "Accept": "application/json",
+            "User-Agent": "Huma.app/\(config.currentVersion)",
+        ]
+        let (data, http) = try fetchDataSync(
+            url: url,
+            label: "latest.json manifest",
+            headers: headers,
+            timeout: timeout
+        )
+        guard (200...299).contains(http.statusCode) else {
+            throw AppUpdateError.httpError(
+                statusCode: http.statusCode,
+                detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
+                url: url.absoluteString
+            )
+        }
+        return try Self.parseLatestManifestData(
+            data,
+            repo: repo,
+            manifestSourceUrl: http.url ?? url,
+            downloadBase: downloadBase
+        )
+    }
+
+    private func fetchReleaseFromGitHubApi(
+        tag: String?,
+        repo: String,
+        trimmedBase: String,
+        apiBaseUrl: URL,
+        downloadBase: String?,
+        timeout: TimeInterval
+    ) throws -> AppUpdateReleaseInfo {
         let endpointString: String
         if let tag = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty {
             guard isValidSemver(tag),
@@ -1604,7 +2802,7 @@ final class AppUpdater: Sendable {
             }
             let originalDownloadUrl = item.browser_download_url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let downloadUrl: String
-            if let dlBase = normalizedDownloadBase {
+            if let dlBase = downloadBase {
                 guard !name.contains("/"), !name.contains("\\"), name != ".", name != "..",
                       let encodedAsset = name.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) else {
                     continue
@@ -1636,6 +2834,111 @@ final class AppUpdater: Sendable {
         )
     }
 
+    func fetchRelease(tag: String? = nil, timeout: TimeInterval = 20.0) throws -> AppUpdateReleaseInfo {
+        let repo = try Self.validateRepoSlug(updaterEnv.repo)
+        let trimmedBase = updaterEnv.apiBase.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+        let apiBaseUrl = try Self.validateUpdaterUrl(trimmedBase, label: "releases API base")
+
+        var normalizedDownloadBase: String? = nil
+        if let rawDlBase = updaterEnv.downloadBase {
+            let trimmedDl = rawDlBase.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: #"/+$"#, with: "", options: .regularExpression)
+            if !trimmedDl.isEmpty {
+                _ = try Self.validateUpdaterUrl(trimmedDl, label: "releases download base")
+                normalizedDownloadBase = trimmedDl
+            }
+        }
+
+        // Validate explicit tag upfront before any feed request (P1 #4 path traversal guard)
+        let validatedTag: String?
+        if let rawTag = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTag.isEmpty {
+            guard isValidSemver(rawTag),
+                  !rawTag.contains("/"),
+                  !rawTag.contains("\\") else {
+                throw AppUpdateError.invalidMetadata("Invalid release tag '\(rawTag)': expected valid SemVer tag")
+            }
+            validatedTag = rawTag
+        } else {
+            validatedTag = nil
+        }
+
+        // 1. Direct static manifest override (testing or custom feed)
+        if let explicitManifest = updaterEnv.latestManifestUrl, !explicitManifest.isEmpty {
+            let manifestUrl = try Self.validateUpdaterUrl(explicitManifest, label: "latest.json manifest")
+            return try fetchReleaseFromStaticManifest(
+                url: manifestUrl,
+                repo: repo,
+                downloadBase: normalizedDownloadBase,
+                timeout: timeout
+            )
+        }
+
+        // 2. Default GitHub production mode: try rate-limit-free static latest.json FIRST,
+        //    falling back seamlessly to GitHub Releases API (e.g. for legacy v0.2.6 without latest.json).
+        if !updaterEnv.isCustomApiBase {
+            let manifestString: String
+            if let t = validatedTag,
+               let encodedTag = t.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) {
+                manifestString = "https://github.com/\(repo)/releases/download/\(encodedTag)/latest.json"
+            } else {
+                manifestString = "https://github.com/\(repo)/releases/latest/download/latest.json"
+            }
+            if let manifestUrl = try? Self.validateUpdaterUrl(manifestString, label: "latest.json manifest"),
+               let staticRelease = try? fetchReleaseFromStaticManifest(
+                   url: manifestUrl,
+                   repo: repo,
+                   downloadBase: normalizedDownloadBase,
+                   timeout: min(timeout, 12.0)
+               ) {
+                return staticRelease
+            }
+
+            return try fetchReleaseFromGitHubApi(
+                tag: validatedTag,
+                repo: repo,
+                trimmedBase: trimmedBase,
+                apiBaseUrl: apiBaseUrl,
+                downloadBase: normalizedDownloadBase,
+                timeout: timeout
+            )
+        }
+
+        // 3. Custom API base (e.g. hermetic test server): query GitHub Releases API first,
+        //    falling back to `<apiBase>/releases/latest/download/latest.json` on 403/429 rate-limit.
+        do {
+            return try fetchReleaseFromGitHubApi(
+                tag: validatedTag,
+                repo: repo,
+                trimmedBase: trimmedBase,
+                apiBaseUrl: apiBaseUrl,
+                downloadBase: normalizedDownloadBase,
+                timeout: timeout
+            )
+        } catch let apiError as AppUpdateError {
+            if case .httpError(let statusCode, _, _) = apiError,
+               (statusCode == 403 || statusCode == 429) {
+                let fallbackManifestStr: String
+                if let t = validatedTag,
+                   let encodedTag = t.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) {
+                    fallbackManifestStr = "\(trimmedBase)/releases/download/\(encodedTag)/latest.json"
+                } else {
+                    fallbackManifestStr = "\(trimmedBase)/releases/latest/download/latest.json"
+                }
+                if let fallbackUrl = try? Self.validateUpdaterUrl(fallbackManifestStr, label: "fallback latest.json"),
+                   let manifestRelease = try? fetchReleaseFromStaticManifest(
+                       url: fallbackUrl,
+                       repo: repo,
+                       downloadBase: normalizedDownloadBase,
+                       timeout: timeout
+                   ) {
+                    return manifestRelease
+                }
+            }
+            throw apiError
+        }
+    }
+
     func checkForUpdates(
         locale: AppLocale,
         writeCache: Bool = true,
@@ -1663,12 +2966,85 @@ final class AppUpdater: Sendable {
         )
     }
 
-    // MARK: - Fail-Closed Download, Verification & Staging
+    // MARK: - Fail-Closed Download, Verification & Background Staging
+
+    private func fetchExpectedSha256(
+        release: AppUpdateReleaseInfo,
+        targetAssetName: String,
+        headers: [String: String],
+        mirrorUrl: String?
+    ) throws -> String {
+        // Support unified SHA256SUMS first, then legacy checksums-macos-app.txt (still strictly fail-closed)
+        let checksumCandidates: [AppUpdateReleaseAsset] = [
+            release.assets.first(where: { $0.name == Self.unifiedChecksumsAssetName }),
+            release.assets.first(where: { $0.name == Self.legacyChecksumsAssetName }),
+        ].compactMap { $0 }
+
+        guard !checksumCandidates.isEmpty else {
+            throw AppUpdateError.missingChecksumFile("\(Self.unifiedChecksumsAssetName) / \(Self.legacyChecksumsAssetName)")
+        }
+
+        var lastError: AppUpdateError? = nil
+        for candidate in checksumCandidates {
+            let directUrl = try Self.validateUpdaterUrl(candidate.browserDownloadUrl, label: candidate.name)
+            var urlsToTry: [URL] = []
+            if let mirrored = Self.applyMirrorPrefix(to: directUrl.absoluteString, mirror: mirrorUrl) {
+                urlsToTry.append(mirrored)
+            }
+            urlsToTry.append(directUrl)
+
+            var fetchedText: String? = nil
+            for url in urlsToTry {
+                do {
+                    let (data, http) = try fetchDataSync(
+                        url: url,
+                        label: candidate.name,
+                        headers: headers,
+                        timeout: 30.0,
+                        maxBytes: Self.maxChecksumsFileBytes
+                    )
+                    if (200...299).contains(http.statusCode),
+                       let text = String(data: data, encoding: .utf8),
+                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        fetchedText = text
+                        break
+                    }
+                    lastError = .httpError(
+                        statusCode: http.statusCode,
+                        detail: HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
+                        url: url.absoluteString
+                    )
+                } catch let err as AppUpdateError {
+                    if case .protocolDowngrade = err { throw err }
+                    if case .insecureUrl = err { throw err }
+                    if case .tooManyRedirects = err { throw err }
+                    lastError = err
+                }
+            }
+
+            if let checksumText = fetchedText {
+                let checksums = Self.parseChecksumsFile(checksumText)
+                if let expectedSha256 = checksums[targetAssetName] {
+                    // Defense-in-depth: if latest.json also specified a sha256, both must agree
+                    if let manifestSha = release.manifestAssetSha256[targetAssetName],
+                       manifestSha != expectedSha256 {
+                        throw AppUpdateError.checksumMismatch(expected: expectedSha256, actual: manifestSha)
+                    }
+                    return expectedSha256
+                }
+                lastError = .missingChecksumEntry(assetName: targetAssetName)
+            }
+        }
+
+        throw lastError ?? AppUpdateError.missingChecksumEntry(assetName: targetAssetName)
+    }
 
     func stageAndVerifyUpdate(
         release: AppUpdateReleaseInfo,
         targetBundleURL: URL,
         targetAssetName: String = AppUpdater.targetZipAssetName,
+        mirrorUrl: String? = nil,
+        cancellationToken: UpdateCancellationToken = UpdateCancellationToken(),
         onProgress: @escaping @Sendable (AppUpdateProgressPhase) -> Void
     ) throws -> StagedAppUpdate {
         let targetAppPath: String
@@ -1682,61 +3058,65 @@ final class AppUpdater: Sendable {
         guard let zipAsset = release.assets.first(where: { $0.name == targetAssetName }) else {
             throw AppUpdateError.missingArchAsset(targetAssetName)
         }
-        guard let checksumAsset = release.assets.first(where: { $0.name == Self.checksumManifestAssetName }) else {
-            throw AppUpdateError.missingChecksumFile(Self.checksumManifestAssetName)
+
+        let effectiveMirror = mirrorUrl ?? effectiveMirrorUrl()
+        let directZipUrl = try Self.validateUpdaterUrl(zipAsset.browserDownloadUrl, label: targetAssetName)
+        var candidateZipUrls: [URL] = []
+        if let mirrored = Self.applyMirrorPrefix(to: directZipUrl.absoluteString, mirror: effectiveMirror) {
+            candidateZipUrls.append(mirrored)
         }
+        candidateZipUrls.append(directZipUrl)
 
-        let zipUrl = try Self.validateUpdaterUrl(zipAsset.browserDownloadUrl, label: targetAssetName)
-        let checksumUrl = try Self.validateUpdaterUrl(checksumAsset.browserDownloadUrl, label: Self.checksumManifestAssetName)
-
-        // 1. Download & parse checksums-macos-app.txt (fail closed if missing or lacks target entry)
         let baseHeaders = ["User-Agent": "Huma.app/\(config.currentVersion)"]
-        let (checksumData, checksumHttp) = try fetchDataSync(
-            url: checksumUrl,
-            label: Self.checksumManifestAssetName,
+
+        // 1. Fail-closed checksum manifest download & lookup (SHA256SUMS or checksums-macos-app.txt)
+        let expectedSha256 = try fetchExpectedSha256(
+            release: release,
+            targetAssetName: targetAssetName,
             headers: baseHeaders,
-            timeout: 30.0,
-            maxBytes: Self.maxChecksumsFileBytes
+            mirrorUrl: effectiveMirror
         )
-        if !(200...299).contains(checksumHttp.statusCode) {
-            throw AppUpdateError.httpError(
-                statusCode: checksumHttp.statusCode,
-                detail: HTTPURLResponse.localizedString(forStatusCode: checksumHttp.statusCode),
-                url: checksumUrl.absoluteString
-            )
-        }
-        guard let checksumText = String(data: checksumData, encoding: .utf8),
-              !checksumText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AppUpdateError.missingChecksumFile(Self.checksumManifestAssetName)
-        }
-        let checksums = Self.parseChecksumsFile(checksumText)
-        guard let expectedSha256 = checksums[targetAssetName] else {
-            throw AppUpdateError.missingChecksumEntry(assetName: targetAssetName)
+
+        if cancellationToken.isCancelled {
+            throw AppUpdateError.cancelled
         }
 
-        // 2. Prepare private 0700 staging directory
-        let stagingRoot = try Self.createPrivateStagingDirectory()
-        var handoffToCaller = false
+        // 2. Prepare same-volume private 0700 staging area `<parentDir>/.huma-update/stage-...`
+        let updateRoot = try Self.ensurePrivateUpdateRoot(forTargetAppPath: targetAppPath)
+        let workDir = try Self.createPrivateStagingDirectory(under: updateRoot)
         defer {
-            if !handoffToCaller {
-                try? FileManager.default.removeItem(atPath: stagingRoot)
-            }
+            // Always clean up the temporary zip + extract work directory
+            try? FileManager.default.removeItem(atPath: workDir)
         }
 
-        let zipPath = (stagingRoot as NSString).appendingPathComponent(targetAssetName)
-        let extractDir = (stagingRoot as NSString).appendingPathComponent("extracted")
+        let zipPath = (workDir as NSString).appendingPathComponent(targetAssetName)
+        let extractDir = (workDir as NSString).appendingPathComponent("extracted")
         try FileManager.default.createDirectory(atPath: extractDir, withIntermediateDirectories: true)
 
-        // 3. Stream-download zip with live byte progress
-        onProgress(.downloading(version: release.version, progress: 0.0))
-        try downloadFileSync(
-            url: zipUrl,
+        // 3. Resilient download with 30s idle stall watchdog, Range resume, retries & mirror failover
+        let expectedSize: Int64? = zipAsset.size > 0 ? zipAsset.size : nil
+        onProgress(.downloading(DownloadProgressSnapshot(
+            version: release.version,
+            bytesDownloaded: 0,
+            totalBytes: expectedSize,
+            bytesPerSecond: 0,
+            attempt: 1,
+            maxAttempts: updaterEnv.retryBackoffSeconds.count + 1
+        )))
+
+        try downloadFileResilientSync(
+            candidateUrls: candidateZipUrls,
             to: zipPath,
             label: targetAssetName,
+            version: release.version,
+            expectedTotalBytes: expectedSize,
             headers: baseHeaders,
-            timeout: 300.0
-        ) { fraction in
-            onProgress(.downloading(version: release.version, progress: fraction))
+            cancellationToken: cancellationToken,
+            onPhase: onProgress
+        )
+
+        if cancellationToken.isCancelled {
+            throw AppUpdateError.cancelled
         }
 
         // 4. Streaming SHA-256 verification via CryptoKit.SHA256
@@ -1746,8 +3126,12 @@ final class AppUpdater: Sendable {
             throw AppUpdateError.checksumMismatch(expected: expectedSha256, actual: actualSha256)
         }
 
+        if cancellationToken.isCancelled {
+            throw AppUpdateError.cancelled
+        }
+
         // 5. Extract via /usr/bin/ditto -xk
-        onProgress(.installing(version: release.version))
+        onProgress(.unpacking(version: release.version))
         let dittoRes = runProcessSync(
             executablePath: "/usr/bin/ditto",
             arguments: ["-xk", zipPath, extractDir],
@@ -1760,11 +3144,11 @@ final class AppUpdater: Sendable {
             )
         }
 
-        let stagedAppPath = (extractDir as NSString).appendingPathComponent("Huma.app")
+        let extractedAppPath = (extractDir as NSString).appendingPathComponent("Huma.app")
 
-        // 6. Strict staged bundle & signature validation
+        // 6. Strict staged bundle & signature validation while named Huma.app
         try Self.validateStagedAppBundle(
-            at: stagedAppPath,
+            at: extractedAppPath,
             expectedVersion: release.version,
             expectedBundleIdentifier: AppConfig.bundleIdentifier,
             verifyCodesign: true
@@ -1774,33 +3158,41 @@ final class AppUpdater: Sendable {
         if FileManager.default.isExecutableFile(atPath: "/usr/bin/xattr") {
             _ = runProcessSync(
                 executablePath: "/usr/bin/xattr",
-                arguments: ["-dr", "com.apple.quarantine", stagedAppPath],
+                arguments: ["-dr", "com.apple.quarantine", extractedAppPath],
                 environment: ProcessInfo.processInfo.environment
             )
         }
 
-        handoffToCaller = true
-        return StagedAppUpdate(
+        // 8. Stage unpacked bundle at non-.app `<parentDir>/.huma-update/payload` & unregister from LaunchServices
+        let payloadPath = (updateRoot as NSString).appendingPathComponent(Self.stagedPayloadName)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: payloadPath) {
+            try fm.removeItem(atPath: payloadPath)
+        }
+        try fm.moveItem(atPath: extractedAppPath, toPath: payloadPath)
+        Self.unregisterFromLaunchServicesBestEffort(updateRoot)
+
+        let staged = StagedAppUpdate(
             release: release,
             targetAppPath: targetAppPath,
-            stagedAppPath: stagedAppPath,
-            stagingRootPath: stagingRoot,
+            stagedAppPath: payloadPath,
+            stagingRootPath: updateRoot,
             assetName: targetAssetName,
             sha256: actualSha256
         )
+        onProgress(.readyToRestart(staged))
+        return staged
     }
 
-    // MARK: - CLI Sync, Daemon Handoff & Atomic Swap Helper
+    // MARK: - CLI Sync, Daemon Handoff & Detached Atomic Swap Helper
 
     func syncInstalledCliBestEffort(stagedAppPath: String, localCliPath: String? = nil) -> Bool {
         let targetCli = localCliPath ?? config.localCliPath
         var st = stat()
-        // Only update if ~/.local/bin/huma already exists (respects users who chose not to install CLI)
         guard lstat(targetCli, &st) == 0 else {
             return false
         }
 
-        // Defense-in-depth: ensure every directory component inside staged bundle is a real directory
         let contentsDir = (stagedAppPath as NSString).appendingPathComponent("Contents")
         let resourcesDir = (contentsDir as NSString).appendingPathComponent("Resources")
         let resourcesBinDir = (resourcesDir as NSString).appendingPathComponent("bin")
@@ -1835,8 +3227,6 @@ final class AppUpdater: Sendable {
               isPidAlive(pid) else {
             return false
         }
-        // Stop daemon cleanly WITHOUT modifying daemonUserStoppedDefaultsKey so the relaunched
-        // updated Huma.app automatically starts the new daemon immediately.
         let bin = config.resolvedHumaBin()
         let args = config.humaArguments(["daemon", "stop", "--json"])
         let env = config.subprocessEnvironment(forBin: bin)
@@ -1858,7 +3248,6 @@ final class AppUpdater: Sendable {
             }
             return true
         } catch {
-            // Best-effort handoff; do not block app update
             return false
         }
     }
@@ -1876,6 +3265,7 @@ final class AppUpdater: Sendable {
         targetAppPath: String,
         stagedAppPath: String,
         stagingRootPath: String,
+        relaunchLogPath: String = "",
         relaunch: Bool = true
     ) throws -> pid_t {
         var argStrings = [
@@ -1887,9 +3277,31 @@ final class AppUpdater: Sendable {
             targetAppPath,
             stagedAppPath,
             stagingRootPath,
+            relaunchLogPath,
         ]
         if !relaunch {
             argStrings.append("--no-relaunch")
+        }
+
+        // Create fd-3 readiness handshake pipe so parent waits until helper is live in its own session
+        var pipeFds: [Int32] = [-1, -1]
+        guard pipe(&pipeFds) == 0 else {
+            throw AppUpdateError.swapLaunchFailed("pipe() failed with errno \(errno)")
+        }
+        let readFd = pipeFds[0]
+        var writeFd = pipeFds[1]
+        if writeFd == 3 {
+            let moved = fcntl(writeFd, F_DUPFD_CLOEXEC, 4)
+            close(writeFd)
+            guard moved >= 4 else {
+                close(readFd)
+                throw AppUpdateError.swapLaunchFailed("fcntl(F_DUPFD_CLOEXEC) failed with errno \(errno)")
+            }
+            writeFd = moved
+        }
+        defer {
+            if readFd >= 0 { close(readFd) }
+            if writeFd >= 0 { close(writeFd) }
         }
 
         // Spawn via posix_spawn with POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT so the
@@ -1926,6 +3338,10 @@ final class AppUpdater: Sendable {
                 throw AppUpdateError.swapLaunchFailed("posix_spawn_file_actions_addopen(fd \(fd)) failed with errno \(rc)")
             }
         }
+        let dupRc = posix_spawn_file_actions_adddup2(&fileActions, writeFd, 3)
+        guard dupRc == 0 else {
+            throw AppUpdateError.swapLaunchFailed("posix_spawn_file_actions_adddup2(fd 3) failed with errno \(dupRc)")
+        }
 
         var argv: [UnsafeMutablePointer<CChar>?] = argStrings.map { strdup($0) }
         argv.append(nil)
@@ -1949,6 +3365,38 @@ final class AppUpdater: Sendable {
         guard spawnRc == 0, childPid > 0 else {
             throw AppUpdateError.swapLaunchFailed("posix_spawn(/bin/sh) failed with errno \(spawnRc)")
         }
-        return childPid
+
+        // Close parent's copy of writeFd so readFd sees EOF immediately if child dies early
+        close(writeFd)
+        writeFd = -1
+
+        // Wait up to 3 seconds for "READY\n" handshake over fd 3
+        var pfd = pollfd(fd: readFd, events: Int16(POLLIN), revents: 0)
+        var readyBuffer = Data()
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000.0))
+            let pollRc = poll(&pfd, 1, remainingMs)
+            if pollRc < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if pollRc == 0 {
+                break
+            }
+            var chunk = [UInt8](repeating: 0, count: 64)
+            let n = read(readFd, &chunk, chunk.count)
+            if n > 0 {
+                readyBuffer.append(contentsOf: chunk[0..<n])
+                if let text = String(data: readyBuffer, encoding: .utf8), text.contains("READY") {
+                    return childPid
+                }
+            } else {
+                break
+            }
+        }
+
+        _ = kill(childPid, SIGKILL)
+        throw AppUpdateError.swapLaunchFailed("Detached swap helper (pid \(childPid)) failed fd-3 readiness handshake")
     }
 }

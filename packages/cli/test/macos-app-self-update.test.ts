@@ -22,6 +22,7 @@ const MACOS_APP_PACKAGE_SWIFT = join(MACOS_APP_DIR, "Package.swift");
 const MACOS_APP_SWIFT_SOURCES_DIR = join(MACOS_APP_DIR, "Sources", "HumaBar");
 const MACOS_APP_SWIFT_MAIN = join(MACOS_APP_SWIFT_SOURCES_DIR, "main.swift");
 const MACOS_APP_SWIFT_UPDATER = join(MACOS_APP_SWIFT_SOURCES_DIR, "AppUpdater.swift");
+const MACOS_APP_SWIFT_WINDOW = join(MACOS_APP_SWIFT_SOURCES_DIR, "UpdateWindow.swift");
 const BUILD_MACOS_APP_SCRIPT = join(REPO_ROOT, "scripts", "build-macos-app.ts");
 
 const tempDirs: string[] = [];
@@ -188,21 +189,26 @@ async function waitForCondition(
 }
 
 describe("macOS Huma.app native in-app self-update", () => {
-  test("ships AppUpdater.swift, Package.swift, and multi-file build-macos-app.ts with security invariants", () => {
+  test("ships AppUpdater.swift, UpdateWindow.swift, Package.swift, and hardened build-macos-app.ts with security invariants", () => {
     expect(existsSync(MACOS_APP_SWIFT_UPDATER)).toBe(true);
+    expect(existsSync(MACOS_APP_SWIFT_WINDOW)).toBe(true);
     expect(existsSync(MACOS_APP_PACKAGE_SWIFT)).toBe(true);
     expect(existsSync(BUILD_MACOS_APP_SCRIPT)).toBe(true);
 
     const updaterSrc = readFileSync(MACOS_APP_SWIFT_UPDATER, "utf-8");
     expect(updaterSrc).toContain("import CryptoKit");
     expect(updaterSrc).toContain("willPerformHTTPRedirection");
+    expect(updaterSrc).toContain("SHA256SUMS");
     expect(updaterSrc).toContain("checksums-macos-app.txt");
+    expect(updaterSrc).toContain("latest.json");
     expect(updaterSrc).toContain("Huma-darwin-arm64.zip");
     expect(updaterSrc).toContain("Huma-darwin-x64.zip");
+    expect(updaterSrc).toContain("sysctl.proc_translated");
     expect(updaterSrc).toContain("SHA256()");
     expect(updaterSrc).toContain("/usr/bin/ditto");
     expect(updaterSrc).toContain("/usr/bin/codesign");
     expect(updaterSrc).toContain("com.apple.quarantine");
+    expect(updaterSrc).toContain("lsregister");
     expect(updaterSrc).toContain("HUMA_RELEASES_API_URL");
     expect(updaterSrc).toContain("HUMA_RELEASES_DOWNLOAD_BASE");
     expect(updaterSrc).toContain("HUMA_GITHUB_TOKEN");
@@ -213,14 +219,29 @@ describe("macOS Huma.app native in-app self-update", () => {
     expect(updaterSrc).toContain("POSIX_SPAWN_SETSID");
     expect(updaterSrc).toContain("POSIX_SPAWN_CLOEXEC_DEFAULT");
     expect(updaterSrc).toContain("posix_spawn(");
+    expect(updaterSrc).toContain("READY");
+    expect(updaterSrc).toContain("retired-$$");
+    expect(updaterSrc).toContain("/usr/bin/open -n");
+    expect(updaterSrc).toContain('exec "$EXEC_BIN"');
     expect(updaterSrc).toContain("mv -- ");
     expect(updaterSrc).toContain("rm -rf -- ");
     expect(updaterSrc).toContain('[ -e "$BACKUP" ] || [ -L "$BACKUP" ]');
-    expect(updaterSrc).toContain('CFBundleExecutable');
+    expect(updaterSrc).toContain("CFBundleExecutable");
+
+    const windowSrc = readFileSync(MACOS_APP_SWIFT_WINDOW, "utf-8");
+    expect(windowSrc).toContain("UpdateWindowController");
+    expect(windowSrc).toContain("UpdateWindowState");
+    expect(windowSrc).toContain("formatMarkdownReleaseNotes");
+    expect(windowSrc).toContain("NSProgressIndicator");
+    expect(windowSrc).toContain("NSApp.activate(ignoringOtherApps: true)");
+    expect(windowSrc).toContain("handleSnoozeClick");
+    expect(windowSrc).toContain("handleSkipVersionClick");
+    expect(windowSrc).toContain("handleInstallOnQuitClick");
 
     const mainSrc = readFileSync(MACOS_APP_SWIFT_MAIN, "utf-8");
     expect(mainSrc).toContain("huma.justUpdatedToVersion");
     expect(mainSrc).toContain("migrateLegacyLaunchAgentPlistIfNeeded");
+    expect(mainSrc).toContain("cleanupRetiredBundles");
     expect(mainSrc).toContain("shouldDisplayPostUpdateBanner");
     expect(mainSrc).toContain("if interactive && isShowingUpdateAlert");
     expect(mainSrc).toContain("loginItem.isEnabled = !isUpdateBusy");
@@ -228,14 +249,25 @@ describe("macOS Huma.app native in-app self-update", () => {
     expect(mainSrc).toContain("restartDaemonBestEffort");
     expect(mainSrc).toContain("--self-update-check");
     expect(mainSrc).toContain("--self-update-stage-and-swap");
-    expect(mainSrc).toContain("NSApp.activate(ignoringOtherApps: true)");
-    expect(mainSrc).toContain("立即更新并重启");
-    expect(mainSrc).toContain("Install & Relaunch");
+    expect(mainSrc).toContain("--self-update-cleanup-retired");
+    expect(mainSrc).toContain("立即重启并更新");
+    expect(mainSrc).toContain("Restart to Update");
+    expect(mainSrc).toContain("3 天后提醒");
+    expect(mainSrc).toContain("Remind in 3 Days");
+    expect(mainSrc).toContain("跳过此版本");
+    expect(mainSrc).toContain("Skip Version");
+    expect(mainSrc).toContain("稍后（退出时自动安装）");
+    expect(mainSrc).toContain("Later (Install on Quit)");
     expect(mainSrc).toContain("正在校验 SHA-256…");
     expect(mainSrc).toContain("Verifying SHA-256…");
+    expect(mainSrc).toContain("menuVersionFooter");
 
     const buildSrc = readFileSync(BUILD_MACOS_APP_SCRIPT, "utf-8");
     expect(buildSrc).toContain("collectSwiftSourceFiles");
+    expect(buildSrc).toContain("computeExplicitDmgSizeMb");
+    expect(buildSrc).toContain("MACOS_SIGN_IDENTITY");
+    expect(buildSrc).toContain("notarytool");
+    expect(buildSrc).toContain("stapler");
 
     const pkgSwift = readFileSync(MACOS_APP_PACKAGE_SWIFT, "utf-8");
     expect(pkgSwift).toContain('path: "Sources/HumaBar"');
@@ -640,6 +672,136 @@ assertTrue(shouldDisplayPostUpdateBanner(justUpdatedToVersion: "9.9.9", currentV
 assertEq(shouldDisplayPostUpdateBanner(justUpdatedToVersion: "v9.9.9", currentVersion: "9.9.9"), "9.9.9", "matching version displays banner")
 assertTrue(shouldDisplayPostUpdateBanner(justUpdatedToVersion: "invalid", currentVersion: "0.2.6") == nil, "invalid marker suppressed")
 
+// 12. Rosetta auto-heal asset resolution
+assertEq(AppUpdater.resolveTargetZipAssetName(isArm64Build: true, isTranslatedUnderRosetta: false), "Huma-darwin-arm64.zip", "native arm64")
+assertEq(AppUpdater.resolveTargetZipAssetName(isArm64Build: false, isTranslatedUnderRosetta: true), "Huma-darwin-arm64.zip", "x64 under Rosetta heals to arm64")
+assertEq(AppUpdater.resolveTargetZipAssetName(isArm64Build: false, isTranslatedUnderRosetta: false), "Huma-darwin-x64.zip", "native x64")
+
+// 13. latest.json static manifest parsing + SHA256SUMS wiring
+let sampleSha = String(repeating: "c", count: 64)
+let manifestJson = """
+{
+  "schemaVersion": 1,
+  "version": "0.2.7",
+  "tag": "v0.2.7",
+  "name": "Huma v0.2.7",
+  "publishedAt": "2026-12-02T10:00:00Z",
+  "releaseUrl": "https://github.com/langchou/huma/releases/tag/v0.2.7",
+  "notesByLocale": {
+    "en": "### What's New\\\\n- Static manifest support",
+    "zh-CN": "### 更新内容\\\\n- 支持静态清单"
+  },
+  "checksumsFile": "SHA256SUMS",
+  "assets": {
+    "Huma-darwin-arm64.zip": {
+      "url": "https://github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip",
+      "size": 24000000,
+      "sha256": "\\(sampleSha)"
+    }
+  }
+}
+"""
+let parsedManifest = try AppUpdater.parseLatestManifestData(
+    Data(manifestJson.utf8),
+    repo: "langchou/huma",
+    manifestSourceUrl: URL(string: "https://github.com/langchou/huma/releases/latest/download/latest.json")!
+)
+assertEq(parsedManifest.version, "0.2.7", "manifest version")
+assertEq(parsedManifest.tagName, "v0.2.7", "manifest tag")
+assertEq(parsedManifest.manifestAssetSha256["Huma-darwin-arm64.zip"], sampleSha, "manifest sha256 recorded")
+assertTrue(parsedManifest.assets.contains { $0.name == "SHA256SUMS" && $0.browserDownloadUrl.hasSuffix("/SHA256SUMS") }, "SHA256SUMS asset wired")
+assertTrue(AppUpdater.extractLocalizedReleaseNotes(parsedManifest.body, locale: .zhCN).contains("支持静态清单"), "manifest zh-CN notes")
+assertTrue(AppUpdater.extractLocalizedReleaseNotes(parsedManifest.body, locale: .en).contains("Static manifest support"), "manifest en notes")
+
+// 14. Mirror validation & prefix rewriting
+assertTrue(AppUpdater.validateMirrorUrl("http://evil.example.com") == nil, "non-https mirror rejected")
+assertTrue(AppUpdater.validateMirrorUrl("https://user:pass@mirror.example.com") == nil, "credentialed mirror rejected")
+assertEq(AppUpdater.validateMirrorUrl("https://mirror.example.com/"), "https://mirror.example.com", "https mirror normalized")
+assertEq(
+    AppUpdater.applyMirrorPrefix(to: "https://github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip", mirror: "https://mirror.example.com")?.absoluteString,
+    "https://mirror.example.com/https://github.com/langchou/huma/releases/download/v0.2.7/Huma-darwin-arm64.zip",
+    "mirror prefix rewrites github.com URL"
+)
+
+// 15. Preferences persistence (preserves unrelated config.json keys) + 3-day snooze + version skip
+let testSuiteName = "dev.huma.test.prefs.\\(UUID().uuidString)"
+let testDefaults = UserDefaults(suiteName: testSuiteName)!
+defer { testDefaults.removePersistentDomain(forName: testSuiteName) }
+
+let testCfgPath = tmpRoot.appendingPathComponent("config.json").path
+let initialCfg = """
+{
+  "deviceId": "dev-123",
+  "language": "zh-CN",
+  "update": {
+    "proxy": "http://127.0.0.1:7890"
+  }
+}
+"""
+try initialCfg.write(toFile: testCfgPath, atomically: true, encoding: .utf8)
+var loadedPrefs = UpdatePreferencesStore.load(configPath: testCfgPath, defaults: testDefaults)
+assertEq(loadedPrefs.proxy, "http://127.0.0.1:7890", "reads existing update.proxy")
+loadedPrefs.checkIntervalHours = 24
+loadedPrefs.autoDownload = false
+loadedPrefs.mirror = "https://mirror.example.com"
+loadedPrefs.snoozeForThreeDays()
+assertTrue(loadedPrefs.isSnoozed(), "snoozed for 3 days")
+assertTrue(!loadedPrefs.shouldAutoDownloadOrNotify(version: "0.2.7"), "snooze blocks auto download")
+loadedPrefs.skipVersion("v0.2.7")
+assertTrue(loadedPrefs.isVersionSkipped("0.2.7"), "version skipped")
+UpdatePreferencesStore.save(loadedPrefs, configPath: testCfgPath, defaults: testDefaults)
+
+let rawAfterSave = try Data(contentsOf: URL(fileURLWithPath: testCfgPath))
+let jsonAfterSave = try JSONSerialization.jsonObject(with: rawAfterSave) as! [String: Any]
+assertEq(jsonAfterSave["deviceId"] as? String, "dev-123", "unrelated deviceId preserved")
+assertEq(jsonAfterSave["language"] as? String, "zh-CN", "unrelated language preserved")
+let reloadedPrefs = UpdatePreferencesStore.load(configPath: testCfgPath, defaults: testDefaults)
+assertEq(reloadedPrefs.checkIntervalHours, 24, "interval persisted")
+assertEq(reloadedPrefs.autoDownload, false, "autoDownload persisted")
+assertEq(reloadedPrefs.mirror, "https://mirror.example.com", "mirror persisted")
+assertEq(reloadedPrefs.proxy, "http://127.0.0.1:7890", "update.proxy preserved on save")
+assertTrue(reloadedPrefs.isVersionSkipped("0.2.7"), "skippedVersion persisted")
+assertTrue(!reloadedPrefs.isVersionSkipped("0.2.8"), "newer version not skipped")
+
+// 16. Retired bundle cleanup (removes retired-* safely without following symlinks)
+let cleanupParent = tmpRoot.appendingPathComponent("cleanup-apps")
+let cleanupApp = cleanupParent.appendingPathComponent("Huma.app")
+let cleanupUpdateRoot = cleanupParent.appendingPathComponent(".huma-update")
+let retiredDir = cleanupUpdateRoot.appendingPathComponent("retired-99999")
+try FileManager.default.createDirectory(at: cleanupApp, withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: retiredDir, withIntermediateDirectories: true)
+let keepOutside = tmpRoot.appendingPathComponent("keep-outside")
+try FileManager.default.createDirectory(at: keepOutside, withIntermediateDirectories: true)
+let symRetired = cleanupUpdateRoot.appendingPathComponent("retired-sym")
+try FileManager.default.createSymbolicLink(atPath: symRetired.path, withDestinationPath: keepOutside.path)
+let removedRetired = AppUpdater.cleanupRetiredBundles(forBundleURL: cleanupApp)
+assertEq(removedRetired, 1, "one real retired dir removed")
+assertTrue(!FileManager.default.fileExists(atPath: retiredDir.path), "retired dir deleted")
+assertTrue(FileManager.default.fileExists(atPath: keepOutside.path), "external symlink target untouched")
+
+// 17. Rich Markdown release notes formatter & download stats formatter (zero HTML injection)
+let formattedNotes = formatMarkdownReleaseNotes(
+    "<!-- lang:en -->\\n### What's New\\n- **Fast** \`huma update\` [docs](https://example.com) <script>alert(1)</script>",
+    fallback: "None"
+)
+let plainNotes = formattedNotes.string
+assertTrue(plainNotes.contains("What's New"), "heading preserved")
+assertTrue(plainNotes.contains("• "), "bullet rendered")
+assertTrue(plainNotes.contains("Fast"), "bold text rendered")
+assertTrue(plainNotes.contains("huma update"), "inline code rendered")
+assertTrue(plainNotes.contains("docs") && !plainNotes.contains("https://example.com"), "link flattened safely")
+assertTrue(!plainNotes.contains("<script>") && !plainNotes.contains("<!--"), "HTML tags/comments stripped")
+
+let statsStr = formatDownloadStatsLine(DownloadProgressSnapshot(
+    version: "0.2.7",
+    bytesDownloaded: 12_687_769,
+    totalBytes: 29_779_558,
+    bytesPerSecond: 5_452_595,
+    attempt: 1,
+    maxAttempts: 5
+))
+assertTrue(statsStr.contains("43%") && statsStr.contains("MB") && statsStr.contains("MB/s"), "download stats formatted cleanly: \\(statsStr)")
+
 print("ALL_UPDATER_UNIT_TESTS_OK")
 `,
       "utf-8",
@@ -657,6 +819,7 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
         "CoreGraphics",
         libPath,
         MACOS_APP_SWIFT_UPDATER,
+        MACOS_APP_SWIFT_WINDOW,
         harnessMainPath,
         "-o",
         harnessBin,
@@ -800,6 +963,7 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
 
     type ScenarioMode =
       | "valid"
+      | "valid-latest-json-sha256sums-range"
       | "bad-sha256"
       | "missing-checksum-file"
       | "missing-checksum-entry"
@@ -812,6 +976,20 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
       | "insecure-redirect";
 
     let mode: ScenarioMode = "valid";
+    let rangeResumeDropOnce = true;
+    let sawRangeRequestHeader = false;
+    let brokenMirrorHits = 0;
+
+    // Broken mirror server returning 502 to prove seamless mirror -> direct failover
+    const brokenMirrorServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(): Response {
+        brokenMirrorHits += 1;
+        return new Response("Bad Gateway", { status: 502 });
+      },
+    });
+    activeServers.push(brokenMirrorServer);
 
     const primaryServer = Bun.serve({
       hostname: "127.0.0.1",
@@ -822,6 +1000,11 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
 
         if (url.pathname === "/repos/langchou/huma/releases/latest") {
           primaryAuthHeader = req.headers.get("authorization");
+
+          if (mode === "valid-latest-json-sha256sums-range") {
+            // Simulate GitHub API rate limit -> client must fall back cleanly to latest.json
+            return Response.json({ message: "API rate limit exceeded" }, { status: 403 });
+          }
 
           if (mode === "cross-origin-redirect") {
             return Response.redirect(
@@ -869,6 +1052,35 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
           });
         }
 
+        if (url.pathname === "/releases/latest/download/latest.json") {
+          const zipSize = readFileSync(validPkg.zipPath).byteLength;
+          return Response.json({
+            schemaVersion: 1,
+            version: "9.9.9",
+            tag: "v9.9.9",
+            name: "Huma v9.9.9",
+            publishedAt: "2026-12-02T08:00:00Z",
+            releaseUrl: "https://github.com/langchou/huma/releases/tag/v9.9.9",
+            notes: releaseBody,
+            notesByLocale: {
+              en: "### What's New\n- Static manifest & Range resume",
+              "zh-CN": "### 更新内容\n- 静态清单与断点续传",
+            },
+            checksumsFile: "SHA256SUMS",
+            assets: {
+              [targetAssetName]: {
+                url: `${origin}/assets/${targetAssetName}`,
+                size: zipSize,
+                sha256: validPkg.sha256,
+              },
+            },
+          });
+        }
+
+        if (url.pathname === "/assets/SHA256SUMS") {
+          return new Response(`${validPkg.sha256}  ${targetAssetName}\n`);
+        }
+
         if (url.pathname.startsWith("/redir/")) {
           const hop = Number.parseInt(url.pathname.slice("/redir/".length), 10);
           return Response.redirect(`${origin}/redir/${hop + 1}`, 302);
@@ -895,6 +1107,59 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
         }
 
         if (url.pathname === `/assets/${targetAssetName}`) {
+          if (mode === "valid-latest-json-sha256sums-range") {
+            const fullBytes = readFileSync(validPkg.zipPath);
+            const total = fullBytes.byteLength;
+            const rangeHeader = req.headers.get("range");
+            if (rangeHeader && rangeHeader.startsWith("bytes=")) {
+              sawRangeRequestHeader = true;
+              const startStr = rangeHeader.slice("bytes=".length).split("-")[0] ?? "0";
+              const start = Number.parseInt(startStr, 10);
+              if (!Number.isFinite(start) || start < 0 || start >= total) {
+                return new Response("Range Not Satisfiable", {
+                  status: 416,
+                  headers: { "Content-Range": `bytes */${total}` },
+                });
+              }
+              const tail = fullBytes.subarray(start);
+              return new Response(tail, {
+                status: 206,
+                headers: {
+                  "Content-Type": "application/zip",
+                  "Content-Length": String(tail.byteLength),
+                  "Content-Range": `bytes ${start}-${total - 1}/${total}`,
+                },
+              });
+            }
+            if (rangeResumeDropOnce) {
+              rangeResumeDropOnce = false;
+              const half = Math.max(1024, Math.floor(total / 2));
+              const firstHalf = fullBytes.subarray(0, half);
+              // Stream first half with full Content-Length then close stream cleanly to trigger Range resume
+              const truncatedStream = new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  controller.enqueue(firstHalf);
+                  await Bun.sleep(20);
+                  controller.close();
+                },
+              });
+              return new Response(truncatedStream, {
+                status: 200,
+                headers: {
+                  "Content-Type": "application/zip",
+                  "Content-Length": String(total),
+                },
+              });
+            }
+            return new Response(fullBytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/zip",
+                "Content-Length": String(total),
+              },
+            });
+          }
+
           const activeZip =
             mode === "bad-bundle-id"
               ? badIdPkg.zipPath
@@ -1075,8 +1340,13 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
       expect(runChecked([localCliPath], "local cli untouched").trim()).toBe("0.2.6");
     }
 
-    // --- 4. Valid end-to-end atomic swap (0.2.6 -> 9.9.9) + CLI sync + staging cleanup ---
-    mode = "valid";
+    // --- 4. Valid end-to-end atomic swap via latest.json fallback (API 403), unified SHA256SUMS,
+    //        broken-mirror failover, HTTP Range resume (206), non-.app payload, retire-not-delete,
+    //        relaunch.log diagnostics, and next-boot retired bundle cleanup ---
+    mode = "valid-latest-json-sha256sums-range";
+    rangeResumeDropOnce = true;
+    sawRangeRequestHeader = false;
+    brokenMirrorHits = 0;
     const swapRes = await runAsync(
       [
         compiledBin,
@@ -1086,7 +1356,12 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
         "--local-cli-path",
         localCliPath,
       ],
-      { ...baseEnv, HUMA_LANG: "en" },
+      {
+        ...baseEnv,
+        HUMA_LANG: "en",
+        HUMA_UPDATE_MIRROR: `http://127.0.0.1:${brokenMirrorServer.port}`,
+        HUMA_UPDATE_RETRY_DELAY_MS: "20",
+      },
     );
     if (swapRes.exitCode !== 0) {
       throw new Error(
@@ -1095,6 +1370,7 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
     }
     const swapJson = JSON.parse(swapRes.stdout) as {
       targetAppPath: string;
+      stagedAppPath: string;
       stagingRootPath: string;
       version: string;
       sha256: string;
@@ -1105,10 +1381,16 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
     expect(swapJson.sha256).toBe(validPkg.sha256);
     expect(swapJson.cliSynced).toBe(true);
     expect(swapJson.relaunch).toBe(false);
+    // Staged payload MUST live under .huma-update/payload and NEVER end in .app
+    expect(swapJson.stagedAppPath.endsWith("/.huma-update/payload")).toBe(true);
+    expect(swapJson.stagedAppPath.endsWith(".app")).toBe(false);
+    // Verify mirror failover + HTTP Range 206 resume actually exercised
+    expect(brokenMirrorHits).toBeGreaterThanOrEqual(1);
+    expect(sawRangeRequestHeader).toBe(true);
 
-    // Wait for detached /bin/sh swap helper to see PID exit, perform atomic swap, and remove staging & backup
+    // Wait for detached /bin/sh swap helper to see PID exit, perform atomic swap, and retire old bundle
     const swapped = await waitForCondition(() => {
-      if (existsSync(swapJson.stagingRootPath)) {
+      if (existsSync(swapJson.stagedAppPath)) {
         return false;
       }
       if (!existsSync(targetPlistPath)) {
@@ -1122,13 +1404,32 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
     });
     expect(swapped).toBe(true);
 
-    // Verify swapped Huma.app metadata, signature, synced CLI, and zero leftover backup/staging dirs
+    // Verify swapped Huma.app metadata, signature, synced CLI, relaunch.log, and retire-not-delete bundle
     const updatedPlist = readFileSync(targetPlistPath, "utf-8");
     expect(updatedPlist).toContain("<string>9.9.9</string>");
     expect(updatedPlist).toContain("<string>dev.huma.menubar</string>");
     runChecked([codesign, "--verify", "--deep", "--strict", targetAppPath], "verify swapped Huma.app");
 
     expect(runChecked([localCliPath], "verify synced local CLI").trim()).toBe("9.9.9");
+
+    const relaunchLogPath = join(humaHome, "relaunch.log");
+    expect(existsSync(relaunchLogPath)).toBe(true);
+    expect(readFileSync(relaunchLogPath, "utf-8")).toContain("swap succeeded");
+
+    // Old bundle must be retired inside .huma-update/retired-* (non-.app suffix, NOT deleted before relaunch)
+    const updateRootEntries = readdirSync(swapJson.stagingRootPath);
+    const retiredEntries = updateRootEntries.filter((e) => e.startsWith("retired-"));
+    expect(retiredEntries.length).toBe(1);
+    expect(retiredEntries[0]!.endsWith(".app")).toBe(false);
+
+    // Simulate next-boot cleanupRetiredBundles via --self-update-cleanup-retired
+    const cleanupRes = await runAsync(
+      [compiledBin, "--self-update-cleanup-retired", targetAppPath],
+      baseEnv,
+    );
+    expect(cleanupRes.exitCode).toBe(0);
+    const cleanupJson = JSON.parse(cleanupRes.stdout) as { removed: number };
+    expect(cleanupJson.removed).toBe(1);
     expect(existsSync(swapJson.stagingRootPath)).toBe(false);
 
     const remainingEntries = readdirSync(installDir);
