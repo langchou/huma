@@ -9,7 +9,6 @@ import {
 import { type HumaInvocation, resolveHumaInvocation } from "./daemon.ts";
 
 export const DAEMON_LAUNCH_AGENT_LABEL = "dev.huma.daemon";
-export const MENUBAR_LAUNCH_AGENT_LABEL = "dev.huma.menubar";
 
 export interface LaunchAgentPlistSpec {
   readonly label: string;
@@ -34,7 +33,6 @@ export interface AutostartCommonOptions {
 }
 
 export interface AutostartInstallOptions extends AutostartCommonOptions {
-  readonly menubar?: boolean;
   readonly intervalMs?: number;
   readonly idleSeconds?: number;
   readonly remoteName?: string | null;
@@ -61,7 +59,6 @@ export interface AutostartInstallResult {
   readonly launchAgentsDir: string;
   readonly launchctlInvoked: boolean;
   readonly daemon: LaunchAgentItemResult;
-  readonly menubar: LaunchAgentItemResult | null;
 }
 
 export interface AutostartUninstallResult {
@@ -70,12 +67,6 @@ export interface AutostartUninstallResult {
   readonly launchAgentsDir: string;
   readonly launchctlInvoked: boolean;
   readonly daemon: {
-    readonly label: string;
-    readonly plistPath: string;
-    readonly existed: boolean;
-    readonly removed: boolean;
-  };
-  readonly menubar: {
     readonly label: string;
     readonly plistPath: string;
     readonly existed: boolean;
@@ -93,12 +84,6 @@ export interface AutostartStatusResult {
     readonly installed: boolean;
     readonly loaded: boolean | null;
     readonly idleSeconds: number | null;
-  };
-  readonly menubar: {
-    readonly label: string;
-    readonly plistPath: string;
-    readonly installed: boolean;
-    readonly loaded: boolean | null;
   };
 }
 
@@ -282,33 +267,6 @@ export function buildDaemonLaunchAgentSpec(options: {
   };
 }
 
-export function buildMenubarLaunchAgentSpec(options: {
-  readonly paths: HumaPaths;
-  readonly invocation: HumaInvocation;
-  readonly harnessHome?: string;
-}): LaunchAgentPlistSpec {
-  const { prefixArgs, env } = buildCommonCliArgsAndEnv(
-    options.paths,
-    options.invocation,
-    options.harnessHome,
-  );
-
-  const programArguments = [...prefixArgs, "bar", "_run"];
-
-  return {
-    label: MENUBAR_LAUNCH_AGENT_LABEL,
-    programArguments,
-    standardOutPath: options.paths.menubarLogPath,
-    standardErrorPath: options.paths.menubarLogPath,
-    environmentVariables: env,
-    runAtLoad: true,
-    keepAliveOnCrashOnly: true,
-    throttleIntervalSeconds: 10,
-    processType: "Interactive",
-    limitLoadToSessionType: "Aqua",
-  };
-}
-
 function shouldInvokeLaunchctl(options: AutostartCommonOptions, platform: NodeJS.Platform): boolean {
   if (platform !== "darwin") return false;
   if (options.dryRun) return false;
@@ -449,39 +407,6 @@ export function installLaunchAgentAutostart(
     }
   }
 
-  let menubarResult: LaunchAgentItemResult | null = null;
-  if (options.menubar) {
-    const menubarSpec = buildMenubarLaunchAgentSpec({
-      paths,
-      invocation,
-      harnessHome: options.harnessHome,
-    });
-    const menubarPlistPath = getLaunchAgentPlistPath(MENUBAR_LAUNCH_AGENT_LABEL, launchAgentsDir);
-    const menubarPlistXml = generateLaunchAgentPlistXml(menubarSpec);
-
-    let menubarLoaded: boolean | null = null;
-    let menubarMsg: string | undefined;
-
-    if (!options.dryRun) {
-      mkdirSync(launchAgentsDir, { recursive: true });
-      writeFileSync(menubarPlistPath, menubarPlistXml, "utf-8");
-      if (useLaunchctl) {
-        const res = launchctlLoad(menubarPlistPath);
-        menubarLoaded = res.loaded;
-        menubarMsg = res.message;
-      }
-    }
-
-    menubarResult = {
-      label: MENUBAR_LAUNCH_AGENT_LABEL,
-      plistPath: menubarPlistPath,
-      installed: !options.dryRun,
-      loaded: menubarLoaded,
-      plistXml: menubarPlistXml,
-      launchctlMessage: menubarMsg,
-    };
-  }
-
   return {
     platform,
     dryRun: Boolean(options.dryRun),
@@ -495,7 +420,6 @@ export function installLaunchAgentAutostart(
       plistXml: daemonPlistXml,
       launchctlMessage: daemonMsg,
     },
-    menubar: menubarResult,
   };
 }
 
@@ -538,7 +462,6 @@ export function uninstallLaunchAgentAutostart(
     launchAgentsDir,
     launchctlInvoked: useLaunchctl,
     daemon: removeOne(DAEMON_LAUNCH_AGENT_LABEL),
-    menubar: removeOne(MENUBAR_LAUNCH_AGENT_LABEL),
   };
 }
 
@@ -553,10 +476,7 @@ export function getLaunchAgentAutostartStatus(
   const useLaunchctl = shouldInvokeLaunchctl(options, platform);
 
   const daemonPlistPath = getLaunchAgentPlistPath(DAEMON_LAUNCH_AGENT_LABEL, launchAgentsDir);
-  const menubarPlistPath = getLaunchAgentPlistPath(MENUBAR_LAUNCH_AGENT_LABEL, launchAgentsDir);
-
   const daemonInstalled = existsSync(daemonPlistPath);
-  const menubarInstalled = existsSync(menubarPlistPath);
 
   return {
     platform,
@@ -568,13 +488,6 @@ export function getLaunchAgentAutostartStatus(
       installed: daemonInstalled,
       loaded: useLaunchctl && daemonInstalled ? launchctlIsLoaded(DAEMON_LAUNCH_AGENT_LABEL) : null,
       idleSeconds: daemonInstalled ? extractIdleSecondsFromPlist(daemonPlistPath) : null,
-    },
-    menubar: {
-      label: MENUBAR_LAUNCH_AGENT_LABEL,
-      plistPath: menubarPlistPath,
-      installed: menubarInstalled,
-      loaded:
-        useLaunchctl && menubarInstalled ? launchctlIsLoaded(MENUBAR_LAUNCH_AGENT_LABEL) : null,
     },
   };
 }

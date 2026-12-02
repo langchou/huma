@@ -1255,7 +1255,6 @@ describe("non-intrusive cached update reminder notifier", () => {
       });
 
       expect(restartRes.restartedDaemon).toBe(true);
-      expect(restartRes.restartedMenubar).toBe(false);
       expect(restartRes.restartError).toBeUndefined();
       expect(spawnedCmds).toHaveLength(1);
       expect(spawnedCmds[0]).toEqual([
@@ -1289,7 +1288,7 @@ describe("non-intrusive cached update reminder notifier", () => {
         restartServices: true,
         restartServicesImpl: async ({ executablePath }) => {
           restartHookCalledWith = executablePath;
-          return { restartedDaemon: true, restartedMenubar: false };
+          return { restartedDaemon: true };
         },
       });
 

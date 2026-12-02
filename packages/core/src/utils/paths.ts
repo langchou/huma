@@ -22,8 +22,6 @@ export interface HumaPaths {
   readonly daemonStatePath: string;
   readonly daemonControlPath: string;
   readonly daemonLogPath: string;
-  readonly menubarPidPath: string;
-  readonly menubarLogPath: string;
   readonly binDir: string;
   readonly repoDir: string;
   readonly repoConfigPath: string;
@@ -47,8 +45,6 @@ export function createHumaPaths(humaHome?: string): HumaPaths {
     daemonStatePath: join(home, "daemon-state.json"),
     daemonControlPath: join(home, "daemon-control.json"),
     daemonLogPath: join(home, "daemon.log"),
-    menubarPidPath: join(home, "menubar.pid"),
-    menubarLogPath: join(home, "menubar.log"),
     binDir: join(home, "bin"),
     repoDir,
     repoConfigPath: join(repoDir, "huma.json"),
