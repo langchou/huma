@@ -5,15 +5,26 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to publish (e.g. v0.2.7); leave empty for build-only verification"
+        required: false
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -21,66 +32,60 @@ jobs:
       - run: bun run typecheck
       - run: bun test
 
-  build-and-release:
+  build-cli:
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
       - run: bun install --frozen-lockfile || bun install
-      - name: Cross-compile standalone binaries (macOS & Linux)
+      - name: Cross-compile standalone binaries (macOS, Linux & Windows)
         run: |
-          mkdir -p dist-assets
+          set -euo pipefail
+          mkdir -p dist-cli
           for entry in \
             "bun-darwin-arm64:huma-darwin-arm64" \
             "bun-darwin-x64:huma-darwin-x64" \
             "bun-linux-x64:huma-linux-x64" \
-            "bun-linux-arm64:huma-linux-arm64"; do
+            "bun-linux-arm64:huma-linux-arm64" \
+            "bun-windows-x64:huma-windows-x64.exe"; do
             target="${entry%%:*}"
             artifact="${entry##*:}"
             echo "Building ${artifact} (${target})..."
             bun run scripts/build-binary.ts \
               --target="${target}" \
-              --outfile="dist-assets/${artifact}"
-            chmod +x "dist-assets/${artifact}"
+              --outfile="dist-cli/${artifact}"
+            if [ "${artifact%.exe}" = "${artifact}" ]; then
+              chmod +x "dist-cli/${artifact}"
+            fi
           done
       - name: Smoke test native linux-x64 binary
-        run: ./dist-assets/huma-linux-x64 --version
-      - name: Generate SHA-256 checksums
-        working-directory: dist-assets
+        run: ./dist-cli/huma-linux-x64 --version
+      - name: Generate legacy CLI SHA-256 checksums (checksums.txt)
+        working-directory: dist-cli
         run: |
-          sha256sum huma-* > checksums.txt
+          set -euo pipefail
+          LC_ALL=C sha256sum huma-* > checksums.txt
           cat checksums.txt
-      - name: Extract release notes from CHANGELOG.md
-        id: release-notes
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          if bun run scripts/extract-release-notes.ts "$RELEASE_TAG" --out dist/release-notes.md --strict; then
-            echo "body_path=dist/release-notes.md" >> "$GITHUB_OUTPUT"
-            echo "generate_release_notes=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "No CHANGELOG.md entry for $RELEASE_TAG; falling back to GitHub auto-generated release notes."
-            echo "body_path=" >> "$GITHUB_OUTPUT"
-            echo "generate_release_notes=true" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload CLI release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          body_path: ${{ steps.release-notes.outputs.body_path }}
-          generate_release_notes: ${{ steps.release-notes.outputs.generate_release_notes }}
-          files: |
-            dist-assets/huma-*
-            dist-assets/checksums.txt
-            install.sh
+          name: cli-release-assets
+          path: dist-cli/*
+          if-no-files-found: error
+          retention-days: 5
 
   build-macos-app:
-    needs: build-and-release
+    needs: test
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -90,17 +95,51 @@ jobs:
         env:
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           if [ "$REF_TYPE" = "tag" ]; then
             VERSION="${REF_NAME#v}"
+          elif [ -n "$INPUT_TAG" ]; then
+            VERSION="${INPUT_TAG#v}"
           else
             VERSION="$(bun -e 'const pkg = await Bun.file("package.json").json(); console.log(pkg.version);')"
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Import macOS signing certificate (optional)
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERTIFICATE_P12:-}" ]; then
+            echo "MACOS_CERTIFICATE_P12 is not configured; Huma.app will use ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN_PATH="${RUNNER_TEMP}/huma-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/developer-id.p12"
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "${MACOS_CERTIFICATE_PASSWORD:-}" \
+            -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
       - name: Build standalone Huma.app installers (arm64 & x64)
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
+          set -euo pipefail
           mkdir -p dist-macos-assets
           for arch in arm64 x64; do
             echo "Building Huma.app (${arch}, v${RELEASE_VERSION})..."
@@ -113,32 +152,200 @@ jobs:
             cp "dist/macos-app-${arch}/Huma-darwin-${arch}.dmg" dist-macos-assets/
             cp "dist/macos-app-${arch}/Huma-darwin-${arch}.zip" dist-macos-assets/
           done
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
       - name: Smoke test bundled arm64 CLI inside Huma.app
         run: ./dist/macos-app-arm64/Huma.app/Contents/Resources/bin/huma -v
-      - name: Generate macOS App SHA-256 checksums
+      - name: Generate legacy macOS App SHA-256 checksums (checksums-macos-app.txt)
         working-directory: dist-macos-assets
         run: |
-          shasum -a 256 Huma-darwin-*.dmg Huma-darwin-*.zip > checksums-macos-app.txt
+          set -euo pipefail
+          LC_ALL=C shasum -a 256 Huma-darwin-*.dmg Huma-darwin-*.zip > checksums-macos-app.txt
           cat checksums-macos-app.txt
-      - name: Attach macOS App installers to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: Upload macOS App release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          files: |
-            dist-macos-assets/Huma-darwin-arm64.dmg
-            dist-macos-assets/Huma-darwin-arm64.zip
-            dist-macos-assets/Huma-darwin-x64.dmg
-            dist-macos-assets/Huma-darwin-x64.zip
-            dist-macos-assets/checksums-macos-app.txt
+          name: macos-app-release-assets
+          path: dist-macos-assets/*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish-release:
+    needs: [build-cli, build-macos-app]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_latest: ${{ steps.latest-selector.outputs.is_latest }}
+      is_prerelease: ${{ steps.latest-selector.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile || bun install
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            echo "No release tag specified." >&2
+            exit 1
+          fi
+          if [[ "$TAG" != v* ]]; then
+            echo "Invalid release tag format: ${TAG} (must start with 'v', e.g. v0.2.7)" >&2
+            exit 1
+          fi
+          META_JSON="$(bun run scripts/select-latest-tag.ts --tag "$TAG" --json)"
+          IS_VALID="$(printf '%s' "$META_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isValidSemver ? "true" : "false");')"
+          if [ "$IS_VALID" != "true" ]; then
+            echo "Invalid release tag format: ${TAG} (expected SemVer 2.0.0 tag like v0.2.7)" >&2
+            exit 1
+          fi
+          IS_PRERELEASE="$(printf '%s' "$META_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isPrerelease ? "true" : "false");')"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+      - name: Download CLI release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: cli-release-assets
+          path: dist
+      - name: Download macOS App release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-app-release-assets
+          path: dist
+      - name: Stage install.sh and normalize permissions in dist/
+        run: |
+          set -euo pipefail
+          cp install.sh dist/install.sh
+          chmod +x dist/huma-darwin-arm64 dist/huma-darwin-x64 dist/huma-linux-x64 dist/huma-linux-arm64 dist/install.sh
+          ls -la dist/
+      - name: Extract bilingual release notes from CHANGELOG.md
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-meta
+          bun run scripts/extract-release-notes.ts "$RELEASE_TAG" \
+            --out release-meta/release-notes.md \
+            --strict
+      - name: Generate unified SHA256SUMS, latest.json, and verify all expected assets
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          EXPECTED_FILES="huma-darwin-arm64,huma-darwin-x64,huma-linux-x64,huma-linux-arm64,huma-windows-x64.exe,Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,install.sh,checksums.txt,checksums-macos-app.txt,SHA256SUMS,latest.json"
+          bun run scripts/generate-release-manifest.ts \
+            --dist-dir dist \
+            --tag "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file release-meta/release-notes.md \
+            --verify-legacy-checksums \
+            --require-files "$EXPECTED_FILES"
+          echo "--- Unified SHA256SUMS ---"
+          cat dist/SHA256SUMS
+          echo "--- Verifying SHA256SUMS ---"
+          (cd dist && sha256sum -c SHA256SUMS)
+          echo "--- Verifying legacy checksums.txt ---"
+          (cd dist && sha256sum -c checksums.txt)
+          echo "--- Verifying legacy checksums-macos-app.txt ---"
+          (cd dist && sha256sum -c checksums-macos-app.txt)
+          echo "--- latest.json summary ---"
+          bun -e 'const m = await Bun.file("dist/latest.json").json(); console.log(JSON.stringify({ schemaVersion: m.schemaVersion, tag: m.tag, version: m.version, checksumsFile: m.checksumsFile, assetCount: Object.keys(m.assets).length, locales: Object.keys(m.notesByLocale) }, null, 2));'
+      - name: Create or update draft GitHub Release with all assets atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --json isDraft >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; updating metadata and uploading assets..."
+            gh release edit "$RELEASE_TAG" \
+              --title "Huma ${RELEASE_TAG}" \
+              --notes-file release-meta/release-notes.md \
+              --prerelease="${IS_PRERELEASE}"
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            echo "Creating draft release ${RELEASE_TAG} with all assets..."
+            gh release create "$RELEASE_TAG" dist/* \
+              --draft \
+              --verify-tag \
+              --title "Huma ${RELEASE_TAG}" \
+              --notes-file release-meta/release-notes.md \
+              --prerelease="${IS_PRERELEASE}"
+          fi
+      - name: Generate SLSA build provenance attestations
+        if: github.event.repository.private != true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/*"
+      - name: Determine semver-safe Latest flag and publish release atomically
+        id: latest-selector
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXISTING_RELEASES_JSON="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName,isDraft,isPrerelease)"
+          DECISION_JSON="$(printf '%s' "$EXISTING_RELEASES_JSON" | bun run scripts/select-latest-tag.ts --tag "$RELEASE_TAG" --stdin-json --json --github-output "$GITHUB_OUTPUT")"
+          echo "SemVer Latest decision:"
+          echo "$DECISION_JSON"
+
+          IS_LATEST="$(printf '%s' "$DECISION_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isHighest ? "true" : "false");')"
+          IS_PRERELEASE="$(printf '%s' "$DECISION_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isPrerelease ? "true" : "false");')"
+
+          gh release edit "$RELEASE_TAG" \
+            --draft=false \
+            --prerelease="${IS_PRERELEASE}" \
+            --latest="${IS_LATEST}"
+
+          # Post-publish race check: if a strictly newer stable release published concurrently,
+          # restore Latest to the highest published SemVer tag.
+          if [ "$IS_LATEST" = "true" ]; then
+            POST_RELEASES_JSON="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 --json tagName,isDraft,isPrerelease)"
+            POST_DECISION_JSON="$(printf '%s' "$POST_RELEASES_JSON" | bun run scripts/select-latest-tag.ts --tag "$RELEASE_TAG" --stdin-json --json)"
+            POST_IS_LATEST="$(printf '%s' "$POST_DECISION_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isHighest ? "true" : "false");')"
+            HIGHEST_TAG="$(printf '%s' "$POST_DECISION_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.highestExistingTag ?? "");')"
+            if [ "$POST_IS_LATEST" = "false" ] && [ -n "$HIGHEST_TAG" ]; then
+              echo "Concurrent newer release ${HIGHEST_TAG} detected post-publish; restoring Latest to ${HIGHEST_TAG}."
+              gh release edit "$HIGHEST_TAG" --latest=true
+            fi
+          fi
 
   publish-npm:
-    needs: build-and-release
+    needs: publish-release
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -149,15 +356,21 @@ jobs:
       - run: bun install --frozen-lockfile || bun install
       - name: Prepare huma-git npm package
         env:
-          HUMA_RELEASE_VERSION: ${{ github.ref_name }}
+          HUMA_RELEASE_VERSION: ${{ needs.publish-release.outputs.tag }}
         run: bun run build:npm
       - name: Publish huma-git to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          IS_PRERELEASE: ${{ needs.publish-release.outputs.is_prerelease }}
         run: |
+          set -euo pipefail
           if [ -z "$NODE_AUTH_TOKEN" ]; then
             echo "NPM_TOKEN secret is not configured; skipping npm publish."
             exit 0
           fi
           cd dist/npm
-          npm publish --access public --provenance
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            npm publish --access public --provenance --tag next
+          else
+            npm publish --access public --provenance
+          fi
