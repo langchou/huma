@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target/
+
+# Tauri generated schema files
+/gen/
+
+# Sidecar binaries copied in by scripts/build-desktop.ts
+/resources/bin/huma
+/resources/bin/huma.exe

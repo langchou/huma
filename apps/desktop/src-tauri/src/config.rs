@@ -1,0 +1,685 @@
+use crate::error::{IpcError, IpcResult};
+use crate::paths::{harness_home_dir, HumaPaths, HUMA_SCHEMA_VERSION};
+use crate::types::{
+    ConfigPatch, DesktopPrefs, DetectHarnessesResponse, HarnessDetectionItem, SetLanguageResponse,
+};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub const VALID_HARNESSES: &[&str] = &[
+    "antigravity",
+    "agy-cli",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "kimi",
+    "zcode",
+    "pi",
+    "pi-desktop",
+    "workbuddy",
+    "manual",
+];
+
+pub fn now_iso_string() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Atomically writes `bytes` to `path` using a unique temporary file in the same directory,
+/// applying Unix file mode BEFORE writing data, syncing to disk, and atomically renaming.
+/// Refuses to write through an existing symlink at `path`.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8], unix_mode: u32) -> IpcResult<()> {
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(IpcError::new(
+                "UNSAFE_PATH",
+                format!("Refusing to overwrite symlink at {}", path.display()),
+            ));
+        }
+    }
+
+    let parent = path.parent().ok_or_else(|| {
+        IpcError::invalid_input(format!("Path has no parent directory: {}", path.display()))
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|e| IpcError::io(format!("Failed to create directory {}", parent.display()), e))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(unix_mode);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(IpcError::io(
+            format!("Failed to write temporary file {}", tmp_path.display()),
+            err,
+        ));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(IpcError::io(
+            format!("Failed to atomically replace {}", path.display()),
+            err,
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(unix_mode));
+    }
+
+    Ok(())
+}
+
+pub fn write_json_atomic(path: &Path, value: &Value, unix_mode: u32) -> IpcResult<()> {
+    let mut rendered = serde_json::to_string_pretty(value)?;
+    rendered.push('\n');
+    write_bytes_atomic(path, rendered.as_bytes(), unix_mode)
+}
+
+pub fn read_json_object(path: &Path) -> IpcResult<Map<String, Value>> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| IpcError::io(format!("Failed to read {}", path.display()), e))?;
+    let val: Value = serde_json::from_str(&raw)?;
+    val.as_object().cloned().ok_or_else(|| {
+        IpcError::new(
+            "PARSE_ERROR",
+            format!("Expected JSON object in {}", path.display()),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Config (~/.huma/config.json) — preserves ALL unknown fields
+// ---------------------------------------------------------------------------
+
+pub fn load_config(paths: &HumaPaths) -> IpcResult<Value> {
+    if !paths.config_path.is_file() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+    let map = read_json_object(&paths.config_path)?;
+    Ok(Value::Object(map))
+}
+
+pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value> {
+    // Update desktop-only preferences even if Huma isn't initialized yet
+    if patch.close_to_tray.is_some() || patch.daemon_user_stopped.is_some() {
+        let mut prefs = load_desktop_prefs(paths);
+        if let Some(close_to_tray) = patch.close_to_tray {
+            prefs.close_to_tray = close_to_tray;
+        }
+        if let Some(stopped) = patch.daemon_user_stopped {
+            prefs.daemon_user_stopped = stopped;
+        }
+        save_desktop_prefs(paths, &prefs)?;
+    }
+
+    if !paths.config_path.is_file() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+
+    let mut root = read_json_object(&paths.config_path)?;
+
+    if let Some(device_name) = &patch.device_name {
+        let trimmed = device_name.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::invalid_input("deviceName cannot be empty"));
+        }
+        root.insert("deviceName".to_string(), Value::String(trimmed.to_string()));
+    }
+
+    if let Some(default_branch) = &patch.default_branch {
+        let trimmed = default_branch.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(IpcError::invalid_input("Invalid defaultBranch"));
+        }
+        root.insert(
+            "defaultBranch".to_string(),
+            Value::String(trimmed.to_string()),
+        );
+    }
+
+    if let Some(auto_sync) = patch.auto_sync {
+        root.insert("autoSync".to_string(), Value::Bool(auto_sync));
+    }
+
+    if let Some(default_remote_opt) = &patch.default_remote {
+        match default_remote_opt {
+            Some(remote_name) => {
+                let trimmed = remote_name.trim();
+                if trimmed.is_empty() {
+                    root.insert("defaultRemote".to_string(), Value::Null);
+                } else {
+                    root.insert(
+                        "defaultRemote".to_string(),
+                        Value::String(trimmed.to_string()),
+                    );
+                }
+            }
+            None => {
+                root.insert("defaultRemote".to_string(), Value::Null);
+            }
+        }
+    }
+
+    if let Some(update_patch) = &patch.update {
+        if let Some(patch_obj) = update_patch.as_object() {
+            let mut merged_update = root
+                .get("update")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for (k, v) in patch_obj {
+                merged_update.insert(k.clone(), v.clone());
+            }
+            root.insert("update".to_string(), Value::Object(merged_update));
+        }
+    }
+
+    root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
+    let value = Value::Object(root);
+    write_json_atomic(&paths.config_path, &value, 0o644)?;
+    Ok(value)
+}
+
+pub fn set_harness_enabled(paths: &HumaPaths, harness: &str, enabled: bool) -> IpcResult<Value> {
+    if !VALID_HARNESSES.contains(&harness) {
+        return Err(IpcError::invalid_input(format!(
+            "Unsupported harness \"{harness}\""
+        )));
+    }
+    if !paths.config_path.is_file() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+
+    let mut root = read_json_object(&paths.config_path)?;
+    let mut harnesses = root
+        .get("harnesses")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut entry = harnesses
+        .get(harness)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut m = Map::new();
+            m.insert("detected".to_string(), Value::Bool(false));
+            m.insert("dataDir".to_string(), Value::Null);
+            m
+        });
+
+    entry.insert("enabled".to_string(), Value::Bool(enabled));
+    harnesses.insert(harness.to_string(), Value::Object(entry));
+    root.insert("harnesses".to_string(), Value::Object(harnesses));
+    root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
+
+    let value = Value::Object(root);
+    write_json_atomic(&paths.config_path, &value, 0o644)?;
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Preferences (~/.huma/desktop-prefs.json)
+// ---------------------------------------------------------------------------
+
+pub fn load_desktop_prefs(paths: &HumaPaths) -> DesktopPrefs {
+    let Ok(raw) = fs::read_to_string(&paths.desktop_prefs_path) else {
+        return DesktopPrefs::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_desktop_prefs(paths: &HumaPaths, prefs: &DesktopPrefs) -> IpcResult<()> {
+    let val = serde_json::to_value(prefs)?;
+    write_json_atomic(&paths.desktop_prefs_path, &val, 0o644)
+}
+
+// ---------------------------------------------------------------------------
+// Language / Locale
+// ---------------------------------------------------------------------------
+
+pub fn normalize_locale(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if lower == "en" || lower.starts_with("en-") {
+        Some("en")
+    } else if lower == "zh" || lower.starts_with("zh-") {
+        Some("zh-CN")
+    } else {
+        None
+    }
+}
+
+pub fn detect_system_locale() -> &'static str {
+    for var in ["HUMA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(norm) = normalize_locale(&val) {
+                return norm;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("defaults")
+            .args(["read", "-g", "AppleLanguages"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let cleaned = line.trim().trim_matches(|c| c == '"' || c == ',' || c == '(' || c == ')');
+                    if let Some(norm) = normalize_locale(cleaned) {
+                        return norm;
+                    }
+                }
+            }
+        }
+    }
+    "en"
+}
+
+pub fn read_saved_language(paths: &HumaPaths) -> Option<String> {
+    if paths.config_path.is_file() {
+        if let Ok(root) = read_json_object(&paths.config_path) {
+            if let Some(lang) = root.get("language").and_then(Value::as_str) {
+                if let Some(norm) = normalize_locale(lang) {
+                    return Some(norm.to_string());
+                }
+            }
+            return None;
+        }
+    }
+    load_desktop_prefs(paths)
+        .language_fallback
+        .and_then(|s| normalize_locale(&s).map(str::to_string))
+}
+
+pub fn resolve_effective_locale(paths: &HumaPaths) -> (String, Option<String>) {
+    let saved = read_saved_language(paths);
+    if let Ok(env_lang) = std::env::var("HUMA_LANG") {
+        if let Some(norm) = normalize_locale(&env_lang) {
+            return (norm.to_string(), saved);
+        }
+    }
+    if let Some(ref lang) = saved {
+        return (lang.clone(), saved);
+    }
+    (detect_system_locale().to_string(), None)
+}
+
+pub fn set_language(paths: &HumaPaths, locale_arg: &str) -> IpcResult<SetLanguageResponse> {
+    let trimmed = locale_arg.trim();
+    let is_auto = matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "auto" | "reset" | "unset" | "default"
+    );
+
+    let saved_language: Option<String> = if is_auto {
+        None
+    } else {
+        let norm = normalize_locale(trimmed).ok_or_else(|| {
+            IpcError::invalid_input(format!(
+                "Unsupported language \"{locale_arg}\". Supported values: en, zh-CN, auto."
+            ))
+        })?;
+        Some(norm.to_string())
+    };
+
+    if paths.config_path.is_file() {
+        let mut root = read_json_object(&paths.config_path)?;
+        match &saved_language {
+            Some(lang) => {
+                root.insert("language".to_string(), Value::String(lang.clone()));
+            }
+            None => {
+                root.remove("language");
+            }
+        }
+        root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
+        write_json_atomic(&paths.config_path, &Value::Object(root), 0o644)?;
+    }
+
+    // Mirror into desktop prefs so pre-init language selection persists too
+    let mut prefs = load_desktop_prefs(paths);
+    prefs.language_fallback = saved_language.clone();
+    let _ = save_desktop_prefs(paths, &prefs);
+
+    let effective = saved_language
+        .clone()
+        .unwrap_or_else(|| detect_system_locale().to_string());
+
+    Ok(SetLanguageResponse {
+        locale: effective,
+        saved_language,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Credentials (~/.huma/credentials.json) — strict 0600 atomic persistence
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum StoredRemoteCredential {
+    #[serde(rename = "webdav", rename_all = "camelCase")]
+    Webdav {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bearer_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encryption_passphrase: Option<String>,
+    },
+    #[serde(rename = "s3", rename_all = "camelCase")]
+    S3 {
+        access_key_id: String,
+        secret_access_key: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        encryption_passphrase: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialsFile {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub remotes: HashMap<String, StoredRemoteCredential>,
+    #[serde(default)]
+    pub encryption: HashMap<String, String>,
+    #[serde(default = "now_iso_string")]
+    pub updated_at: String,
+}
+
+fn default_schema_version() -> u32 {
+    HUMA_SCHEMA_VERSION
+}
+
+impl Default for CredentialsFile {
+    fn default() -> Self {
+        Self {
+            schema_version: HUMA_SCHEMA_VERSION,
+            remotes: HashMap::new(),
+            encryption: HashMap::new(),
+            updated_at: now_iso_string(),
+        }
+    }
+}
+
+pub fn load_credentials(paths: &HumaPaths) -> IpcResult<CredentialsFile> {
+    if !paths.credentials_path.is_file() {
+        return Ok(CredentialsFile::default());
+    }
+    let raw = fs::read_to_string(&paths.credentials_path).map_err(|e| {
+        IpcError::io(
+            format!("Failed to read {}", paths.credentials_path.display()),
+            e,
+        )
+    })?;
+    let parsed: CredentialsFile = serde_json::from_str(&raw)?;
+    Ok(parsed)
+}
+
+pub fn save_credentials(paths: &HumaPaths, creds: &CredentialsFile) -> IpcResult<()> {
+    let mut updated = creds.clone();
+    updated.schema_version = HUMA_SCHEMA_VERSION;
+    updated.updated_at = now_iso_string();
+    let val = serde_json::to_value(&updated)?;
+    write_json_atomic(&paths.credentials_path, &val, 0o600)
+}
+
+pub fn has_remote_credentials(creds: &CredentialsFile, remote_name: &str) -> bool {
+    creds.remotes.contains_key(remote_name) || has_remote_encryption(creds, remote_name)
+}
+
+pub fn has_remote_encryption(creds: &CredentialsFile, remote_name: &str) -> bool {
+    if creds
+        .encryption
+        .get(remote_name)
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    match creds.remotes.get(remote_name) {
+        Some(StoredRemoteCredential::Webdav {
+            encryption_passphrase: Some(p),
+            ..
+        })
+        | Some(StoredRemoteCredential::S3 {
+            encryption_passphrase: Some(p),
+            ..
+        }) => !p.trim().is_empty(),
+        _ => false,
+    }
+}
+
+pub fn clear_remote_credentials(paths: &HumaPaths, remote_name: &str) -> IpcResult<(bool, bool)> {
+    if !paths.credentials_path.is_file() {
+        return Ok((false, false));
+    }
+    let mut creds = load_credentials(paths)?;
+    let had_cred_passphrase = match creds.remotes.get(remote_name) {
+        Some(StoredRemoteCredential::Webdav {
+            encryption_passphrase: Some(p),
+            ..
+        })
+        | Some(StoredRemoteCredential::S3 {
+            encryption_passphrase: Some(p),
+            ..
+        }) => !p.trim().is_empty(),
+        _ => false,
+    };
+    let removed_creds = creds.remotes.remove(remote_name).is_some();
+    let removed_enc_map = creds.encryption.remove(remote_name).is_some();
+    let removed_passphrase = removed_enc_map || had_cred_passphrase;
+
+    if removed_creds || removed_passphrase {
+        save_credentials(paths, &creds)?;
+    }
+    Ok((removed_creds, removed_passphrase))
+}
+
+// ---------------------------------------------------------------------------
+// Harness Detection (mirrors packages/adapters/src/detectors.ts)
+// ---------------------------------------------------------------------------
+
+struct HarnessDetectorSpec {
+    id: &'static str,
+    display_name: &'static str,
+    candidate_rel_dirs: &'static [&'static str],
+}
+
+const HARNESS_DETECTORS: &[HarnessDetectorSpec] = &[
+    HarnessDetectorSpec {
+        id: "antigravity",
+        display_name: "Antigravity (Desktop / CLI)",
+        candidate_rel_dirs: &[".gemini/antigravity/brain", ".gemini/antigravity"],
+    },
+    HarnessDetectorSpec {
+        id: "agy-cli",
+        display_name: "Antigravity CLI (agy)",
+        candidate_rel_dirs: &[
+            ".gemini/antigravity-cli/brain",
+            ".gemini/antigravity-cli/conversations",
+            ".gemini/antigravity-cli",
+            ".local/bin/agy",
+        ],
+    },
+    HarnessDetectorSpec {
+        id: "claude-code",
+        display_name: "Claude Code",
+        candidate_rel_dirs: &[".claude/projects", ".claude"],
+    },
+    HarnessDetectorSpec {
+        id: "codex",
+        display_name: "Codex CLI",
+        candidate_rel_dirs: &[".codex/sessions", ".codex"],
+    },
+    HarnessDetectorSpec {
+        id: "gemini-cli",
+        display_name: "Gemini CLI",
+        candidate_rel_dirs: &[".gemini/tmp", ".gemini/settings.json"],
+    },
+    HarnessDetectorSpec {
+        id: "kimi",
+        display_name: "Kimi CLI",
+        candidate_rel_dirs: &[
+            ".kimi/sessions",
+            ".kimi",
+            ".kimi-code/sessions",
+            ".kimi-code",
+        ],
+    },
+    HarnessDetectorSpec {
+        id: "zcode",
+        display_name: "ZCode",
+        candidate_rel_dirs: &[
+            ".zcode/cli/db/db.sqlite",
+            ".zcode/cli",
+            ".zcode/v2",
+            ".zcode",
+        ],
+    },
+    HarnessDetectorSpec {
+        id: "pi",
+        display_name: "Pi Coding Agent",
+        candidate_rel_dirs: &[".pi/agent/sessions", ".pi/agent", ".pi"],
+    },
+    HarnessDetectorSpec {
+        id: "pi-desktop",
+        display_name: "Pi Desktop",
+        candidate_rel_dirs: &[
+            ".pi-desktop/pi.sqlite",
+            ".pi-desktop/sessions",
+            ".pi-desktop",
+            "Library/Application Support/pi-desktop",
+            ".config/pi-desktop",
+        ],
+    },
+    HarnessDetectorSpec {
+        id: "workbuddy",
+        display_name: "WorkBuddy",
+        candidate_rel_dirs: &[
+            ".workbuddy/projects",
+            ".workbuddy/workbuddy.db",
+            ".workbuddy",
+            ".workbuddy-ai",
+            "Library/Application Support/WorkBuddy",
+            ".config/workbuddy",
+        ],
+    },
+];
+
+pub fn detect_harnesses(paths: &HumaPaths) -> DetectHarnessesResponse {
+    detect_harnesses_in_home(paths, &harness_home_dir())
+}
+
+pub fn detect_harnesses_in_home(paths: &HumaPaths, base_home: &Path) -> DetectHarnessesResponse {
+    let config_harnesses: Map<String, Value> = paths
+        .config_path
+        .is_file()
+        .then(|| read_json_object(&paths.config_path).ok())
+        .flatten()
+        .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+
+    let mut items = Vec::with_capacity(HARNESS_DETECTORS.len());
+    for spec in HARNESS_DETECTORS {
+        let mut detected_dir: Option<PathBuf> = None;
+        for rel in spec.candidate_rel_dirs {
+            let full = base_home.join(rel);
+            if full.exists() {
+                detected_dir = Some(full);
+                break;
+            }
+        }
+        let enabled = config_harnesses
+            .get(spec.id)
+            .and_then(|v| v.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        items.push(HarnessDetectionItem {
+            harness: spec.id.to_string(),
+            display_name: spec.display_name.to_string(),
+            detected: detected_dir.is_some(),
+            enabled,
+            data_dir: detected_dir.map(|p| p.to_string_lossy().into_owned()),
+        });
+    }
+
+    DetectHarnessesResponse { harnesses: items }
+}
+
+/// Reads an optional update config field from `~/.huma/config.json` safely.
+pub fn read_update_config_value(paths: &HumaPaths) -> Value {
+    if !paths.config_path.is_file() {
+        return json!({});
+    }
+    read_json_object(&paths.config_path)
+        .ok()
+        .and_then(|root| root.get("update").cloned())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Persists update preference keys into `~/.huma/config.json` preserving all other keys.
+pub fn merge_update_config_fields(paths: &HumaPaths, updates: Map<String, Value>) -> IpcResult<()> {
+    if !paths.config_path.is_file() {
+        return Ok(());
+    }
+    let patch = ConfigPatch {
+        update: Some(Value::Object(updates)),
+        ..Default::default()
+    };
+    let _ = update_config(paths, &patch)?;
+    Ok(())
+}

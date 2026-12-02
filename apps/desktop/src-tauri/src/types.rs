@@ -1,0 +1,544 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------------
+// 3.1 App, Overview & Config
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppBootstrap {
+    pub initialized: bool,
+    pub huma_home: String,
+    pub repo_dir: String,
+    pub app_version: String,
+    pub cli_version: Option<String>,
+    pub platform: String,
+    pub arch: String,
+    pub locale: String,
+    pub saved_language: Option<String>,
+    pub close_to_tray: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitHumaResponse {
+    pub already_initialized: bool,
+    pub config: Value,
+    pub head_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusResponse {
+    pub huma_home: String,
+    pub device_id: String,
+    pub branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub head_short_sha: Option<String>,
+    pub is_clean: bool,
+    pub total_projects: u64,
+    pub total_sessions: u64,
+    pub pending_files_count: u64,
+    pub detected_harnesses: Value,
+    pub live_sessions_count: u64,
+}
+
+/// Serde helper that distinguishes omitted field (`None`) from explicit `null` (`Some(None)`).
+fn deserialize_optional_nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::deserialize(deserializer)?))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigPatch {
+    pub device_name: Option<String>,
+    pub default_branch: Option<String>,
+    pub auto_sync: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub default_remote: Option<Option<String>>,
+    pub update: Option<Value>,
+    pub close_to_tray: Option<bool>,
+    pub daemon_user_stopped: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPrefs {
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub daemon_user_stopped: bool,
+    #[serde(default)]
+    pub language_fallback: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            daemon_user_stopped: false,
+            language_fallback: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetLanguageResponse {
+    pub locale: String,
+    pub saved_language: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessDetectionItem {
+    pub harness: String,
+    pub display_name: String,
+    pub detected: bool,
+    pub enabled: bool,
+    pub data_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectHarnessesResponse {
+    pub harnesses: Vec<HarnessDetectionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupAntigravityResponse {
+    pub action: String,
+    pub skill_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallBundledCliResponse {
+    pub installed: bool,
+    pub source_path: String,
+    pub target_path: String,
+    pub cli_version: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 3.2 Daemon & Autostart
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatusReport {
+    pub running: bool,
+    pub stale_pid_cleaned: bool,
+    pub pid: Option<u32>,
+    pub state: Option<Value>,
+    pub log_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStopResponse {
+    pub stopped: bool,
+    pub was_running: bool,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonControlResponse {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub paused: bool,
+    pub state: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSyncNowResponse {
+    pub mode: String,
+    pub triggered: bool,
+    pub completed: bool,
+    pub pid: Option<u32>,
+    pub summary: Option<Value>,
+    pub state: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonLogsResponse {
+    pub log_path: String,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutostartStatusResponse {
+    pub app_autostart_enabled: bool,
+    pub daemon_launch_agent_supported: bool,
+    pub daemon_launch_agent_installed: bool,
+    pub daemon_launch_agent_loaded: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetAutostartResponse {
+    pub enabled: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 3.3 Sessions & Checkout
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub meta: Value,
+    pub session_count: usize,
+    pub local_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsResponse {
+    pub projects: Vec<ProjectSummary>,
+    pub sessions: Vec<Value>,
+    pub live_sessions: Vec<Value>,
+    pub untracked_live_sessions: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArtifactEntry {
+    pub relative_name: String,
+    pub is_blob_pointer: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetailResponse {
+    pub project_fingerprint: String,
+    pub meta: Value,
+    pub turns: Vec<Value>,
+    pub artifacts: Vec<SessionArtifactEntry>,
+    pub context: String,
+    pub merges: Vec<Value>,
+    pub commits: Vec<GitLogEntry>,
+}
+
+// ---------------------------------------------------------------------------
+// 3.4 Git GUI — History, Branches, Commit Detail, Diff & Operations
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalBranchRef {
+    pub name: String,
+    pub is_current: bool,
+    pub commit_sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub committed_at: String,
+    pub is_device_branch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBranchRef {
+    pub remote: String,
+    pub name: String,
+    pub full_name: String,
+    pub commit_sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub committed_at: String,
+    pub is_device_branch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRef {
+    pub name: String,
+    pub tag_name: String,
+    pub commit_sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRefsResponse {
+    pub head_branch: Option<String>,
+    pub head_commit: Option<String>,
+    pub is_clean: bool,
+    pub local_branches: Vec<LocalBranchRef>,
+    pub remote_branches: Vec<RemoteBranchRef>,
+    pub checkpoints: Vec<CheckpointRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLogEntry {
+    pub sha: String,
+    pub short_sha: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<String>,
+    pub branches: Vec<String>,
+    pub checkpoints: Vec<String>,
+    pub author_name: String,
+    pub author_email: String,
+    pub authored_at: String,
+    pub subject: String,
+    pub body: String,
+    pub trailers: HashMap<String, String>,
+    pub projects_touched: Vec<String>,
+    pub sessions_touched: Vec<String>,
+    pub files_count: u64,
+    pub insertions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitLogResponse {
+    pub entries: Vec<GitLogEntry>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitFileStat {
+    pub status: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub insertions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitDetailResponse {
+    pub commit: GitLogEntry,
+    pub files: Vec<CommitFileStat>,
+    pub raw_diff: String,
+    pub semantic_diff: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteBranchResponse {
+    pub deleted: String,
+}
+
+// ---------------------------------------------------------------------------
+// 3.5 Remotes / Upload Destinations & E2EE
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfiguredRemote {
+    pub name: String,
+    pub url: String,
+    pub kind: String,
+    pub provider_hint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub has_stored_credentials: bool,
+    pub has_encryption_passphrase: bool,
+    pub is_default: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListRemotesResponse {
+    pub default_remote: Option<String>,
+    pub remotes: Vec<ConfiguredRemote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveRemoteResponse {
+    pub removed: String,
+    pub next_default: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDefaultRemoteResponse {
+    pub default_remote: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyRemoteResponse {
+    pub remote: String,
+    pub kind: String,
+    pub url: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearRemoteCredentialsResponse {
+    pub remote: String,
+    pub removed_credentials: bool,
+    pub removed_passphrase: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountCloudflareOauthResponse {
+    pub bucket: String,
+    pub bucket_created: bool,
+    pub authenticated_via_browser: bool,
+    pub remote: ConfiguredRemote,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAvailabilityResponse {
+    pub git: bool,
+    pub huma_cli: bool,
+    pub huma_cli_path: Option<String>,
+    pub wrangler: bool,
+    pub rclone: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 3.6 Updates & System Utilities
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Reconnecting,
+    Verifying,
+    Unpacking,
+    ReadyToRestart,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregatedChangelogItem {
+    pub text: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AggregatedChangelogSection {
+    pub title: String,
+    pub items: Vec<AggregatedChangelogItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopUpdateState {
+    pub phase: UpdatePhase,
+    pub current_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub localized_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_downloaded: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<String>,
+    pub snoozed_until: Option<String>,
+    pub skipped_version: Option<String>,
+    pub can_self_update: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuck_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    // Multi-version changelog aggregation (Magpie-grade)
+    pub stacked_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_new_version: Option<String>,
+    pub aggregated_sections: Vec<AggregatedChangelogSection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateLaunchResponse {
+    pub launched: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickDirectoryResponse {
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OkResponse {
+    pub ok: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 3.7 Tauri Push Events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitOperationStatusEvent {
+    pub op: String,
+    pub running: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigateEvent {
+    pub view: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_update_modal: Option<bool>,
+}
