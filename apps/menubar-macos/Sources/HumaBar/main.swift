@@ -813,6 +813,87 @@ func buildStandaloneLaunchAgentPlistXml(
     return lines.joined(separator: "\n") + "\n"
 }
 
+@discardableResult
+func migrateLegacyLaunchAgentPlistIfNeeded(
+    plistPath: String,
+    expectedLabel: String = "dev.huma.menubar"
+) -> Bool {
+    var st = stat()
+    guard lstat(plistPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        return false
+    }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+          let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+          var dict = raw as? [String: Any],
+          (dict["Label"] as? String) == expectedLabel else {
+        return false
+    }
+    if (dict["AbandonProcessGroup"] as? Bool) == true {
+        return false
+    }
+    dict["AbandonProcessGroup"] = true
+    guard let updatedData = try? PropertyListSerialization.data(
+        fromPropertyList: dict,
+        format: .xml,
+        options: 0
+    ) else {
+        return false
+    }
+
+    let parentDir = (plistPath as NSString).deletingLastPathComponent
+    var dirStat = stat()
+    guard lstat(parentDir, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+        return false
+    }
+
+    let tmpName = ".huma-launchagent.tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)"
+    let tmpPath = (parentDir as NSString).appendingPathComponent(tmpName)
+    let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+    guard fd >= 0 else { return false }
+
+    var succeeded = false
+    defer {
+        close(fd)
+        if !succeeded {
+            unlink(tmpPath)
+        }
+    }
+
+    let wroteAll: Bool = updatedData.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return false }
+        var total = 0
+        while total < rawBuf.count {
+            let n = Darwin.write(fd, base.advanced(by: total), rawBuf.count - total)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            total += n
+        }
+        return true
+    }
+    guard wroteAll, rename(tmpPath, plistPath) == 0 else {
+        return false
+    }
+    succeeded = true
+    return true
+}
+
+func shouldDisplayPostUpdateBanner(
+    justUpdatedToVersion: String?,
+    currentVersion: String
+) -> String? {
+    guard let raw = justUpdatedToVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty,
+          isValidSemver(raw),
+          isValidSemver(currentVersion) else {
+        return nil
+    }
+    let expected = normalizeSemver(raw)
+    let actual = normalizeSemver(currentVersion)
+    return (actual == expected) ? expected : nil
+}
+
 enum CliInstallError: Error, LocalizedError {
     case bundledBinaryMissing(String)
     case unsafeTargetDirectory(String)
@@ -1014,6 +1095,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     private var promoteCheckToInteractive = false
     private var isShowingUpdateAlert = false
     private var isMenuOpen = false
+    private var needsMenuRebuildOnClose = false
     private weak var liveStatusLineItem: NSMenuItem?
     private weak var liveUpdateActionItem: NSMenuItem?
     private var temporaryBanner: String?
@@ -1041,6 +1123,14 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         refreshLocalFiles()
         rebuildMenu()
 
+        let plistPath = config.launchAgentMenubarPlistPath
+        DispatchQueue.global(qos: .utility).async {
+            _ = migrateLegacyLaunchAgentPlistIfNeeded(
+                plistPath: plistPath,
+                expectedLabel: AppConfig.bundleIdentifier
+            )
+        }
+
         consumePostUpdateBannerIfNeeded()
         ensureDaemonStartedOnLaunch()
         refreshSessionsInBackground(force: true)
@@ -1064,6 +1154,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
     func menuWillOpen(_ menu: NSMenu) {
         isMenuOpen = true
+        needsMenuRebuildOnClose = false
         refreshLocalFiles()
         rebuildMenu()
         if Date().timeIntervalSince(lastSessionsFetchAt) > 15.0 {
@@ -1076,6 +1167,19 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
+        if needsMenuRebuildOnClose {
+            needsMenuRebuildOnClose = false
+            rebuildMenu()
+        }
+    }
+
+    private func scheduleMenuRebuild() {
+        if isMenuOpen {
+            needsMenuRebuildOnClose = true
+            updateStatusBarButton()
+        } else {
+            rebuildMenu()
+        }
     }
 
     @objc private func handlePollTimer(_ timer: Timer) {
@@ -1088,14 +1192,19 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
     private func consumePostUpdateBannerIfNeeded() {
         let defaults = UserDefaults.standard
-        guard let justUpdated = defaults.string(forKey: AppConfig.justUpdatedToVersionDefaultsKey)?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !justUpdated.isEmpty else {
-            return
-        }
+        let stored = defaults.string(forKey: AppConfig.justUpdatedToVersionDefaultsKey)
+        guard stored != nil else { return }
         defaults.removeObject(forKey: AppConfig.justUpdatedToVersionDefaultsKey)
         defaults.synchronize()
-        showTemporaryBanner(currentL10n().updatedToVersionBanner(justUpdated), duration: 8.0)
+
+        // Only display "Updated to vX.Y.Z" when the running bundle actually matches the target version
+        // (suppressing false positive banners after a rolled-back swap).
+        if let verifiedVersion = shouldDisplayPostUpdateBanner(
+            justUpdatedToVersion: stored,
+            currentVersion: config.currentVersion
+        ) {
+            showTemporaryBanner(currentL10n().updatedToVersionBanner(verifiedVersion), duration: 8.0)
+        }
     }
 
     private func scheduleAutomaticUpdateChecks() {
@@ -1243,7 +1352,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     guard let self = self else { return }
                     self.localCliChecking = false
                     self.localCliVersion = parsed
-                    self.rebuildMenu()
+                    self.scheduleMenuRebuild()
                 }
             }
         }
@@ -1460,13 +1569,13 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         bannerClearWorkItem?.cancel()
         temporaryBanner = text
         updateStatusBarButton()
-        rebuildMenu()
+        scheduleMenuRebuild()
 
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 self?.temporaryBanner = nil
                 self?.updateStatusBarButton()
-                self?.rebuildMenu()
+                self?.scheduleMenuRebuild()
             }
         }
         bannerClearWorkItem = work
@@ -1486,7 +1595,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             liveUpdateActionItem?.title = visual.headline
             liveUpdateActionItem?.isEnabled = false
         } else {
-            rebuildMenu()
+            scheduleMenuRebuild()
         }
     }
 
@@ -1496,10 +1605,22 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             return (release.version, release.tagName, release.htmlUrl, release.body)
         }
         if let latest = updateCache?.latestVersion,
+           isValidSemver(latest),
            isVersionNewer(latest, than: config.currentVersion) {
+            let normalizedLatest = normalizeSemver(latest)
+            let safeTag: String
+            if let cachedTag = updateCache?.tagName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isValidSemver(cachedTag),
+               !cachedTag.contains("/"),
+               !cachedTag.contains("\\"),
+               normalizeSemver(cachedTag) == normalizedLatest {
+                safeTag = cachedTag
+            } else {
+                safeTag = "v\(normalizedLatest)"
+            }
             return (
-                normalizeSemver(latest),
-                updateCache?.tagName ?? "v\(normalizeSemver(latest))",
+                normalizedLatest,
+                safeTag,
                 updateCache?.releaseUrl,
                 updateCache?.releaseNotes
             )
@@ -1649,7 +1770,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                 keyEquivalent: "u"
             )
             updItem.target = self
-            updItem.isEnabled = true
+            updItem.isEnabled = !isShowingUpdateAlert && !isUpdateBusy
             menu.addItem(updItem)
             liveUpdateActionItem = updItem
         } else {
@@ -1659,7 +1780,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                 keyEquivalent: ""
             )
             checkItem.target = self
-            checkItem.isEnabled = true
+            checkItem.isEnabled = !isShowingUpdateAlert && !isUpdateBusy
             menu.addItem(checkItem)
             liveUpdateActionItem = checkItem
         }
@@ -1688,6 +1809,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         )
         loginItem.target = self
         loginItem.state = autostartInstalled ? .on : .off
+        loginItem.isEnabled = !isUpdateBusy
         menu.addItem(loginItem)
 
         // 9. Open Daemon Log
@@ -1744,7 +1866,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                         self.busyAction = false
                     }
                     self.refreshLocalFiles()
-                    self.rebuildMenu()
+                    self.scheduleMenuRebuild()
                     onDone?()
                 }
             }
@@ -1822,7 +1944,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     if let list = finalSessions {
                         self.recentSessions = list
                     }
-                    self.rebuildMenu()
+                    self.scheduleMenuRebuild()
                 }
             }
         }
@@ -1941,6 +2063,9 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     private func performUpdateCheck(interactive: Bool) {
+        if interactive && isShowingUpdateAlert {
+            return
+        }
         if let phase = updatePhase, phase != .checking {
             // An installation is already in progress; never start a check concurrently.
             return
@@ -1950,7 +2075,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             if interactive {
                 promoteCheckToInteractive = true
                 updatePhase = .checking
-                rebuildMenu()
+                scheduleMenuRebuild()
             }
             return
         }
@@ -1959,7 +2084,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         promoteCheckToInteractive = interactive
         if interactive {
             updatePhase = .checking
-            rebuildMenu()
+            scheduleMenuRebuild()
         }
 
         let locale = currentL10n().locale
@@ -1989,7 +2114,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     case .success(let checkResult):
                         self.latestReleaseInfo = checkResult.release
                         self.refreshLocalFiles()
-                        self.rebuildMenu()
+                        self.scheduleMenuRebuild()
 
                         if shouldPrompt {
                             if checkResult.updateAvailable {
@@ -2011,7 +2136,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                         }
 
                     case .failure(let err):
-                        self.rebuildMenu()
+                        self.scheduleMenuRebuild()
                         if shouldPrompt {
                             let l10n = self.currentL10n()
                             self.presentUpdateErrorAlert(
@@ -2031,7 +2156,11 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     private func presentUpToDateAlert(version: String) {
         guard !isShowingUpdateAlert else { return }
         isShowingUpdateAlert = true
-        defer { isShowingUpdateAlert = false }
+        scheduleMenuRebuild()
+        defer {
+            isShowingUpdateAlert = false
+            scheduleMenuRebuild()
+        }
 
         let l10n = currentL10n()
         NSApp.activate(ignoringOtherApps: true)
@@ -2051,6 +2180,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     ) {
         guard !isShowingUpdateAlert else { return }
         isShowingUpdateAlert = true
+        scheduleMenuRebuild()
 
         let l10n = currentL10n()
         let detail: String
@@ -2071,6 +2201,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             alert.addButton(withTitle: l10n.closeButton)
             let response = alert.runModal()
             isShowingUpdateAlert = false
+            scheduleMenuRebuild()
             if response == .alertFirstButtonReturn {
                 onRetry?()
             } else if response == .alertSecondButtonReturn {
@@ -2081,6 +2212,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             alert.addButton(withTitle: l10n.closeButton)
             let response = alert.runModal()
             isShowingUpdateAlert = false
+            scheduleMenuRebuild()
             if response == .alertFirstButtonReturn {
                 openValidatedReleasesPage(releaseUrl)
             }
@@ -2242,6 +2374,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     ) {
         guard !isShowingUpdateAlert else { return }
         isShowingUpdateAlert = true
+        scheduleMenuRebuild()
 
         let l10n = currentL10n()
         NSApp.activate(ignoringOtherApps: true)
@@ -2261,6 +2394,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
         let response = alert.runModal()
         isShowingUpdateAlert = false
+        scheduleMenuRebuild()
 
         switch response {
         case .alertFirstButtonReturn:
@@ -2299,9 +2433,10 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         }
 
         updatePhase = .downloading(version: version, progress: 0.0)
-        rebuildMenu()
+        scheduleMenuRebuild()
 
         let updater = self.updater
+        let currentVersion = config.currentVersion
         let currentPid = ProcessInfo.processInfo.processIdentifier
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2312,6 +2447,13 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                 } else {
                     resolvedRelease = try updater.fetchRelease(tag: tagName)
                 }
+
+                // Prevent version mismatch or downgrade via manipulated cache/tag metadata
+                try AppUpdater.validateReleaseUpgradeTarget(
+                    resolved: resolvedRelease,
+                    expectedVersion: version,
+                    currentVersion: currentVersion
+                )
 
                 let staged = try updater.stageAndVerifyUpdate(
                     release: resolvedRelease,
@@ -2331,12 +2473,15 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
                 // Stop running daemon cleanly WITHOUT setting daemonUserStoppedDefaultsKey
                 // so the relaunched new Huma.app immediately starts the updated daemon.
-                updater.stopRunningDaemonForUpdateHandoff()
+                let stoppedDaemon = updater.stopRunningDaemonForUpdateHandoff()
 
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self = self else {
                             try? FileManager.default.removeItem(atPath: staged.stagingRootPath)
+                            if stoppedDaemon {
+                                updater.restartDaemonBestEffort()
+                            }
                             return
                         }
                         self.updatePhase = .installing(version: staged.release.version)
@@ -2359,8 +2504,11 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                             defaults.removeObject(forKey: AppConfig.justUpdatedToVersionDefaultsKey)
                             defaults.synchronize()
                             try? FileManager.default.removeItem(atPath: staged.stagingRootPath)
+                            if stoppedDaemon {
+                                updater.restartDaemonBestEffort()
+                            }
                             self.updatePhase = nil
-                            self.rebuildMenu()
+                            self.scheduleMenuRebuild()
                             let l10n = self.currentL10n()
                             self.presentUpdateErrorAlert(
                                 title: l10n.updateInstallFailedTitle,
@@ -2382,7 +2530,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     MainActor.assumeIsolated {
                         guard let self = self else { return }
                         self.updatePhase = nil
-                        self.rebuildMenu()
+                        self.scheduleMenuRebuild()
                         let l10n = self.currentL10n()
                         self.presentUpdateErrorAlert(
                             title: l10n.updateInstallFailedTitle,
@@ -2403,6 +2551,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func handleToggleAutostart() {
+        guard !isUpdateBusy else { return }
         let shouldEnable = !autostartInstalled
         let plistPath = config.launchAgentMenubarPlistPath
         let executablePath = config.appExecutablePath
@@ -2640,6 +2789,11 @@ private func runHeadlessSelfUpdateModeIfRequested() -> Int32? {
 
         do {
             let release = try updater.fetchRelease(tag: explicitTag)
+            try AppUpdater.validateReleaseUpgradeTarget(
+                resolved: release,
+                expectedVersion: explicitTag.map { normalizeSemver($0) } ?? release.version,
+                currentVersion: config.currentVersion
+            )
             let staged = try updater.stageAndVerifyUpdate(
                 release: release,
                 targetBundleURL: URL(fileURLWithPath: targetAppPath)
@@ -2649,7 +2803,7 @@ private func runHeadlessSelfUpdateModeIfRequested() -> Int32? {
                 stagedAppPath: staged.stagedAppPath,
                 localCliPath: localCliPath
             )
-            updater.stopRunningDaemonForUpdateHandoff()
+            let stoppedDaemon = updater.stopRunningDaemonForUpdateHandoff()
 
             do {
                 _ = try AppUpdater.spawnAtomicSwapHelper(
@@ -2661,6 +2815,9 @@ private func runHeadlessSelfUpdateModeIfRequested() -> Int32? {
                 )
             } catch {
                 try? FileManager.default.removeItem(atPath: staged.stagingRootPath)
+                if stoppedDaemon {
+                    updater.restartDaemonBestEffort()
+                }
                 throw error
             }
 

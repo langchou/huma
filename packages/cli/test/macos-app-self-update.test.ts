@@ -113,6 +113,7 @@ function buildMockSignedAppBundle(options: {
   bundleId?: string;
   cliVersionOutput?: string;
   tamperAfterSign?: boolean;
+  omitBundledCli?: boolean;
 }): { appPath: string; zipPath: string; sha256: string } {
   const bundleId = options.bundleId ?? "dev.huma.menubar";
   const cliVersion = options.cliVersionOutput ?? options.version;
@@ -130,8 +131,10 @@ function buildMockSignedAppBundle(options: {
   chmodSync(exePath, 0o755);
 
   const cliPath = join(resourcesBinDir, "huma");
-  writeFileSync(cliPath, `#!/bin/sh\necho "${cliVersion}"\n`, "utf-8");
-  chmodSync(cliPath, 0o755);
+  if (!options.omitBundledCli) {
+    writeFileSync(cliPath, `#!/bin/sh\necho "${cliVersion}"\n`, "utf-8");
+    chmodSync(cliPath, 0o755);
+  }
 
   const plistTemplate = readFileSync(MACOS_APP_PLIST, "utf-8")
     .replaceAll("__HUMA_VERSION__", options.version)
@@ -143,11 +146,13 @@ function buildMockSignedAppBundle(options: {
   const codesign = resolveTool("codesign", "/usr/bin/codesign")!;
   const ditto = resolveTool("ditto", "/usr/bin/ditto")!;
 
-  runChecked([codesign, "--force", "--sign", "-", cliPath], "codesign mock CLI");
+  if (!options.omitBundledCli) {
+    runChecked([codesign, "--force", "--sign", "-", cliPath], "codesign mock CLI");
+  }
   runChecked([codesign, "--force", "--deep", "--sign", "-", appPath], "codesign mock Huma.app");
   runChecked([codesign, "--verify", "--deep", "--strict", appPath], "codesign verify mock Huma.app");
 
-  if (options.tamperAfterSign) {
+  if (options.tamperAfterSign && !options.omitBundledCli) {
     // Mutate executable after signing so `codesign --verify --deep --strict` fails
     writeFileSync(cliPath, `#!/bin/sh\necho "tampered"\n`, "utf-8");
     chmodSync(cliPath, 0o755);
@@ -205,9 +210,22 @@ describe("macOS Huma.app native in-app self-update", () => {
     expect(updaterSrc).toContain('TARGET="${2%/}"');
     expect(updaterSrc).toContain('STAGED="${3%/}"');
     expect(updaterSrc).toContain('STAGING_ROOT="${4%/}"');
+    expect(updaterSrc).toContain("POSIX_SPAWN_SETSID");
+    expect(updaterSrc).toContain("POSIX_SPAWN_CLOEXEC_DEFAULT");
+    expect(updaterSrc).toContain("posix_spawn(");
+    expect(updaterSrc).toContain("mv -- ");
+    expect(updaterSrc).toContain("rm -rf -- ");
+    expect(updaterSrc).toContain('[ -e "$BACKUP" ] || [ -L "$BACKUP" ]');
+    expect(updaterSrc).toContain('CFBundleExecutable');
 
     const mainSrc = readFileSync(MACOS_APP_SWIFT_MAIN, "utf-8");
     expect(mainSrc).toContain("huma.justUpdatedToVersion");
+    expect(mainSrc).toContain("migrateLegacyLaunchAgentPlistIfNeeded");
+    expect(mainSrc).toContain("shouldDisplayPostUpdateBanner");
+    expect(mainSrc).toContain("if interactive && isShowingUpdateAlert");
+    expect(mainSrc).toContain("loginItem.isEnabled = !isUpdateBusy");
+    expect(mainSrc).toContain("needsMenuRebuildOnClose");
+    expect(mainSrc).toContain("restartDaemonBestEffort");
     expect(mainSrc).toContain("--self-update-check");
     expect(mainSrc).toContain("--self-update-stage-and-swap");
     expect(mainSrc).toContain("NSApp.activate(ignoringOtherApps: true)");
@@ -425,6 +443,203 @@ if case .failure(.notUpdatableInPlace(.notWritable)) = AppUpdater.validateTarget
     assertTrue(false, "read-only parent dir must be rejected")
 }
 
+// 7. P0 #1: posix_spawn swap helper detaches into its own session & PGID (survives legacy LaunchAgent exit)
+let detachRoot = tmpRoot.appendingPathComponent("detach-check")
+try FileManager.default.createDirectory(at: detachRoot, withIntermediateDirectories: true)
+let fakeTarget = detachRoot.appendingPathComponent("Target.app")
+let fakeStaged = detachRoot.appendingPathComponent("Staged.app")
+try FileManager.default.createDirectory(at: fakeTarget, withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: fakeStaged, withIntermediateDirectories: true)
+// Pass current process PID so helper stays waiting in its loop while we inspect PGID/SID
+let helperPid = try AppUpdater.spawnAtomicSwapHelper(
+    currentPid: ProcessInfo.processInfo.processIdentifier,
+    targetAppPath: fakeTarget.path,
+    stagedAppPath: fakeStaged.path,
+    stagingRootPath: detachRoot.path,
+    relaunch: false
+)
+defer {
+    _ = kill(-helperPid, SIGKILL)
+    _ = kill(helperPid, SIGKILL)
+    var status: Int32 = 0
+    _ = waitpid(helperPid, &status, 0)
+}
+let parentPgid = getpgid(0)
+let parentSid = getsid(0)
+let helperPgid = getpgid(helperPid)
+let helperSid = getsid(helperPid)
+assertTrue(helperPid > 0, "helper pid positive")
+assertEq(helperPgid, helperPid, "helper must be leader of its own PGID")
+assertTrue(helperPgid != parentPgid, "helper PGID must differ from parent PGID")
+assertEq(helperSid, helperPid, "helper must be leader of its own session (POSIX_SPAWN_SETSID)")
+assertTrue(helperSid != parentSid, "helper SID must differ from parent SID")
+
+// 8. P0 #1b: Legacy LaunchAgent plist migration adds AbandonProcessGroup=true atomically and refuses symlinks
+let legacyPlistPath = tmpRoot.appendingPathComponent("dev.huma.menubar.plist").path
+let legacyXml = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.huma.menubar</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Huma.app/Contents/MacOS/Huma</string>
+  </array>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+</dict>
+</plist>
+"""
+try legacyXml.write(toFile: legacyPlistPath, atomically: true, encoding: .utf8)
+assertTrue(migrateLegacyLaunchAgentPlistIfNeeded(plistPath: legacyPlistPath), "legacy plist should migrate")
+let migratedXml = try String(contentsOfFile: legacyPlistPath, encoding: .utf8)
+assertTrue(migratedXml.contains("<key>AbandonProcessGroup</key>"), "migrated plist has AbandonProcessGroup key")
+assertTrue(migratedXml.contains("/Applications/Huma.app/Contents/MacOS/Huma"), "migrated plist preserves ProgramArguments")
+assertTrue(!migrateLegacyLaunchAgentPlistIfNeeded(plistPath: legacyPlistPath), "migration must be idempotent")
+let symPlistPath = tmpRoot.appendingPathComponent("sym.plist").path
+try FileManager.default.createSymbolicLink(atPath: symPlistPath, withDestinationPath: legacyPlistPath)
+assertTrue(!migrateLegacyLaunchAgentPlistIfNeeded(plistPath: symPlistPath), "symlinked plist refused")
+
+// 9. P0 #2: validateStagedAppBundle enforces Contents/Resources, bin, huma real files & CFBundleExecutable == Huma
+func makeTestStagedBundle(name: String, bundleExec: String = "Huma", includeCli: Bool = true, symlinkResources: Bool = false, symlinkCli: Bool = false) throws -> String {
+    let app = tmpRoot.appendingPathComponent(name)
+    let contents = app.appendingPathComponent("Contents")
+    let macos = contents.appendingPathComponent("MacOS")
+    try FileManager.default.createDirectory(at: macos, withIntermediateDirectories: true)
+    let exe = macos.appendingPathComponent("Huma")
+    try Data("#!/bin/sh\\nexit 0\\n".utf8).write(to: exe)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe.path)
+    let plistXml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>CFBundleIdentifier</key><string>dev.huma.menubar</string>
+      <key>CFBundleExecutable</key><string>\\(bundleExec)</string>
+      <key>CFBundleShortVersionString</key><string>9.9.9</string>
+    </dict></plist>
+    """
+    try plistXml.write(to: contents.appendingPathComponent("Info.plist"), atomically: true, encoding: .utf8)
+    let outsideBin = tmpRoot.appendingPathComponent("outside-\\(name)")
+    try FileManager.default.createDirectory(at: outsideBin.appendingPathComponent("bin"), withIntermediateDirectories: true)
+    let outsideCli = outsideBin.appendingPathComponent("bin/huma")
+    try Data("#!/bin/sh\\necho 9.9.9\\n".utf8).write(to: outsideCli)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outsideCli.path)
+
+    let resources = contents.appendingPathComponent("Resources")
+    if symlinkResources {
+        try FileManager.default.createSymbolicLink(atPath: resources.path, withDestinationPath: outsideBin.path)
+    } else {
+        let binDir = resources.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let cli = binDir.appendingPathComponent("huma")
+        if symlinkCli {
+            try FileManager.default.createSymbolicLink(atPath: cli.path, withDestinationPath: outsideCli.path)
+        } else if includeCli {
+            try Data("#!/bin/sh\\necho 9.9.9\\n".utf8).write(to: cli)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
+        }
+    }
+    return app.path
+}
+
+let okStaged = try makeTestStagedBundle(name: "OkStaged.app")
+try AppUpdater.validateStagedAppBundle(at: okStaged, expectedVersion: "9.9.9", verifyCodesign: false)
+
+let missingCliStaged = try makeTestStagedBundle(name: "NoCli.app", includeCli: false)
+do {
+    try AppUpdater.validateStagedAppBundle(at: missingCliStaged, expectedVersion: "9.9.9", verifyCodesign: false)
+    assertTrue(false, "missing bundled CLI must be rejected")
+} catch AppUpdateError.invalidStagedBundle {
+    // ok
+}
+
+let symResStaged = try makeTestStagedBundle(name: "SymRes.app", symlinkResources: true)
+do {
+    try AppUpdater.validateStagedAppBundle(at: symResStaged, expectedVersion: "9.9.9", verifyCodesign: false)
+    assertTrue(false, "symlinked Contents/Resources must be rejected")
+} catch AppUpdateError.invalidStagedBundle {
+    // ok
+}
+
+let symCliStaged = try makeTestStagedBundle(name: "SymCli.app", symlinkCli: true)
+do {
+    try AppUpdater.validateStagedAppBundle(at: symCliStaged, expectedVersion: "9.9.9", verifyCodesign: false)
+    assertTrue(false, "symlinked Contents/Resources/bin/huma must be rejected")
+} catch AppUpdateError.invalidStagedBundle {
+    // ok
+}
+
+let badExecStaged = try makeTestStagedBundle(name: "BadExec.app", bundleExec: "EvilBinary")
+do {
+    try AppUpdater.validateStagedAppBundle(at: badExecStaged, expectedVersion: "9.9.9", verifyCodesign: false)
+    assertTrue(false, "mismatched CFBundleExecutable must be rejected")
+} catch AppUpdateError.invalidStagedBundle {
+    // ok
+}
+
+// 10. P1 #4: API tag path traversal & version/downgrade guard
+let dummyConfig = AppConfig(
+    humaHome: tmpRoot.path,
+    explicitHumaBin: nil,
+    humaScript: nil,
+    harnessHome: nil,
+    currentVersion: "0.2.6",
+    bundledCliPath: nil,
+    appExecutablePath: "/Applications/Huma.app/Contents/MacOS/Huma",
+    noAutoDaemon: true,
+    noAutoUpdateCheck: true
+)
+let dummyUpdater = AppUpdater(
+    config: dummyConfig,
+    updaterEnv: AppUpdaterEnvironment(
+        repo: "langchou/huma",
+        apiBase: "http://127.0.0.1:1",
+        downloadBase: nil,
+        humaGithubToken: nil,
+        githubToken: nil
+    )
+)
+do {
+    _ = try dummyUpdater.fetchRelease(tag: "../../../attacker/repo/releases/latest")
+    assertTrue(false, "traversal tag must be rejected before network")
+} catch AppUpdateError.invalidMetadata {
+    // ok
+}
+
+let sampleRelease027 = AppUpdateReleaseInfo(
+    tagName: "v0.2.7", version: "0.2.7", name: "v0.2.7", body: "",
+    publishedAt: nil, htmlUrl: "https://github.com/langchou/huma/releases/tag/v0.2.7",
+    prerelease: false, assets: []
+)
+try AppUpdater.validateReleaseUpgradeTarget(resolved: sampleRelease027, expectedVersion: "0.2.7", currentVersion: "0.2.6")
+do {
+    try AppUpdater.validateReleaseUpgradeTarget(resolved: sampleRelease027, expectedVersion: "0.2.8", currentVersion: "0.2.6")
+    assertTrue(false, "version mismatch must be rejected")
+} catch AppUpdateError.invalidMetadata {
+    // ok
+}
+let sampleRelease025 = AppUpdateReleaseInfo(
+    tagName: "v0.2.5", version: "0.2.5", name: "v0.2.5", body: "",
+    publishedAt: nil, htmlUrl: "https://github.com/langchou/huma/releases/tag/v0.2.5",
+    prerelease: false, assets: []
+)
+do {
+    try AppUpdater.validateReleaseUpgradeTarget(resolved: sampleRelease025, expectedVersion: "0.2.5", currentVersion: "0.2.6")
+    assertTrue(false, "downgrade must be rejected")
+} catch AppUpdateError.invalidMetadata {
+    // ok
+}
+
+// 11. P1 #5: Rollback false banner suppression
+assertTrue(shouldDisplayPostUpdateBanner(justUpdatedToVersion: "9.9.9", currentVersion: "0.2.6") == nil, "rollback suppresses false banner")
+assertEq(shouldDisplayPostUpdateBanner(justUpdatedToVersion: "v9.9.9", currentVersion: "9.9.9"), "9.9.9", "matching version displays banner")
+assertTrue(shouldDisplayPostUpdateBanner(justUpdatedToVersion: "invalid", currentVersion: "0.2.6") == nil, "invalid marker suppressed")
+
 print("ALL_UPDATER_UNIT_TESTS_OK")
 `,
       "utf-8",
@@ -528,6 +743,17 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
       tamperAfterSign: true,
     });
 
+    // 5) Signed bundle missing Contents/Resources/bin/huma (P0 #2 regression)
+    const missingCliDir = join(workDir, "release-missing-cli");
+    mkdirSync(missingCliDir, { recursive: true });
+    const missingCliPkg = buildMockSignedAppBundle({
+      parentDir: missingCliDir,
+      executableSourcePath: compiledBin,
+      version: "9.9.9",
+      bundleId: "dev.huma.menubar",
+      omitBundledCli: true,
+    });
+
     const releaseBody = [
       "<!-- lang:en -->",
       "### What's New",
@@ -580,6 +806,7 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
       | "bad-bundle-id"
       | "bad-version"
       | "tampered-codesign"
+      | "missing-bundled-cli"
       | "cross-origin-redirect"
       | "too-many-redirects"
       | "insecure-redirect";
@@ -661,7 +888,9 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
                 ? badVerPkg.sha256
                 : mode === "tampered-codesign"
                   ? tamperedPkg.sha256
-                  : validPkg.sha256;
+                  : mode === "missing-bundled-cli"
+                    ? missingCliPkg.sha256
+                    : validPkg.sha256;
           return new Response(`${activeHash}  ${targetAssetName}\n`);
         }
 
@@ -673,7 +902,9 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
                 ? badVerPkg.zipPath
                 : mode === "tampered-codesign"
                   ? tamperedPkg.zipPath
-                  : validPkg.zipPath;
+                  : mode === "missing-bundled-cli"
+                    ? missingCliPkg.zipPath
+                    : validPkg.zipPath;
           return new Response(Bun.file(activeZip));
         }
 
@@ -792,7 +1023,36 @@ print("ALL_UPDATER_UNIT_TESTS_OK")
       { scenario: "bad-bundle-id", expectedErr: /CFBundleIdentifier/i },
       { scenario: "bad-version", expectedErr: /Version mismatch/i },
       { scenario: "tampered-codesign", expectedErr: /code signature/i },
+      { scenario: "missing-bundled-cli", expectedErr: /Contents\/Resources\/bin\/huma/i },
     ];
+
+    // Also verify P1 #4 CLI tag traversal and downgrade guard
+    mode = "valid";
+    const traversalRes = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        targetAppPath,
+        "--no-relaunch",
+        "--tag",
+        "../../../attacker/repo/releases/latest",
+      ],
+      { ...baseEnv, HUMA_LANG: "en" },
+    );
+    expect(traversalRes.exitCode).not.toBe(0);
+    expect(traversalRes.stderr).toMatch(/Invalid release tag/i);
+
+    const downgradeRes = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        targetAppPath,
+        "--no-relaunch",
+      ],
+      { ...baseEnv, HUMA_VERSION: "10.0.0", HUMA_LANG: "en" },
+    );
+    expect(downgradeRes.exitCode).not.toBe(0);
+    expect(downgradeRes.stderr).toMatch(/Refusing to install version/i);
 
     for (const tc of failCases) {
       mode = tc.scenario;

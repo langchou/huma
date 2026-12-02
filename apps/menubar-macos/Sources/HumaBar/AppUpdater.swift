@@ -537,25 +537,41 @@ final class AppUpdater: Sendable {
         sleep 0.1
         i=$((i + 1))
       done
+      if kill -0 "$PID" 2>/dev/null; then
+        rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
+        exit 1
+      fi
+    fi
+
+    if [ ! -d "$TARGET" ] || [ -L "$TARGET" ]; then
+      rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
+      exit 1
     fi
 
     BACKUP="${TARGET}.backup.$$"
-    rm -rf "$BACKUP" 2>/dev/null || true
+    rm -rf -- "$BACKUP" 2>/dev/null || true
+    if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+      rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
+      if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then
+        /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
+      fi
+      exit 1
+    fi
 
     SWAP_OK=0
-    if mv "$TARGET" "$BACKUP"; then
-      if mv "$STAGED" "$TARGET"; then
+    if mv -- "$TARGET" "$BACKUP"; then
+      if mv -- "$STAGED" "$TARGET"; then
         SWAP_OK=1
       else
-        rm -rf "$TARGET" 2>/dev/null || true
-        mv "$BACKUP" "$TARGET" 2>/dev/null || true
+        rm -rf -- "$TARGET" 2>/dev/null || true
+        mv -- "$BACKUP" "$TARGET" 2>/dev/null || true
       fi
     fi
 
     if [ "$SWAP_OK" -eq 1 ]; then
-      rm -rf "$BACKUP" 2>/dev/null || true
+      rm -rf -- "$BACKUP" 2>/dev/null || true
     fi
-    rm -rf "$STAGING_ROOT" 2>/dev/null || true
+    rm -rf -- "$STAGING_ROOT" 2>/dev/null || true
 
     if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then
       /usr/bin/open -a "$TARGET" >/dev/null 2>&1 || true
@@ -1203,6 +1219,18 @@ final class AppUpdater: Sendable {
             throw AppUpdateError.invalidStagedBundle("Contents/MacOS/Huma is not executable")
         }
 
+        let resourcesDir = (contentsDir as NSString).appendingPathComponent("Resources")
+        try assertRealDirectory(resourcesDir, label: "Contents/Resources")
+
+        let resourcesBinDir = (resourcesDir as NSString).appendingPathComponent("bin")
+        try assertRealDirectory(resourcesBinDir, label: "Contents/Resources/bin")
+
+        let bundledCliPath = (resourcesBinDir as NSString).appendingPathComponent("huma")
+        try assertRealRegularFile(bundledCliPath, label: "Contents/Resources/bin/huma")
+        guard FileManager.default.isExecutableFile(atPath: bundledCliPath) else {
+            throw AppUpdateError.invalidStagedBundle("Contents/Resources/bin/huma is not executable")
+        }
+
         let plistData: Data
         do {
             plistData = try Data(contentsOf: URL(fileURLWithPath: infoPlistPath))
@@ -1219,6 +1247,12 @@ final class AppUpdater: Sendable {
               bundleId == expectedBundleIdentifier else {
             let actual = (plistDict["CFBundleIdentifier"] as? String) ?? "<missing>"
             throw AppUpdateError.invalidStagedBundle("Unexpected CFBundleIdentifier '\(actual)' (expected '\(expectedBundleIdentifier)')")
+        }
+
+        guard let bundleExecutable = plistDict["CFBundleExecutable"] as? String,
+              bundleExecutable == "Huma" else {
+            let actual = (plistDict["CFBundleExecutable"] as? String) ?? "<missing>"
+            throw AppUpdateError.invalidStagedBundle("Unexpected CFBundleExecutable '\(actual)' (expected 'Huma')")
         }
 
         guard let rawShortVersion = plistDict["CFBundleShortVersionString"] as? String,
@@ -1448,6 +1482,29 @@ final class AppUpdater: Sendable {
 
     // MARK: - Release Discovery & Check
 
+    private static let urlPathSegmentAllowed: CharacterSet =
+        CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+
+    static func validateReleaseUpgradeTarget(
+        resolved: AppUpdateReleaseInfo,
+        expectedVersion: String,
+        currentVersion: String
+    ) throws {
+        let resolvedNorm = normalizeSemver(resolved.version)
+        let expectedNorm = normalizeSemver(expectedVersion)
+        let currentNorm = normalizeSemver(currentVersion)
+        guard resolvedNorm == expectedNorm else {
+            throw AppUpdateError.invalidMetadata(
+                "Resolved release version '\(resolvedNorm)' does not match expected '\(expectedNorm)'"
+            )
+        }
+        guard isVersionNewer(resolvedNorm, than: currentNorm) else {
+            throw AppUpdateError.invalidMetadata(
+                "Refusing to install version '\(resolvedNorm)' over current version '\(currentNorm)'"
+            )
+        }
+    }
+
     func fetchRelease(tag: String? = nil, timeout: TimeInterval = 20.0) throws -> AppUpdateReleaseInfo {
         let repo = try Self.validateRepoSlug(updaterEnv.repo)
         let trimmedBase = updaterEnv.apiBase.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1466,7 +1523,12 @@ final class AppUpdater: Sendable {
 
         let endpointString: String
         if let tag = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !tag.isEmpty {
-            let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tag
+            guard isValidSemver(tag),
+                  !tag.contains("/"),
+                  !tag.contains("\\"),
+                  let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) else {
+                throw AppUpdateError.invalidMetadata("Invalid release tag '\(tag)': expected valid SemVer tag")
+            }
             endpointString = "\(trimmedBase)/repos/\(repo)/releases/tags/\(encodedTag)"
         } else {
             endpointString = "\(trimmedBase)/repos/\(repo)/releases/latest"
@@ -1523,7 +1585,7 @@ final class AppUpdater: Sendable {
             ? payload.published_at!.trimmingCharacters(in: .whitespacesAndNewlines)
             : nil
 
-        let encodedTagForHtml = rawTag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawTag
+        let encodedTagForHtml = rawTag.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) ?? rawTag
         let fallbackHtmlUrl = "https://github.com/\(repo)/releases/tag/\(encodedTagForHtml)"
         let htmlUrl: String
         if let candidate = payload.html_url?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1543,7 +1605,10 @@ final class AppUpdater: Sendable {
             let originalDownloadUrl = item.browser_download_url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let downloadUrl: String
             if let dlBase = normalizedDownloadBase {
-                let encodedAsset = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+                guard !name.contains("/"), !name.contains("\\"), name != ".", name != "..",
+                      let encodedAsset = name.addingPercentEncoding(withAllowedCharacters: Self.urlPathSegmentAllowed) else {
+                    continue
+                }
                 downloadUrl = "\(dlBase)/\(encodedAsset)"
             } else {
                 downloadUrl = originalDownloadUrl
@@ -1734,7 +1799,21 @@ final class AppUpdater: Sendable {
         guard lstat(targetCli, &st) == 0 else {
             return false
         }
-        let stagedBundledCli = (stagedAppPath as NSString).appendingPathComponent("Contents/Resources/bin/huma")
+
+        // Defense-in-depth: ensure every directory component inside staged bundle is a real directory
+        let contentsDir = (stagedAppPath as NSString).appendingPathComponent("Contents")
+        let resourcesDir = (contentsDir as NSString).appendingPathComponent("Resources")
+        let resourcesBinDir = (resourcesDir as NSString).appendingPathComponent("bin")
+        let stagedBundledCli = (resourcesBinDir as NSString).appendingPathComponent("huma")
+
+        for dirPath in [stagedAppPath, contentsDir, resourcesDir, resourcesBinDir] {
+            var dirStat = stat()
+            guard lstat(dirPath, &dirStat) == 0,
+                  (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+                return false
+            }
+        }
+
         var cliStat = stat()
         guard lstat(stagedBundledCli, &cliStat) == 0,
               (cliStat.st_mode & S_IFMT) == S_IFREG,
@@ -1749,11 +1828,12 @@ final class AppUpdater: Sendable {
         }
     }
 
-    func stopRunningDaemonForUpdateHandoff() {
+    @discardableResult
+    func stopRunningDaemonForUpdateHandoff() -> Bool {
         let daemonState = decodeJsonFile(config.daemonStatePath, as: DaemonStateModel.self)
         guard let pid = readPidFromFile(config.daemonPidPath) ?? daemonState?.pid,
               isPidAlive(pid) else {
-            return
+            return false
         }
         // Stop daemon cleanly WITHOUT modifying daemonUserStoppedDefaultsKey so the relaunched
         // updated Huma.app automatically starts the new daemon immediately.
@@ -1776,21 +1856,30 @@ final class AppUpdater: Sendable {
             if proc.isRunning {
                 proc.terminate()
             }
+            return true
         } catch {
             // Best-effort handoff; do not block app update
+            return false
         }
     }
 
+    func restartDaemonBestEffort() {
+        let bin = config.resolvedHumaBin()
+        let args = config.humaArguments(["daemon", "start", "--json"])
+        let env = config.subprocessEnvironment(forBin: bin)
+        runProcessInBackground(executablePath: bin, arguments: args, environment: env) { _, _, _ in }
+    }
+
+    @discardableResult
     static func spawnAtomicSwapHelper(
         currentPid: Int32,
         targetAppPath: String,
         stagedAppPath: String,
         stagingRootPath: String,
         relaunch: Bool = true
-    ) throws -> Process {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        var args = [
+    ) throws -> pid_t {
+        var argStrings = [
+            "/bin/sh",
             "-c",
             swapHelperScript,
             "huma-self-update",
@@ -1800,17 +1889,66 @@ final class AppUpdater: Sendable {
             stagingRootPath,
         ]
         if !relaunch {
-            args.append("--no-relaunch")
+            argStrings.append("--no-relaunch")
         }
-        proc.arguments = args
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            return proc
-        } catch {
-            throw AppUpdateError.swapLaunchFailed(error.localizedDescription)
+
+        // Spawn via posix_spawn with POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT so the
+        // swap helper lives in its own session & PGID and survives launchd cleanup even under
+        // legacy v0.2.5/v0.2.6 LaunchAgent plists lacking AbandonProcessGroup.
+        var attr: posix_spawnattr_t?
+        let attrInitRc = posix_spawnattr_init(&attr)
+        guard attrInitRc == 0 else {
+            throw AppUpdateError.swapLaunchFailed("posix_spawnattr_init failed with errno \(attrInitRc)")
         }
+        defer { posix_spawnattr_destroy(&attr) }
+
+        let spawnFlags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        let setFlagsRc = posix_spawnattr_setflags(&attr, spawnFlags)
+        guard setFlagsRc == 0 else {
+            throw AppUpdateError.swapLaunchFailed("posix_spawnattr_setflags failed with errno \(setFlagsRc)")
+        }
+
+        var fileActions: posix_spawn_file_actions_t?
+        let faInitRc = posix_spawn_file_actions_init(&fileActions)
+        guard faInitRc == 0 else {
+            throw AppUpdateError.swapLaunchFailed("posix_spawn_file_actions_init failed with errno \(faInitRc)")
+        }
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        let openSpecs: [(Int32, Int32)] = [
+            (STDIN_FILENO, O_RDONLY),
+            (STDOUT_FILENO, O_WRONLY),
+            (STDERR_FILENO, O_WRONLY),
+        ]
+        for (fd, oflag) in openSpecs {
+            let rc = posix_spawn_file_actions_addopen(&fileActions, fd, "/dev/null", oflag, 0)
+            guard rc == 0 else {
+                throw AppUpdateError.swapLaunchFailed("posix_spawn_file_actions_addopen(fd \(fd)) failed with errno \(rc)")
+            }
+        }
+
+        var argv: [UnsafeMutablePointer<CChar>?] = argStrings.map { strdup($0) }
+        argv.append(nil)
+        defer {
+            for ptr in argv {
+                free(ptr)
+            }
+        }
+
+        let envStrings = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+        var envp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) }
+        envp.append(nil)
+        defer {
+            for ptr in envp {
+                free(ptr)
+            }
+        }
+
+        var childPid: pid_t = 0
+        let spawnRc = posix_spawn(&childPid, "/bin/sh", &fileActions, &attr, &argv, &envp)
+        guard spawnRc == 0, childPid > 0 else {
+            throw AppUpdateError.swapLaunchFailed("posix_spawn(/bin/sh) failed with errno \(spawnRc)")
+        }
+        return childPid
     }
 }
