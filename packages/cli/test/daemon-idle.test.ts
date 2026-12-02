@@ -619,6 +619,8 @@ describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () 
     expect(existsSync(MACOS_APP_PLIST)).toBe(true);
     expect(existsSync(MACOS_APP_SWIFT_MAIN)).toBe(true);
     expect(existsSync(MACOS_APP_ICON_GEN)).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "assets", "logo.png"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "assets", "logo-dark.png"))).toBe(true);
 
     const plistXml = readFileSync(MACOS_APP_PLIST, "utf-8");
     expect(plistXml).toContain("<string>dev.huma.menubar</string>");
@@ -637,6 +639,7 @@ describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () 
     expect(swiftSource).toContain("safeHttpsReleaseUrl");
     expect(swiftSource).toContain("buildStandaloneLaunchAgentPlistXml");
     expect(swiftSource).toContain("installBundledCliAtomically");
+    expect(swiftSource).toContain("MenuBarIcon@2x.png");
     expect(swiftSource).toContain('"mount", "cloudflare"');
     expect(swiftSource).toContain("https://github.com/langchou/huma/releases/latest");
 
@@ -703,38 +706,38 @@ describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () 
       return;
     }
 
-    // 1. Verify strict Swift 5 and Swift 6 typecheck pass with zero errors
-    const swift5Check = Bun.spawnSync(
-      [
-        swiftc,
-        "-swift-version",
-        "5",
-        "-typecheck",
-        "-framework",
-        "AppKit",
-        "-framework",
-        "CoreGraphics",
-        MACOS_APP_SWIFT_MAIN,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(swift5Check.exitCode).toBe(0);
+    // 1. Verify strict Swift 5 and Swift 6 typechecks pass with zero warnings/errors
+    for (const swiftVersion of ["5", "6"]) {
+      const mainCheck = Bun.spawnSync(
+        [
+          swiftc,
+          "-swift-version",
+          swiftVersion,
+          "-warnings-as-errors",
+          "-typecheck",
+          "-framework",
+          "AppKit",
+          "-framework",
+          "CoreGraphics",
+          MACOS_APP_SWIFT_MAIN,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(mainCheck.exitCode).toBe(0);
 
-    const swift6Check = Bun.spawnSync(
-      [
-        swiftc,
-        "-swift-version",
-        "6",
-        "-typecheck",
-        "-framework",
-        "AppKit",
-        "-framework",
-        "CoreGraphics",
-        MACOS_APP_SWIFT_MAIN,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(swift6Check.exitCode).toBe(0);
+      const iconGenCheck = Bun.spawnSync(
+        [
+          swiftc,
+          "-swift-version",
+          swiftVersion,
+          "-warnings-as-errors",
+          "-typecheck",
+          MACOS_APP_ICON_GEN,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(iconGenCheck.exitCode).toBe(0);
+    }
 
     // 2. Extract and execute the exact Swift helper block to verify quoting, AppleScript escaping,
     // HTTPS URL checks, LaunchAgent XML escaping, CLI resolution priority, and atomic CLI installation

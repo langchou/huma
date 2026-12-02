@@ -199,7 +199,7 @@ const npmPkg = {
   bin: {
     huma: "bin/huma.mjs",
   },
-  files: ["bin", "dist", "README.md"],
+  files: ["bin", "dist", "assets", "README.md"],
   keywords: [
     "huma",
     "git",
@@ -240,9 +240,17 @@ const npmPkg = {
 
 writeFileSync(join(OUT_DIR, "package.json"), `${JSON.stringify(npmPkg, null, 2)}\n`, "utf-8");
 
-// 4. Copy README.md (and LICENSE if present)
+// 4. Copy README.md, logo assets (and LICENSE if present)
 if (existsSync(join(ROOT, "README.md"))) {
   copyFileSync(join(ROOT, "README.md"), join(OUT_DIR, "README.md"));
+}
+const assetsOutDir = join(OUT_DIR, "assets");
+for (const logoFile of ["logo.png", "logo-dark.png"]) {
+  const srcLogo = join(ROOT, "assets", logoFile);
+  if (existsSync(srcLogo)) {
+    mkdirSync(assetsOutDir, { recursive: true });
+    copyFileSync(srcLogo, join(assetsOutDir, logoFile));
+  }
 }
 if (existsSync(join(ROOT, "LICENSE"))) {
   copyFileSync(join(ROOT, "LICENSE"), join(OUT_DIR, "LICENSE"));

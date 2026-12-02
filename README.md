@@ -1,5 +1,11 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./assets/logo.png">
+  <img alt="huma logo" src="./assets/logo.png" width="96">
+</picture>
+
 # `huma`
 
 **Git-native, zero-server AI coding session version control across harnesses and clouds.**
@@ -80,7 +86,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.5 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.6 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build from source (requires Bun >= 1.3)
@@ -287,7 +293,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against checksums.txt + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.2.5   # Inspect or install a specific release tag
+huma update --version v0.2.6   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 

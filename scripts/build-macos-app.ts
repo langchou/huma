@@ -18,6 +18,7 @@ const APP_SOURCE_DIR = join(ROOT, "apps", "menubar-macos");
 const SWIFT_MAIN_PATH = join(APP_SOURCE_DIR, "Sources", "HumaBar", "main.swift");
 const INFO_PLIST_TEMPLATE_PATH = join(APP_SOURCE_DIR, "Info.plist");
 const ICON_GEN_SCRIPT_PATH = join(APP_SOURCE_DIR, "scripts", "generate-icon.swift");
+const CANONICAL_LOGO_PATH = join(ROOT, "assets", "logo.png");
 const BUILD_BINARY_SCRIPT_PATH = join(ROOT, "scripts", "build-binary.ts");
 
 export type MacOsArch = "arm64" | "x64";
@@ -131,7 +132,7 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
 
   const swiftc = resolveTool("swiftc", "/usr/bin/swiftc");
   const swift = resolveTool("swift", "/usr/bin/swift");
-  const iconutil = resolveTool("iconutil", "/usr/bin/iconutil");
+  resolveTool("iconutil", "/usr/bin/iconutil");
   const codesign = resolveTool("codesign", "/usr/bin/codesign");
   const ditto = resolveTool("ditto", "/usr/bin/ditto");
   const plutil = resolveTool("plutil", "/usr/bin/plutil");
@@ -191,12 +192,34 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
     writeFileSync(infoPlistPath, renderedPlist, "utf-8");
     runChecked([plutil, "-lint", infoPlistPath], "plutil -lint Info.plist");
 
-    // 3. Programmatically generate crisp AppIcon.icns via CoreGraphics + iconutil
-    console.log("[3/6] Generating native AppIcon.icns...");
-    const iconsetDir = join(stagingRoot, "AppIcon.iconset");
-    mkdirSync(iconsetDir, { recursive: true });
-    runChecked([swift, ICON_GEN_SCRIPT_PATH, iconsetDir], "generate-icon.swift");
-    runChecked([iconutil, "-c", "icns", iconsetDir, "-o", appIconPath], "iconutil -c icns");
+    // 3. Generate native AppIcon.icns and MenuBarIcon{,@2x,@3x}.png from assets/logo.png
+    console.log("[3/6] Generating native AppIcon.icns and Menu Bar template icons...");
+    if (!existsSync(CANONICAL_LOGO_PATH)) {
+      throw new Error(`Canonical Huma logo not found at ${CANONICAL_LOGO_PATH}`);
+    }
+    runChecked(
+      [
+        swift,
+        ICON_GEN_SCRIPT_PATH,
+        "--logo",
+        CANONICAL_LOGO_PATH,
+        "--out",
+        appIconPath,
+        "--menubar-dir",
+        resourcesDir,
+      ],
+      "generate-icon.swift",
+    );
+    for (const requiredResource of [
+      appIconPath,
+      join(resourcesDir, "MenuBarIcon.png"),
+      join(resourcesDir, "MenuBarIcon@2x.png"),
+      join(resourcesDir, "MenuBarIcon@3x.png"),
+    ]) {
+      if (!existsSync(requiredResource)) {
+        throw new Error(`Expected generated macOS app icon asset missing: ${requiredResource}`);
+      }
+    }
 
     // 4. Bundle target-arch standalone `huma` CLI binary inside Contents/Resources/bin/huma
     console.log(`[4/6] Bundling standalone huma CLI (${bunTarget})...`);

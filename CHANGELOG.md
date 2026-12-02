@@ -2,6 +2,26 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.2.6] - 2026-12-02
+
+<!-- lang:en -->
+### What's New
+
+- **Official Huma bird logo across docs and macOS app**: Added crisp transparent RGBA logo assets (`assets/logo.png` for light mode and `assets/logo-dark.png` with `#F5F7FA` strokes for dark mode) and embedded the adaptive `<picture>` emblem at the top of `README.md` and `README.zh-CN.md`.
+- **Redesigned macOS `AppIcon.icns` and native Menu Bar template icon**: Updated `apps/menubar-macos/scripts/generate-icon.swift` and `scripts/build-macos-app.ts` to render the macOS squircle `AppIcon.icns` (dark slate/obsidian gradient with subtle inner rim and centered white Huma bird glyph) plus `MenuBarIcon{,@2x,@3x}.png` monochrome template icons directly from `assets/logo.png` into `Huma.app/Contents/Resources/`.
+- **Adaptive Menu Bar status indicators**: Updated `Huma.app` (`apps/menubar-macos/Sources/HumaBar/main.swift`) to display the Huma bird template icon in the macOS menu bar with automatic Light/Dark adaptation, clean dimmed appearance when paused or stopped, subtle activity and warning badges for syncing and error states, and graceful SF Symbol fallback outside app bundles.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新内容
+
+- **全面启用 Huma 专属鸟形 Logo**：新增高清透明 RGBA 标志资产（浅色模式 `assets/logo.png` 与深色模式 `#F5F7FA` 描边 `assets/logo-dark.png`），并在 `README.md` 与 `README.zh-CN.md` 顶部集成自适应明暗主题的 `<picture>` Logo。
+- **全新 macOS 应用图标（`AppIcon.icns`）与原生菜单栏模板图标**：升级 `apps/menubar-macos/scripts/generate-icon.swift` 与 `scripts/build-macos-app.ts`，基于 `assets/logo.png` 自动生成深岩灰渐变圆角矩形 `AppIcon.icns` 以及 `MenuBarIcon{,@2x,@3x}.png` 单色模板图标，并在签名前统一打包至 `Huma.app/Contents/Resources/`。
+- **菜单栏自适应状态指示**：更新 `Huma.app`（`apps/menubar-macos/Sources/HumaBar/main.swift`）使用 Huma 鸟形模板图标作为菜单栏主图标，自动适配 macOS 明暗主题，并在暂停/停止时呈现原生灰显效果、在同步中或异常时叠加简洁微角标，脱离 `.app` 包运行时自动回退至 SF Symbols。
+<!-- /lang:zh-CN -->
+
 ## [v0.2.5] - 2026-12-02
 
 <!-- lang:en -->

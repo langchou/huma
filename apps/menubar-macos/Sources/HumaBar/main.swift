@@ -777,12 +777,23 @@ func runProcessInBackground(
 
 @MainActor
 final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private enum StatusBadgeKind: Hashable {
+        case none
+        case active
+        case dimmed
+        case error
+    }
+
     private let config: AppConfig
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var pollTimer: Timer?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
+
+    private var bundledMenuBarReps: [(scale: Int, image: CGImage)] = []
+    private var menuBarIconLoaded = false
+    private var cachedMenuBarIcons: [StatusBadgeKind: NSImage] = [:]
 
     private var daemonState: DaemonStateModel?
     private var daemonControl: DaemonControlModel?
@@ -977,7 +988,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         }
     }
 
-    private func computeStatusVisuals(l10n: L10n) -> (symbol: String, headline: String) {
+    private func computeStatusVisuals(l10n: L10n) -> (symbol: String, badge: StatusBadgeKind, headline: String) {
         let sessionsCount = daemonState?.trackedSessionsCount ?? recentSessions.count
         let phase = daemonState?.phase ?? "idle"
         let paused = isDaemonPaused()
@@ -985,41 +996,160 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         let pendingCommits = daemonState?.pendingUploadCommits ?? 0
 
         if busyAction {
-            return ("icloud.and.arrow.up", l10n.syncingNow)
+            return ("icloud.and.arrow.up", .active, l10n.syncingNow)
         }
 
         if !daemonRunning {
             if let err = daemonState?.lastError, !err.isEmpty {
-                return ("exclamationmark.triangle", l10n.errorStatus(err))
+                return ("exclamationmark.triangle", .error, l10n.errorStatus(err))
             }
-            return ("pause.circle", l10n.daemonStopped)
+            return ("pause.circle", .dimmed, l10n.daemonStopped)
         }
 
         if phase == "error", let err = daemonState?.lastError, !err.isEmpty {
-            return ("exclamationmark.triangle", l10n.errorStatus(err))
+            return ("exclamationmark.triangle", .error, l10n.errorStatus(err))
         }
 
         if paused || phase == "paused" {
-            return ("pause.circle", l10n.paused(sessionsCount))
+            return ("pause.circle", .dimmed, l10n.paused(sessionsCount))
         }
 
         if phase == "uploading" {
-            return ("icloud.and.arrow.up", l10n.uploading)
+            return ("icloud.and.arrow.up", .active, l10n.uploading)
         }
 
         if phase == "snapshotting" {
-            return ("arrow.triangle.2.circlepath", l10n.snapshotting)
+            return ("arrow.triangle.2.circlepath", .active, l10n.snapshotting)
         }
 
         if phase == "watching" {
-            return ("arrow.triangle.2.circlepath", l10n.watching)
+            return ("arrow.triangle.2.circlepath", .active, l10n.watching)
         }
 
         if pendingUpload || pendingCommits > 0 {
-            return ("icloud.and.arrow.up", l10n.waitingForIdle(pendingCommits))
+            return ("icloud.and.arrow.up", .active, l10n.waitingForIdle(pendingCommits))
         }
 
-        return ("checkmark.icloud", l10n.synced(sessionsCount))
+        return ("checkmark.icloud", .none, l10n.synced(sessionsCount))
+    }
+
+    private func loadBundledMenuBarRepsIfNeeded() {
+        guard !menuBarIconLoaded else { return }
+        menuBarIconLoaded = true
+
+        guard let resUrl = Bundle.main.resourceURL else { return }
+        let candidates: [(scale: Int, filename: String)] = [
+            (1, "MenuBarIcon.png"),
+            (2, "MenuBarIcon@2x.png"),
+            (3, "MenuBarIcon@3x.png"),
+        ]
+
+        var reps: [(scale: Int, image: CGImage)] = []
+        for candidate in candidates {
+            let fileUrl = resUrl.appendingPathComponent(candidate.filename)
+            guard let data = try? Data(contentsOf: fileUrl),
+                  let rep = NSBitmapImageRep(data: data),
+                  let cgImage = rep.cgImage else {
+                continue
+            }
+            reps.append((scale: candidate.scale, image: cgImage))
+        }
+        bundledMenuBarReps = reps
+    }
+
+    private func renderMenuBarCGImage(base: CGImage, scale: Int, badge: StatusBadgeKind) -> CGImage? {
+        let pixels = 18 * scale
+        let s = CGFloat(scale)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixels,
+            height: pixels,
+            bitsPerComponent: 8,
+            bytesPerRow: pixels * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return base
+        }
+
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.interpolationQuality = .high
+        ctx.clear(CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        ctx.draw(base, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+
+        let black = CGColor(red: 0, green: 0, blue: 0, alpha: 1.0)
+        switch badge {
+        case .none, .dimmed:
+            break
+        case .active:
+            // Crisp bottom-right activity dot with transparent halo cutout
+            let cx = 14.5 * s
+            let cy = 3.5 * s
+            let haloR = 3.1 * s
+            let dotR = 2.0 * s
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            ctx.fillEllipse(in: CGRect(x: cx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2))
+            ctx.restoreGState()
+            ctx.setFillColor(black)
+            ctx.fillEllipse(in: CGRect(x: cx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2))
+        case .error:
+            // Crisp bottom-right warning badge with transparent halo and '!' cutout
+            let cx = 13.8 * s
+            let cy = 4.2 * s
+            let haloR = 4.2 * s
+            let badgeR = 3.2 * s
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            ctx.fillEllipse(in: CGRect(x: cx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2))
+            ctx.restoreGState()
+
+            ctx.setFillColor(black)
+            ctx.fillEllipse(in: CGRect(x: cx - badgeR, y: cy - badgeR, width: badgeR * 2, height: badgeR * 2))
+
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            // Exclamation stem (CoreGraphics origin is bottom-left)
+            let stemW = 1.05 * s
+            let stemH = 2.55 * s
+            let stemRect = CGRect(x: cx - stemW * 0.5, y: cy - 0.15 * s, width: stemW, height: stemH)
+            ctx.fill(stemRect)
+            // Exclamation dot
+            let dotSize = 1.05 * s
+            let dotRect = CGRect(x: cx - dotSize * 0.5, y: cy - 1.95 * s, width: dotSize, height: dotSize)
+            ctx.fillEllipse(in: dotRect)
+            ctx.restoreGState()
+        }
+
+        return ctx.makeImage() ?? base
+    }
+
+    private func menuBarImage(for badge: StatusBadgeKind) -> NSImage? {
+        loadBundledMenuBarRepsIfNeeded()
+        guard !bundledMenuBarReps.isEmpty else { return nil }
+
+        let cacheKey: StatusBadgeKind = (badge == .dimmed) ? .none : badge
+        if let cached = cachedMenuBarIcons[cacheKey] {
+            return cached
+        }
+
+        let targetSize = NSSize(width: 18, height: 18)
+        let image = NSImage(size: targetSize)
+        for rep in bundledMenuBarReps {
+            guard let rendered = renderMenuBarCGImage(base: rep.image, scale: rep.scale, badge: cacheKey) else {
+                continue
+            }
+            let bitmap = NSBitmapImageRep(cgImage: rendered)
+            bitmap.size = targetSize
+            image.addRepresentation(bitmap)
+        }
+        guard !image.representations.isEmpty else { return nil }
+        image.isTemplate = true
+        image.accessibilityDescription = "Huma"
+        cachedMenuBarIcons[cacheKey] = image
+        return image
     }
 
     private func updateStatusBarButton() {
@@ -1027,13 +1157,19 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         let l10n = currentL10n()
         let visuals = computeStatusVisuals(l10n: l10n)
 
-        if let image = NSImage(systemSymbolName: visuals.symbol, accessibilityDescription: "Huma") {
-            image.isTemplate = true
-            button.image = image
+        if let logoImage = menuBarImage(for: visuals.badge) {
+            button.image = logoImage
             button.title = ""
+            button.appearsDisabled = (visuals.badge == .dimmed)
+        } else if let fallback = NSImage(systemSymbolName: visuals.symbol, accessibilityDescription: "Huma") {
+            fallback.isTemplate = true
+            button.image = fallback
+            button.title = ""
+            button.appearsDisabled = (visuals.badge == .dimmed)
         } else {
             button.image = nil
             button.title = "Huma"
+            button.appearsDisabled = false
         }
 
         let tipSuffix = temporaryBanner ?? visuals.headline
@@ -1067,6 +1203,10 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         // 1. Live Status Header
         let statusLine = NSMenuItem(title: visuals.headline, action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
+        if let stateImg = NSImage(systemSymbolName: visuals.symbol, accessibilityDescription: nil) {
+            stateImg.isTemplate = true
+            statusLine.image = stateImg
+        }
         menu.addItem(statusLine)
 
         let remoteName = daemonState?.remoteName ?? humaConfig?.defaultRemote
