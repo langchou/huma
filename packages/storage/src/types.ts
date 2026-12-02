@@ -245,6 +245,8 @@ export interface StorageSyncOptions {
   branch?: string;
   force?: boolean;
   autoForkOnDiverge?: boolean;
+  /** Automatically 3-way merge diverged local/remote branches and fold remote device/* branches on pull (default `true`). */
+  autoMerge?: boolean;
   passphrase?: string;
   encryptionPassphrase?: string;
   encryptionKey?: string | Uint8Array;
@@ -260,6 +262,9 @@ export interface StorageSyncResult {
   localCommit: string | null;
   remoteCommit: string | null;
   diverged: boolean;
+  merged?: boolean;
+  mergedRefs?: string[];
+  conflictsAutoResolved?: number;
   deviceBranchCreated?: string;
   blobsUploaded?: number;
   blobsDownloaded?: number;

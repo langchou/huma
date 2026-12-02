@@ -320,14 +320,14 @@ describe("Native Zero-rclone Cloud Transports (WebDAV + S3/R2)", () => {
     expect(pullA2.updated).toBe(true);
     expect(repoA.getSession("_global", "webdav-native-sync")?.turns).toHaveLength(2);
 
-    // Concurrent divergence on WebDAV -> Mac B auto-forks to device/mac-b/main
+    // Concurrent divergence on WebDAV with autoMerge disabled -> Mac B auto-forks to device/mac-b/main
     await repoA.appendTurn("_global", sess.slug, { role: "user", content: "Offline edit A" });
     await repoA.commit({ all: true, message: "Offline A" });
     await transportA.push();
 
     await repoB.appendTurn("_global", sess.slug, { role: "user", content: "Offline edit B" });
     await repoB.commit({ all: true, message: "Offline B" });
-    const syncB = await syncWithRemote(repoB, { remoteName: "origin" });
+    const syncB = await syncWithRemote(repoB, { remoteName: "origin", autoMerge: false });
     expect(syncB.diverged).toBe(true);
     expect(syncB.deviceBranchCreated).toBe("device/mac-b/main");
   });

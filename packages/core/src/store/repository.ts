@@ -723,11 +723,15 @@ export class HumaRepository {
     const merges: MergeRecord[] = [];
     if (existsSync(mergesAbs)) {
       for (const file of readdirSync(mergesAbs).sort()) {
-        if (!file.endsWith(".yaml") && !file.endsWith(".yml")) {
+        if (!file.endsWith(".json") && !file.endsWith(".yaml") && !file.endsWith(".yml")) {
           continue;
         }
         const raw = readFileSync(join(mergesAbs, file), "utf-8");
-        merges.push(parseYamlWithSchema(raw, MergeRecordSchema));
+        merges.push(
+          file.endsWith(".json")
+            ? MergeRecordSchema.parse(JSON.parse(raw))
+            : parseYamlWithSchema(raw, MergeRecordSchema),
+        );
       }
     }
 
@@ -1938,10 +1942,17 @@ export class HumaRepository {
         }
       } else if (file === contextRel) {
         context = (await this.git.showFileText(commitSha, file)) ?? "";
-      } else if (file.startsWith(mergesPrefix) && (file.endsWith(".yaml") || file.endsWith(".yml"))) {
+      } else if (
+        file.startsWith(mergesPrefix) &&
+        (file.endsWith(".json") || file.endsWith(".yaml") || file.endsWith(".yml"))
+      ) {
         const raw = await this.git.showFileText(commitSha, file);
         if (raw) {
-          merges.push(parseYamlWithSchema(raw, MergeRecordSchema));
+          merges.push(
+            file.endsWith(".json")
+              ? MergeRecordSchema.parse(JSON.parse(raw))
+              : parseYamlWithSchema(raw, MergeRecordSchema),
+          );
         }
       }
     }

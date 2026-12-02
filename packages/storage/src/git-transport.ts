@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import type { HumaRepository } from "@huma/core";
+import { type HumaRepository, reconcileBranches } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import {
   LocalDirectoryBlobStore,
@@ -9,6 +9,7 @@ import {
   syncBlobsUp,
 } from "./blobs.ts";
 import { resolveRemoteEncryptionSecret } from "./crypto-codec.ts";
+import { autoFoldRemoteDeviceBranches } from "./object-bundle-transport.ts";
 import {
   type BlobStore,
   type FetchBlobsForRefResult,
@@ -241,66 +242,99 @@ export class GitStorageTransport implements StorageTransport {
     }
     const missingRemoteExtra = missingRemoteBlobs.length > 0 ? { missingRemoteBlobs } : {};
 
+    const autoMerge = options?.autoMerge !== false;
+    const mergedRefs: string[] = [];
+    let conflictsAutoResolved = 0;
+
+    const buildPullResult = (fields: {
+      updated: boolean;
+      localCommit: string | null;
+      remoteCommit: string | null;
+      diverged: boolean;
+      message: string;
+    }): StorageSyncResult => ({
+      remoteName: this.remoteName,
+      transportKind: "git",
+      branch,
+      updated: fields.updated,
+      localCommit: fields.localCommit,
+      remoteCommit: fields.remoteCommit,
+      diverged: fields.diverged,
+      merged: mergedRefs.length > 0,
+      ...(mergedRefs.length > 0 ? { mergedRefs, conflictsAutoResolved } : {}),
+      blobsDownloaded,
+      ...missingRemoteExtra,
+      message: fields.message,
+    });
+
+    const finishWithDeviceFold = async (
+      initialHeadCommit: string,
+      initialUpdated: boolean,
+      initialMessage: string,
+    ): Promise<StorageSyncResult> => {
+      let headCommit = initialHeadCommit;
+      let updated = initialUpdated;
+
+      if (autoMerge) {
+        const folded = await autoFoldRemoteDeviceBranches(
+          this.repo,
+          this.remoteName,
+          branch,
+          headCommit,
+          { concurrency: options?.concurrency },
+        );
+        if (folded.mergedRefs.length > 0) {
+          headCommit = folded.headCommit;
+          updated = true;
+          mergedRefs.push(...folded.mergedRefs);
+          conflictsAutoResolved += folded.conflictsAutoResolved;
+        }
+      }
+
+      const finalMessage =
+        mergedRefs.length > 0
+          ? `Auto-merged ${mergedRefs.join(", ")} into "${branch}" (${headCommit.slice(0, 7)})${conflictsAutoResolved > 0 ? `, resolved ${conflictsAutoResolved} conflict(s)` : ""}.`
+          : initialMessage;
+
+      return buildPullResult({
+        updated,
+        localCommit: headCommit,
+        remoteCommit,
+        diverged: false,
+        message: finalMessage,
+      });
+    };
+
     if (!remoteCommit) {
-      return {
-        remoteName: this.remoteName,
-        transportKind: "git",
-        branch,
+      return buildPullResult({
         updated: blobsDownloaded > 0,
         localCommit,
         remoteCommit: null,
         diverged: false,
-        blobsDownloaded,
-        ...missingRemoteExtra,
         message: `Remote branch "${this.remoteName}/${branch}" does not exist yet.`,
-      };
+      });
     }
 
     if (!localCommit) {
       await this.repo.git.createBranch(branch, { startPoint: remoteCommit, checkout: true });
-      return {
-        remoteName: this.remoteName,
-        transportKind: "git",
-        branch,
-        updated: true,
-        localCommit: remoteCommit,
+      return finishWithDeviceFold(
         remoteCommit,
-        diverged: false,
-        blobsDownloaded,
-        ...missingRemoteExtra,
-        message: `Created local branch "${branch}" from ${this.remoteName}/${branch}.`,
-      };
+        true,
+        `Created local branch "${branch}" from ${this.remoteName}/${branch}.`,
+      );
     }
 
     if (localCommit === remoteCommit) {
-      return {
-        remoteName: this.remoteName,
-        transportKind: "git",
-        branch,
-        updated: blobsDownloaded > 0,
-        localCommit,
-        remoteCommit,
-        diverged: false,
-        blobsDownloaded,
-        ...missingRemoteExtra,
-        message: "Already up to date.",
-      };
+      return finishWithDeviceFold(localCommit, blobsDownloaded > 0, "Already up to date.");
     }
 
     // Remote is already merged into local (local is ahead)
     if (await this.repo.git.isAncestor(remoteCommit, localCommit)) {
-      return {
-        remoteName: this.remoteName,
-        transportKind: "git",
-        branch,
-        updated: blobsDownloaded > 0,
+      return finishWithDeviceFold(
         localCommit,
-        remoteCommit,
-        diverged: false,
-        blobsDownloaded,
-        ...missingRemoteExtra,
-        message: `Local "${branch}" is ahead of ${this.remoteName}/${branch}.`,
-      };
+        blobsDownloaded > 0,
+        `Local "${branch}" is ahead of ${this.remoteName}/${branch}.`,
+      );
     }
 
     // Local is ancestor of remote -> silent fast-forward!
@@ -311,50 +345,65 @@ export class GitStorageTransport implements StorageTransport {
       } else {
         await this.repo.git.updateRef(`refs/heads/${branch}`, remoteCommit);
       }
-      return {
-        remoteName: this.remoteName,
-        transportKind: "git",
-        branch,
-        updated: true,
-        localCommit: remoteCommit,
+      return finishWithDeviceFold(
         remoteCommit,
-        diverged: false,
-        blobsDownloaded,
-        ...missingRemoteExtra,
-        message: `Fast-forwarded "${branch}" to ${remoteCommit.slice(0, 7)}.`,
-      };
+        true,
+        `Fast-forwarded "${branch}" to ${remoteCommit.slice(0, 7)}.`,
+      );
     }
 
     // Pristine empty device joining an existing remote repository -> safely adopt remote tip
     if (await canSafelyAdoptRemoteHistory(this.repo, localCommit, remoteCommit)) {
       await adoptRemoteBranchTip(this.repo, branch, remoteCommit);
-      return {
-        remoteName: this.remoteName,
-        transportKind: "git",
-        branch,
-        updated: true,
-        localCommit: remoteCommit,
+      return finishWithDeviceFold(
         remoteCommit,
-        diverged: false,
-        blobsDownloaded,
-        ...missingRemoteExtra,
-        message: `Joined remote repository: adopted ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}).`,
-      };
+        true,
+        `Joined remote repository: adopted ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}).`,
+      );
+    }
+
+    // True divergence -> automatically reconcile via structural 3-way merge when enabled
+    if (autoMerge) {
+      const currentBranch = await this.repo.git.getCurrentBranch();
+      if (currentBranch === branch) {
+        const remoteLabel = `${this.remoteName}/${branch}`;
+        const mergeRes = await reconcileBranches(this.repo, remoteCommit, {
+          oursBranch: branch,
+          theirsLabel: remoteLabel,
+        });
+        if (mergeRes.merged && mergeRes.mergeCommit) {
+          mergedRefs.push(remoteLabel);
+          conflictsAutoResolved += mergeRes.conflictsResolved;
+          return finishWithDeviceFold(mergeRes.mergeCommit, true, mergeRes.message);
+        }
+        if (mergeRes.skippedDirty) {
+          return buildPullResult({
+            updated: false,
+            localCommit,
+            remoteCommit,
+            diverged: true,
+            message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${remoteLabel} (${remoteCommit.slice(0, 7)}) have diverged (auto-merge skipped: uncommitted changes in repository). Commit changes and run "huma merge ${remoteLabel}".`,
+          });
+        }
+      } else {
+        return buildPullResult({
+          updated: false,
+          localCommit,
+          remoteCommit,
+          diverged: true,
+          message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged (auto-merge skipped: currently on "${currentBranch ?? "detached HEAD"}"). Switch to "${branch}" and run "huma merge ${this.remoteName}/${branch}".`,
+        });
+      }
     }
 
     // True divergence -> keep remote tracking ref updated & surface divergence for 3-way merge
-    return {
-      remoteName: this.remoteName,
-      transportKind: "git",
-      branch,
+    return buildPullResult({
       updated: false,
       localCommit,
       remoteCommit,
       diverged: true,
-      blobsDownloaded,
-      ...missingRemoteExtra,
       message: `Local "${branch}" (${localCommit.slice(0, 7)}) and ${this.remoteName}/${branch} (${remoteCommit.slice(0, 7)}) have diverged; run "huma merge ${this.remoteName}/${branch}".`,
-    };
+    });
   }
 
   async fetchBlobsForRef(

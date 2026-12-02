@@ -61,6 +61,8 @@ const enMessages = {
   "cmd.checkout.desc": "Restore a session into a target harness (or switch session branches)",
   "cmd.checkpoint.desc": "Create a named milestone commit and annotated tag",
   "cmd.branch.desc": "List, create, switch, or delete session branches",
+  "cmd.merge.desc":
+    "Merge another branch, remote ref, commit, or checkpoint with automatic structural conflict resolution",
   "cmd.log.desc": "Inspect session commit history, branches, and checkpoints",
   "cmd.diff.desc": "Show semantic diff of sessions, turns, artifacts, and context",
   "cmd.remote.desc":
@@ -263,7 +265,9 @@ const enMessages = {
   "sync.status.updated": "Updated",
   "sync.status.upToDate": "Up to date",
   "sync.deviceBranch": "  Device branch: ",
+  "sync.autoMerged": "  Auto-merged: ",
   "sync.extra.encrypted": "encrypted",
+  "sync.extra.conflictsResolved": "conflicts auto-resolved: {{count}}",
   "sync.extra.blobsUp": "blobs up: {{count}}",
   "sync.extra.blobsCached": "blobs cached: {{count}}",
   "sync.extra.blobsDown": "blobs down: {{count}}",
@@ -272,6 +276,20 @@ const enMessages = {
   "sync.divergedHint":
     'Heads diverged — local work is safely backed up on "{{branch}}". Run "huma merge" to reconcile.',
   "sync.committed": "Committed",
+
+  // Merge output
+  "merge.upToDate": "Already up to date with {{ref}} ({{sha}}).",
+  "merge.skippedDirty":
+    'Skipped merge: working tree has uncommitted changes. Run "huma commit" first.',
+  "merge.fastForwarded": "Fast-forwarded {{branch}} to {{ref}} ({{sha}})",
+  "merge.merged": "Merged {{ref}} into {{branch}} ({{sha}})",
+  "merge.dryRun": "Dry run — ready to merge {{ref}} into {{branch}} (no repository changes made)",
+  "merge.commits": "  Commits:   {{ours}} + {{theirs}}",
+  "merge.base": "  Base:      {{sha}}",
+  "merge.conflictsResolved": "  Conflicts: {{count}} auto-resolved",
+  "merge.sessionsUpdated": "  Sessions:  {{count}} updated ({{sessions}})",
+  "merge.sessionsUpdatedNone": "  Sessions:  0 updated",
+  "merge.recordsWritten": "  Records:   {{count}} MergeRecord(s) written",
 
   // Daemon output
   "daemon.running": "RUNNING",
@@ -506,6 +524,7 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.checkout.desc": "将会话还原至目标 Harness（或切换会话分支）",
   "cmd.checkpoint.desc": "创建命名里程碑提交与附注标签",
   "cmd.branch.desc": "列出、创建、切换或删除会话分支",
+  "cmd.merge.desc": "合并其他分支、远端引用、提交或里程碑（自动进行结构化冲突解决）",
   "cmd.log.desc": "查看会话提交历史、分支与里程碑",
   "cmd.diff.desc": "查看会话、轮次、产物与上下文的语义对比",
   "cmd.remote.desc":
@@ -698,7 +717,9 @@ const zhCNMessages: Record<MessageKey, string> = {
   "sync.status.updated": "已更新",
   "sync.status.upToDate": "已是最新",
   "sync.deviceBranch": "  设备分支：",
+  "sync.autoMerged": "  自动合并：",
   "sync.extra.encrypted": "已加密",
+  "sync.extra.conflictsResolved": "自动解决冲突：{{count}}",
   "sync.extra.blobsUp": "上传产物块：{{count}}",
   "sync.extra.blobsCached": "跳过已有产物块：{{count}}",
   "sync.extra.blobsDown": "下载产物块：{{count}}",
@@ -707,6 +728,19 @@ const zhCNMessages: Record<MessageKey, string> = {
   "sync.divergedHint":
     '分支出现分叉 — 本地提交已安全备份至 "{{branch}}"，请运行 "huma merge" 合并。',
   "sync.committed": "已提交",
+
+  // Merge output
+  "merge.upToDate": "当前已是最新，已包含 {{ref}}（{{sha}}）。",
+  "merge.skippedDirty": '已跳过合并：工作区存在未提交变更，请先运行 "huma commit"。',
+  "merge.fastForwarded": "已快进分支 {{branch}} 至 {{ref}}（{{sha}}）",
+  "merge.merged": "已将 {{ref}} 合并至 {{branch}}（{{sha}}）",
+  "merge.dryRun": "演练模式 — 可将 {{ref}} 合并至 {{branch}}（未修改仓库）",
+  "merge.commits": "  合并提交：{{ours}} + {{theirs}}",
+  "merge.base": "  共同祖先：{{sha}}",
+  "merge.conflictsResolved": "  冲突处理：自动解决 {{count}} 处",
+  "merge.sessionsUpdated": "  涉及会话：更新 {{count}} 个（{{sessions}}）",
+  "merge.sessionsUpdatedNone": "  涉及会话：更新 0 个",
+  "merge.recordsWritten": "  合并记录：已写入 {{count}} 份 MergeRecord",
 
   // Daemon output
   "daemon.running": "运行中",

@@ -206,4 +206,81 @@ describe("huma CLI Phase 1 end-to-end", () => {
     expect(helpRes.exitCode).toBe(0);
     expect(helpRes.stdout).toContain("-v, --version");
   });
+
+  test("executes huma merge <ref> with --dry-run, custom --message, and bilingual output", async () => {
+    const humaHome = createTempDir("huma-cli-merge-home-");
+    const harnessHome = createTempDir("huma-cli-merge-harness-");
+    const cwd = createTempDir("huma-cli-merge-cwd-");
+    const ctx = { humaHome, harnessHome, cwd };
+
+    expect((await runHuma(["init", "--device-id", "mac-cli"], ctx)).exitCode).toBe(0);
+    expect(
+      (await runHuma(["session", "new", "Merge CLI Session", "--global"], ctx)).exitCode,
+    ).toBe(0);
+    expect(
+      (
+        await runHuma(
+          ["session", "turn", "merge-cli-session", "Base turn", "--role", "user", "--global"],
+          ctx,
+        )
+      ).exitCode,
+    ).toBe(0);
+    expect((await runHuma(["commit", "--all", "-m", "Base commit"], ctx)).exitCode).toBe(0);
+
+    // Diverge on branch feat-b vs main
+    expect((await runHuma(["branch", "feat-b", "-c"], ctx)).exitCode).toBe(0);
+    expect(
+      (
+        await runHuma(
+          ["session", "turn", "merge-cli-session", "Branch B turn", "--role", "assistant", "--global"],
+          ctx,
+        )
+      ).exitCode,
+    ).toBe(0);
+    expect((await runHuma(["commit", "--all", "-m", "Branch B turn"], ctx)).exitCode).toBe(0);
+
+    expect((await runHuma(["branch", "-s", "main"], ctx)).exitCode).toBe(0);
+    expect(
+      (
+        await runHuma(
+          ["session", "turn", "merge-cli-session", "Main turn", "--role", "assistant", "--global"],
+          ctx,
+        )
+      ).exitCode,
+    ).toBe(0);
+    expect((await runHuma(["commit", "--all", "-m", "Main turn"], ctx)).exitCode).toBe(0);
+
+    // 1. Dry-run preview in Chinese (zh-CN)
+    const dryZh = await runHuma(["merge", "feat-b", "--dry-run", "--lang", "zh-CN"], ctx);
+    expect(dryZh.exitCode).toBe(0);
+    expect(dryZh.stdout).toContain("演练模式");
+    expect(dryZh.stdout).toContain("feat-b");
+
+    // 2. Real merge with custom --message and --json
+    const mergeJsonRes = await runHuma(
+      ["merge", "feat-b", "--message", "Custom CLI merge", "--json"],
+      ctx,
+    );
+    expect(mergeJsonRes.exitCode).toBe(0);
+    const mergeJson = JSON.parse(mergeJsonRes.stdout);
+    expect(mergeJson.status).toBe("merged");
+    expect(mergeJson.merged).toBe(true);
+    expect(mergeJson.mergeRecordsWritten).toHaveLength(1);
+
+    // 3. Re-running merge reports already up to date (both en and zh-CN)
+    const upToDateEn = await runHuma(["merge", "feat-b", "--lang", "en"], ctx);
+    expect(upToDateEn.exitCode).toBe(0);
+    expect(upToDateEn.stdout).toContain("Already up to date");
+
+    const upToDateZh = await runHuma(["merge", "feat-b", "--lang", "zh-CN"], ctx);
+    expect(upToDateZh.exitCode).toBe(0);
+    expect(upToDateZh.stdout).toContain("当前已是最新");
+
+    // 4. Verify merged session has all 3 turns + 1 MergeRecord
+    const showRes = await runHuma(["session", "show", "merge-cli-session", "--global", "--json"], ctx);
+    expect(showRes.exitCode).toBe(0);
+    const showJson = JSON.parse(showRes.stdout);
+    expect(showJson.turns).toHaveLength(3);
+    expect(showJson.merges).toHaveLength(1);
+  }, 15_000);
 });
