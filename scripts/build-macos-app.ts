@@ -2,8 +2,10 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -15,11 +17,110 @@ import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
 const APP_SOURCE_DIR = join(ROOT, "apps", "menubar-macos");
-const SWIFT_MAIN_PATH = join(APP_SOURCE_DIR, "Sources", "HumaBar", "main.swift");
+const SWIFT_SOURCES_DIR = join(APP_SOURCE_DIR, "Sources", "HumaBar");
 const INFO_PLIST_TEMPLATE_PATH = join(APP_SOURCE_DIR, "Info.plist");
 const ICON_GEN_SCRIPT_PATH = join(APP_SOURCE_DIR, "scripts", "generate-icon.swift");
 const CANONICAL_LOGO_PATH = join(ROOT, "assets", "logo.png");
 const BUILD_BINARY_SCRIPT_PATH = join(ROOT, "scripts", "build-binary.ts");
+
+function collectSwiftSourceFiles(dir: string): string[] {
+  const files = readdirSync(dir)
+    .filter((entry) => entry.endsWith(".swift"))
+    .sort()
+    .map((entry) => join(dir, entry));
+  if (files.length === 0) {
+    throw new Error(`No Swift source files found under ${dir}.`);
+  }
+  return files;
+}
+
+export function computeDirectorySizeBytes(dir: string): number {
+  let total = 0;
+  for (const entry of readdirSync(dir)) {
+    const fullPath = join(dir, entry);
+    const st = lstatSync(fullPath);
+    if (st.isSymbolicLink()) {
+      continue;
+    }
+    if (st.isDirectory()) {
+      total += computeDirectorySizeBytes(fullPath);
+    } else if (st.isFile()) {
+      total += st.size;
+    }
+  }
+  return total;
+}
+
+export function computeExplicitDmgSizeMb(bundleBytes: number): number {
+  const bundleMb = Math.ceil(bundleBytes / (1024 * 1024));
+  // Add generous filesystem & metadata headroom to avoid macOS Intel/arm64 ENOSPC on hdiutil create
+  return Math.max(bundleMb + 64, 96);
+}
+
+interface NotarizationConfig {
+  readonly signIdentity: string;
+  readonly notaryProfile?: string;
+  readonly appleId?: string;
+  readonly teamId?: string;
+  readonly appPassword?: string;
+}
+
+function readSigningAndNotarizationConfig(
+  env: Record<string, string | undefined> = process.env,
+): NotarizationConfig | null {
+  const signIdentity = env.MACOS_SIGN_IDENTITY?.trim();
+  if (!signIdentity) {
+    return null;
+  }
+  const notaryProfile = env.APPLE_NOTARY_PROFILE?.trim() || undefined;
+  const appleId = env.APPLE_ID?.trim() || undefined;
+  const teamId = env.APPLE_TEAM_ID?.trim() || undefined;
+  const appPassword =
+    env.APPLE_APP_PASSWORD?.trim() || env.APPLE_APP_SPECIFIC_PASSWORD?.trim() || undefined;
+  return {
+    signIdentity,
+    notaryProfile,
+    appleId,
+    teamId,
+    appPassword,
+  };
+}
+
+function hasNotarizationCredentials(cfg: NotarizationConfig | null): cfg is NotarizationConfig {
+  if (!cfg) return false;
+  if (cfg.notaryProfile) return true;
+  return Boolean(cfg.appleId && cfg.teamId && cfg.appPassword);
+}
+
+function stapleWithRetry(xcrun: string, targetPath: string, label: string): boolean {
+  const maxAttempts = 5;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const proc = Bun.spawnSync([xcrun, "stapler", "staple", targetPath], {
+      cwd: ROOT,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode === 0) {
+      return true;
+    }
+    const detail = (proc.stderr?.toString().trim() || proc.stdout?.toString().trim() || "").slice(
+      0,
+      300,
+    );
+    if (attempt >= maxAttempts) {
+      console.warn(
+        `      Warning: xcrun stapler staple (${label}) failed after ${maxAttempts} attempts (shipping unstapled; codesign remains valid): ${detail}`,
+      );
+      return false;
+    }
+    console.warn(
+      `      xcrun stapler staple (${label}) attempt ${attempt}/${maxAttempts} failed; retrying in ${attempt * 3}s...`,
+    );
+    Bun.sleepSync(attempt * 3_000);
+  }
+  return false;
+}
 
 export type MacOsArch = "arm64" | "x64";
 
@@ -162,8 +263,11 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
 
   const stagingRoot = mkdtempSync(join(tmpdir(), `huma-macos-app-${options.arch}-`));
   try {
-    // 1. Compile Swift AppKit Menu Bar app for target arch
-    console.log(`[1/6] Compiling Huma.app Swift binary (${swiftTarget})...`);
+    // 1. Compile all Swift AppKit Menu Bar sources for target arch
+    const swiftSources = collectSwiftSourceFiles(SWIFT_SOURCES_DIR);
+    console.log(
+      `[1/6] Compiling Huma.app Swift binary (${swiftTarget}, ${swiftSources.length} source files)...`,
+    );
     runChecked(
       [
         swiftc,
@@ -174,7 +278,7 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
         "AppKit",
         "-framework",
         "CoreGraphics",
-        SWIFT_MAIN_PATH,
+        ...swiftSources,
         "-o",
         appExecutablePath,
       ],
@@ -244,8 +348,15 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
     }
     chmodSync(bundledCliPath, 0o755);
 
-    // 5. Ad-hoc sign Huma.app and strictly verify signature
-    console.log("[5/6] Ad-hoc signing and verifying Huma.app...");
+    // 5. Sign Huma.app (Developer ID with hardened runtime if MACOS_SIGN_IDENTITY set, else ad-hoc) and verify
+    const signingConfig = readSigningAndNotarizationConfig();
+    if (signingConfig) {
+      console.log(
+        `[5/6] Signing Huma.app with Developer ID ("${signingConfig.signIdentity}") and verifying...`,
+      );
+    } else {
+      console.log("[5/6] Ad-hoc signing and verifying Huma.app...");
+    }
     if (existsSync("/usr/bin/xattr")) {
       // Clear any Finder/quarantine xattrs that can break codesign
       Bun.spawnSync(["/usr/bin/xattr", "-cr", appBundlePath], {
@@ -254,17 +365,47 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
         stderr: "ignore",
       });
     }
-    runChecked([codesign, "--force", "--sign", "-", bundledCliPath], "codesign bundled huma CLI");
-    runChecked(
-      [codesign, "--force", "--deep", "--sign", "-", appBundlePath],
-      "codesign Huma.app",
-    );
+    if (signingConfig) {
+      runChecked(
+        [
+          codesign,
+          "--force",
+          "--options",
+          "runtime",
+          "--timestamp",
+          "--sign",
+          signingConfig.signIdentity,
+          bundledCliPath,
+        ],
+        "codesign bundled huma CLI (Developer ID)",
+      );
+      runChecked(
+        [
+          codesign,
+          "--force",
+          "--deep",
+          "--options",
+          "runtime",
+          "--timestamp",
+          "--sign",
+          signingConfig.signIdentity,
+          appBundlePath,
+        ],
+        "codesign Huma.app (Developer ID)",
+      );
+    } else {
+      runChecked([codesign, "--force", "--sign", "-", bundledCliPath], "codesign bundled huma CLI");
+      runChecked(
+        [codesign, "--force", "--deep", "--sign", "-", appBundlePath],
+        "codesign Huma.app",
+      );
+    }
     runChecked(
       [codesign, "--verify", "--deep", "--strict", appBundlePath],
       "codesign --verify Huma.app",
     );
 
-    // 6. Package .zip and .dmg installers
+    // 6. Package .zip and .dmg installers (with explicit -size on hdiutil and optional notarization)
     const zipPath = join(outDir, `Huma-darwin-${options.arch}.zip`);
     rmSync(zipPath, { force: true });
     console.log(`[6/6] Packaging ${zipPath}...`);
@@ -284,7 +425,8 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
       runChecked([ditto, appBundlePath, stagedApp], "ditto stage Huma.app for DMG");
       symlinkSync("/Applications", join(dmgStagingDir, "Applications"));
 
-      console.log(`      Packaging ${dmgPath}...`);
+      const explicitSizeMb = computeExplicitDmgSizeMb(computeDirectorySizeBytes(dmgStagingDir));
+      console.log(`      Packaging ${dmgPath} (explicit size ${explicitSizeMb}m)...`);
       const maxDmgAttempts = 5;
       for (let attempt = 1; attempt <= maxDmgAttempts; attempt += 1) {
         rmSync(dmgPath, { force: true });
@@ -297,6 +439,8 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
               "Huma",
               "-srcfolder",
               dmgStagingDir,
+              "-size",
+              `${explicitSizeMb}m`,
               "-fs",
               "HFS+",
               "-ov",
@@ -319,6 +463,44 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
           Bun.sleepSync(attempt * 2_000);
         }
       }
+    }
+
+    // Optional Apple notarization & stapling when Developer ID + notary credentials are configured
+    if (hasNotarizationCredentials(signingConfig)) {
+      const xcrun = resolveTool("xcrun", "/usr/bin/xcrun");
+      const notaryTarget = dmgPath ?? zipPath;
+      console.log(`      Submitting ${notaryTarget} to Apple notarytool (--wait --timeout 30m)...`);
+      const notaryArgs = [xcrun, "notarytool", "submit", notaryTarget, "--wait", "--timeout", "30m"];
+      if (signingConfig.notaryProfile) {
+        notaryArgs.push("--keychain-profile", signingConfig.notaryProfile);
+      } else {
+        notaryArgs.push(
+          "--apple-id",
+          signingConfig.appleId!,
+          "--team-id",
+          signingConfig.teamId!,
+          "--password",
+          signingConfig.appPassword!,
+        );
+      }
+      runChecked(notaryArgs, "xcrun notarytool submit", { inheritOutput: true });
+
+      const appStapled = stapleWithRetry(xcrun, appBundlePath, "Huma.app");
+      if (dmgPath) {
+        stapleWithRetry(xcrun, dmgPath, "Huma.dmg");
+      }
+      if (appStapled) {
+        // Re-pack .zip so it includes the stapled notarization ticket inside Huma.app
+        rmSync(zipPath, { force: true });
+        runChecked(
+          [ditto, "-c", "-k", "--sequesterRsrc", "--keepParent", appBundlePath, zipPath],
+          "ditto re-package stapled zip",
+        );
+      }
+      runChecked(
+        [codesign, "--verify", "--deep", "--strict", appBundlePath],
+        "codesign --verify post-notarization Huma.app",
+      );
     }
 
     const zipSizeMb = (statSync(zipPath).size / (1024 * 1024)).toFixed(2);

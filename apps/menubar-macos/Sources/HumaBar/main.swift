@@ -8,6 +8,7 @@ import Foundation
 struct AppConfig: Sendable {
     static let bundleIdentifier = "dev.huma.menubar"
     static let daemonUserStoppedDefaultsKey = "huma.daemonUserStopped"
+    static let justUpdatedToVersionDefaultsKey = "huma.justUpdatedToVersion"
 
     let humaHome: String
     let explicitHumaBin: String?
@@ -17,12 +18,14 @@ struct AppConfig: Sendable {
     let bundledCliPath: String?
     let appExecutablePath: String
     let noAutoDaemon: Bool
+    let noAutoUpdateCheck: Bool
 
     var daemonStatePath: String { (humaHome as NSString).appendingPathComponent("daemon-state.json") }
     var daemonControlPath: String { (humaHome as NSString).appendingPathComponent("daemon-control.json") }
     var daemonPidPath: String { (humaHome as NSString).appendingPathComponent("daemon.pid") }
     var daemonLogPath: String { (humaHome as NSString).appendingPathComponent("daemon.log") }
     var appLogPath: String { (humaHome as NSString).appendingPathComponent("huma-app.log") }
+    var relaunchLogPath: String { (humaHome as NSString).appendingPathComponent("relaunch.log") }
     var configPath: String { (humaHome as NSString).appendingPathComponent("config.json") }
     var updateCachePath: String { (humaHome as NSString).appendingPathComponent("update-check.json") }
 
@@ -149,6 +152,12 @@ struct AppConfig: Sendable {
         let noAutoDaemon = args.contains("--no-auto-daemon")
             || env["HUMA_APP_NO_AUTO_DAEMON"] == "1"
 
+        let noUpdateEnv = env["HUMA_NO_UPDATE_CHECK"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let noAutoUpdateCheck = args.contains("--no-auto-update-check")
+            || noUpdateEnv == "1"
+            || noUpdateEnv == "true"
+            || noUpdateEnv == "yes"
+
         return AppConfig(
             humaHome: home,
             explicitHumaBin: explicitBin,
@@ -157,7 +166,8 @@ struct AppConfig: Sendable {
             currentVersion: version,
             bundledCliPath: bundledCliPath,
             appExecutablePath: executablePath,
-            noAutoDaemon: noAutoDaemon
+            noAutoDaemon: noAutoDaemon,
+            noAutoUpdateCheck: noAutoUpdateCheck
         )
     }
 }
@@ -209,6 +219,9 @@ struct UpdateCheckModel: Decodable, Sendable {
     let latestVersion: String?
     let tagName: String?
     let releaseUrl: String?
+    let releaseNotes: String?
+    let highlights: [String]?
+    let publishedAt: String?
 }
 
 struct SessionMetaModel: Decodable, Sendable {
@@ -347,11 +360,139 @@ struct L10n: Sendable {
     var refreshSessions: String { isZh ? "刷新会话列表" : "Refresh Sessions" }
 
     func updateAvailable(_ ver: String) -> String {
-        let display = ver.hasPrefix("v") ? ver : "v\(ver)"
-        return isZh ? "发现新版本：\(display)" : "Update Available: \(display)"
+        let display = displayVersion(ver)
+        return isZh ? "发现新版本 \(display)…" : "Update Available: \(display)…"
     }
 
     var checkForUpdates: String { isZh ? "检查更新…" : "Check for Updates…" }
+    var checkingForUpdates: String { isZh ? "正在检查更新…" : "Checking for updates…" }
+
+    func downloadingUpdate(_ ver: String, percent: Int?) -> String {
+        let display = displayVersion(ver)
+        if let pct = percent {
+            let clamped = min(100, max(0, pct))
+            return isZh ? "正在下载 \(display) (\(clamped)%)…" : "Downloading \(display) (\(clamped)%)…"
+        }
+        return isZh ? "正在下载 \(display)…" : "Downloading \(display)…"
+    }
+
+    func menuDownloadingUpdate(_ snapshot: DownloadProgressSnapshot) -> String {
+        let display = displayVersion(snapshot.version)
+        var detailParts: [String] = []
+        if let pct = snapshot.percent {
+            detailParts.append("\(min(100, max(0, pct)))%")
+        }
+        let speed = formatTransferSpeed(snapshot.bytesPerSecond)
+        if !speed.isEmpty {
+            detailParts.append(speed)
+        }
+        if !detailParts.isEmpty {
+            let detail = detailParts.joined(separator: " · ")
+            return isZh ? "正在下载 \(display) (\(detail))…" : "Downloading \(display) (\(detail))…"
+        }
+        return isZh ? "正在下载 \(display)…" : "Downloading \(display)…"
+    }
+
+    func reconnectingUpdate(attempt: Int, maxAttempts: Int) -> String {
+        isZh ? "正在重连 (\(attempt)/\(maxAttempts))…" : "Reconnecting (\(attempt)/\(maxAttempts))…"
+    }
+
+    var verifyingSha256: String { isZh ? "正在校验 SHA-256…" : "Verifying SHA-256…" }
+    var unpackingUpdate: String { isZh ? "正在解压并验证…" : "Unpacking & Verifying…" }
+    var installingAndRelaunching: String { isZh ? "正在安装并重启…" : "Installing & Relaunching…" }
+
+    func menuRestartToUpdate(_ ver: String) -> String {
+        let display = displayVersion(ver)
+        return isZh ? "重启以更新到 \(display)" : "Restart to Update to \(display)"
+    }
+
+    func menuVersionFooter(_ ver: String) -> String {
+        "Huma \(displayVersion(ver))"
+    }
+
+    func updatedToVersionBanner(_ ver: String) -> String {
+        let display = displayVersion(ver)
+        return isZh ? "已更新至 \(display)" : "Updated to \(display)"
+    }
+
+    // Update Window UI strings
+    var updateWindowTitle: String { isZh ? "Huma 软件更新" : "Huma Software Update" }
+    var windowCheckingTitle: String { isZh ? "正在检查新版本…" : "Checking for updates…" }
+    var windowUpToDateTitle: String { isZh ? "当前已是最新版本" : "Huma is up to date" }
+
+    func windowLastChecked(_ rel: String) -> String {
+        isZh ? "上次检查：\(rel)" : "Last checked: \(rel)"
+    }
+
+    var windowCheckAgainButton: String { isZh ? "重新检查" : "Check Again" }
+    var windowRemindIn3DaysButton: String { isZh ? "3 天后提醒" : "Remind in 3 Days" }
+    var windowSkipVersionButton: String { isZh ? "跳过此版本" : "Skip Version" }
+    var windowDownloadAndInstallButton: String { isZh ? "下载并安装" : "Download & Install" }
+    var windowOpenBrowserEscapeButton: String { isZh ? "在浏览器打开下载页" : "Open Release Page" }
+    var cancelButton: String { isZh ? "取消" : "Cancel" }
+    var windowPhaseDownloadingSub: String {
+        isZh ? "支持 HTTP 断点续传与网络波动自动重连。" : "Resumable download with automatic reconnect."
+    }
+    var windowPhaseReconnectingSub: String {
+        isZh ? "连接已中断，正在从已下载断点自动恢复…" : "Connection dropped; resuming from last byte…"
+    }
+    var windowPhaseVerifyingSub: String {
+        isZh ? "正在校验 SHA-256 摘要以确保安装包完整无篡改…" : "Verifying SHA-256 checksum against signed manifest…"
+    }
+    var windowPhaseUnpackingSub: String {
+        isZh ? "正在解压安装包并校验代码签名与包结构…" : "Unpacking archive and verifying code signature…"
+    }
+
+    func windowReadyToRestartTitle(_ ver: String) -> String {
+        let display = displayVersion(ver)
+        return isZh ? "\(display) 已就绪，重启后生效" : "\(display) is Ready to Install"
+    }
+
+    var windowDaemonBusyNotice: String {
+        isZh
+            ? "后台守护进程正在同步或上传会话。立即重启会优雅交接并在新版本启动后自动继续。"
+            : "Huma daemon is actively syncing/uploading. Restarting will cleanly hand off and resume on launch."
+    }
+
+    var windowLaterInstallOnQuitButton: String { isZh ? "稍后（退出时自动安装）" : "Later (Install on Quit)" }
+    var windowRestartToUpdateButton: String { isZh ? "立即重启并更新" : "Restart to Update" }
+    var windowOpenApplicationsButton: String { isZh ? "打开「应用程序」" : "Open Applications" }
+
+    var prefsHeader: String { isZh ? "更新偏好设置" : "Update Preferences" }
+    var prefsAutoCheck: String { isZh ? "自动检查更新" : "Automatically check for updates" }
+    func prefsIntervalOption(hours: Int) -> String {
+        isZh ? "每 \(hours) 小时" : "Every \(hours)h"
+    }
+    var prefsAutoDownload: String { isZh ? "后台自动下载更新" : "Download updates automatically in background" }
+    var prefsMirrorLabel: String { isZh ? "下载镜像" : "Download Mirror" }
+    var prefsMirrorPlaceholder: String { isZh ? "https://...（可选）" : "https://... (optional)" }
+    var prefsApplyButton: String { isZh ? "应用" : "Apply" }
+    var prefsMirrorInvalidError: String {
+        isZh ? "请输入有效的 HTTPS 镜像地址（不含用户名和密码）。" : "Enter a valid HTTPS mirror URL (without credentials)."
+    }
+
+    var noReleaseNotes: String {
+        isZh ? "该版本暂未提供更新说明。" : "No release notes provided for this version."
+    }
+
+    var installAndRelaunchButton: String { isZh ? "立即更新并重启" : "Install & Relaunch" }
+    var laterButton: String { isZh ? "稍后" : "Later" }
+    var releaseNotesButton: String { isZh ? "查看发布页" : "Release Page" }
+    var openReleasesButton: String { isZh ? "查看发布页" : "Open Release Page" }
+    var retryButton: String { isZh ? "重试" : "Retry" }
+    var closeButton: String { isZh ? "关闭" : "Close" }
+    var okButton: String { isZh ? "好" : "OK" }
+    var updateCheckFailedTitle: String { isZh ? "检查更新失败" : "Update Check Failed" }
+    var updateInstallFailedTitle: String { isZh ? "更新 Huma 失败" : "Update Failed" }
+    var cannotUpdateInPlaceTitle: String { isZh ? "无法在当前位置直接更新" : "Cannot Update in Current Location" }
+
+    private func displayVersion(_ ver: String) -> String {
+        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return "v\(trimmed.dropFirst())"
+        }
+        return "v\(trimmed)"
+    }
     var launchAtLogin: String { isZh ? "开机自启动" : "Launch at Login" }
     var launchAtLoginEnabled: String { isZh ? "已开启开机自启动" : "Launch at Login enabled" }
     var launchAtLoginDisabled: String { isZh ? "已关闭开机自启动" : "Launch at Login disabled" }
@@ -413,25 +554,147 @@ func decodeJsonFile<T: Decodable>(_ path: String, as type: T.Type) -> T? {
     return try? JSONDecoder().decode(type, from: data)
 }
 
-func parseSemverTuple(_ raw: String) -> (Int, Int, Int)? {
-    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    if s.hasPrefix("v") || s.hasPrefix("V") {
-        s.removeFirst()
+enum SemverPrereleaseIdentifier: Equatable, Comparable, Sendable {
+    case number(Int)
+    case text(String)
+
+    static func < (lhs: SemverPrereleaseIdentifier, rhs: SemverPrereleaseIdentifier) -> Bool {
+        switch (lhs, rhs) {
+        case (.number(let a), .number(let b)):
+            return a < b
+        case (.number, .text):
+            return true
+        case (.text, .number):
+            return false
+        case (.text(let a), .text(let b)):
+            return a < b
+        }
     }
-    if let dashIdx = s.firstIndex(of: "-") {
-        s = String(s[..<dashIdx])
+}
+
+struct ParsedSemver: Equatable, Comparable, Sendable {
+    let major: Int
+    let minor: Int
+    let patch: Int
+    let prerelease: [SemverPrereleaseIdentifier]
+    let build: [String]
+    let normalized: String
+
+    static func < (lhs: ParsedSemver, rhs: ParsedSemver) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+
+        let lPre = lhs.prerelease
+        let rPre = rhs.prerelease
+        if lPre.isEmpty && rPre.isEmpty { return false }
+        if lPre.isEmpty && !rPre.isEmpty { return false }
+        if !lPre.isEmpty && rPre.isEmpty { return true }
+
+        let maxCount = max(lPre.count, rPre.count)
+        for i in 0..<maxCount {
+            if i >= lPre.count { return true }
+            if i >= rPre.count { return false }
+            if lPre[i] != rPre[i] {
+                return lPre[i] < rPre[i]
+            }
+        }
+        return false
     }
-    if let plusIdx = s.firstIndex(of: "+") {
-        s = String(s[..<plusIdx])
+
+    static func == (lhs: ParsedSemver, rhs: ParsedSemver) -> Bool {
+        // SemVer 2.0.0 section 10: build metadata does not affect precedence
+        return lhs.major == rhs.major
+            && lhs.minor == rhs.minor
+            && lhs.patch == rhs.patch
+            && lhs.prerelease == rhs.prerelease
     }
-    let parts = s.split(separator: ".")
-    guard parts.count >= 3,
-          let major = Int(parts[0]),
-          let minor = Int(parts[1]),
-          let patch = Int(parts[2]) else {
+}
+
+func parseSemver(_ raw: String) -> ParsedSemver? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pattern = #"^[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"#
+    guard let regex = try? NSRegularExpression(pattern: pattern),
+          let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+          match.numberOfRanges >= 4,
+          let majorRange = Range(match.range(at: 1), in: trimmed),
+          let minorRange = Range(match.range(at: 2), in: trimmed),
+          let patchRange = Range(match.range(at: 3), in: trimmed),
+          let major = Int(trimmed[majorRange]),
+          let minor = Int(trimmed[minorRange]),
+          let patch = Int(trimmed[patchRange]) else {
         return nil
     }
-    return (major, minor, patch)
+
+    var prereleaseRaw: String? = nil
+    var prerelease: [SemverPrereleaseIdentifier] = []
+    if match.numberOfRanges > 4 && match.range(at: 4).location != NSNotFound,
+       let preRange = Range(match.range(at: 4), in: trimmed) {
+        let preStr = String(trimmed[preRange])
+        prereleaseRaw = preStr
+        prerelease = preStr.split(separator: ".").map { part in
+            let s = String(part)
+            if s.allSatisfy({ $0 >= "0" && $0 <= "9" }), let num = Int(s) {
+                return .number(num)
+            }
+            return .text(s)
+        }
+    }
+
+    var buildRaw: String? = nil
+    var build: [String] = []
+    if match.numberOfRanges > 5 && match.range(at: 5).location != NSNotFound,
+       let buildRange = Range(match.range(at: 5), in: trimmed) {
+        let bStr = String(trimmed[buildRange])
+        buildRaw = bStr
+        build = bStr.split(separator: ".").map(String.init)
+    }
+
+    var normalized = "\(major).\(minor).\(patch)"
+    if let pre = prereleaseRaw {
+        normalized += "-\(pre)"
+    }
+    if let b = buildRaw {
+        normalized += "+\(b)"
+    }
+
+    return ParsedSemver(
+        major: major,
+        minor: minor,
+        patch: patch,
+        prerelease: prerelease,
+        build: build,
+        normalized: normalized
+    )
+}
+
+func isValidSemver(_ raw: String) -> Bool {
+    return parseSemver(raw) != nil
+}
+
+func normalizeSemver(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let parsed = parseSemver(trimmed) {
+        return parsed.normalized
+    }
+    if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+        return String(trimmed.dropFirst())
+    }
+    return trimmed
+}
+
+func compareSemver(_ a: String, _ b: String) -> Int? {
+    guard let va = parseSemver(a), let vb = parseSemver(b) else {
+        return nil
+    }
+    if va < vb { return -1 }
+    if vb < va { return 1 }
+    return 0
+}
+
+func parseSemverTuple(_ raw: String) -> (Int, Int, Int)? {
+    guard let parsed = parseSemver(raw) else { return nil }
+    return (parsed.major, parsed.minor, parsed.patch)
 }
 
 func parseVersionOutput(_ output: String) -> String? {
@@ -439,22 +702,18 @@ func parseVersionOutput(_ output: String) -> String? {
     guard !trimmed.isEmpty else { return nil }
     for token in trimmed.split(whereSeparator: { $0.isWhitespace }) {
         let candidate = String(token)
-        if parseSemverTuple(candidate) != nil {
-            return candidate.hasPrefix("v") || candidate.hasPrefix("V")
-                ? String(candidate.dropFirst())
-                : candidate
+        if let parsed = parseSemver(candidate) {
+            return parsed.normalized
         }
     }
     return nil
 }
 
 func isVersionNewer(_ candidate: String, than current: String) -> Bool {
-    guard let c = parseSemverTuple(candidate), let cur = parseSemverTuple(current) else {
+    guard let cmp = compareSemver(candidate, current) else {
         return false
     }
-    if c.0 != cur.0 { return c.0 > cur.0 }
-    if c.1 != cur.1 { return c.1 > cur.1 }
-    return c.2 > cur.2
+    return cmp > 0
 }
 
 func resolveHumaBinPath(
@@ -588,6 +847,8 @@ func buildStandaloneLaunchAgentPlistXml(
         "    <key>SuccessfulExit</key>",
         "    <false/>",
         "  </dict>",
+        "  <key>AbandonProcessGroup</key>",
+        "  <true/>",
         "  <key>ThrottleInterval</key>",
         "  <integer>10</integer>",
         "  <key>ProcessType</key>",
@@ -618,6 +879,87 @@ func buildStandaloneLaunchAgentPlistXml(
         "</plist>",
     ])
     return lines.joined(separator: "\n") + "\n"
+}
+
+@discardableResult
+func migrateLegacyLaunchAgentPlistIfNeeded(
+    plistPath: String,
+    expectedLabel: String = "dev.huma.menubar"
+) -> Bool {
+    var st = stat()
+    guard lstat(plistPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+        return false
+    }
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+          let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+          var dict = raw as? [String: Any],
+          (dict["Label"] as? String) == expectedLabel else {
+        return false
+    }
+    if (dict["AbandonProcessGroup"] as? Bool) == true {
+        return false
+    }
+    dict["AbandonProcessGroup"] = true
+    guard let updatedData = try? PropertyListSerialization.data(
+        fromPropertyList: dict,
+        format: .xml,
+        options: 0
+    ) else {
+        return false
+    }
+
+    let parentDir = (plistPath as NSString).deletingLastPathComponent
+    var dirStat = stat()
+    guard lstat(parentDir, &dirStat) == 0, (dirStat.st_mode & S_IFMT) == S_IFDIR else {
+        return false
+    }
+
+    let tmpName = ".huma-launchagent.tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)"
+    let tmpPath = (parentDir as NSString).appendingPathComponent(tmpName)
+    let fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+    guard fd >= 0 else { return false }
+
+    var succeeded = false
+    defer {
+        close(fd)
+        if !succeeded {
+            unlink(tmpPath)
+        }
+    }
+
+    let wroteAll: Bool = updatedData.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return false }
+        var total = 0
+        while total < rawBuf.count {
+            let n = Darwin.write(fd, base.advanced(by: total), rawBuf.count - total)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            total += n
+        }
+        return true
+    }
+    guard wroteAll, rename(tmpPath, plistPath) == 0 else {
+        return false
+    }
+    succeeded = true
+    return true
+}
+
+func shouldDisplayPostUpdateBanner(
+    justUpdatedToVersion: String?,
+    currentVersion: String
+) -> String? {
+    guard let raw = justUpdatedToVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty,
+          isValidSemver(raw),
+          isValidSemver(currentVersion) else {
+        return nil
+    }
+    let expected = normalizeSemver(raw)
+    let actual = normalizeSemver(currentVersion)
+    return (actual == expected) ? expected : nil
 }
 
 enum CliInstallError: Error, LocalizedError {
@@ -785,9 +1127,12 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     private let config: AppConfig
+    private let updater: AppUpdater
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var pollTimer: Timer?
+    private var backgroundUpdateTimer: Timer?
+    private var launchUpdateCheckWorkItem: DispatchWorkItem?
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
 
@@ -800,6 +1145,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     private var daemonRunning = false
     private var humaConfig: HumaConfigModel?
     private var updateCache: UpdateCheckModel?
+    private var latestReleaseInfo: AppUpdateReleaseInfo?
     private var autostartInstalled = false
     private var recentSessions: [SessionSummaryModel] = []
     private var sessionsLoadedOnce = false
@@ -812,16 +1158,52 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     private var lastLocalCliCheckAt: Date = .distantPast
 
     private var busyAction = false
+    private var updatePhase: AppUpdateProgressPhase?
+    private var stagedUpdate: StagedAppUpdate?
+    private var updatePreferences: UpdatePreferences = UpdatePreferences()
+    private var activeDownloadCancellation: UpdateCancellationToken?
+    private var updateWindowController: UpdateWindowController?
+    private var updateWindowState: UpdateWindowState = .checking
+    private var updateCheckInFlight = false
+    private var promoteCheckToInteractive = false
+    private var isShowingUpdateAlert = false
+    private var isMenuOpen = false
+    private var needsMenuRebuildOnClose = false
+    private weak var liveStatusLineItem: NSMenuItem?
+    private weak var liveUpdateActionItem: NSMenuItem?
     private var temporaryBanner: String?
     private var bannerClearWorkItem: DispatchWorkItem?
 
     init(config: AppConfig) {
         self.config = config
+        self.updater = AppUpdater(config: config)
         super.init()
+    }
+
+    private var isUpdateBusy: Bool {
+        guard let phase = updatePhase else { return false }
+        if case .readyToRestart = phase {
+            return false
+        }
+        return true
+    }
+
+    private var isInstallingUpdateNow: Bool {
+        if case .installing = updatePhase { return true }
+        return false
+    }
+
+    private func isDaemonActivelySyncing() -> Bool {
+        if busyAction { return true }
+        guard daemonRunning else { return false }
+        let phase = daemonState?.phase ?? "idle"
+        return phase == "uploading" || phase == "snapshotting"
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installSignalHandlers()
+
+        updatePreferences = UpdatePreferencesStore.load(configPath: config.configPath)
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.menu = menu
@@ -832,9 +1214,21 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         refreshLocalFiles()
         rebuildMenu()
 
+        let plistPath = config.launchAgentMenubarPlistPath
+        let bundleURL = Bundle.main.bundleURL
+        DispatchQueue.global(qos: .utility).async {
+            _ = migrateLegacyLaunchAgentPlistIfNeeded(
+                plistPath: plistPath,
+                expectedLabel: AppConfig.bundleIdentifier
+            )
+            _ = AppUpdater.cleanupRetiredBundles(forBundleURL: bundleURL)
+        }
+
+        consumePostUpdateBannerIfNeeded()
         ensureDaemonStartedOnLaunch()
         refreshSessionsInBackground(force: true)
         refreshLocalCliStatusInBackground(force: true)
+        scheduleAutomaticUpdateChecks()
 
         pollTimer = Timer.scheduledTimer(
             timeInterval: 2.0,
@@ -847,9 +1241,14 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
+        backgroundUpdateTimer?.invalidate()
+        launchUpdateCheckWorkItem?.cancel()
+        activeDownloadCancellation?.cancel()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        needsMenuRebuildOnClose = false
         refreshLocalFiles()
         rebuildMenu()
         if Date().timeIntervalSince(lastSessionsFetchAt) > 15.0 {
@@ -860,12 +1259,96 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         }
     }
 
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        if needsMenuRebuildOnClose {
+            needsMenuRebuildOnClose = false
+            rebuildMenu()
+        }
+    }
+
+    private func scheduleMenuRebuild() {
+        if isMenuOpen {
+            needsMenuRebuildOnClose = true
+            updateStatusBarButton()
+        } else {
+            rebuildMenu()
+        }
+    }
+
     @objc private func handlePollTimer(_ timer: Timer) {
         refreshLocalFiles()
         updateStatusBarButton()
+        if let staged = stagedUpdate,
+           let win = updateWindowController,
+           win.window?.isVisible == true,
+           case .readyToRestart = updateWindowState {
+            let l10n = currentL10n()
+            let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+            syncUpdateWindow(state: .readyToRestart(
+                staged: staged,
+                currentVersion: config.currentVersion,
+                localizedNotes: notes,
+                daemonSyncing: isDaemonActivelySyncing()
+            ))
+        }
         if Date().timeIntervalSince(lastSessionsFetchAt) > 60.0 {
             refreshSessionsInBackground(force: false)
         }
+    }
+
+    private func consumePostUpdateBannerIfNeeded() {
+        let defaults = UserDefaults.standard
+        let stored = defaults.string(forKey: AppConfig.justUpdatedToVersionDefaultsKey)
+        guard stored != nil else { return }
+        defaults.removeObject(forKey: AppConfig.justUpdatedToVersionDefaultsKey)
+        defaults.synchronize()
+
+        // Only display "Updated to vX.Y.Z" when the running bundle actually matches the target version
+        // (suppressing false positive banners after a rolled-back swap).
+        if let verifiedVersion = shouldDisplayPostUpdateBanner(
+            justUpdatedToVersion: stored,
+            currentVersion: config.currentVersion
+        ) {
+            showTemporaryBanner(currentL10n().updatedToVersionBanner(verifiedVersion), duration: 8.0)
+        }
+    }
+
+    private func scheduleAutomaticUpdateChecks() {
+        launchUpdateCheckWorkItem?.cancel()
+        backgroundUpdateTimer?.invalidate()
+        backgroundUpdateTimer = nil
+
+        guard !config.noAutoUpdateCheck, updatePreferences.autoCheck else { return }
+
+        let interval = updatePreferences.checkIntervalSeconds
+        let launchWork = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                guard self.updatePreferences.autoCheck else { return }
+                self.refreshLocalFiles()
+                if AppUpdater.isUpdateCacheStale(self.updateCache, interval: interval) {
+                    self.performUpdateCheck(interactive: false)
+                }
+            }
+        }
+        launchUpdateCheckWorkItem = launchWork
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + AppUpdater.launchCheckDelaySeconds,
+            execute: launchWork
+        )
+
+        backgroundUpdateTimer = Timer.scheduledTimer(
+            timeInterval: interval,
+            target: self,
+            selector: #selector(handlePeriodicUpdateCheckTimer(_:)),
+            userInfo: nil,
+            repeats: true
+        )
+    }
+
+    @objc private func handlePeriodicUpdateCheckTimer(_ timer: Timer) {
+        performUpdateCheck(interactive: false)
     }
 
     private func installSignalHandlers() {
@@ -982,13 +1465,43 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     guard let self = self else { return }
                     self.localCliChecking = false
                     self.localCliVersion = parsed
-                    self.rebuildMenu()
+                    self.scheduleMenuRebuild()
                 }
             }
         }
     }
 
+    private func updatePhaseLabel(_ phase: AppUpdateProgressPhase, l10n: L10n) -> (symbol: String, headline: String) {
+        switch phase {
+        case .checking:
+            return ("arrow.triangle.2.circlepath", l10n.checkingForUpdates)
+        case .downloading(let snapshot):
+            return ("arrow.down.circle", l10n.menuDownloadingUpdate(snapshot))
+        case .reconnecting(let snapshot):
+            return ("wifi.exclamationmark", l10n.reconnectingUpdate(attempt: snapshot.attempt, maxAttempts: snapshot.maxAttempts))
+        case .verifying:
+            return ("checkmark.shield", l10n.verifyingSha256)
+        case .unpacking:
+            return ("shippingbox", l10n.unpackingUpdate)
+        case .readyToRestart(let staged):
+            return ("checkmark.circle", l10n.menuRestartToUpdate(staged.release.version))
+        case .installing:
+            return ("arrow.clockwise.circle", l10n.installingAndRelaunching)
+        }
+    }
+
     private func computeStatusVisuals(l10n: L10n) -> (symbol: String, badge: StatusBadgeKind, headline: String) {
+        if let phase = updatePhase {
+            // Keep status bar calm when staged & waiting quietly for restart; show active badge during live transfer/install
+            switch phase {
+            case .readyToRestart:
+                break
+            default:
+                let phaseVisual = updatePhaseLabel(phase, l10n: l10n)
+                return (phaseVisual.symbol, .active, phaseVisual.headline)
+            }
+        }
+
         let sessionsCount = daemonState?.trackedSessionsCount ?? recentSessions.count
         let phase = daemonState?.phase ?? "idle"
         let paused = isDaemonPaused()
@@ -1172,25 +1685,75 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             button.appearsDisabled = false
         }
 
-        let tipSuffix = temporaryBanner ?? visuals.headline
+        let tipSuffix = (updatePhase != nil) ? visuals.headline : (temporaryBanner ?? visuals.headline)
         button.toolTip = "Huma — \(tipSuffix)"
     }
 
-    private func showTemporaryBanner(_ text: String) {
+    private func showTemporaryBanner(_ text: String, duration: TimeInterval = 4.0) {
         bannerClearWorkItem?.cancel()
         temporaryBanner = text
         updateStatusBarButton()
-        rebuildMenu()
+        scheduleMenuRebuild()
 
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 self?.temporaryBanner = nil
                 self?.updateStatusBarButton()
-                self?.rebuildMenu()
+                self?.scheduleMenuRebuild()
             }
         }
         bannerClearWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func updateLiveProgressUI() {
+        let l10n = currentL10n()
+        updateStatusBarButton()
+        if isMenuOpen, let phase = updatePhase {
+            let visual = updatePhaseLabel(phase, l10n: l10n)
+            if case .readyToRestart = phase {
+                needsMenuRebuildOnClose = true
+            } else {
+                liveStatusLineItem?.title = visual.headline
+                if let stateImg = NSImage(systemSymbolName: visual.symbol, accessibilityDescription: nil) {
+                    stateImg.isTemplate = true
+                    liveStatusLineItem?.image = stateImg
+                }
+            }
+            liveUpdateActionItem?.title = visual.headline
+            liveUpdateActionItem?.isEnabled = !isInstallingUpdateNow
+        } else {
+            scheduleMenuRebuild()
+        }
+    }
+
+    private func availableUpdateSummary() -> (version: String, tagName: String, releaseUrl: String?, releaseNotes: String?)? {
+        if let release = latestReleaseInfo,
+           isVersionNewer(release.version, than: config.currentVersion) {
+            return (release.version, release.tagName, release.htmlUrl, release.body)
+        }
+        if let latest = updateCache?.latestVersion,
+           isValidSemver(latest),
+           isVersionNewer(latest, than: config.currentVersion) {
+            let normalizedLatest = normalizeSemver(latest)
+            let safeTag: String
+            if let cachedTag = updateCache?.tagName?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isValidSemver(cachedTag),
+               !cachedTag.contains("/"),
+               !cachedTag.contains("\\"),
+               normalizeSemver(cachedTag) == normalizedLatest {
+                safeTag = cachedTag
+            } else {
+                safeTag = "v\(normalizedLatest)"
+            }
+            return (
+                normalizedLatest,
+                safeTag,
+                updateCache?.releaseUrl,
+                updateCache?.releaseNotes
+            )
+        }
+        return nil
     }
 
     private func rebuildMenu() {
@@ -1199,6 +1762,8 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         updateStatusBarButton()
 
         menu.removeAllItems()
+        liveStatusLineItem = nil
+        liveUpdateActionItem = nil
 
         // 1. Live Status Header
         let statusLine = NSMenuItem(title: visuals.headline, action: nil, keyEquivalent: "")
@@ -1208,6 +1773,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             statusLine.image = stateImg
         }
         menu.addItem(statusLine)
+        liveStatusLineItem = statusLine
 
         let remoteName = daemonState?.remoteName ?? humaConfig?.defaultRemote
         let remoteUrl = remoteName.flatMap { humaConfig?.remotes?[$0]?.url }
@@ -1247,7 +1813,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             keyEquivalent: "s"
         )
         syncItem.target = self
-        syncItem.isEnabled = !busyAction
+        syncItem.isEnabled = !busyAction && !isUpdateBusy
         menu.addItem(syncItem)
 
         // 4. Pause / Resume Auto-Sync
@@ -1258,7 +1824,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             keyEquivalent: "p"
         )
         pauseItem.target = self
-        pauseItem.isEnabled = !busyAction
+        pauseItem.isEnabled = !busyAction && !isUpdateBusy
         menu.addItem(pauseItem)
 
         menu.addItem(NSMenuItem.separator())
@@ -1314,16 +1880,40 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         sessionsMenuItem.submenu = sessionsSubmenu
         menu.addItem(sessionsMenuItem)
 
-        // 6. Update Available / Check for Updates
-        if let latest = updateCache?.latestVersion,
-           isVersionNewer(latest, than: config.currentVersion) {
+        // 6. Calm Dynamic Update Menu Item
+        if let staged = stagedUpdate {
+            let restartItem = NSMenuItem(
+                title: l10n.menuRestartToUpdate(staged.release.version),
+                action: #selector(handleRestartToUpdateFromMenu),
+                keyEquivalent: "u"
+            )
+            restartItem.target = self
+            restartItem.isEnabled = !isInstallingUpdateNow
+            menu.addItem(restartItem)
+            liveUpdateActionItem = restartItem
+        } else if let phase = updatePhase {
+            let phaseVisual = updatePhaseLabel(phase, l10n: l10n)
+            let canFocusWindow = !isInstallingUpdateNow
+            let progressItem = NSMenuItem(
+                title: phaseVisual.headline,
+                action: canFocusWindow ? #selector(handleFocusUpdateWindow) : nil,
+                keyEquivalent: ""
+            )
+            progressItem.target = canFocusWindow ? self : nil
+            progressItem.isEnabled = canFocusWindow
+            menu.addItem(progressItem)
+            liveUpdateActionItem = progressItem
+        } else if let available = availableUpdateSummary(),
+                  !updatePreferences.isVersionSkipped(available.version) {
             let updItem = NSMenuItem(
-                title: l10n.updateAvailable(updateCache?.tagName ?? latest),
+                title: l10n.updateAvailable(available.tagName),
                 action: #selector(handleRunUpdate),
                 keyEquivalent: "u"
             )
             updItem.target = self
+            updItem.isEnabled = !isShowingUpdateAlert && !isUpdateBusy
             menu.addItem(updItem)
+            liveUpdateActionItem = updItem
         } else {
             let checkItem = NSMenuItem(
                 title: l10n.checkForUpdates,
@@ -1331,7 +1921,9 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                 keyEquivalent: ""
             )
             checkItem.target = self
+            checkItem.isEnabled = !isShowingUpdateAlert && !isUpdateBusy
             menu.addItem(checkItem)
+            liveUpdateActionItem = checkItem
         }
 
         // 7. One-click Install / Update CLI to ~/.local/bin
@@ -1344,7 +1936,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                 keyEquivalent: ""
             )
             cliItem.target = self
-            cliItem.isEnabled = !busyAction
+            cliItem.isEnabled = !busyAction && !isUpdateBusy
             menu.addItem(cliItem)
         }
 
@@ -1358,6 +1950,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
         )
         loginItem.target = self
         loginItem.state = autostartInstalled ? .on : .off
+        loginItem.isEnabled = !isUpdateBusy
         menu.addItem(loginItem)
 
         // 9. Open Daemon Log
@@ -1376,12 +1969,20 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
             keyEquivalent: ""
         )
         daemonActionItem.target = self
-        daemonActionItem.isEnabled = !busyAction
+        daemonActionItem.isEnabled = !busyAction && !isUpdateBusy
         menu.addItem(daemonActionItem)
 
         menu.addItem(NSMenuItem.separator())
 
-        // 11. Quit Huma
+        // 11. Calm Version Footer & Quit Huma
+        let versionFooterItem = NSMenuItem(
+            title: l10n.menuVersionFooter(config.currentVersion),
+            action: nil,
+            keyEquivalent: ""
+        )
+        versionFooterItem.isEnabled = false
+        menu.addItem(versionFooterItem)
+
         let quitItem = NSMenuItem(
             title: l10n.quitApp,
             action: #selector(handleQuit),
@@ -1414,7 +2015,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                         self.busyAction = false
                     }
                     self.refreshLocalFiles()
-                    self.rebuildMenu()
+                    self.scheduleMenuRebuild()
                     onDone?()
                 }
             }
@@ -1492,7 +2093,7 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
                     if let list = finalSessions {
                         self.recentSessions = list
                     }
-                    self.rebuildMenu()
+                    self.scheduleMenuRebuild()
                 }
             }
         }
@@ -1563,24 +2164,647 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func handleCheckForUpdates() {
-        runHumaAction(["update", "--check", "--json"], markBusy: false)
+        openUpdateWindowAndCheck()
+    }
+
+    @objc private func handleFocusUpdateWindow() {
+        ensureUpdateWindow().showAndFocus()
+    }
+
+    @objc private func handleRestartToUpdateFromMenu() {
+        guard let staged = stagedUpdate, !isInstallingUpdateNow else {
+            openUpdateWindowAndCheck()
+            return
+        }
+        // If daemon is actively syncing/uploading, show the Update Window with amber notice so user confirms consciously
+        if isDaemonActivelySyncing() {
+            let l10n = currentL10n()
+            let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+            presentUpdateWindow(state: .readyToRestart(
+                staged: staged,
+                currentVersion: config.currentVersion,
+                localizedNotes: notes,
+                daemonSyncing: true
+            ))
+            return
+        }
+        applyStagedUpdateAndExit(staged: staged, relaunch: true)
     }
 
     @objc private func handleRunUpdate() {
-        let safeUrl = safeHttpsReleaseUrl(updateCache?.releaseUrl)
-        // If running from the bundled CLI inside Huma.app, always direct users to the official HTTPS release page
-        // so updating never mutates files inside the signed .app bundle.
-        if config.isUsingBundledCli() {
-            let releaseUrl = safeUrl ?? URL(string: "https://github.com/langchou/huma/releases/latest")!
-            NSWorkspace.shared.open(releaseUrl)
+        if let staged = stagedUpdate {
+            let l10n = currentL10n()
+            let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+            presentUpdateWindow(state: .readyToRestart(
+                staged: staged,
+                currentVersion: config.currentVersion,
+                localizedNotes: notes,
+                daemonSyncing: isDaemonActivelySyncing()
+            ))
             return
         }
-        openHumaCommandInTerminal(["update"], fallbackUrl: safeUrl) { [weak self] in
-            self?.runHumaAction(["update"])
+        guard !isUpdateBusy, !isShowingUpdateAlert else {
+            ensureUpdateWindow().showAndFocus()
+            return
+        }
+        let l10n = currentL10n()
+
+        if let release = latestReleaseInfo,
+           isVersionNewer(release.version, than: config.currentVersion) {
+            let notes = AppUpdater.extractLocalizedReleaseNotes(release.body, locale: l10n.locale)
+            presentUpdateWindow(state: .available(
+                currentVersion: config.currentVersion,
+                version: release.version,
+                tagName: release.tagName,
+                assetSizeBytes: release.assetSize(for: AppUpdater.targetZipAssetName),
+                releaseUrl: release.htmlUrl,
+                localizedNotes: notes
+            ))
+            return
+        }
+
+        if let available = availableUpdateSummary() {
+            let notes = available.releaseNotes.map {
+                AppUpdater.extractLocalizedReleaseNotes($0, locale: l10n.locale)
+            } ?? ""
+            presentUpdateWindow(state: .available(
+                currentVersion: config.currentVersion,
+                version: available.version,
+                tagName: available.tagName,
+                assetSizeBytes: nil,
+                releaseUrl: available.releaseUrl,
+                localizedNotes: notes
+            ))
+            return
+        }
+
+        openUpdateWindowAndCheck()
+    }
+
+    // MARK: - Native Dedicated Update Window & Background Staging Flow
+
+    private func openValidatedReleasesPage(_ candidateUrl: String?) {
+        let fallback = URL(string: "https://github.com/langchou/huma/releases/latest")!
+        let url = safeHttpsReleaseUrl(candidateUrl)
+            ?? safeHttpsReleaseUrl(updater.releasesPageUrl().absoluteString)
+            ?? fallback
+        NSWorkspace.shared.open(url)
+    }
+
+    private func ensureUpdateWindow() -> UpdateWindowController {
+        if let existing = updateWindowController {
+            return existing
+        }
+        let controller = UpdateWindowController(
+            currentVersion: config.currentVersion,
+            l10n: currentL10n(),
+            preferences: updatePreferences,
+            initialState: updateWindowState,
+            actions: UpdateWindowActions(
+                onCheckAgain: { [weak self] in
+                    self?.performUpdateCheck(interactive: true)
+                },
+                onDownloadAndInstall: { [weak self] in
+                    self?.handleWindowDownloadRequested()
+                },
+                onRemindInThreeDays: { [weak self] in
+                    self?.handleSnoozeUpdateForThreeDays()
+                },
+                onSkipVersion: { [weak self] ver in
+                    self?.handleSkipUpdateVersion(ver)
+                },
+                onCancelDownload: { [weak self] in
+                    self?.handleCancelActiveDownload()
+                },
+                onRestartToUpdate: { [weak self] in
+                    guard let self = self, let staged = self.stagedUpdate else { return }
+                    self.applyStagedUpdateAndExit(staged: staged, relaunch: true)
+                },
+                onInstallOnQuit: { [weak self] in
+                    guard let self = self else { return }
+                    self.scheduleMenuRebuild()
+                },
+                onOpenReleasePage: { [weak self] url in
+                    self?.openValidatedReleasesPage(url)
+                },
+                onOpenApplications: {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications"))
+                },
+                onRetry: { [weak self] in
+                    self?.handleWindowRetryRequested()
+                },
+                onPreferencesChanged: { [weak self] newPrefs in
+                    self?.handleUpdatePreferencesChanged(newPrefs)
+                }
+            )
+        )
+        updateWindowController = controller
+        return controller
+    }
+
+    private func syncUpdateWindow(state: UpdateWindowState) {
+        updateWindowState = state
+        updateWindowController?.update(
+            state: state,
+            l10n: currentL10n(),
+            preferences: updatePreferences
+        )
+    }
+
+    private func presentUpdateWindow(state: UpdateWindowState) {
+        let controller = ensureUpdateWindow()
+        updateWindowState = state
+        controller.update(state: state, l10n: currentL10n(), preferences: updatePreferences)
+        controller.showAndFocus()
+    }
+
+    private func openUpdateWindowAndCheck() {
+        if let staged = stagedUpdate {
+            let l10n = currentL10n()
+            let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+            presentUpdateWindow(state: .readyToRestart(
+                staged: staged,
+                currentVersion: config.currentVersion,
+                localizedNotes: notes,
+                daemonSyncing: isDaemonActivelySyncing()
+            ))
+            return
+        }
+        if isUpdateBusy {
+            ensureUpdateWindow().showAndFocus()
+            return
+        }
+        presentUpdateWindow(state: .checking)
+        performUpdateCheck(interactive: true)
+    }
+
+    private func handleSnoozeUpdateForThreeDays() {
+        updatePreferences.snoozeForThreeDays()
+        UpdatePreferencesStore.save(updatePreferences, configPath: config.configPath)
+        scheduleMenuRebuild()
+    }
+
+    private func handleSkipUpdateVersion(_ version: String) {
+        updatePreferences.skipVersion(version)
+        UpdatePreferencesStore.save(updatePreferences, configPath: config.configPath)
+        scheduleMenuRebuild()
+    }
+
+    private func handleCancelActiveDownload() {
+        activeDownloadCancellation?.cancel()
+    }
+
+    private func handleWindowDownloadRequested() {
+        if let staged = stagedUpdate {
+            let l10n = currentL10n()
+            let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+            presentUpdateWindow(state: .readyToRestart(
+                staged: staged,
+                currentVersion: config.currentVersion,
+                localizedNotes: notes,
+                daemonSyncing: isDaemonActivelySyncing()
+            ))
+            return
+        }
+        if let release = latestReleaseInfo,
+           isVersionNewer(release.version, than: config.currentVersion) {
+            startStagingDownload(
+                release: release,
+                version: release.version,
+                tagName: release.tagName,
+                releaseUrl: release.htmlUrl,
+                interactive: true
+            )
+            return
+        }
+        if let available = availableUpdateSummary() {
+            startStagingDownload(
+                release: nil,
+                version: available.version,
+                tagName: available.tagName,
+                releaseUrl: available.releaseUrl,
+                interactive: true
+            )
+            return
+        }
+        performUpdateCheck(interactive: true)
+    }
+
+    private func handleWindowRetryRequested() {
+        if let release = latestReleaseInfo,
+           isVersionNewer(release.version, than: config.currentVersion) {
+            startStagingDownload(
+                release: release,
+                version: release.version,
+                tagName: release.tagName,
+                releaseUrl: release.htmlUrl,
+                interactive: true
+            )
+        } else {
+            performUpdateCheck(interactive: true)
+        }
+    }
+
+    private func handleUpdatePreferencesChanged(_ newPrefs: UpdatePreferences) {
+        updatePreferences = newPrefs
+        UpdatePreferencesStore.save(newPrefs, configPath: config.configPath)
+        scheduleAutomaticUpdateChecks()
+        scheduleMenuRebuild()
+    }
+
+    private func performUpdateCheck(interactive: Bool) {
+        if interactive && isShowingUpdateAlert {
+            return
+        }
+        if !interactive && !updatePreferences.autoCheck {
+            return
+        }
+        if let phase = updatePhase, phase != .checking {
+            if case .readyToRestart = phase {
+                // Already staged a ready update; allow interactive focus
+                if interactive, let staged = stagedUpdate {
+                    let l10n = currentL10n()
+                    let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+                    presentUpdateWindow(state: .readyToRestart(
+                        staged: staged,
+                        currentVersion: config.currentVersion,
+                        localizedNotes: notes,
+                        daemonSyncing: isDaemonActivelySyncing()
+                    ))
+                }
+                return
+            }
+            if interactive {
+                ensureUpdateWindow().showAndFocus()
+            }
+            return
+        }
+
+        if interactive {
+            // Manual check explicitly overrides prior snooze/skip
+            if updatePreferences.snoozedUntil != nil || updatePreferences.skippedVersion != nil {
+                updatePreferences.clearSnoozeAndSkip()
+                UpdatePreferencesStore.save(updatePreferences, configPath: config.configPath)
+            }
+        }
+
+        if updateCheckInFlight {
+            if interactive {
+                promoteCheckToInteractive = true
+                updatePhase = .checking
+                presentUpdateWindow(state: .checking)
+                scheduleMenuRebuild()
+            }
+            return
+        }
+
+        updateCheckInFlight = true
+        promoteCheckToInteractive = interactive
+        if interactive {
+            updatePhase = .checking
+            presentUpdateWindow(state: .checking)
+            scheduleMenuRebuild()
+        }
+
+        let locale = currentL10n().locale
+        let updater = self.updater
+        let qos: DispatchQoS.QoSClass = interactive ? .userInitiated : .utility
+
+        DispatchQueue.global(qos: qos).async { [weak self] in
+            let outcome: Result<AppUpdateCheckResult, Error>
+            do {
+                let result = try updater.checkForUpdates(locale: locale, writeCache: true)
+                outcome = .success(result)
+            } catch {
+                outcome = .failure(error)
+            }
+
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    let shouldPrompt = self.promoteCheckToInteractive
+                    self.updateCheckInFlight = false
+                    self.promoteCheckToInteractive = false
+                    if self.updatePhase == .checking {
+                        self.updatePhase = nil
+                    }
+
+                    switch outcome {
+                    case .success(let checkResult):
+                        self.latestReleaseInfo = checkResult.release
+                        self.refreshLocalFiles()
+                        self.scheduleMenuRebuild()
+
+                        if checkResult.updateAvailable {
+                            // If we already staged this exact version, surface readyToRestart
+                            if let staged = self.stagedUpdate,
+                               normalizeSemver(staged.release.version) == normalizeSemver(checkResult.release.version) {
+                                self.updatePhase = .readyToRestart(staged)
+                                self.scheduleMenuRebuild()
+                                if shouldPrompt {
+                                    let l10n = self.currentL10n()
+                                    let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+                                    self.presentUpdateWindow(state: .readyToRestart(
+                                        staged: staged,
+                                        currentVersion: self.config.currentVersion,
+                                        localizedNotes: notes,
+                                        daemonSyncing: self.isDaemonActivelySyncing()
+                                    ))
+                                }
+                                return
+                            }
+
+                            if shouldPrompt {
+                                let l10n = self.currentL10n()
+                                let notes = AppUpdater.extractLocalizedReleaseNotes(
+                                    checkResult.release.body,
+                                    locale: l10n.locale
+                                )
+                                self.presentUpdateWindow(state: .available(
+                                    currentVersion: self.config.currentVersion,
+                                    version: checkResult.release.version,
+                                    tagName: checkResult.release.tagName,
+                                    assetSizeBytes: checkResult.release.assetSize(for: AppUpdater.targetZipAssetName),
+                                    releaseUrl: checkResult.release.htmlUrl,
+                                    localizedNotes: notes
+                                ))
+                            } else if self.updatePreferences.autoDownload,
+                                      self.updatePreferences.shouldAutoDownloadOrNotify(version: checkResult.release.version),
+                                      case .success = AppUpdater.validateTargetBundleUpdatable(Bundle.main.bundleURL) {
+                                // Calm background staging -> readyToRestart without interrupting user
+                                self.startStagingDownload(
+                                    release: checkResult.release,
+                                    version: checkResult.release.version,
+                                    tagName: checkResult.release.tagName,
+                                    releaseUrl: checkResult.release.htmlUrl,
+                                    interactive: false
+                                )
+                            }
+                        } else if shouldPrompt {
+                            self.presentUpdateWindow(state: .upToDate(
+                                currentVersion: checkResult.currentVersion,
+                                checkedAt: self.updateCache?.checkedAt
+                            ))
+                        }
+
+                    case .failure(let err):
+                        self.scheduleMenuRebuild()
+                        if shouldPrompt {
+                            let l10n = self.currentL10n()
+                            let detail: String
+                            if let updateErr = err as? AppUpdateError {
+                                detail = updateErr.localizedDescription(for: l10n.locale)
+                            } else {
+                                detail = err.localizedDescription
+                            }
+                            self.presentUpdateWindow(state: .error(
+                                message: detail,
+                                releaseUrl: self.updateCache?.releaseUrl
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func startStagingDownload(
+        release: AppUpdateReleaseInfo?,
+        version: String,
+        tagName: String,
+        releaseUrl: String?,
+        interactive: Bool
+    ) {
+        guard !isUpdateBusy else {
+            if interactive {
+                ensureUpdateWindow().showAndFocus()
+            }
+            return
+        }
+
+        let targetBundleURL = Bundle.main.bundleURL
+        if case .failure(let locationErr) = AppUpdater.validateTargetBundleUpdatable(targetBundleURL) {
+            if interactive {
+                let l10n = currentL10n()
+                if case .notUpdatableInPlace(let reason) = locationErr {
+                    presentUpdateWindow(state: .stuck(
+                        reason: reason,
+                        detail: locationErr.localizedDescription(for: l10n.locale),
+                        releaseUrl: releaseUrl
+                    ))
+                } else {
+                    presentUpdateWindow(state: .error(
+                        message: locationErr.localizedDescription(for: l10n.locale),
+                        releaseUrl: releaseUrl
+                    ))
+                }
+            }
+            return
+        }
+
+        let initialSnap = DownloadProgressSnapshot(
+            version: version,
+            bytesDownloaded: 0,
+            totalBytes: release?.assetSize(for: AppUpdater.targetZipAssetName),
+            bytesPerSecond: 0,
+            attempt: 1,
+            maxAttempts: updater.updaterEnv.retryBackoffSeconds.count + 1
+        )
+        let cancelToken = UpdateCancellationToken()
+        activeDownloadCancellation = cancelToken
+        updatePhase = .downloading(initialSnap)
+        if interactive || updateWindowController?.window?.isVisible == true {
+            syncUpdateWindow(state: .downloading(initialSnap, releaseUrl: releaseUrl))
+            if interactive {
+                ensureUpdateWindow().showAndFocus()
+            }
+        }
+        scheduleMenuRebuild()
+
+        let updater = self.updater
+        let currentVersion = config.currentVersion
+        let mirrorOverride = updatePreferences.mirror
+
+        DispatchQueue.global(qos: interactive ? .userInitiated : .utility).async { [weak self] in
+            do {
+                let resolvedRelease: AppUpdateReleaseInfo
+                if let existing = release, !existing.assets.isEmpty {
+                    resolvedRelease = existing
+                } else {
+                    resolvedRelease = try updater.fetchRelease(tag: tagName)
+                }
+
+                // Prevent version mismatch or downgrade via manipulated cache/tag metadata
+                try AppUpdater.validateReleaseUpgradeTarget(
+                    resolved: resolvedRelease,
+                    expectedVersion: version,
+                    currentVersion: currentVersion
+                )
+
+                let staged = try updater.stageAndVerifyUpdate(
+                    release: resolvedRelease,
+                    targetBundleURL: targetBundleURL,
+                    mirrorUrl: mirrorOverride,
+                    cancellationToken: cancelToken
+                ) { phase in
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self = self else { return }
+                            self.updatePhase = phase
+                            self.updateLiveProgressUI()
+                            switch phase {
+                            case .downloading(let snap):
+                                self.syncUpdateWindow(state: .downloading(snap, releaseUrl: resolvedRelease.htmlUrl))
+                            case .reconnecting(let snap):
+                                self.syncUpdateWindow(state: .reconnecting(snap, releaseUrl: resolvedRelease.htmlUrl))
+                            case .verifying(let ver):
+                                self.syncUpdateWindow(state: .verifying(version: ver, releaseUrl: resolvedRelease.htmlUrl))
+                            case .unpacking(let ver):
+                                self.syncUpdateWindow(state: .unpacking(version: ver, releaseUrl: resolvedRelease.htmlUrl))
+                            default:
+                                break
+                            }
+                        }
+                    }
+                }
+
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self = self else { return }
+                        self.activeDownloadCancellation = nil
+                        self.latestReleaseInfo = staged.release
+                        self.stagedUpdate = staged
+                        self.updatePhase = .readyToRestart(staged)
+                        self.scheduleMenuRebuild()
+
+                        let l10n = self.currentL10n()
+                        let notes = AppUpdater.extractLocalizedReleaseNotes(staged.release.body, locale: l10n.locale)
+                        let readyState = UpdateWindowState.readyToRestart(
+                            staged: staged,
+                            currentVersion: self.config.currentVersion,
+                            localizedNotes: notes,
+                            daemonSyncing: self.isDaemonActivelySyncing()
+                        )
+                        if interactive || self.updateWindowController?.window?.isVisible == true {
+                            self.syncUpdateWindow(state: readyState)
+                            if interactive {
+                                self.ensureUpdateWindow().showAndFocus()
+                            }
+                        } else {
+                            self.updateWindowState = readyState
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self = self else { return }
+                        self.activeDownloadCancellation = nil
+                        self.updatePhase = nil
+                        self.scheduleMenuRebuild()
+
+                        if let updateErr = error as? AppUpdateError, updateErr == .cancelled {
+                            let l10n = self.currentL10n()
+                            let notes = release.map { AppUpdater.extractLocalizedReleaseNotes($0.body, locale: l10n.locale) }
+                                ?? (self.updateCache?.releaseNotes.map { AppUpdater.extractLocalizedReleaseNotes($0, locale: l10n.locale) } ?? "")
+                            self.syncUpdateWindow(state: .available(
+                                currentVersion: self.config.currentVersion,
+                                version: version,
+                                tagName: tagName,
+                                assetSizeBytes: release?.assetSize(for: AppUpdater.targetZipAssetName),
+                                releaseUrl: releaseUrl,
+                                localizedNotes: notes
+                            ))
+                            return
+                        }
+
+                        if interactive || self.updateWindowController?.window?.isVisible == true {
+                            let l10n = self.currentL10n()
+                            let detail: String
+                            if let updateErr = error as? AppUpdateError {
+                                detail = updateErr.localizedDescription(for: l10n.locale)
+                            } else {
+                                detail = error.localizedDescription
+                            }
+                            self.presentUpdateWindow(state: .error(
+                                message: detail,
+                                releaseUrl: releaseUrl
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyStagedUpdateAndExit(staged: StagedAppUpdate, relaunch: Bool) {
+        guard !isInstallingUpdateNow else { return }
+        updatePhase = .installing(version: staged.release.version)
+        updateLiveProgressUI()
+
+        let updater = self.updater
+        let currentPid = ProcessInfo.processInfo.processIdentifier
+        let relaunchLog = config.relaunchLogPath
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // Best-effort sync ~/.local/bin/huma if already installed
+            _ = updater.syncInstalledCliBestEffort(stagedAppPath: staged.stagedAppPath)
+
+            // Stop running daemon cleanly WITHOUT setting daemonUserStoppedDefaultsKey
+            // so the relaunched new Huma.app immediately starts the updated daemon.
+            let stoppedDaemon = updater.stopRunningDaemonForUpdateHandoff()
+
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self = self else {
+                        if stoppedDaemon && relaunch {
+                            updater.restartDaemonBestEffort()
+                        }
+                        return
+                    }
+
+                    let defaults = UserDefaults.standard
+                    defaults.set(staged.release.version, forKey: AppConfig.justUpdatedToVersionDefaultsKey)
+                    defaults.synchronize()
+
+                    do {
+                        _ = try AppUpdater.spawnAtomicSwapHelper(
+                            currentPid: currentPid,
+                            targetAppPath: staged.targetAppPath,
+                            stagedAppPath: staged.stagedAppPath,
+                            stagingRootPath: staged.stagingRootPath,
+                            relaunchLogPath: relaunchLog,
+                            relaunch: relaunch
+                        )
+                        NSApplication.shared.terminate(nil)
+                    } catch {
+                        defaults.removeObject(forKey: AppConfig.justUpdatedToVersionDefaultsKey)
+                        defaults.synchronize()
+                        if stoppedDaemon && relaunch {
+                            updater.restartDaemonBestEffort()
+                        }
+                        if !relaunch {
+                            // User requested Quit: terminate cleanly even if quit-time swap failed
+                            NSApplication.shared.terminate(nil)
+                            return
+                        }
+                        self.updatePhase = .readyToRestart(staged)
+                        self.scheduleMenuRebuild()
+                        let l10n = self.currentL10n()
+                        let detail = (error as? AppUpdateError)?.localizedDescription(for: l10n.locale)
+                            ?? error.localizedDescription
+                        self.presentUpdateWindow(state: .error(
+                            message: detail,
+                            releaseUrl: staged.release.htmlUrl
+                        ))
+                    }
+                }
+            }
         }
     }
 
     @objc private func handleToggleAutostart() {
+        guard !isUpdateBusy else { return }
         let shouldEnable = !autostartInstalled
         let plistPath = config.launchAgentMenubarPlistPath
         let executablePath = config.appExecutablePath
@@ -1722,13 +2946,187 @@ final class HumaMenuBarController: NSObject, NSApplicationDelegate, NSMenuDelega
     }
 
     @objc private func handleQuit() {
+        // Quit-time silent install: if a verified update is already staged, swap it without relaunching
+        // so the next launch starts directly on the new version.
+        if let staged = stagedUpdate, !isInstallingUpdateNow {
+            applyStagedUpdateAndExit(staged: staged, relaunch: false)
+            return
+        }
         NSApplication.shared.terminate(nil)
     }
+}
+
+// MARK: - Headless Self-Update CLI Mode
+
+private struct SelfUpdateCheckCliOutput: Encodable {
+    let currentVersion: String
+    let latestVersion: String
+    let tagName: String
+    let updateAvailable: Bool
+    let releaseUrl: String
+    let localizedNotes: String
+    let highlights: [String]
+    let assetName: String
+    let cachePath: String
+}
+
+private struct SelfUpdateSwapCliOutput: Encodable {
+    let targetAppPath: String
+    let stagedAppPath: String
+    let stagingRootPath: String
+    let version: String
+    let tagName: String
+    let assetName: String
+    let sha256: String
+    let cliSynced: Bool
+    let relaunch: Bool
+}
+
+private func printCliJson<T: Encodable>(_ value: T) {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    if let data = try? encoder.encode(value),
+       let text = String(data: data, encoding: .utf8) {
+        print(text)
+        fflush(stdout)
+    }
+}
+
+private func runHeadlessSelfUpdateModeIfRequested() -> Int32? {
+    let args = CommandLine.arguments
+
+    func flagValue(_ name: String) -> String? {
+        guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    if args.contains("--self-update-check") {
+        let config = AppConfig.parse()
+        let humaConfig = decodeJsonFile(config.configPath, as: HumaConfigModel.self)
+        let locale = AppLocale.detect(configLanguage: humaConfig?.language)
+        let updater = AppUpdater(config: config)
+        do {
+            let result = try updater.checkForUpdates(locale: locale, writeCache: true)
+            let output = SelfUpdateCheckCliOutput(
+                currentVersion: result.currentVersion,
+                latestVersion: result.release.version,
+                tagName: result.release.tagName,
+                updateAvailable: result.updateAvailable,
+                releaseUrl: result.release.htmlUrl,
+                localizedNotes: result.localizedNotes,
+                highlights: result.highlights,
+                assetName: AppUpdater.targetZipAssetName,
+                cachePath: config.updateCachePath
+            )
+            printCliJson(output)
+            return 0
+        } catch let err as AppUpdateError {
+            fputs("ERROR: \(err.localizedDescription(for: locale))\n", stderr)
+            fflush(stderr)
+            return 1
+        } catch {
+            fputs("ERROR: \(error.localizedDescription)\n", stderr)
+            fflush(stderr)
+            return 1
+        }
+    }
+
+    if args.contains("--self-update-cleanup-retired") {
+        guard let targetAppPath = flagValue("--self-update-cleanup-retired"),
+              !targetAppPath.isEmpty else {
+            fputs("ERROR: --self-update-cleanup-retired requires a target .app bundle path\n", stderr)
+            fflush(stderr)
+            return 2
+        }
+        let removed = AppUpdater.cleanupRetiredBundles(forBundleURL: URL(fileURLWithPath: targetAppPath))
+        print("{\"removed\":\(removed)}")
+        fflush(stdout)
+        return 0
+    }
+
+    if args.contains("--self-update-stage-and-swap") {
+        guard let targetAppPath = flagValue("--self-update-stage-and-swap"),
+              !targetAppPath.isEmpty else {
+            fputs("ERROR: --self-update-stage-and-swap requires a target .app bundle path\n", stderr)
+            fflush(stderr)
+            return 2
+        }
+        let noRelaunch = args.contains("--no-relaunch")
+        let localCliPath = flagValue("--local-cli-path")
+        let explicitTag = flagValue("--tag")
+        let config = AppConfig.parse()
+        let humaConfig = decodeJsonFile(config.configPath, as: HumaConfigModel.self)
+        let locale = AppLocale.detect(configLanguage: humaConfig?.language)
+        let updater = AppUpdater(config: config)
+
+        do {
+            let release = try updater.fetchRelease(tag: explicitTag)
+            try AppUpdater.validateReleaseUpgradeTarget(
+                resolved: release,
+                expectedVersion: explicitTag.map { normalizeSemver($0) } ?? release.version,
+                currentVersion: config.currentVersion
+            )
+            let staged = try updater.stageAndVerifyUpdate(
+                release: release,
+                targetBundleURL: URL(fileURLWithPath: targetAppPath)
+            ) { _ in }
+
+            let cliSynced = updater.syncInstalledCliBestEffort(
+                stagedAppPath: staged.stagedAppPath,
+                localCliPath: localCliPath
+            )
+            let stoppedDaemon = updater.stopRunningDaemonForUpdateHandoff()
+
+            do {
+                _ = try AppUpdater.spawnAtomicSwapHelper(
+                    currentPid: ProcessInfo.processInfo.processIdentifier,
+                    targetAppPath: staged.targetAppPath,
+                    stagedAppPath: staged.stagedAppPath,
+                    stagingRootPath: staged.stagingRootPath,
+                    relaunchLogPath: config.relaunchLogPath,
+                    relaunch: !noRelaunch
+                )
+            } catch {
+                if stoppedDaemon {
+                    updater.restartDaemonBestEffort()
+                }
+                throw error
+            }
+
+            let output = SelfUpdateSwapCliOutput(
+                targetAppPath: staged.targetAppPath,
+                stagedAppPath: staged.stagedAppPath,
+                stagingRootPath: staged.stagingRootPath,
+                version: staged.release.version,
+                tagName: staged.release.tagName,
+                assetName: staged.assetName,
+                sha256: staged.sha256,
+                cliSynced: cliSynced,
+                relaunch: !noRelaunch
+            )
+            printCliJson(output)
+            return 0
+        } catch let err as AppUpdateError {
+            fputs("ERROR: \(err.localizedDescription(for: locale))\n", stderr)
+            fflush(stderr)
+            return 1
+        } catch {
+            fputs("ERROR: \(error.localizedDescription)\n", stderr)
+            fflush(stderr)
+            return 1
+        }
+    }
+
+    return nil
 }
 
 // MARK: - Entrypoint
 
 MainActor.assumeIsolated {
+    if let cliExitCode = runHeadlessSelfUpdateModeIfRequested() {
+        exit(cliExitCode)
+    }
+
     // Native single-instance enforcement: exit cleanly if Huma.app is already running.
     let currentPid = ProcessInfo.processInfo.processIdentifier
     let otherInstances = NSRunningApplication

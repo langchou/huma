@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -38,9 +39,17 @@ const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const CLI_ENTRY = resolve(import.meta.dir, "../src/index.ts");
 const MACOS_APP_DIR = join(REPO_ROOT, "apps", "menubar-macos");
 const MACOS_APP_PLIST = join(MACOS_APP_DIR, "Info.plist");
-const MACOS_APP_SWIFT_MAIN = join(MACOS_APP_DIR, "Sources", "HumaBar", "main.swift");
+const MACOS_APP_SWIFT_SOURCES_DIR = join(MACOS_APP_DIR, "Sources", "HumaBar");
+const MACOS_APP_SWIFT_MAIN = join(MACOS_APP_SWIFT_SOURCES_DIR, "main.swift");
 const MACOS_APP_ICON_GEN = join(MACOS_APP_DIR, "scripts", "generate-icon.swift");
 const tempDirs: string[] = [];
+
+function listMacOsAppSwiftFiles(): string[] {
+  return readdirSync(MACOS_APP_SWIFT_SOURCES_DIR)
+    .filter((entry) => entry.endsWith(".swift"))
+    .sort()
+    .map((entry) => join(MACOS_APP_SWIFT_SOURCES_DIR, entry));
+}
 
 function resolveSwiftcBin(): string | null {
   if (existsSync("/usr/bin/swiftc")) {
@@ -707,6 +716,8 @@ describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () 
     }
 
     // 1. Verify strict Swift 5 and Swift 6 typechecks pass with zero warnings/errors
+    const swiftSources = listMacOsAppSwiftFiles();
+    expect(swiftSources.length).toBeGreaterThanOrEqual(2);
     for (const swiftVersion of ["5", "6"]) {
       const mainCheck = Bun.spawnSync(
         [
@@ -719,10 +730,15 @@ describe("Standalone macOS Menu Bar app (apps/menubar-macos) & CLI cleanup", () 
           "AppKit",
           "-framework",
           "CoreGraphics",
-          MACOS_APP_SWIFT_MAIN,
+          ...swiftSources,
         ],
         { stdout: "pipe", stderr: "pipe" },
       );
+      if (mainCheck.exitCode !== 0) {
+        throw new Error(
+          `Swift ${swiftVersion} typecheck failed:\n${mainCheck.stderr.toString()}`,
+        );
+      }
       expect(mainCheck.exitCode).toBe(0);
 
       const iconGenCheck = Bun.spawnSync(
