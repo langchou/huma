@@ -110,6 +110,43 @@ export interface ReleaseAsset {
   readonly sha256?: string;
 }
 
+export interface RecentReleaseNotesByLocale {
+  readonly en: string;
+  readonly "zh-CN": string;
+}
+
+export interface RecentReleaseInfo {
+  readonly version: string;
+  readonly tag: string;
+  readonly date?: string;
+  readonly notesByLocale: RecentReleaseNotesByLocale;
+}
+
+export type ReleaseNotesCategoryKey = "features" | "improvements" | "fixes" | "security";
+
+export interface AggregatedReleaseBullet {
+  readonly text: string;
+  readonly version: string;
+  readonly tag: string;
+}
+
+export interface AggregatedReleaseSection {
+  readonly key: ReleaseNotesCategoryKey;
+  readonly title: string;
+  readonly items: readonly AggregatedReleaseBullet[];
+}
+
+export interface AggregatedReleaseNotes {
+  readonly currentVersion: string;
+  readonly targetVersion: string;
+  readonly stackedCount: number;
+  readonly firstNewVersion: string | null;
+  readonly latestVersion: string | null;
+  readonly versionSpan: string | null;
+  readonly releases: readonly RecentReleaseInfo[];
+  readonly sections: readonly AggregatedReleaseSection[];
+}
+
 export interface ReleaseInfo {
   readonly tagName: string;
   readonly version: string;
@@ -120,6 +157,7 @@ export interface ReleaseInfo {
   readonly prerelease: boolean;
   readonly assets: readonly ReleaseAsset[];
   readonly checksumsFile?: string;
+  readonly recentReleases?: readonly RecentReleaseInfo[];
 }
 
 export type InstallMethod = "standalone-binary" | "bun" | "npm" | "source";
@@ -161,6 +199,10 @@ export interface SelfUpdateResult {
   readonly releaseNotes: string;
   readonly localizedReleaseNotes: string;
   readonly highlights: readonly string[];
+  readonly stackedCount?: number;
+  readonly firstNewVersion?: string;
+  readonly versionSpan?: string;
+  readonly aggregatedSections?: readonly AggregatedReleaseSection[];
   readonly installMethod: InstallMethod;
   readonly executablePath: string;
   readonly assetName?: string;
@@ -576,6 +618,303 @@ export function formatReleaseNotesForTerminal(
 }
 
 // ---------------------------------------------------------------------------
+// Multi-version release notes aggregation (Magpie-style What's New)
+// ---------------------------------------------------------------------------
+
+const RELEASE_CATEGORY_ORDER: readonly ReleaseNotesCategoryKey[] = [
+  "features",
+  "improvements",
+  "fixes",
+  "security",
+];
+
+const RELEASE_CATEGORY_TITLES: Record<UpdateLocale, Record<ReleaseNotesCategoryKey, string>> = {
+  en: {
+    features: "Features",
+    improvements: "Improvements",
+    fixes: "Bug Fixes",
+    security: "Security",
+  },
+  "zh-CN": {
+    features: "新功能",
+    improvements: "改进与优化",
+    fixes: "问题修复",
+    security: "安全增强",
+  },
+};
+
+function classifyReleaseNotesHeading(headingText: string): ReleaseNotesCategoryKey | null {
+  const cleaned = stripInlineMarkdown(headingText)
+    .replace(/[:：]+$/, "")
+    .trim()
+    .toLowerCase();
+  if (!cleaned) {
+    return null;
+  }
+  if (/(?:security|vuln|cve|hardening|安全|加固|防护)/i.test(cleaned)) {
+    return "security";
+  }
+  if (/(?:bug\s*fix|fixes|fix|hotfix|regression|修复|问题修复|缺陷)/i.test(cleaned)) {
+    return "fixes";
+  }
+  if (/(?:improv|optimiz|perf|performance|refactor|enhance|chore|polish|改进|优化|性能|增强|调整)/i.test(cleaned)) {
+    return "improvements";
+  }
+  if (/(?:feat|feature|new\s+feature|added|新功能|新增特性|新增功能|特性)/i.test(cleaned)) {
+    return "features";
+  }
+  return null;
+}
+
+function classifyReleaseBulletCategory(bulletText: string): ReleaseNotesCategoryKey {
+  const boldLeadMatch = /^\s*(?:\*\*([^*]+)\*\*|__([^_]+)__)/.exec(bulletText);
+  const lead = stripInlineMarkdown((boldLeadMatch?.[1] ?? boldLeadMatch?.[2] ?? bulletText).trim());
+  const normalizedLead = lead.toLowerCase();
+
+  if (
+    /^(?:sec(?:urity)?(?:\([^)]*\))?:|harden(?:ed|ing)?\b|security\b)/.test(normalizedLead) ||
+    /(?:security|hardening|vulnerability|cve-|防注入|安全增强|安全加固|安全与|漏洞)/i.test(lead)
+  ) {
+    return "security";
+  }
+
+  if (
+    /^(?:fix(?:ed|es)?(?:\([^)]*\))?:|bug\s*fix\b|hotfix\b|repair(?:ed)?\b|resolve(?:d)?\b|修复|修正|解决)/.test(
+      normalizedLead,
+    ) ||
+    /\b(?:bug\s*fix(?:es)?|regression|crash(?:es)?|fixed)\b/i.test(lead)
+  ) {
+    return "fixes";
+  }
+
+  if (
+    /^(?:perf|refactor|improv|optimiz|clean(?:up)?|dedup|polish|redesign|adaptive|resilient|parallel|faster|upgrade(?:d)?|compact|改进|优化|提速|加速|精简|重构|自适应|去重|并行|高可靠)/i.test(
+      normalizedLead,
+    ) ||
+    /(?:improvements?|optimization|cleanup|deduplication|faster|resilient|redesigned|性能优化|精简|去重|提速)/i.test(
+      lead,
+    )
+  ) {
+    return "improvements";
+  }
+
+  return "features";
+}
+
+function extractCategorizedBulletsFromRelease(
+  release: RecentReleaseInfo,
+  locale: UpdateLocale,
+): Array<{ category: ReleaseNotesCategoryKey; bullet: AggregatedReleaseBullet }> {
+  const rawLocaleNotes =
+    locale === "zh-CN"
+      ? release.notesByLocale["zh-CN"] || release.notesByLocale.en
+      : release.notesByLocale.en || release.notesByLocale["zh-CN"];
+  const localized = extractLocalizedReleaseNotes(rawLocaleNotes, locale) || rawLocaleNotes.trim();
+  if (!localized) {
+    return [];
+  }
+
+  const results: Array<{ category: ReleaseNotesCategoryKey; bullet: AggregatedReleaseBullet }> = [];
+  const fallbackLines: Array<{ category: ReleaseNotesCategoryKey; bullet: AggregatedReleaseBullet }> = [];
+
+  let inCodeFence = false;
+  let fenceChar = "";
+  let activeHeadingCategory: ReleaseNotesCategoryKey | null = null;
+
+  for (const rawLine of localized.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!inCodeFence) {
+        inCodeFence = true;
+        fenceChar = marker;
+      } else if (marker === fenceChar) {
+        inCodeFence = false;
+        fenceChar = "";
+      }
+      continue;
+    }
+    if (inCodeFence || !trimmed || /^[-*_]{3,}$/.test(trimmed)) {
+      continue;
+    }
+
+    const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      activeHeadingCategory = classifyReleaseNotesHeading(headingMatch[1]!);
+      continue;
+    }
+
+    const bulletMatch = /^\s*(?:[-*+]|\d+\.)\s+(.+)$/.exec(rawLine);
+    if (bulletMatch) {
+      const text = bulletMatch[1]!.trim();
+      if (text) {
+        const category = activeHeadingCategory ?? classifyReleaseBulletCategory(text);
+        results.push({
+          category,
+          bullet: { text, version: release.version, tag: release.tag },
+        });
+      }
+      continue;
+    }
+
+    const category = activeHeadingCategory ?? classifyReleaseBulletCategory(trimmed);
+    fallbackLines.push({
+      category,
+      bullet: { text: trimmed, version: release.version, tag: release.tag },
+    });
+  }
+
+  return results.length > 0 ? results : fallbackLines;
+}
+
+/**
+ * Pure helper that collects all releases satisfying `currentVersion < v <= targetVersion`,
+ * groups bullets into canonical localized categories (`Features`/`新功能`, `Improvements`/`改进与优化`,
+ * `Bug Fixes`/`问题修复`, `Security`/`安全增强`), and tags each bullet with its originating `vX.Y.Z`.
+ */
+export function aggregateReleaseNotesBetween(
+  recentReleases: readonly RecentReleaseInfo[] | undefined,
+  currentVersion: string,
+  targetVersion: string,
+  locale: UpdateLocale = getLocale(),
+): AggregatedReleaseNotes {
+  const normalizedCurrent = normalizeVersion(currentVersion);
+  const normalizedTarget = normalizeVersion(targetVersion);
+
+  if (
+    !recentReleases ||
+    recentReleases.length === 0 ||
+    !isValidSemver(normalizedCurrent) ||
+    !isValidSemver(normalizedTarget)
+  ) {
+    return {
+      currentVersion: normalizedCurrent,
+      targetVersion: normalizedTarget,
+      stackedCount: 0,
+      firstNewVersion: null,
+      latestVersion: null,
+      versionSpan: null,
+      releases: [],
+      sections: [],
+    };
+  }
+
+  const seenVersions = new Set<string>();
+  const matching: RecentReleaseInfo[] = [];
+
+  for (const rel of recentReleases) {
+    const versionCandidate = (rel.version || rel.tag || "").trim();
+    if (!versionCandidate || !isValidSemver(versionCandidate)) {
+      continue;
+    }
+    const ver = normalizeVersion(versionCandidate);
+    if (seenVersions.has(ver)) {
+      continue;
+    }
+    if (compareSemver(ver, normalizedCurrent) > 0 && compareSemver(ver, normalizedTarget) <= 0) {
+      seenVersions.add(ver);
+      matching.push({
+        version: ver,
+        tag: rel.tag?.trim() ? toReleaseTag(rel.tag.trim()) : toReleaseTag(ver),
+        ...(rel.date ? { date: rel.date } : {}),
+        notesByLocale: rel.notesByLocale,
+      });
+    }
+  }
+
+  matching.sort((a, b) => compareSemver(b.version, a.version));
+
+  const stackedCount = matching.length;
+  const latestVersion = stackedCount > 0 ? matching[0]!.version : null;
+  const firstNewVersion = stackedCount > 0 ? matching[stackedCount - 1]!.version : null;
+  const versionSpan =
+    stackedCount === 0
+      ? null
+      : stackedCount === 1
+        ? `v${latestVersion}`
+        : locale === "zh-CN"
+          ? `v${firstNewVersion} – v${latestVersion}`
+          : `v${firstNewVersion} - v${latestVersion}`;
+
+  const buckets: Record<ReleaseNotesCategoryKey, AggregatedReleaseBullet[]> = {
+    features: [],
+    improvements: [],
+    fixes: [],
+    security: [],
+  };
+
+  for (const rel of matching) {
+    for (const { category, bullet } of extractCategorizedBulletsFromRelease(rel, locale)) {
+      buckets[category].push(bullet);
+    }
+  }
+
+  const titles = RELEASE_CATEGORY_TITLES[locale];
+  const sections: AggregatedReleaseSection[] = [];
+  for (const key of RELEASE_CATEGORY_ORDER) {
+    if (buckets[key].length > 0) {
+      sections.push({
+        key,
+        title: titles[key],
+        items: buckets[key],
+      });
+    }
+  }
+
+  return {
+    currentVersion: normalizedCurrent,
+    targetVersion: normalizedTarget,
+    stackedCount,
+    firstNewVersion,
+    latestVersion,
+    versionSpan,
+    releases: matching,
+    sections,
+  };
+}
+
+export function formatMultiVersionWhatsNewHeader(params: {
+  readonly currentVersion: string;
+  readonly targetVersion: string;
+  readonly stackedCount: number;
+  readonly versionSpan: string;
+  readonly locale?: UpdateLocale;
+}): string {
+  const locale = params.locale ?? getLocale();
+  const current = normalizeVersion(params.currentVersion);
+  const target = normalizeVersion(params.targetVersion);
+  if (locale === "zh-CN") {
+    return `更新内容（v${current} -> v${target} · ${params.stackedCount} 个版本 · ${params.versionSpan}）：`;
+  }
+  return `What's New (v${current} -> v${target} · ${params.stackedCount} releases: ${params.versionSpan}):`;
+}
+
+export function formatAggregatedReleaseNotesForTerminal(
+  sections: readonly AggregatedReleaseSection[],
+  options?: { locale?: UpdateLocale; indent?: string },
+): string {
+  const locale = options?.locale ?? getLocale();
+  const indent = options?.indent ?? "  ";
+  if (sections.length === 0) {
+    return `${indent}${pc.dim(translateUpdate("noReleaseNotes", locale))}`;
+  }
+
+  const out: string[] = [];
+  for (let i = 0; i < sections.length; i += 1) {
+    const section = sections[i]!;
+    if (i > 0) {
+      out.push("");
+    }
+    out.push(`${indent}${pc.bold(pc.cyan(section.title))} ${pc.dim(`(${section.items.length})`)}`);
+    for (const item of section.items) {
+      out.push(`${indent}  ${pc.dim("-")} ${styleInlineMarkdown(item.text)} ${pc.dim(item.tag)}`);
+    }
+  }
+  return out.join("\n");
+}
+
+// ---------------------------------------------------------------------------
 // Release fetching from GitHub API (or hermetic mock server)
 // ---------------------------------------------------------------------------
 
@@ -632,6 +971,7 @@ interface ReleaseManifestPayload {
   notesByLocale?: unknown;
   checksumsFile?: unknown;
   assets?: unknown;
+  recentReleases?: unknown;
 }
 
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -759,6 +1099,73 @@ function resolveChecksumsFilename(raw: unknown): string {
     return raw.trim();
   }
   return "SHA256SUMS";
+}
+
+function parseRecentReleasesPayload(raw: unknown): RecentReleaseInfo[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const entries: RecentReleaseInfo[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const record = item as Record<string, unknown>;
+    const rawTag = typeof record.tag === "string" ? record.tag.trim() : "";
+    const rawVersion = typeof record.version === "string" ? record.version.trim() : "";
+    const versionCandidate = rawVersion || rawTag;
+    if (!versionCandidate || !isValidSemver(versionCandidate)) {
+      continue;
+    }
+    if (rawTag && !isValidSemver(rawTag)) {
+      continue;
+    }
+    const version = normalizeVersion(versionCandidate);
+    if (rawTag && normalizeVersion(rawTag) !== version) {
+      continue;
+    }
+    if (seen.has(version)) {
+      continue;
+    }
+    seen.add(version);
+
+    const tag = rawTag ? toReleaseTag(rawTag) : toReleaseTag(version);
+    const date =
+      typeof record.date === "string" && record.date.trim().length > 0
+        ? record.date.trim()
+        : undefined;
+
+    let enNotes = "";
+    let zhNotes = "";
+    if (record.notesByLocale && typeof record.notesByLocale === "object" && !Array.isArray(record.notesByLocale)) {
+      const map = record.notesByLocale as Record<string, unknown>;
+      enNotes = typeof map.en === "string" ? map.en.trim() : "";
+      zhNotes =
+        typeof map["zh-CN"] === "string"
+          ? map["zh-CN"].trim()
+          : typeof map.zh === "string"
+            ? map.zh.trim()
+            : "";
+    } else if (typeof record.notes === "string" && record.notes.trim().length > 0) {
+      enNotes = extractLocalizedReleaseNotes(record.notes, "en");
+      zhNotes = extractLocalizedReleaseNotes(record.notes, "zh-CN");
+    }
+
+    entries.push({
+      version,
+      tag,
+      ...(date ? { date } : {}),
+      notesByLocale: {
+        en: enNotes || zhNotes,
+        "zh-CN": zhNotes || enNotes,
+      },
+    });
+  }
+
+  entries.sort((a, b) => compareSemver(b.version, a.version));
+  return entries;
 }
 
 /**
@@ -894,6 +1301,8 @@ export function parseReleaseManifest(
     });
   }
 
+  const recentReleases = parseRecentReleasesPayload(payload.recentReleases);
+
   return {
     tagName,
     version,
@@ -904,6 +1313,7 @@ export function parseReleaseManifest(
     prerelease: parseSemver(version).prerelease.length > 0,
     assets,
     checksumsFile,
+    ...(recentReleases.length > 0 ? { recentReleases } : {}),
   };
 }
 
@@ -1855,6 +2265,10 @@ export async function performSelfUpdate(
   const isSameVersion = cmp === 0;
   const localizedReleaseNotes = extractLocalizedReleaseNotes(release.body, locale);
   const highlights = extractReleaseHighlights(release.body, 3, locale);
+  const aggregatedNotes =
+    updateAvailable && release.recentReleases && release.recentReleases.length > 0
+      ? aggregateReleaseNotesBetween(release.recentReleases, currentVersion, release.version, locale)
+      : null;
 
   const installInfo = detectInstallMethod({
     execPath: options?.execPath,
@@ -1875,6 +2289,16 @@ export async function performSelfUpdate(
     releaseNotes: release.body,
     localizedReleaseNotes,
     highlights,
+    ...(aggregatedNotes && aggregatedNotes.stackedCount > 0
+      ? {
+          stackedCount: aggregatedNotes.stackedCount,
+          ...(aggregatedNotes.firstNewVersion ? { firstNewVersion: aggregatedNotes.firstNewVersion } : {}),
+          ...(aggregatedNotes.versionSpan ? { versionSpan: aggregatedNotes.versionSpan } : {}),
+          ...(aggregatedNotes.stackedCount > 1 && aggregatedNotes.sections.length > 0
+            ? { aggregatedSections: aggregatedNotes.sections }
+            : {}),
+        }
+      : {}),
     installMethod: installInfo.method,
     executablePath: installInfo.executablePath,
     dryRun,
@@ -2298,8 +2722,31 @@ export function formatSelfUpdateOutput(
 
   // Always show What's New release notes on update, dry-run, manual-required, or check-only
   lines.push("");
-  lines.push(pc.bold(translateUpdate("whatsNewHeader", locale, { tag: result.tagName })));
-  lines.push(formatReleaseNotesForTerminal(result.releaseNotes, { locale, indent: "  " }));
+  if (
+    result.stackedCount !== undefined &&
+    result.stackedCount > 1 &&
+    result.versionSpan &&
+    result.aggregatedSections &&
+    result.aggregatedSections.length > 0
+  ) {
+    lines.push(
+      pc.bold(
+        formatMultiVersionWhatsNewHeader({
+          currentVersion: result.currentVersion,
+          targetVersion: result.targetVersion,
+          stackedCount: result.stackedCount,
+          versionSpan: result.versionSpan,
+          locale,
+        }),
+      ),
+    );
+    lines.push(
+      formatAggregatedReleaseNotesForTerminal(result.aggregatedSections, { locale, indent: "  " }),
+    );
+  } else {
+    lines.push(pc.bold(translateUpdate("whatsNewHeader", locale, { tag: result.tagName })));
+    lines.push(formatReleaseNotesForTerminal(result.releaseNotes, { locale, indent: "  " }));
+  }
 
   if (result.status === "check-only" && result.updateAvailable) {
     lines.push("");

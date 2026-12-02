@@ -6,16 +6,24 @@ import { join, resolve } from "node:path";
 import {
   buildReleaseManifest,
   collectReleaseArtifacts,
+  DEFAULT_RECENT_RELEASES_LIMIT,
   extractNotesByLocale,
   formatSha256Sums,
   generateReleaseManifestFiles,
   normalizeCanonicalTag,
+  parseRecentReleasesFromChangelog,
   parseSha256Sums,
   RELEASE_MANIFEST_SCHEMA_VERSION,
   UNIFIED_CHECKSUMS_FILENAME,
   validateRepoSlug,
   verifyLegacyChecksums,
 } from "../../../scripts/generate-release-manifest.ts";
+import {
+  computeExplicitDmgSizeMb,
+  normalizeDesktopArch,
+  normalizeDesktopPlatform,
+  resolveDesktopTarget,
+} from "../../../scripts/build-desktop.ts";
 import {
   compareSemverTags,
   evaluateLatestTag,
@@ -516,13 +524,344 @@ describe("semver-safe Latest selector (select-latest-tag.ts)", () => {
   });
 });
 
-describe("GitHub Actions release workflow structure", () => {
-  test("defines parallel builds, draft-then-publish release, SLSA attestation, and semver Latest", () => {
+describe("parseRecentReleasesFromChangelog (multi-version recentReleases)", () => {
+  test("extracts newest-first releases <= upToTag across v0.2.1..v0.3.0 with dates and bilingual notes", () => {
+    const syntheticChangelog = [
+      "# Changelog",
+      "",
+      "## [Unreleased]",
+      "- Work in progress",
+      "",
+      "## [v0.3.1] - 2026-12-10",
+      "<!-- lang:en -->",
+      "- Future release excluded when upToTag=v0.3.0",
+      "<!-- /lang:en -->",
+      "<!-- lang:zh-CN -->",
+      "- 未来版本（不应包含在 v0.3.0 中）",
+      "<!-- /lang:zh-CN -->",
+      "",
+      "## [v0.3.0] - 2026-12-02",
+      "<!-- lang:en -->",
+      "### Features",
+      "- Cross-platform Tauri v2 desktop app",
+      "```md",
+      "## [v9.9.9] - 2099-01-01",
+      "- Fake heading inside fenced code block",
+      "```",
+      "<!-- /lang:en -->",
+      "<!-- lang:zh-CN -->",
+      "### 新功能",
+      "- 全新跨平台 Tauri v2 桌面应用",
+      "<!-- /lang:zh-CN -->",
+      "",
+      "## [v0.2.7] - 2026-12-02",
+      "<!-- lang:en -->",
+      "- Native macOS updater",
+      "<!-- /lang:en -->",
+      "<!-- lang:zh-CN -->",
+      "- 原生 macOS 更新器",
+      "<!-- /lang:zh-CN -->",
+      "",
+      "## [v0.2.1]",
+      "<!-- lang:en -->",
+      "- Zero-server R2 mount",
+      "<!-- /lang:en -->",
+      "<!-- lang:zh-CN -->",
+      "- 零服务端 R2 挂载",
+      "<!-- /lang:zh-CN -->",
+      "",
+      "[v0.2.1]: https://github.com/langchou/huma/releases/tag/v0.2.1",
+    ].join("\n");
+
+    const parsed = parseRecentReleasesFromChangelog(syntheticChangelog, 25, "v0.3.0");
+    expect(parsed.map((r) => r.tag)).toEqual(["v0.3.0", "v0.2.7", "v0.2.1"]);
+    expect(parsed.map((r) => r.version)).toEqual(["0.3.0", "0.2.7", "0.2.1"]);
+    expect(parsed[0]).toEqual({
+      version: "0.3.0",
+      tag: "v0.3.0",
+      date: "2026-12-02",
+      notesByLocale: {
+        en: "### Features\n- Cross-platform Tauri v2 desktop app\n```md\n## [v9.9.9] - 2099-01-01\n- Fake heading inside fenced code block\n```",
+        "zh-CN": "### 新功能\n- 全新跨平台 Tauri v2 桌面应用",
+      },
+    });
+    // Missing date in heading omits `date` cleanly, and link ref definitions are stripped
+    expect(parsed[2]!.date).toBeUndefined();
+    expect(parsed[2]!.notesByLocale.en).toBe("- Zero-server R2 mount");
+    expect(parsed[2]!.notesByLocale["zh-CN"]).toBe("- 零服务端 R2 挂载");
+
+    // Enforces maxCount cap
+    const capped = parseRecentReleasesFromChangelog(syntheticChangelog, 2, "v0.3.0");
+    expect(capped.map((r) => r.tag)).toEqual(["v0.3.0", "v0.2.7"]);
+    expect(parseRecentReleasesFromChangelog(syntheticChangelog, 0, "v0.3.0")).toEqual([]);
+  });
+
+  test("caps at 25 releases by default and parses real repo CHANGELOG.md cleanly", () => {
+    const manySections: string[] = ["# Changelog"];
+    for (let i = 30; i >= 1; i -= 1) {
+      manySections.push(`## [v0.1.${i}] - 2026-11-${String(Math.min(i, 28)).padStart(2, "0")}`);
+      manySections.push(`- Change #${i}`);
+    }
+    const recent25 = parseRecentReleasesFromChangelog(manySections.join("\n"));
+    expect(recent25).toHaveLength(DEFAULT_RECENT_RELEASES_LIMIT);
+    expect(recent25[0]!.tag).toBe("v0.1.30");
+    expect(recent25[24]!.tag).toBe("v0.1.6");
+
+    const repoChangelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf-8");
+    const upTo026 = parseRecentReleasesFromChangelog(repoChangelog, 25, "v0.2.6");
+    expect(upTo026[0]!.tag).toBe("v0.2.6");
+    expect(upTo026.some((r) => r.tag === "v0.2.7")).toBe(false);
+    expect(upTo026.map((r) => r.tag)).toContain("v0.2.1");
+    expect(upTo026[0]!.notesByLocale.en).toContain("Official Huma bird logo");
+    expect(upTo026[0]!.notesByLocale["zh-CN"]).toContain("全面启用 Huma 专属鸟形 Logo");
+  });
+
+  test("generateReleaseManifestFiles embeds recentReleases when --changelog is provided", () => {
+    const workDir = makeTempDir("huma-recent-manifest-");
+    const distDir = join(workDir, "dist");
+    mkdirSync(distDir, { recursive: true });
+    writeFileSync(join(distDir, "huma-darwin-arm64"), "cli-arm64");
+    writeFileSync(join(distDir, "Huma-darwin-arm64.zip"), "mac-zip");
+    writeFileSync(join(distDir, "Huma-windows-x64-setup.exe"), "win-setup");
+    writeFileSync(join(distDir, "Huma-linux-x64.AppImage"), "linux-appimage");
+    writeFileSync(join(distDir, "Huma-linux-x64.deb"), "linux-deb");
+    writeFileSync(join(distDir, "install-desktop.sh"), "#!/usr/bin/env sh\n");
+
+    const changelogPath = join(workDir, "CHANGELOG.md");
+    writeFileSync(
+      changelogPath,
+      [
+        "# Changelog",
+        "## [v0.3.0] - 2026-12-02",
+        "<!-- lang:en -->\n### Features\n- Tauri v2 Desktop\n<!-- /lang:en -->",
+        "<!-- lang:zh-CN -->\n### 新功能\n- Tauri v2 桌面端\n<!-- /lang:zh-CN -->",
+        "## [v0.2.7] - 2026-12-01",
+        "<!-- lang:en -->\n### Improvements\n- Resilient updater\n<!-- /lang:en -->",
+        "<!-- lang:zh-CN -->\n### 改进与优化\n- 高可靠更新器\n<!-- /lang:zh-CN -->",
+        "## [v0.2.6] - 2026-11-30",
+        "<!-- lang:en -->\n- Bird logo\n<!-- /lang:en -->",
+        "<!-- lang:zh-CN -->\n- 鸟形 Logo\n<!-- /lang:zh-CN -->",
+      ].join("\n"),
+      "utf-8",
+    );
+    const notesPath = join(workDir, "release-notes.md");
+    writeFileSync(
+      notesPath,
+      "<!-- lang:en -->\n### Features\n- Tauri v2 Desktop\n<!-- /lang:en -->\n<!-- lang:zh-CN -->\n### 新功能\n- Tauri v2 桌面端\n<!-- /lang:zh-CN -->\n",
+      "utf-8",
+    );
+
+    const proc = Bun.spawnSync(
+      [
+        process.execPath,
+        "run",
+        join(REPO_ROOT, "scripts", "generate-release-manifest.ts"),
+        "--dist-dir",
+        distDir,
+        "--tag",
+        "v0.3.0",
+        "--notes-file",
+        notesPath,
+        "--changelog",
+        changelogPath,
+        "--published-at",
+        "2026-12-02T18:00:00.000Z",
+        "--require-files",
+        "huma-darwin-arm64,Huma-darwin-arm64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,install-desktop.sh,SHA256SUMS,latest.json",
+      ],
+      { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+    );
+
+    expect(proc.exitCode).toBe(0);
+    const manifest = JSON.parse(readFileSync(join(distDir, "latest.json"), "utf-8"));
+    expect(manifest.schemaVersion).toBe(1);
+    expect(manifest.recentReleases.map((r: { tag: string }) => r.tag)).toEqual([
+      "v0.3.0",
+      "v0.2.7",
+      "v0.2.6",
+    ]);
+    expect(manifest.recentReleases[0].date).toBe("2026-12-02");
+    expect(manifest.recentReleases[1].notesByLocale["zh-CN"]).toContain("高可靠更新器");
+    expect(manifest.assets["Huma-windows-x64-setup.exe"]).toBeDefined();
+    expect(manifest.assets["Huma-linux-x64.AppImage"]).toBeDefined();
+    expect(manifest.assets["Huma-linux-x64.deb"]).toBeDefined();
+    expect(manifest.assets["install-desktop.sh"]).toBeDefined();
+  });
+});
+
+describe("build-desktop.ts target resolution & install-desktop.sh verification", () => {
+  test("resolves cross-platform Rust/Bun targets and DMG sizing", () => {
+    expect(normalizeDesktopPlatform("macos")).toBe("darwin");
+    expect(normalizeDesktopPlatform("windows")).toBe("win32");
+    expect(normalizeDesktopPlatform("linux")).toBe("linux");
+    expect(normalizeDesktopArch("aarch64")).toBe("arm64");
+    expect(normalizeDesktopArch("x86_64")).toBe("x64");
+
+    expect(resolveDesktopTarget("darwin", "arm64")).toMatchObject({
+      rustTarget: "aarch64-apple-darwin",
+      bunTarget: "bun-darwin-arm64",
+      cliBinaryName: "huma",
+      tauriBundles: ["app"],
+      expectedArtifacts: ["Huma-darwin-arm64.dmg", "Huma-darwin-arm64.zip"],
+    });
+    expect(resolveDesktopTarget("darwin", "x64")).toMatchObject({
+      rustTarget: "x86_64-apple-darwin",
+      bunTarget: "bun-darwin-x64",
+      cliBinaryName: "huma",
+      tauriBundles: ["app"],
+    });
+    expect(resolveDesktopTarget("win32", "x64")).toMatchObject({
+      rustTarget: "x86_64-pc-windows-msvc",
+      bunTarget: "bun-windows-x64",
+      cliBinaryName: "huma.exe",
+      tauriBundles: ["nsis"],
+      expectedArtifacts: ["Huma-windows-x64-setup.exe"],
+    });
+    expect(resolveDesktopTarget("linux", "x64")).toMatchObject({
+      rustTarget: "x86_64-unknown-linux-gnu",
+      bunTarget: "bun-linux-x64",
+      cliBinaryName: "huma",
+      tauriBundles: ["appimage", "deb"],
+      expectedArtifacts: ["Huma-linux-x64.AppImage", "Huma-linux-x64.deb"],
+    });
+    expect(() => resolveDesktopTarget("win32", "arm64")).toThrow(/Unsupported desktop build target/);
+    expect(computeExplicitDmgSizeMb(5 * 1024 * 1024)).toBe(96);
+    expect(computeExplicitDmgSizeMb(80 * 1024 * 1024)).toBe(144);
+  });
+
+  test("install-desktop.sh installs atomically, strips quarantine, syncs bundled CLI, and fails closed on bad SHA-256", async () => {
+    const scriptPath = join(REPO_ROOT, "scripts", "install-desktop.sh");
+    const shCheck = Bun.spawnSync(["sh", "-n", scriptPath], { stdout: "pipe", stderr: "pipe" });
+    expect(shCheck.exitCode).toBe(0);
+
+    if (process.platform !== "darwin") {
+      return;
+    }
+
+    const workDir = makeTempDir("huma-install-desktop-e2e-");
+    const srcApp = join(workDir, "src", "Huma.app");
+    mkdirSync(join(srcApp, "Contents", "Resources", "bin"), { recursive: true });
+    writeFileSync(join(srcApp, "Contents", "Info.plist"), "<plist>v0.3.0</plist>\n", "utf-8");
+    const fakeCliPath = join(srcApp, "Contents", "Resources", "bin", "huma");
+    writeFileSync(fakeCliPath, "#!/usr/bin/env sh\necho '0.3.0'\n", "utf-8");
+    const arch = process.arch === "arm64" ? "arm64" : "x64";
+    const assetName = `Huma-darwin-${arch}.zip`;
+    const zipPath = join(workDir, assetName);
+    const dittoProc = Bun.spawnSync(
+      ["/usr/bin/ditto", "-c", "-k", "--keepParent", srcApp, zipPath],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(dittoProc.exitCode).toBe(0);
+    const zipBytes = readFileSync(zipPath);
+    const validSha = sha256Hex(zipBytes);
+
+    let corruptSums = false;
+    const mockServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/langchou/huma/releases/latest/download/latest.json") {
+          return Response.json({
+            schemaVersion: 1,
+            version: "0.3.0",
+            tag: "v0.3.0",
+            recentReleases: [
+              { version: "0.3.0", tag: "v0.3.0", notesByLocale: { en: "- New", "zh-CN": "- 新版" } },
+              { version: "0.2.7", tag: "v0.2.7", notesByLocale: { en: "- Old", "zh-CN": "- 旧版" } },
+            ],
+          });
+        }
+        if (path === "/langchou/huma/releases/download/v0.3.0/SHA256SUMS") {
+          const hash = corruptSums ? "0".repeat(64) : validSha;
+          return new Response(`${hash}  ${assetName}\n`, { status: 200 });
+        }
+        if (path === `/langchou/huma/releases/download/v0.3.0/${assetName}`) {
+          return new Response(zipBytes, { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    try {
+      const appDir = join(workDir, "Applications");
+      const binDir = join(workDir, "local-bin");
+      mkdirSync(join(appDir, "Huma.app", "Contents"), { recursive: true });
+      writeFileSync(join(appDir, "Huma.app", "Contents", "Info.plist"), "<plist>v0.2.7</plist>\n");
+
+      const baseEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (
+          v !== undefined &&
+          !/^(?:https?_proxy|all_proxy|no_proxy)$/i.test(k)
+        ) {
+          baseEnv[k] = v;
+        }
+      }
+      baseEnv.NO_PROXY = "127.0.0.1,localhost";
+      baseEnv.HUMA_GITHUB_BASE = `http://127.0.0.1:${mockServer.port}`;
+      baseEnv.HUMA_GITHUB_API_BASE = `http://127.0.0.1:${mockServer.port}`;
+      baseEnv.HUMA_APP_DIR = appDir;
+      baseEnv.HUMA_BIN_DIR = binDir;
+
+      const runInstaller = async () => {
+        const proc = Bun.spawn(["sh", scriptPath], {
+          env: baseEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { exitCode, stdout, stderr };
+      };
+
+      // 1. Fail-closed on SHA-256 mismatch (leaves existing v0.2.7 untouched)
+      corruptSums = true;
+      const failRun = await runInstaller();
+      expect(failRun.exitCode).not.toBe(0);
+      expect(failRun.stderr).toContain("SHA-256 checksum mismatch");
+      expect(readFileSync(join(appDir, "Huma.app", "Contents", "Info.plist"), "utf-8")).toContain(
+        "v0.2.7",
+      );
+
+      // 2. Valid install resolves v0.3.0 (not v0.2.7 from recentReleases!), swaps atomically, syncs CLI
+      corruptSums = false;
+      const okRun = await runInstaller();
+      expect(okRun.exitCode).toBe(0);
+      expect(okRun.stdout).toContain("Installed Huma.app (v0.3.0)");
+      expect(readFileSync(join(appDir, "Huma.app", "Contents", "Info.plist"), "utf-8")).toContain(
+        "v0.3.0",
+      );
+      const cliOut = Bun.spawnSync([join(binDir, "huma")], { stdout: "pipe", stderr: "pipe" });
+      expect(cliOut.exitCode).toBe(0);
+      expect(cliOut.stdout.toString().trim()).toBe("0.3.0");
+    } finally {
+      mockServer.stop(true);
+    }
+  });
+});
+
+describe("GitHub Actions CI & Release workflow structure", () => {
+  test("defines cross-platform desktop builds, recentReleases changelog, draft-then-publish, SLSA attestation, and semver Latest", () => {
     const workflow = readFileSync(join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf-8");
     expect(workflow).toContain("build-cli:");
-    expect(workflow).toContain("build-macos-app:");
+    expect(workflow).toContain("build-desktop-macos:");
+    expect(workflow).toContain("build-desktop-windows:");
+    expect(workflow).toContain("build-desktop-linux:");
     expect(workflow).toContain("publish-release:");
-    expect(workflow).toContain("needs: [build-cli, build-macos-app]");
+    expect(workflow).toContain(
+      "needs: [build-cli, build-desktop-macos, build-desktop-windows, build-desktop-linux]",
+    );
+    expect(workflow).toContain("scripts/build-desktop.ts");
+    expect(workflow).toContain("install-desktop.sh");
+    expect(workflow).toContain("Huma-windows-x64-setup.exe");
+    expect(workflow).toContain("Huma-linux-x64.AppImage");
+    expect(workflow).toContain("Huma-linux-x64.deb");
+    expect(workflow).toContain("checksums-macos-app.txt");
+    expect(workflow).toContain("--changelog CHANGELOG.md");
     expect(workflow).toContain("actions/upload-artifact@v4");
     expect(workflow).toContain("actions/download-artifact@v4");
     expect(workflow).toContain("scripts/extract-release-notes.ts");
@@ -534,6 +873,14 @@ describe("GitHub Actions release workflow structure", () => {
     expect(workflow).toContain("--draft");
     expect(workflow).toContain("--draft=false");
     expect(workflow).toContain("--latest=");
-    expect(workflow).toContain("needs: publish-release");
+    expect(workflow).toContain("needs: [publish-release]");
+
+    const ciWorkflow = readFileSync(join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf-8");
+    expect(ciWorkflow).toContain("verify-desktop-frontend:");
+    expect(ciWorkflow).toContain("verify-desktop-rust:");
+    expect(ciWorkflow).toContain("Swatinem/rust-cache@v2");
+    expect(ciWorkflow).toContain("cargo check");
+    expect(ciWorkflow).toContain("cargo test");
+    expect(ciWorkflow).toContain("scripts/install-desktop.sh");
   });
 });
