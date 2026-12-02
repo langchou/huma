@@ -1,0 +1,877 @@
+import { createHash } from "node:crypto";
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { readUpdateCheckCache } from "../src/update.ts";
+
+const REPO_ROOT = resolve(import.meta.dir, "../../..");
+const MACOS_APP_DIR = join(REPO_ROOT, "apps", "menubar-macos");
+const MACOS_APP_PLIST = join(MACOS_APP_DIR, "Info.plist");
+const MACOS_APP_PACKAGE_SWIFT = join(MACOS_APP_DIR, "Package.swift");
+const MACOS_APP_SWIFT_SOURCES_DIR = join(MACOS_APP_DIR, "Sources", "HumaBar");
+const MACOS_APP_SWIFT_MAIN = join(MACOS_APP_SWIFT_SOURCES_DIR, "main.swift");
+const MACOS_APP_SWIFT_UPDATER = join(MACOS_APP_SWIFT_SOURCES_DIR, "AppUpdater.swift");
+const BUILD_MACOS_APP_SCRIPT = join(REPO_ROOT, "scripts", "build-macos-app.ts");
+
+const tempDirs: string[] = [];
+const activeServers: Array<{ stop: (closeActiveConnections?: boolean) => void }> = [];
+
+afterEach(() => {
+  while (activeServers.length > 0) {
+    const srv = activeServers.pop();
+    try {
+      srv?.stop(true);
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir && existsSync(dir)) {
+      // Restore write permissions on any chmod'd test dirs before removing
+      try {
+        chmodSync(dir, 0o755);
+      } catch {
+        // ignore
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+function createTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function resolveTool(name: string, preferred?: string): string | null {
+  if (preferred && existsSync(preferred)) {
+    return preferred;
+  }
+  return Bun.which(name);
+}
+
+function listSwiftSources(): string[] {
+  return readdirSync(MACOS_APP_SWIFT_SOURCES_DIR)
+    .filter((f) => f.endsWith(".swift"))
+    .sort()
+    .map((f) => join(MACOS_APP_SWIFT_SOURCES_DIR, f));
+}
+
+function targetZipAssetNameForHost(): string {
+  return process.arch === "arm64" ? "Huma-darwin-arm64.zip" : "Huma-darwin-x64.zip";
+}
+
+function sha256File(filePath: string): string {
+  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+}
+
+function runChecked(cmd: string[], label: string): string {
+  const res = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
+  if (res.exitCode !== 0) {
+    throw new Error(
+      `${label} failed (exit ${res.exitCode}):\nSTDOUT:\n${res.stdout.toString()}\nSTDERR:\n${res.stderr.toString()}`,
+    );
+  }
+  return res.stdout.toString();
+}
+
+async function runAsync(
+  cmd: string[],
+  env: Record<string, string | undefined>,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(cmd, {
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { exitCode, stdout, stderr };
+}
+
+function buildMockSignedAppBundle(options: {
+  parentDir: string;
+  executableSourcePath: string;
+  version: string;
+  bundleId?: string;
+  cliVersionOutput?: string;
+  tamperAfterSign?: boolean;
+}): { appPath: string; zipPath: string; sha256: string } {
+  const bundleId = options.bundleId ?? "dev.huma.menubar";
+  const cliVersion = options.cliVersionOutput ?? options.version;
+  const appPath = join(options.parentDir, "Huma.app");
+  const contentsDir = join(appPath, "Contents");
+  const macOsDir = join(contentsDir, "MacOS");
+  const resourcesBinDir = join(contentsDir, "Resources", "bin");
+
+  rmSync(appPath, { recursive: true, force: true });
+  mkdirSync(macOsDir, { recursive: true });
+  mkdirSync(resourcesBinDir, { recursive: true });
+
+  const exePath = join(macOsDir, "Huma");
+  copyFileSync(options.executableSourcePath, exePath);
+  chmodSync(exePath, 0o755);
+
+  const cliPath = join(resourcesBinDir, "huma");
+  writeFileSync(cliPath, `#!/bin/sh\necho "${cliVersion}"\n`, "utf-8");
+  chmodSync(cliPath, 0o755);
+
+  const plistTemplate = readFileSync(MACOS_APP_PLIST, "utf-8")
+    .replaceAll("__HUMA_VERSION__", options.version)
+    .replaceAll("__HUMA_BUILD_VERSION__", options.version)
+    .replace("<string>dev.huma.menubar</string>", `<string>${bundleId}</string>`);
+  const plistPath = join(contentsDir, "Info.plist");
+  writeFileSync(plistPath, plistTemplate, "utf-8");
+
+  const codesign = resolveTool("codesign", "/usr/bin/codesign")!;
+  const ditto = resolveTool("ditto", "/usr/bin/ditto")!;
+
+  runChecked([codesign, "--force", "--sign", "-", cliPath], "codesign mock CLI");
+  runChecked([codesign, "--force", "--deep", "--sign", "-", appPath], "codesign mock Huma.app");
+  runChecked([codesign, "--verify", "--deep", "--strict", appPath], "codesign verify mock Huma.app");
+
+  if (options.tamperAfterSign) {
+    // Mutate executable after signing so `codesign --verify --deep --strict` fails
+    writeFileSync(cliPath, `#!/bin/sh\necho "tampered"\n`, "utf-8");
+    chmodSync(cliPath, 0o755);
+  }
+
+  const zipPath = join(options.parentDir, targetZipAssetNameForHost());
+  rmSync(zipPath, { force: true });
+  runChecked(
+    [ditto, "-c", "-k", "--sequesterRsrc", "--keepParent", appPath, zipPath],
+    "ditto zip mock Huma.app",
+  );
+
+  return {
+    appPath,
+    zipPath,
+    sha256: sha256File(zipPath),
+  };
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs: number = 6_000,
+  pollMs: number = 50,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    await Bun.sleep(pollMs);
+  }
+  return predicate();
+}
+
+describe("macOS Huma.app native in-app self-update", () => {
+  test("ships AppUpdater.swift, Package.swift, and multi-file build-macos-app.ts with security invariants", () => {
+    expect(existsSync(MACOS_APP_SWIFT_UPDATER)).toBe(true);
+    expect(existsSync(MACOS_APP_PACKAGE_SWIFT)).toBe(true);
+    expect(existsSync(BUILD_MACOS_APP_SCRIPT)).toBe(true);
+
+    const updaterSrc = readFileSync(MACOS_APP_SWIFT_UPDATER, "utf-8");
+    expect(updaterSrc).toContain("import CryptoKit");
+    expect(updaterSrc).toContain("willPerformHTTPRedirection");
+    expect(updaterSrc).toContain("checksums-macos-app.txt");
+    expect(updaterSrc).toContain("Huma-darwin-arm64.zip");
+    expect(updaterSrc).toContain("Huma-darwin-x64.zip");
+    expect(updaterSrc).toContain("SHA256()");
+    expect(updaterSrc).toContain("/usr/bin/ditto");
+    expect(updaterSrc).toContain("/usr/bin/codesign");
+    expect(updaterSrc).toContain("com.apple.quarantine");
+    expect(updaterSrc).toContain("HUMA_RELEASES_API_URL");
+    expect(updaterSrc).toContain("HUMA_RELEASES_DOWNLOAD_BASE");
+    expect(updaterSrc).toContain("HUMA_GITHUB_TOKEN");
+    expect(updaterSrc).toContain('PID="$1"');
+    expect(updaterSrc).toContain('TARGET="${2%/}"');
+    expect(updaterSrc).toContain('STAGED="${3%/}"');
+    expect(updaterSrc).toContain('STAGING_ROOT="${4%/}"');
+
+    const mainSrc = readFileSync(MACOS_APP_SWIFT_MAIN, "utf-8");
+    expect(mainSrc).toContain("huma.justUpdatedToVersion");
+    expect(mainSrc).toContain("--self-update-check");
+    expect(mainSrc).toContain("--self-update-stage-and-swap");
+    expect(mainSrc).toContain("NSApp.activate(ignoringOtherApps: true)");
+    expect(mainSrc).toContain("立即更新并重启");
+    expect(mainSrc).toContain("Install & Relaunch");
+    expect(mainSrc).toContain("正在校验 SHA-256…");
+    expect(mainSrc).toContain("Verifying SHA-256…");
+
+    const buildSrc = readFileSync(BUILD_MACOS_APP_SCRIPT, "utf-8");
+    expect(buildSrc).toContain("collectSwiftSourceFiles");
+
+    const pkgSwift = readFileSync(MACOS_APP_PACKAGE_SWIFT, "utf-8");
+    expect(pkgSwift).toContain('path: "Sources/HumaBar"');
+  });
+
+  test("verifies AppUpdater unit security/SemVer/localization/redirect rules via Swift 6 harness (macOS)", () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const swiftc = resolveTool("swiftc", "/usr/bin/swiftc");
+    if (!swiftc) {
+      return;
+    }
+
+    const swiftSources = listSwiftSources();
+    for (const swiftVersion of ["5", "6"]) {
+      runChecked(
+        [
+          swiftc,
+          "-swift-version",
+          swiftVersion,
+          "-warnings-as-errors",
+          "-typecheck",
+          "-framework",
+          "AppKit",
+          "-framework",
+          "CoreGraphics",
+          ...swiftSources,
+        ],
+        `swiftc -swift-version ${swiftVersion} -typecheck`,
+      );
+    }
+
+    // Build a standalone unit harness combining main.swift's non-entrypoint declarations + AppUpdater.swift
+    const mainSrc = readFileSync(MACOS_APP_SWIFT_MAIN, "utf-8");
+    const entrypointIdx = mainSrc.indexOf("// MARK: - Headless Self-Update CLI Mode");
+    expect(entrypointIdx).toBeGreaterThan(0);
+    const mainLibSlice = mainSrc.slice(0, entrypointIdx);
+
+    const harnessDir = createTempDir("huma-updater-unit-");
+    const libPath = join(harnessDir, "HumaBarLib.swift");
+    const harnessMainPath = join(harnessDir, "main.swift");
+    const harnessBin = join(harnessDir, "updater-unit-tests");
+    writeFileSync(libPath, mainLibSlice, "utf-8");
+    writeFileSync(
+      harnessMainPath,
+      `import Foundation
+import Darwin
+
+func assertTrue(_ cond: Bool, _ label: String) {
+    if !cond {
+        fputs("FAIL: \\(label)\\n", stderr)
+        exit(1)
+    }
+}
+
+func assertEq<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
+    if actual != expected {
+        fputs("FAIL \\(label): expected \\(expected), got \\(actual)\\n", stderr)
+        exit(1)
+    }
+}
+
+// 1. SemVer 2.0.0 normal & prerelease precedence
+assertTrue(isVersionNewer("0.2.7", than: "0.2.6"), "patch bump")
+assertTrue(isVersionNewer("1.0.0", than: "1.0.0-rc.1"), "stable > prerelease")
+assertTrue(!isVersionNewer("1.0.0-rc.1", than: "1.0.0"), "prerelease < stable")
+assertTrue(isVersionNewer("1.0.0-alpha.10", than: "1.0.0-alpha.2"), "numeric prerelease precedence")
+assertTrue(isVersionNewer("1.0.0-beta", than: "1.0.0-alpha.99"), "lexicographic prerelease precedence")
+assertTrue(!isVersionNewer("1.0.0+build.2", than: "1.0.0+build.1"), "build metadata ignored")
+assertEq(normalizeSemver("v1.2.3-rc.1"), "1.2.3-rc.1", "normalize strips v")
+
+// 2. Strict URL validation
+assertTrue((try? AppUpdater.validateUpdaterUrl("https://api.github.com/repos/langchou/huma/releases/latest", label: "api")) != nil, "https allowed")
+assertTrue((try? AppUpdater.validateUpdaterUrl("http://127.0.0.1:8080/test", label: "loopback")) != nil, "127.0.0.1 http allowed")
+assertTrue((try? AppUpdater.validateUpdaterUrl("http://localhost:8080/test", label: "loopback")) != nil, "localhost http allowed")
+assertTrue((try? AppUpdater.validateUpdaterUrl("http://[::1]:8080/test", label: "loopback")) != nil, "::1 http allowed")
+assertTrue((try? AppUpdater.validateUpdaterUrl("http://example.com/update.zip", label: "remote")) == nil, "non-loopback http rejected")
+assertTrue((try? AppUpdater.validateUpdaterUrl("http://127.0.0.1.evil.com/update.zip", label: "spoof")) == nil, "spoofed loopback rejected")
+assertTrue((try? AppUpdater.validateUpdaterUrl("file:///etc/passwd", label: "file")) == nil, "file scheme rejected")
+
+// 3. Redirect security: protocol downgrade, max 5 redirects, cross-origin Authorization stripping
+let httpsOrigin = URL(string: "https://api.github.com/repos/langchou/huma/releases/latest")!
+var downgradeReq = URLRequest(url: URL(string: "http://127.0.0.1:8080/downgraded")!)
+let downgradeDecision = AppUpdater.evaluateRedirect(currentUrl: httpsOrigin, proposedRequest: downgradeReq, redirectCount: 0)
+if case .reject(.protocolDowngrade) = downgradeDecision {
+    // expected
+} else {
+    assertTrue(false, "HTTPS -> HTTP downgrade must be rejected (got \\(downgradeDecision))")
+}
+
+let okSameOriginUrl = URL(string: "https://api.github.com/other/path")!
+var sameOriginReq = URLRequest(url: okSameOriginUrl)
+sameOriginReq.setValue("Bearer secret123", forHTTPHeaderField: "Authorization")
+let tooManyDecision = AppUpdater.evaluateRedirect(currentUrl: httpsOrigin, proposedRequest: sameOriginReq, redirectCount: 5)
+if case .reject(.tooManyRedirects) = tooManyDecision {
+    // expected
+} else {
+    assertTrue(false, "redirectCount >= 5 must be rejected")
+}
+
+let sameOriginDecision = AppUpdater.evaluateRedirect(currentUrl: httpsOrigin, proposedRequest: sameOriginReq, redirectCount: 1)
+if case .allow(let req) = sameOriginDecision {
+    assertEq(req.value(forHTTPHeaderField: "Authorization"), "Bearer secret123", "same-origin keeps Authorization")
+} else {
+    assertTrue(false, "same-origin redirect should be allowed")
+}
+
+var crossOriginReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/release/Huma.zip")!)
+crossOriginReq.setValue("Bearer secret123", forHTTPHeaderField: "Authorization")
+crossOriginReq.setValue("Huma.app/0.2.6", forHTTPHeaderField: "User-Agent")
+let crossOriginDecision = AppUpdater.evaluateRedirect(currentUrl: httpsOrigin, proposedRequest: crossOriginReq, redirectCount: 1)
+if case .allow(let req) = crossOriginDecision {
+    assertTrue(req.value(forHTTPHeaderField: "Authorization") == nil, "cross-origin strips Authorization")
+    assertEq(req.value(forHTTPHeaderField: "User-Agent"), "Huma.app/0.2.6", "cross-origin keeps User-Agent")
+} else {
+    assertTrue(false, "cross-origin https redirect should be allowed")
+}
+
+// 4. Localized release notes extraction
+let bilingualBody = """
+<!-- lang:en -->
+### What's New
+- **One-click update**: Native URLSession updater.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新内容
+- **一键更新**：内置原生 URLSession 更新器。
+<!-- /lang:zh-CN -->
+"""
+let enNotes = AppUpdater.extractLocalizedReleaseNotes(bilingualBody, locale: .en)
+let zhNotes = AppUpdater.extractLocalizedReleaseNotes(bilingualBody, locale: .zhCN)
+assertTrue(enNotes.contains("One-click update") && !enNotes.contains("一键更新"), "en notes isolated")
+assertTrue(zhNotes.contains("一键更新") && !zhNotes.contains("One-click update"), "zh-CN notes isolated")
+let monoBody = "Bug fixes and stability improvements."
+assertEq(AppUpdater.extractLocalizedReleaseNotes(monoBody, locale: .zhCN), monoBody, "monolingual fallback")
+
+// 5. Checksums parsing
+let validHash = String(repeating: "a", count: 64)
+let parsedSums = AppUpdater.parseChecksumsFile("""
+# macOS release checksums
+\\(validHash)  Huma-darwin-arm64.zip
+not-a-valid-line
+\\(String(repeating: "B", count: 64)) *./Huma-darwin-x64.zip
+""")
+assertEq(parsedSums["Huma-darwin-arm64.zip"], validHash, "arm64 checksum parsed")
+assertEq(parsedSums["Huma-darwin-x64.zip"], String(repeating: "b", count: 64), "x64 checksum normalized lowercase")
+
+// 6. Bundle location guard
+let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("huma-loc-guard-\\(UUID().uuidString)")
+try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+defer {
+    _ = chmod(tmpRoot.appendingPathComponent("ro-dir").path, 0o755)
+    try? FileManager.default.removeItem(at: tmpRoot)
+}
+
+let nonAppDir = tmpRoot.appendingPathComponent("NotAnApp")
+try FileManager.default.createDirectory(at: nonAppDir, withIntermediateDirectories: true)
+if case .failure(.notUpdatableInPlace(.notAppBundle)) = AppUpdater.validateTargetBundleUpdatable(nonAppDir) {
+    // ok
+} else {
+    assertTrue(false, "non-.app must be rejected")
+}
+
+let dmgMountedApp = URL(fileURLWithPath: "/Volumes/Huma/Huma.app")
+if case .failure(.notUpdatableInPlace(.mountedVolume)) = AppUpdater.validateTargetBundleUpdatable(dmgMountedApp) {
+    // ok
+} else {
+    assertTrue(false, "/Volumes/ mounted DMG app must be rejected")
+}
+
+let translocatedApp = URL(fileURLWithPath: "/private/var/folders/xx/AppTranslocation/ABC/d/Huma.app")
+if case .failure(.notUpdatableInPlace(.appTranslocated)) = AppUpdater.validateTargetBundleUpdatable(translocatedApp) {
+    // ok
+} else {
+    assertTrue(false, "AppTranslocation path must be rejected")
+}
+
+let goodApp = tmpRoot.appendingPathComponent("Huma.app")
+try FileManager.default.createDirectory(at: goodApp, withIntermediateDirectories: true)
+if case .success = AppUpdater.validateTargetBundleUpdatable(goodApp) {
+    // ok
+} else {
+    assertTrue(false, "writable .app must be accepted")
+}
+
+let symApp = tmpRoot.appendingPathComponent("SymHuma.app")
+try FileManager.default.createSymbolicLink(atPath: symApp.path, withDestinationPath: goodApp.path)
+if case .failure(.notUpdatableInPlace(.symlinkTarget)) = AppUpdater.validateTargetBundleUpdatable(symApp) {
+    // ok
+} else {
+    assertTrue(false, "symlinked .app must be rejected")
+}
+
+let roDir = tmpRoot.appendingPathComponent("ro-dir")
+let roApp = roDir.appendingPathComponent("Huma.app")
+try FileManager.default.createDirectory(at: roApp, withIntermediateDirectories: true)
+chmod(roDir.path, 0o555)
+if case .failure(.notUpdatableInPlace(.notWritable)) = AppUpdater.validateTargetBundleUpdatable(roApp) {
+    // ok
+} else {
+    assertTrue(false, "read-only parent dir must be rejected")
+}
+
+print("ALL_UPDATER_UNIT_TESTS_OK")
+`,
+      "utf-8",
+    );
+
+    runChecked(
+      [
+        swiftc,
+        "-swift-version",
+        "6",
+        "-warnings-as-errors",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "CoreGraphics",
+        libPath,
+        MACOS_APP_SWIFT_UPDATER,
+        harnessMainPath,
+        "-o",
+        harnessBin,
+      ],
+      "compile AppUpdater unit harness",
+    );
+    const out = runChecked([harnessBin], "run AppUpdater unit harness");
+    expect(out.trim()).toBe("ALL_UPDATER_UNIT_TESTS_OK");
+  }, 45_000);
+
+  test("executes full hermetic E2E self-update against local mock GitHub API server (macOS)", async () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const swiftc = resolveTool("swiftc", "/usr/bin/swiftc");
+    const codesign = resolveTool("codesign", "/usr/bin/codesign");
+    if (!swiftc || !codesign) {
+      return;
+    }
+
+    const workDir = createTempDir("huma-self-update-e2e-");
+    const compiledBin = join(workDir, "Huma");
+    const targetAssetName = targetZipAssetNameForHost();
+
+    // Compile the actual HumaBar binary
+    runChecked(
+      [
+        swiftc,
+        "-swift-version",
+        "6",
+        "-warnings-as-errors",
+        "-framework",
+        "AppKit",
+        "-framework",
+        "CoreGraphics",
+        ...listSwiftSources(),
+        "-o",
+        compiledBin,
+      ],
+      "compile Huma binary for E2E",
+    );
+    chmodSync(compiledBin, 0o755);
+
+    // Prepare mock releases:
+    // 1) Valid signed v9.9.9 Huma.app
+    const validReleaseDir = join(workDir, "release-9.9.9");
+    mkdirSync(validReleaseDir, { recursive: true });
+    const validPkg = buildMockSignedAppBundle({
+      parentDir: validReleaseDir,
+      executableSourcePath: compiledBin,
+      version: "9.9.9",
+      bundleId: "dev.huma.menubar",
+      cliVersionOutput: "9.9.9",
+    });
+
+    // 2) Signed bundle with WRONG CFBundleIdentifier
+    const badIdDir = join(workDir, "release-bad-id");
+    mkdirSync(badIdDir, { recursive: true });
+    const badIdPkg = buildMockSignedAppBundle({
+      parentDir: badIdDir,
+      executableSourcePath: compiledBin,
+      version: "9.9.9",
+      bundleId: "com.evil.impostor",
+    });
+
+    // 3) Signed bundle with WRONG version (0.2.6 when release says 9.9.9)
+    const badVerDir = join(workDir, "release-bad-ver");
+    mkdirSync(badVerDir, { recursive: true });
+    const badVerPkg = buildMockSignedAppBundle({
+      parentDir: badVerDir,
+      executableSourcePath: compiledBin,
+      version: "0.2.6",
+      bundleId: "dev.huma.menubar",
+    });
+
+    // 4) Tampered bundle (modified after signing -> codesign verify must fail)
+    const tamperedDir = join(workDir, "release-tampered");
+    mkdirSync(tamperedDir, { recursive: true });
+    const tamperedPkg = buildMockSignedAppBundle({
+      parentDir: tamperedDir,
+      executableSourcePath: compiledBin,
+      version: "9.9.9",
+      bundleId: "dev.huma.menubar",
+      tamperAfterSign: true,
+    });
+
+    const releaseBody = [
+      "<!-- lang:en -->",
+      "### What's New",
+      "",
+      "- **Native In-App Self-Update**: One-click verified update in Huma.app.",
+      "- **SHA-256 & Codesign Guard**: Fail-closed verification before swap.",
+      "<!-- /lang:en -->",
+      "",
+      "---",
+      "",
+      "<!-- lang:zh-CN -->",
+      "### 更新内容",
+      "",
+      "- **应用内原生一键更新**：Huma.app 支持原生下载校验与自动重启。",
+      "- **SHA-256 与签名校验**：替换前严格失败关闭校验。",
+      "<!-- /lang:zh-CN -->",
+    ].join("\n");
+
+    let secondaryAuthHeader: string | null = "NOT_CALLED";
+    let primaryAuthHeader: string | null = "NOT_CALLED";
+
+    // Secondary loopback server (different port => cross-origin!)
+    const secondaryServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/cross-origin-release") {
+          secondaryAuthHeader = req.headers.get("authorization");
+          return Response.json({
+            tag_name: "v9.9.9",
+            name: "Huma v9.9.9",
+            body: releaseBody,
+            published_at: "2026-12-02T08:00:00Z",
+            html_url: "https://github.com/langchou/huma/releases/tag/v9.9.9",
+            prerelease: false,
+            assets: [],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    activeServers.push(secondaryServer);
+
+    type ScenarioMode =
+      | "valid"
+      | "bad-sha256"
+      | "missing-checksum-file"
+      | "missing-checksum-entry"
+      | "bad-bundle-id"
+      | "bad-version"
+      | "tampered-codesign"
+      | "cross-origin-redirect"
+      | "too-many-redirects"
+      | "insecure-redirect";
+
+    let mode: ScenarioMode = "valid";
+
+    const primaryServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req): Response {
+        const url = new URL(req.url);
+        const origin = url.origin;
+
+        if (url.pathname === "/repos/langchou/huma/releases/latest") {
+          primaryAuthHeader = req.headers.get("authorization");
+
+          if (mode === "cross-origin-redirect") {
+            return Response.redirect(
+              `http://127.0.0.1:${secondaryServer.port}/cross-origin-release`,
+              302,
+            );
+          }
+          if (mode === "too-many-redirects") {
+            return Response.redirect(`${origin}/redir/1`, 302);
+          }
+          if (mode === "insecure-redirect") {
+            return Response.redirect("http://example.com/evil-release.json", 302);
+          }
+
+          const assets: Array<{
+            name: string;
+            browser_download_url: string;
+            size: number;
+            content_type: string;
+          }> = [
+            {
+              name: targetAssetName,
+              browser_download_url: `${origin}/assets/${targetAssetName}`,
+              size: 1024,
+              content_type: "application/zip",
+            },
+          ];
+          if (mode !== "missing-checksum-file") {
+            assets.push({
+              name: "checksums-macos-app.txt",
+              browser_download_url: `${origin}/assets/checksums-macos-app.txt`,
+              size: 128,
+              content_type: "text/plain",
+            });
+          }
+
+          return Response.json({
+            tag_name: "v9.9.9",
+            name: "Huma v9.9.9",
+            body: releaseBody,
+            published_at: "2026-12-02T08:00:00Z",
+            html_url: "https://github.com/langchou/huma/releases/tag/v9.9.9",
+            prerelease: false,
+            assets,
+          });
+        }
+
+        if (url.pathname.startsWith("/redir/")) {
+          const hop = Number.parseInt(url.pathname.slice("/redir/".length), 10);
+          return Response.redirect(`${origin}/redir/${hop + 1}`, 302);
+        }
+
+        if (url.pathname === "/assets/checksums-macos-app.txt") {
+          if (mode === "bad-sha256") {
+            return new Response(`${"0".repeat(64)}  ${targetAssetName}\n`);
+          }
+          if (mode === "missing-checksum-entry") {
+            return new Response(`${"f".repeat(64)}  Huma-darwin-other.zip\n`);
+          }
+          const activeHash =
+            mode === "bad-bundle-id"
+              ? badIdPkg.sha256
+              : mode === "bad-version"
+                ? badVerPkg.sha256
+                : mode === "tampered-codesign"
+                  ? tamperedPkg.sha256
+                  : validPkg.sha256;
+          return new Response(`${activeHash}  ${targetAssetName}\n`);
+        }
+
+        if (url.pathname === `/assets/${targetAssetName}`) {
+          const activeZip =
+            mode === "bad-bundle-id"
+              ? badIdPkg.zipPath
+              : mode === "bad-version"
+                ? badVerPkg.zipPath
+                : mode === "tampered-codesign"
+                  ? tamperedPkg.zipPath
+                  : validPkg.zipPath;
+          return new Response(Bun.file(activeZip));
+        }
+
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    activeServers.push(primaryServer);
+
+    const apiBase = `http://127.0.0.1:${primaryServer.port}`;
+    const humaHome = join(workDir, "huma-home");
+    mkdirSync(humaHome, { recursive: true });
+
+    const baseEnv = {
+      ...process.env,
+      HUMA_HOME: humaHome,
+      HUMA_LANG: "en",
+      HUMA_VERSION: "0.2.6",
+      HUMA_REPO: "langchou/huma",
+      HUMA_RELEASES_API_URL: apiBase,
+    };
+
+    // --- 1. Update check discovers v9.9.9, parses bilingual What's New, and writes update-check.json ---
+    mode = "valid";
+    const checkEn = await runAsync([compiledBin, "--self-update-check"], {
+      ...baseEnv,
+      HUMA_LANG: "en",
+    });
+    if (checkEn.exitCode !== 0) {
+      throw new Error(`--self-update-check (en) failed:\n${checkEn.stderr}`);
+    }
+    expect(checkEn.exitCode).toBe(0);
+    const checkEnJson = JSON.parse(checkEn.stdout) as {
+      currentVersion: string;
+      latestVersion: string;
+      tagName: string;
+      updateAvailable: boolean;
+      localizedNotes: string;
+      highlights: string[];
+      cachePath: string;
+    };
+    expect(checkEnJson.currentVersion).toBe("0.2.6");
+    expect(checkEnJson.latestVersion).toBe("9.9.9");
+    expect(checkEnJson.tagName).toBe("v9.9.9");
+    expect(checkEnJson.updateAvailable).toBe(true);
+    expect(checkEnJson.localizedNotes).toContain("Native In-App Self-Update");
+    expect(checkEnJson.localizedNotes).not.toContain("应用内原生一键更新");
+    expect(checkEnJson.highlights.length).toBeGreaterThanOrEqual(1);
+
+    // Verify CLI's readUpdateCheckCache reads the exact JSON written by Swift
+    const cliParsedCache = readUpdateCheckCache(humaHome);
+    expect(cliParsedCache).not.toBeNull();
+    expect(cliParsedCache?.latestVersion).toBe("9.9.9");
+    expect(cliParsedCache?.tagName).toBe("v9.9.9");
+    expect(cliParsedCache?.releaseUrl).toBe("https://github.com/langchou/huma/releases/tag/v9.9.9");
+    expect(cliParsedCache?.releaseNotes).toContain("<!-- lang:zh-CN -->");
+
+    // Also verify zh-CN extraction
+    const checkZh = await runAsync([compiledBin, "--self-update-check"], {
+      ...baseEnv,
+      HUMA_LANG: "zh-CN",
+    });
+    expect(checkZh.exitCode).toBe(0);
+    const checkZhJson = JSON.parse(checkZh.stdout) as { localizedNotes: string };
+    expect(checkZhJson.localizedNotes).toContain("应用内原生一键更新");
+    expect(checkZhJson.localizedNotes).not.toContain("Native In-App Self-Update");
+
+    // --- 2. Redirect security: cross-origin strips Authorization, max redirects & insecure redirect rejected ---
+    mode = "cross-origin-redirect";
+    primaryAuthHeader = "NOT_CALLED";
+    secondaryAuthHeader = "NOT_CALLED";
+    const redirAuthRes = await runAsync([compiledBin, "--self-update-check"], {
+      ...baseEnv,
+      HUMA_GITHUB_TOKEN: "test-secret-token",
+    });
+    if (redirAuthRes.exitCode !== 0) {
+      throw new Error(`cross-origin redirect check failed:\n${redirAuthRes.stderr}`);
+    }
+    expect(redirAuthRes.exitCode).toBe(0);
+    expect(primaryAuthHeader).toBe("Bearer test-secret-token");
+    expect(secondaryAuthHeader).toBeNull();
+
+    mode = "too-many-redirects";
+    const tooManyRes = await runAsync([compiledBin, "--self-update-check"], baseEnv);
+    expect(tooManyRes.exitCode).not.toBe(0);
+    expect(tooManyRes.stderr).toContain("Too many redirects");
+
+    mode = "insecure-redirect";
+    const insecureRes = await runAsync([compiledBin, "--self-update-check"], baseEnv);
+    expect(insecureRes.exitCode).not.toBe(0);
+    expect(insecureRes.stderr).toContain("insecure");
+
+    // Create a temp installed target Huma.app (v0.2.6) + temp ~/.local/bin/huma (v0.2.6)
+    const installDir = join(workDir, "Applications");
+    mkdirSync(installDir, { recursive: true });
+    const installedPkg = buildMockSignedAppBundle({
+      parentDir: installDir,
+      executableSourcePath: compiledBin,
+      version: "0.2.6",
+      bundleId: "dev.huma.menubar",
+      cliVersionOutput: "0.2.6",
+    });
+    const targetAppPath = installedPkg.appPath;
+    const targetPlistPath = join(targetAppPath, "Contents", "Info.plist");
+
+    const localBinDir = join(workDir, "local-bin");
+    mkdirSync(localBinDir, { recursive: true });
+    const localCliPath = join(localBinDir, "huma");
+    writeFileSync(localCliPath, '#!/bin/sh\necho "0.2.6"\n', "utf-8");
+    chmodSync(localCliPath, 0o755);
+
+    // --- 3. Fail-closed rejections leave targetAppPath (0.2.6) completely untouched ---
+    const failCases: Array<{ scenario: ScenarioMode; expectedErr: RegExp }> = [
+      { scenario: "bad-sha256", expectedErr: /SHA-256|checksum/i },
+      { scenario: "missing-checksum-file", expectedErr: /checksums-macos-app\.txt/i },
+      { scenario: "missing-checksum-entry", expectedErr: /does not contain an entry/i },
+      { scenario: "bad-bundle-id", expectedErr: /CFBundleIdentifier/i },
+      { scenario: "bad-version", expectedErr: /Version mismatch/i },
+      { scenario: "tampered-codesign", expectedErr: /code signature/i },
+    ];
+
+    for (const tc of failCases) {
+      mode = tc.scenario;
+      const res = await runAsync(
+        [
+          compiledBin,
+          "--self-update-stage-and-swap",
+          targetAppPath,
+          "--no-relaunch",
+          "--local-cli-path",
+          localCliPath,
+        ],
+        { ...baseEnv, HUMA_LANG: "en" },
+      );
+      expect(res.exitCode).not.toBe(0);
+      expect(res.stderr).toMatch(tc.expectedErr);
+      // Target Huma.app MUST remain untouched at 0.2.6
+      const plistAfter = readFileSync(targetPlistPath, "utf-8");
+      expect(plistAfter).toContain("<string>0.2.6</string>");
+      expect(runChecked([localCliPath], "local cli untouched").trim()).toBe("0.2.6");
+    }
+
+    // --- 4. Valid end-to-end atomic swap (0.2.6 -> 9.9.9) + CLI sync + staging cleanup ---
+    mode = "valid";
+    const swapRes = await runAsync(
+      [
+        compiledBin,
+        "--self-update-stage-and-swap",
+        targetAppPath,
+        "--no-relaunch",
+        "--local-cli-path",
+        localCliPath,
+      ],
+      { ...baseEnv, HUMA_LANG: "en" },
+    );
+    if (swapRes.exitCode !== 0) {
+      throw new Error(
+        `Valid self-update swap failed (exit ${swapRes.exitCode}):\nSTDOUT:\n${swapRes.stdout}\nSTDERR:\n${swapRes.stderr}`,
+      );
+    }
+    const swapJson = JSON.parse(swapRes.stdout) as {
+      targetAppPath: string;
+      stagingRootPath: string;
+      version: string;
+      sha256: string;
+      cliSynced: boolean;
+      relaunch: boolean;
+    };
+    expect(swapJson.version).toBe("9.9.9");
+    expect(swapJson.sha256).toBe(validPkg.sha256);
+    expect(swapJson.cliSynced).toBe(true);
+    expect(swapJson.relaunch).toBe(false);
+
+    // Wait for detached /bin/sh swap helper to see PID exit, perform atomic swap, and remove staging & backup
+    const swapped = await waitForCondition(() => {
+      if (existsSync(swapJson.stagingRootPath)) {
+        return false;
+      }
+      if (!existsSync(targetPlistPath)) {
+        return false;
+      }
+      try {
+        return readFileSync(targetPlistPath, "utf-8").includes("<string>9.9.9</string>");
+      } catch {
+        return false;
+      }
+    });
+    expect(swapped).toBe(true);
+
+    // Verify swapped Huma.app metadata, signature, synced CLI, and zero leftover backup/staging dirs
+    const updatedPlist = readFileSync(targetPlistPath, "utf-8");
+    expect(updatedPlist).toContain("<string>9.9.9</string>");
+    expect(updatedPlist).toContain("<string>dev.huma.menubar</string>");
+    runChecked([codesign, "--verify", "--deep", "--strict", targetAppPath], "verify swapped Huma.app");
+
+    expect(runChecked([localCliPath], "verify synced local CLI").trim()).toBe("9.9.9");
+    expect(existsSync(swapJson.stagingRootPath)).toBe(false);
+
+    const remainingEntries = readdirSync(installDir);
+    expect(remainingEntries.some((entry) => entry.includes(".backup."))).toBe(false);
+  }, 60_000);
+});

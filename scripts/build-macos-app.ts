@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -15,11 +16,22 @@ import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
 const APP_SOURCE_DIR = join(ROOT, "apps", "menubar-macos");
-const SWIFT_MAIN_PATH = join(APP_SOURCE_DIR, "Sources", "HumaBar", "main.swift");
+const SWIFT_SOURCES_DIR = join(APP_SOURCE_DIR, "Sources", "HumaBar");
 const INFO_PLIST_TEMPLATE_PATH = join(APP_SOURCE_DIR, "Info.plist");
 const ICON_GEN_SCRIPT_PATH = join(APP_SOURCE_DIR, "scripts", "generate-icon.swift");
 const CANONICAL_LOGO_PATH = join(ROOT, "assets", "logo.png");
 const BUILD_BINARY_SCRIPT_PATH = join(ROOT, "scripts", "build-binary.ts");
+
+function collectSwiftSourceFiles(dir: string): string[] {
+  const files = readdirSync(dir)
+    .filter((entry) => entry.endsWith(".swift"))
+    .sort()
+    .map((entry) => join(dir, entry));
+  if (files.length === 0) {
+    throw new Error(`No Swift source files found under ${dir}.`);
+  }
+  return files;
+}
 
 export type MacOsArch = "arm64" | "x64";
 
@@ -162,8 +174,11 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
 
   const stagingRoot = mkdtempSync(join(tmpdir(), `huma-macos-app-${options.arch}-`));
   try {
-    // 1. Compile Swift AppKit Menu Bar app for target arch
-    console.log(`[1/6] Compiling Huma.app Swift binary (${swiftTarget})...`);
+    // 1. Compile all Swift AppKit Menu Bar sources for target arch
+    const swiftSources = collectSwiftSourceFiles(SWIFT_SOURCES_DIR);
+    console.log(
+      `[1/6] Compiling Huma.app Swift binary (${swiftTarget}, ${swiftSources.length} source files)...`,
+    );
     runChecked(
       [
         swiftc,
@@ -174,7 +189,7 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
         "AppKit",
         "-framework",
         "CoreGraphics",
-        SWIFT_MAIN_PATH,
+        ...swiftSources,
         "-o",
         appExecutablePath,
       ],
