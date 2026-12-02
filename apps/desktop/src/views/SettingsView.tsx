@@ -1,0 +1,749 @@
+import { useEffect, useState } from "react";
+import { HumaBirdMark, IconFolder, IconLock } from "../components/Icons.tsx";
+import {
+  formatBytes,
+  formatSpeed,
+  getHarnessMeta,
+  type TranslationBundle,
+} from "../lib/i18n.ts";
+import { formatIpcError, humaApi } from "../lib/ipc.ts";
+import type {
+  AppBootstrap,
+  AutostartStatus,
+  ConfigPatch,
+  DaemonLogsResult,
+  DesktopUpdateState,
+  DetectedHarnessInfo,
+  HarnessType,
+  HumaConfig,
+  LanguagePreference,
+  SettingsTab,
+  ThemePreference,
+} from "../lib/types.ts";
+
+interface SettingsViewProps {
+  tab: SettingsTab;
+  bootstrap: AppBootstrap | null;
+  config: HumaConfig | null;
+  autostart: AutostartStatus | null;
+  harnesses: DetectedHarnessInfo[];
+  updateState: DesktopUpdateState | null;
+  languagePref: LanguagePreference;
+  theme: ThemePreference;
+  tr: TranslationBundle;
+  onSelectTab: (tab: SettingsTab) => void;
+  onUpdateConfig: (patch: ConfigPatch) => Promise<void>;
+  onChangeLanguage: (pref: LanguagePreference) => Promise<void>;
+  onChangeTheme: (theme: ThemePreference) => void;
+  onToggleAutostart: (enabled: boolean) => Promise<void>;
+  onInstallCli: () => Promise<void>;
+  onToggleHarness: (harness: HarnessType, enabled: boolean) => Promise<void>;
+  onRescanHarnesses: () => Promise<void>;
+  onSetupAntigravitySkill: (uninstall: boolean) => Promise<void>;
+  onCheckUpdates: () => Promise<void>;
+  onOpenUpdateModal: () => void;
+  onCopyText: (text: string) => void;
+  onNotify: (msg: string, tone?: "info" | "success" | "error") => void;
+}
+
+export function SettingsView({
+  tab,
+  bootstrap,
+  config,
+  autostart,
+  harnesses,
+  updateState,
+  languagePref,
+  theme,
+  tr,
+  onSelectTab,
+  onUpdateConfig,
+  onChangeLanguage,
+  onChangeTheme,
+  onToggleAutostart,
+  onInstallCli,
+  onToggleHarness,
+  onRescanHarnesses,
+  onSetupAntigravitySkill,
+  onCheckUpdates,
+  onOpenUpdateModal,
+  onCopyText,
+  onNotify,
+}: SettingsViewProps) {
+  const [deviceName, setDeviceName] = useState(config?.deviceName ?? "");
+  const [defaultBranch, setDefaultBranch] = useState(config?.defaultBranch ?? "main");
+  const [mirror, setMirror] = useState(config?.update?.mirror ?? "");
+  const [proxy, setProxy] = useState(config?.update?.proxy ?? "");
+  const [idleDelay, setIdleDelay] = useState(config?.idleSeconds ?? 45);
+  const [pollInterval, setPollInterval] = useState(config?.intervalSeconds ?? 10);
+
+  const [daemonLogs, setDaemonLogs] = useState<DaemonLogsResult | null>(null);
+  const [loadingLogs, setLoadingLogs] = useState(false);
+
+  useEffect(() => {
+    setDeviceName(config?.deviceName ?? "");
+    setDefaultBranch(config?.defaultBranch ?? "main");
+    setMirror(config?.update?.mirror ?? "");
+    setProxy(config?.update?.proxy ?? "");
+    setIdleDelay(config?.idleSeconds ?? 45);
+    setPollInterval(config?.intervalSeconds ?? 10);
+  }, [config]);
+
+  const loadLogs = async () => {
+    setLoadingLogs(true);
+    try {
+      const res = await humaApi.getDaemonLogs(120);
+      setDaemonLogs(res);
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setLoadingLogs(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === "daemon") {
+      void loadLogs();
+    }
+  }, [tab]);
+
+  const saveGeneralIdentity = () => {
+    const patch: ConfigPatch = {};
+    if (deviceName.trim() && deviceName.trim() !== config?.deviceName) {
+      patch.deviceName = deviceName.trim();
+    }
+    if (defaultBranch.trim() && defaultBranch.trim() !== config?.defaultBranch) {
+      patch.defaultBranch = defaultBranch.trim();
+    }
+    if (Object.keys(patch).length > 0) {
+      void onUpdateConfig(patch);
+    }
+  };
+
+  const saveUpdateNetwork = () => {
+    const nextMirror = mirror.trim() || null;
+    const nextProxy = proxy.trim() || null;
+    if (
+      nextMirror !== (config?.update?.mirror ?? null) ||
+      nextProxy !== (config?.update?.proxy ?? null)
+    ) {
+      void onUpdateConfig({
+        update: {
+          ...(config?.update ?? {}),
+          mirror: nextMirror,
+          proxy: nextProxy,
+        },
+      });
+    }
+  };
+
+  const tabs: Array<[SettingsTab, string]> = [
+    ["general", tr.settings.tabs.general],
+    ["daemon", tr.settings.tabs.daemon],
+    ["agents", tr.settings.tabs.agents],
+    ["updates", tr.settings.tabs.updates],
+  ];
+
+  const currentVersion = updateState?.currentVersion ?? bootstrap?.appVersion ?? "0.3.0";
+  const updatePhase = updateState?.phase ?? "idle";
+  const checkIntervalHours = config?.update?.checkIntervalHours ?? 6;
+
+  return (
+    <div className="page-scroll">
+      <div className="page-wrap narrow">
+        <div className="page-header">
+          <h1 className="page-title">{tr.settings.title}</h1>
+          <div className="segmented chrome">
+            {tabs.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`seg-btn ${tab === id ? "active" : ""}`}
+                onClick={() => onSelectTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Tab 1: General */}
+        {tab === "general" && (
+          <div className="list">
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.deviceName}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.deviceNameDesc}
+                </div>
+              </div>
+              <input
+                className="input mono"
+                style={{ width: 210 }}
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+                onBlur={saveGeneralIdentity}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveGeneralIdentity();
+                }}
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div style={{ fontWeight: 540 }}>{tr.settings.defaultBranch}</div>
+              <input
+                className="input mono"
+                style={{ width: 210 }}
+                value={defaultBranch}
+                onChange={(e) => setDefaultBranch(e.target.value)}
+                onBlur={saveGeneralIdentity}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveGeneralIdentity();
+                }}
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.language}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.languageDesc}
+                </div>
+              </div>
+              <div className="segmented chrome">
+                <button
+                  type="button"
+                  className={`seg-btn ${languagePref === "zh-CN" ? "active" : ""}`}
+                  onClick={() => void onChangeLanguage("zh-CN")}
+                >
+                  简体中文
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${languagePref === "en" ? "active" : ""}`}
+                  onClick={() => void onChangeLanguage("en")}
+                >
+                  English
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${languagePref === "auto" ? "active" : ""}`}
+                  onClick={() => void onChangeLanguage("auto")}
+                >
+                  {tr.settings.langAuto}
+                </button>
+              </div>
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.theme}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.themeDesc}
+                </div>
+              </div>
+              <div className="segmented chrome">
+                <button
+                  type="button"
+                  className={`seg-btn ${theme === "system" ? "active" : ""}`}
+                  onClick={() => onChangeTheme("system")}
+                >
+                  {tr.top.themeSystem}
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${theme === "light" ? "active" : ""}`}
+                  onClick={() => onChangeTheme("light")}
+                >
+                  {tr.top.themeLight}
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${theme === "dark" ? "active" : ""}`}
+                  onClick={() => onChangeTheme("dark")}
+                >
+                  {tr.top.themeDark}
+                </button>
+              </div>
+            </div>
+
+            <label className="list-row" style={{ cursor: "pointer" }}>
+              <div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span style={{ fontWeight: 540 }}>{tr.settings.launchAtLogin}</span>
+                  {autostart?.daemonLaunchAgentSupported && autostart.daemonLaunchAgentInstalled && (
+                    <span className="pill pill-green">{tr.settings.launchAgentBadge}</span>
+                  )}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.launchAtLoginDesc}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                className="toggle-check"
+                checked={Boolean(autostart?.appAutostartEnabled)}
+                onChange={(e) => void onToggleAutostart(e.target.checked)}
+              />
+            </label>
+
+            <label className="list-row" style={{ cursor: "pointer" }}>
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.closeToTray}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.closeToTrayDesc}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                className="toggle-check"
+                checked={config?.closeToTray ?? true}
+                onChange={(e) => void onUpdateConfig({ closeToTray: e.target.checked })}
+              />
+            </label>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.cliSync}</div>
+                <div className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {bootstrap?.cliVersion
+                    ? tr.settings.cliSyncInstalled(`v${bootstrap.cliVersion}`)
+                    : tr.settings.cliSyncMissing}
+                </div>
+              </div>
+              <button type="button" className="btn btn-sm chrome" onClick={() => void onInstallCli()}>
+                {tr.settings.cliReinstall}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 2: Sync & Daemon */}
+        {tab === "daemon" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="list">
+              <label className="list-row" style={{ cursor: "pointer" }}>
+                <div>
+                  <div style={{ fontWeight: 540 }}>{tr.settings.autoSync}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                    {tr.settings.autoSyncDesc}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  className="toggle-check"
+                  checked={Boolean(config?.autoSync)}
+                  onChange={(e) => void onUpdateConfig({ autoSync: e.target.checked })}
+                />
+              </label>
+
+              <div className="list-row" style={{ flexWrap: "wrap" }}>
+                <div style={{ fontWeight: 540 }}>{tr.settings.idleDelay}</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <input
+                    type="range"
+                    min={15}
+                    max={180}
+                    step={15}
+                    value={idleDelay}
+                    style={{ width: 150, accentColor: "var(--accent)" }}
+                    onChange={(e) => setIdleDelay(Number(e.target.value))}
+                    onMouseUp={() => void onUpdateConfig({ idleSeconds: idleDelay })}
+                    onTouchEnd={() => void onUpdateConfig({ idleSeconds: idleDelay })}
+                  />
+                  <span
+                    className="mono tabular"
+                    style={{ width: 42, textAlign: "right", fontSize: 12 }}
+                  >
+                    {idleDelay}
+                    {tr.settings.seconds}
+                  </span>
+                </div>
+              </div>
+
+              <div className="list-row" style={{ flexWrap: "wrap" }}>
+                <div style={{ fontWeight: 540 }}>{tr.settings.pollInterval}</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <input
+                    type="range"
+                    min={5}
+                    max={60}
+                    step={5}
+                    value={pollInterval}
+                    style={{ width: 150, accentColor: "var(--accent)" }}
+                    onChange={(e) => setPollInterval(Number(e.target.value))}
+                    onMouseUp={() => void onUpdateConfig({ intervalSeconds: pollInterval })}
+                    onTouchEnd={() => void onUpdateConfig({ intervalSeconds: pollInterval })}
+                  />
+                  <span
+                    className="mono tabular"
+                    style={{ width: 42, textAlign: "right", fontSize: 12 }}
+                  >
+                    {pollInterval}
+                    {tr.settings.seconds}
+                  </span>
+                </div>
+              </div>
+
+              <div className="list-row" style={{ flexWrap: "wrap" }}>
+                <div style={{ fontWeight: 540 }}>{tr.settings.humaHome}</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    className="mono selectable"
+                    style={{ fontSize: 12, color: "var(--muted)" }}
+                  >
+                    {bootstrap?.humaHome ?? "~/.huma"}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-sm chrome"
+                    onClick={() =>
+                      void humaApi
+                        .revealInFileManager(bootstrap?.humaHome ?? "~/.huma")
+                        .catch((err) => onNotify(formatIpcError(err), "error"))
+                    }
+                  >
+                    <IconFolder size={12} />
+                    <span>{tr.settings.revealFolder}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div className="section-bar">
+                <span className="section-label">{tr.settings.daemonLogTitle}</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <button
+                    type="button"
+                    className="btn-link chrome"
+                    onClick={() => void loadLogs()}
+                    disabled={loadingLogs}
+                  >
+                    {tr.settings.refreshLog}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-link chrome"
+                    onClick={() => onCopyText((daemonLogs?.lines ?? []).join("\n"))}
+                  >
+                    {tr.settings.copyLog}
+                  </button>
+                </div>
+              </div>
+              <pre className="log-box selectable">
+                {daemonLogs && daemonLogs.lines.length > 0
+                  ? daemonLogs.lines.join("\n")
+                  : tr.settings.noLogs}
+              </pre>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 3: Agents */}
+        {tab === "agents" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>{tr.settings.agentsDesc}</span>
+              <button
+                type="button"
+                className="btn btn-sm chrome"
+                onClick={() => void onRescanHarnesses()}
+              >
+                {tr.settings.rescanAgents}
+              </button>
+            </div>
+
+            <div className="list">
+              {harnesses.map((agent) => {
+                const vis = getHarnessMeta(agent.harness);
+                return (
+                  <label
+                    key={agent.harness}
+                    className="list-row"
+                    style={{ cursor: "pointer" }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <span
+                        className="status-dot"
+                        style={{ background: agent.detected ? vis.color : "var(--line)" }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                          <span style={{ fontWeight: 540 }}>
+                            {agent.displayName || vis.displayName}
+                          </span>
+                          <span className={`pill ${agent.detected ? "pill-green" : ""}`}>
+                            {agent.detected ? tr.overview.detected : tr.overview.notDetected}
+                          </span>
+                        </div>
+                        <div
+                          className="mono truncate"
+                          style={{ fontSize: 11.5, color: "var(--muted)" }}
+                        >
+                          {agent.dataDir ?? "—"}
+                        </div>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="toggle-check"
+                      checked={agent.enabled}
+                      onChange={(e) => void onToggleHarness(agent.harness, e.target.checked)}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+
+            <div className="list">
+              <div className="list-row" style={{ flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontWeight: 540 }}>{tr.settings.agySkill}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                    {tr.settings.agySkillDesc}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm chrome"
+                    onClick={() => void onSetupAntigravitySkill(false)}
+                  >
+                    {tr.settings.agySkillInstall}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger chrome"
+                    onClick={() => void onSetupAntigravitySkill(true)}
+                  >
+                    {tr.settings.agySkillUninstall}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 4: Updates & About */}
+        {tab === "updates" && (
+          <div className="list">
+            <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                <div
+                  style={{
+                    width: 40,
+                    height: 40,
+                    borderRadius: 10,
+                    background: "var(--pill)",
+                    border: "1px solid var(--line)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <HumaBirdMark size={22} />
+                </div>
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>
+                    Huma Desktop{" "}
+                    <span
+                      className="mono tabular"
+                      style={{ fontSize: 12, fontWeight: 450, color: "var(--muted)" }}
+                    >
+                      v{currentVersion}
+                    </span>
+                  </div>
+                  <div className="tabular" style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+                    {updatePhase === "checking" ? (
+                      tr.settings.checking
+                    ) : updatePhase === "readyToRestart" && updateState?.latestVersion ? (
+                      <span style={{ color: "var(--green)" }}>
+                        {tr.settings.updateReadyInline(updateState.latestVersion)}
+                      </span>
+                    ) : (updatePhase === "downloading" ||
+                        updatePhase === "reconnecting" ||
+                        updatePhase === "verifying" ||
+                        updatePhase === "unpacking") &&
+                      updateState?.latestVersion ? (
+                      <span>
+                        v{updateState.latestVersion} ·{" "}
+                        {updateState.totalBytes
+                          ? `${Math.round(((updateState.bytesDownloaded ?? 0) / updateState.totalBytes) * 100)}%`
+                          : "…"}
+                        {updateState.bytesPerSecond
+                          ? ` · ${formatSpeed(updateState.bytesPerSecond)}`
+                          : ""}
+                      </span>
+                    ) : updatePhase === "available" && updateState?.latestVersion ? (
+                      <span style={{ color: "var(--accent)" }}>
+                        {tr.settings.updateAvailInline(
+                          updateState.latestVersion,
+                          updateState.assetSizeBytes
+                            ? formatBytes(updateState.assetSizeBytes)
+                            : "",
+                        )}
+                      </span>
+                    ) : updatePhase === "error" && updateState?.error ? (
+                      <span style={{ color: "var(--red)" }}>
+                        {tr.settings.updateErrInline(updateState.error)}
+                      </span>
+                    ) : (
+                      tr.settings.upToDate
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {(updatePhase === "available" ||
+                  updatePhase === "downloading" ||
+                  updatePhase === "reconnecting" ||
+                  updatePhase === "verifying" ||
+                  updatePhase === "unpacking" ||
+                  updatePhase === "readyToRestart") && (
+                  <button
+                    type="button"
+                    className="btn btn-primary chrome"
+                    onClick={onOpenUpdateModal}
+                  >
+                    {updatePhase === "readyToRestart"
+                      ? tr.updateModal.restartNow
+                      : updatePhase === "available"
+                        ? tr.updateModal.downloadInstall
+                        : tr.settings.viewProgress}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn chrome"
+                  onClick={() => void onCheckUpdates()}
+                  disabled={updatePhase === "checking"}
+                >
+                  {updatePhase === "checking" ? tr.settings.checking : tr.settings.checkUpdate}
+                </button>
+              </div>
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div style={{ fontWeight: 540 }}>{tr.settings.autoCheck}</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <select
+                  className="select select-sm"
+                  value={String(checkIntervalHours)}
+                  onChange={(e) =>
+                    void onUpdateConfig({
+                      update: {
+                        ...(config?.update ?? {}),
+                        checkIntervalHours: Number(e.target.value),
+                      },
+                    })
+                  }
+                >
+                  <option value="1">1h</option>
+                  <option value="6">6h</option>
+                  <option value="24">24h</option>
+                </select>
+                <input
+                  type="checkbox"
+                  className="toggle-check"
+                  checked={config?.update?.autoCheck ?? true}
+                  onChange={(e) =>
+                    void onUpdateConfig({
+                      update: {
+                        ...(config?.update ?? {}),
+                        autoCheck: e.target.checked,
+                      },
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <label className="list-row" style={{ cursor: "pointer" }}>
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.autoDownload}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.autoDownloadDesc}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                className="toggle-check"
+                checked={config?.update?.autoDownload ?? true}
+                onChange={(e) =>
+                  void onUpdateConfig({
+                    update: {
+                      ...(config?.update ?? {}),
+                      autoDownload: e.target.checked,
+                    },
+                  })
+                }
+              />
+            </label>
+
+            <div
+              className="list-row"
+              style={{ flexDirection: "column", alignItems: "stretch", gap: 6, padding: "11px 14px" }}
+            >
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.mirrorLabel}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.mirrorDesc}
+                </div>
+              </div>
+              <input
+                className="input mono"
+                value={mirror}
+                onChange={(e) => setMirror(e.target.value)}
+                onBlur={saveUpdateNetwork}
+                placeholder="https://gh-proxy.example.com/"
+              />
+            </div>
+
+            <div
+              className="list-row"
+              style={{ flexDirection: "column", alignItems: "stretch", gap: 6, padding: "11px 14px" }}
+            >
+              <div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.proxyLabel}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {tr.settings.proxyDesc}
+                </div>
+              </div>
+              <input
+                className="input mono"
+                value={proxy}
+                onChange={(e) => setProxy(e.target.value)}
+                onBlur={saveUpdateNetwork}
+                placeholder="http://127.0.0.1:7890"
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap", fontSize: 12, color: "var(--muted)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 7, flex: 1, minWidth: 220 }}>
+                <span style={{ color: "var(--green)", display: "inline-flex" }}>
+                  <IconLock size={13} />
+                </span>
+                <span>{tr.settings.trustNote}</span>
+              </div>
+              <button
+                type="button"
+                className="btn-link chrome"
+                onClick={() =>
+                  void humaApi
+                    .openExternalUrl(
+                      updateState?.releaseUrl ?? "https://github.com/langchou/huma/releases",
+                    )
+                    .catch((err) => onNotify(formatIpcError(err), "error"))
+                }
+              >
+                {tr.settings.viewRelease}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
