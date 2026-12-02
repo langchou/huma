@@ -164,4 +164,20 @@ describe("Canonical IR schemas", () => {
     expect(LocaleSchema.parse("zh-CN")).toBe("zh-CN");
     expect(() => LocaleSchema.parse("fr-FR")).toThrow();
   });
+
+  test("preserves idleSeconds, intervalSeconds, and unknown desktop keys on HumaConfigSchema", () => {
+    const now = "2026-12-02T04:00:00.000Z";
+    const parsed = HumaConfigSchema.parse({
+      deviceId: "mac-a",
+      deviceName: "MacBook Pro",
+      idleSeconds: 90,
+      intervalSeconds: 15,
+      futureDesktopSetting: "keep-me",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(parsed.idleSeconds).toBe(90);
+    expect(parsed.intervalSeconds).toBe(15);
+    expect((parsed as Record<string, unknown>).futureDesktopSetting).toBe("keep-me");
+  });
 });

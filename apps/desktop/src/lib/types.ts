@@ -42,6 +42,7 @@ export interface AppBootstrap {
   arch: string;
   locale: Locale;
   savedLanguage: Locale | null;
+  closeToTray?: boolean;
 }
 
 export interface HarnessConfigEntry {
@@ -141,9 +142,9 @@ export interface SetupAntigravitySkillResult {
 
 export interface InstallBundledCliResult {
   installed: boolean;
-  path: string;
-  version?: string | null;
-  message?: string;
+  sourcePath: string;
+  targetPath: string;
+  cliVersion: string | null;
 }
 
 export type DaemonPhase =
@@ -367,6 +368,8 @@ export interface SessionCommitEntry {
   authorName: string;
   device?: string;
   fromBranch?: string;
+  branches?: string[];
+  trailers?: Record<string, string>;
   subject: string;
   turnsDelta?: string;
   strategy?: string;
@@ -575,13 +578,31 @@ export interface CheckpointResult {
   message?: string;
 }
 
+export type ReconcileResolutionKind =
+  | "repo_config"
+  | "project_meta"
+  | "session_meta"
+  | "session_context"
+  | "session_artifact"
+  | "session_turn"
+  | "other";
+
+export interface ReconcileFileResolution {
+  path: string;
+  kind: ReconcileResolutionKind;
+  chosenSide: "ours" | "theirs" | "synthesized";
+  detail: string;
+  sessionKey?: string;
+  removedOppositePath?: string;
+}
+
 export interface ReconcileBranchesResult {
   status: string;
   merged: boolean;
   skippedDirty?: boolean;
   conflictsDetected?: number;
   conflictsResolved?: number;
-  resolutions?: MergeConflictResolution[];
+  resolutions?: ReconcileFileResolution[];
   sessionsTouched?: string[];
   mergeCommit?: string | null;
   message?: string;

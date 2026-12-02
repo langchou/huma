@@ -15,6 +15,7 @@ import {
   type TranslationBundle,
 } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
+import { normalizeSessionTimelineCommit } from "../lib/session-helpers.ts";
 import type {
   CheckoutResult,
   DetectedHarnessInfo,
@@ -271,18 +272,12 @@ export function SessionsView({
     for (const c of detail.commits ?? []) {
       const key = c.shortSha || c.sha;
       seen.add(key);
-      items.push({
-        id: `c-${c.sha}`,
-        shortSha: c.shortSha || c.sha.slice(0, 7),
-        sha: c.sha,
-        isMerge: Boolean(c.isMerge || c.parents.length > 1),
-        branch: c.fromBranch || "main",
-        time: c.authoredAt,
-        device: c.device || c.authorName,
-        subject: c.subject,
-        turnsDelta: c.turnsDelta,
-        strategy: c.strategy || (c.isMerge ? tr.sessions.conflictResolved : tr.sessions.snapshotBadge),
-      });
+      items.push(
+        normalizeSessionTimelineCommit(c, {
+          conflictResolved: tr.sessions.conflictResolved,
+          snapshotBadge: tr.sessions.snapshotBadge,
+        }),
+      );
     }
 
     for (const m of detail.merges ?? []) {

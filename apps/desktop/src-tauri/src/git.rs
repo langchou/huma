@@ -1,6 +1,7 @@
 use crate::cli::{run_git_checked, run_git_sync, run_huma_json, run_huma_json_allow_nonzero};
+use crate::config::load_config;
 use crate::error::{IpcError, IpcResult};
-use crate::paths::{validate_git_ref_arg, validate_safe_segment, HumaPaths};
+use crate::paths::{validate_git_ref_arg, validate_remote_name, validate_safe_segment, HumaPaths};
 use crate::types::{
     CheckpointRef, CommitFileStat, DeleteBranchResponse, GitCommitDetailResponse, GitLogEntry,
     GitLogResponse, GitRefsResponse, LocalBranchRef, RemoteBranchRef,
@@ -1003,6 +1004,90 @@ pub async fn git_merge(
     Ok(val)
 }
 
+pub fn resolve_default_remote(paths: &HumaPaths) -> String {
+    if let Ok(cfg) = load_config(paths) {
+        if let Some(r) = cfg
+            .get("defaultRemote")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(valid) = validate_remote_name(r) {
+                return valid;
+            }
+        }
+    }
+    "origin".to_string()
+}
+
+pub fn build_git_pull_args(
+    paths: &HumaPaths,
+    remote_name: Option<&str>,
+    branch: Option<&str>,
+    auto_merge: Option<bool>,
+) -> IpcResult<Vec<String>> {
+    let mut args = vec!["pull".to_string()];
+    let remote_clean = remote_name.map(str::trim).filter(|s| !s.is_empty());
+    let branch_clean = branch.map(str::trim).filter(|s| !s.is_empty());
+
+    match (remote_clean, branch_clean) {
+        (Some(remote), Some(b)) => {
+            args.push(validate_remote_name(remote)?);
+            args.push(validate_git_ref_arg(b, "branch")?);
+        }
+        (Some(remote), None) => {
+            args.push(validate_remote_name(remote)?);
+        }
+        (None, Some(b)) => {
+            // CLI signature is `huma pull [remote] [branch]`: resolve default remote first
+            // so `branch` is never bound to `[remote]`!
+            args.push(resolve_default_remote(paths));
+            args.push(validate_git_ref_arg(b, "branch")?);
+        }
+        (None, None) => {}
+    }
+    if auto_merge == Some(false) {
+        args.push("--no-auto-merge".to_string());
+    }
+    Ok(args)
+}
+
+pub fn build_git_push_args(
+    paths: &HumaPaths,
+    remote_name: Option<&str>,
+    branch: Option<&str>,
+    force: bool,
+    auto_fork_on_diverge: Option<bool>,
+) -> IpcResult<Vec<String>> {
+    let mut args = vec!["push".to_string()];
+    let remote_clean = remote_name.map(str::trim).filter(|s| !s.is_empty());
+    let branch_clean = branch.map(str::trim).filter(|s| !s.is_empty());
+
+    match (remote_clean, branch_clean) {
+        (Some(remote), Some(b)) => {
+            args.push(validate_remote_name(remote)?);
+            args.push(validate_git_ref_arg(b, "branch")?);
+        }
+        (Some(remote), None) => {
+            args.push(validate_remote_name(remote)?);
+        }
+        (None, Some(b)) => {
+            // CLI signature is `huma push [remote] [branch]`: resolve default remote first
+            // so `branch` is never bound to `[remote]`!
+            args.push(resolve_default_remote(paths));
+            args.push(validate_git_ref_arg(b, "branch")?);
+        }
+        (None, None) => {}
+    }
+    if force {
+        args.push("--force".to_string());
+    }
+    if auto_fork_on_diverge == Some(false) {
+        args.push("--no-fork".to_string());
+    }
+    Ok(args)
+}
+
 pub async fn git_pull(
     paths: &HumaPaths,
     resource_dir: Option<PathBuf>,
@@ -1010,22 +1095,7 @@ pub async fn git_pull(
     branch: Option<String>,
     auto_merge: Option<bool>,
 ) -> IpcResult<Value> {
-    let mut args = vec!["pull".to_string()];
-    if let Some(remote) = remote_name {
-        let trimmed = remote.trim();
-        if !trimmed.is_empty() {
-            args.push(validate_git_ref_arg(trimmed, "remoteName")?);
-        }
-    }
-    if let Some(b) = branch {
-        let trimmed = b.trim();
-        if !trimmed.is_empty() {
-            args.push(validate_git_ref_arg(trimmed, "branch")?);
-        }
-    }
-    if auto_merge == Some(false) {
-        args.push("--no-auto-merge".to_string());
-    }
+    let args = build_git_pull_args(paths, remote_name.as_deref(), branch.as_deref(), auto_merge)?;
     run_huma_json(paths.clone(), resource_dir, args).await
 }
 
@@ -1037,25 +1107,13 @@ pub async fn git_push(
     force: bool,
     auto_fork_on_diverge: Option<bool>,
 ) -> IpcResult<Value> {
-    let mut args = vec!["push".to_string()];
-    if let Some(remote) = remote_name {
-        let trimmed = remote.trim();
-        if !trimmed.is_empty() {
-            args.push(validate_git_ref_arg(trimmed, "remoteName")?);
-        }
-    }
-    if let Some(b) = branch {
-        let trimmed = b.trim();
-        if !trimmed.is_empty() {
-            args.push(validate_git_ref_arg(trimmed, "branch")?);
-        }
-    }
-    if force {
-        args.push("--force".to_string());
-    }
-    if auto_fork_on_diverge == Some(false) {
-        args.push("--no-fork".to_string());
-    }
+    let args = build_git_push_args(
+        paths,
+        remote_name.as_deref(),
+        branch.as_deref(),
+        force,
+        auto_fork_on_diverge,
+    )?;
     run_huma_json(paths.clone(), resource_dir, args).await
 }
 

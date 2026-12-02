@@ -1,26 +1,38 @@
 use crate::cli::{install_bundled_cli_atomic, run_git_checked};
-use crate::commands::validate_external_http_url;
+use crate::commands::{canonicalize_reveal_target, validate_external_http_url};
 use crate::config::{
     clear_remote_credentials, detect_harnesses_in_home, has_remote_credentials,
     has_remote_encryption, load_config, load_credentials, load_desktop_prefs, save_credentials,
     set_harness_enabled, set_language, update_config, write_json_atomic, CredentialsFile,
     StoredRemoteCredential,
 };
-use crate::daemon::get_daemon_status_sync;
+use crate::daemon::{get_daemon_status_sync, parse_windows_tasklist_csv_contains_pid};
 use crate::git::{
-    git_list_refs_sync, git_log_sync, parse_ahead_behind, parse_for_each_ref_checkpoints,
-    parse_for_each_ref_local, parse_for_each_ref_remote, parse_git_log_output,
+    build_git_pull_args, build_git_push_args, git_list_refs_sync, git_log_sync,
+    parse_ahead_behind, parse_for_each_ref_checkpoints, parse_for_each_ref_local,
+    parse_for_each_ref_remote, parse_git_log_output,
 };
-use crate::paths::{validate_git_ref_arg, validate_remote_name, validate_safe_segment, HumaPaths};
-use crate::remotes::{infer_provider_hint, list_remotes_sync, normalize_remote_url_for_provider};
+use crate::paths::{
+    validate_cli_value, validate_git_ref_arg, validate_remote_name, validate_safe_segment,
+    HumaPaths,
+};
+use crate::remotes::{
+    infer_provider_hint, list_remotes_sync, normalize_remote_url_for_provider, upsert_remote,
+    UpsertRemoteParams,
+};
 use crate::sessions::{get_session_detail, list_projects_sync};
 use crate::types::{ConfigPatch, UpdatePhase};
 use crate::updater::{
-    aggregate_multi_version_changelog, apply_mirror_prefix, compare_semver,
-    extract_localized_markdown, is_version_newer, parse_content_range, parse_latest_manifest_json,
-    parse_semver, parse_sha256_sums, validate_manifest_asset_url, validate_updater_url,
-    RecentReleaseEntry, RollingSpeedTracker, UpdaterManager,
+    aggregate_multi_version_changelog, apply_mirror_prefix, build_linux_appimage_relaunch_script,
+    build_updater_http_client, compare_semver, extract_localized_markdown, is_version_newer,
+    parse_content_range, parse_latest_manifest_json, parse_semver, parse_sha256_sums,
+    send_safe_get, validate_manifest_asset_url, validate_updater_url, RecentReleaseEntry,
+    RollingSpeedTracker, UpdaterManager,
 };
+use std::sync::LazyLock;
+use tokio::sync::Mutex as AsyncMutex;
+
+static UPDATER_ENV_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -169,6 +181,8 @@ fn config_update_preserves_unknown_top_level_and_nested_keys() {
         })),
         close_to_tray: Some(false),
         daemon_user_stopped: Some(true),
+        idle_seconds: None,
+        interval_seconds: None,
     };
 
     let updated = update_config(&paths, &patch).expect("update config");
@@ -885,6 +899,7 @@ async fn updater_check_transitions_idle_checking_available_with_loopback_manifes
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    let _env_guard = UPDATER_ENV_LOCK.lock().await;
     let (_tmp, paths) = setup_temp_huma_home();
     write_sample_config(&paths);
 
@@ -974,4 +989,316 @@ async fn updater_check_transitions_idle_checking_available_with_loopback_manifes
     assert_eq!(result.first_new_version.as_deref(), Some("v0.3.1"));
     assert_eq!(result.aggregated_sections.len(), 2);
     assert_eq!(result.asset_size_bytes, Some(12345678));
+}
+
+#[test]
+fn config_update_persists_idle_interval_injects_close_to_tray_and_handles_pre_init() {
+    let (_tmp, paths) = setup_temp_huma_home();
+
+    // P2 #4: Pre-init desktop-only pref patch succeeds without NOT_INITIALIZED
+    let pre_res = update_config(
+        &paths,
+        &ConfigPatch {
+            close_to_tray: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("desktop-only patch before init should succeed");
+    assert_eq!(pre_res.get("closeToTray").and_then(Value::as_bool), Some(false));
+    assert!(!load_desktop_prefs(&paths).close_to_tray);
+
+    // Pre-init core config patch still returns NOT_INITIALIZED
+    let pre_err = update_config(
+        &paths,
+        &ConfigPatch {
+            idle_seconds: Some(90),
+            ..Default::default()
+        },
+    )
+    .expect_err("core config patch before init must fail");
+    assert_eq!(pre_err.code, "NOT_INITIALIZED");
+
+    // Initialize config.json and verify P0 #2 persistence & closeToTray injection
+    write_sample_config(&paths);
+    let loaded_before = load_config(&paths).expect("load_config");
+    assert_eq!(
+        loaded_before.get("closeToTray").and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let updated = update_config(
+        &paths,
+        &ConfigPatch {
+            idle_seconds: Some(90),
+            interval_seconds: Some(15),
+            close_to_tray: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("update_config");
+    assert_eq!(updated.get("idleSeconds").and_then(Value::as_u64), Some(90));
+    assert_eq!(updated.get("intervalSeconds").and_then(Value::as_u64), Some(15));
+    assert_eq!(updated.get("closeToTray").and_then(Value::as_bool), Some(true));
+
+    // Reloading returns persisted values and keeps closeToTray out of config.json on disk
+    let reloaded = load_config(&paths).expect("reload config");
+    assert_eq!(reloaded.get("idleSeconds").and_then(Value::as_u64), Some(90));
+    assert_eq!(reloaded.get("intervalSeconds").and_then(Value::as_u64), Some(15));
+    assert_eq!(reloaded.get("closeToTray").and_then(Value::as_bool), Some(true));
+    let raw_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+    assert!(raw_disk.get("closeToTray").is_none());
+    assert_eq!(raw_disk.get("idleSeconds").and_then(Value::as_u64), Some(90));
+    assert_eq!(raw_disk.get("intervalSeconds").and_then(Value::as_u64), Some(15));
+
+    // Reject zero intervalSeconds
+    let zero_err = update_config(
+        &paths,
+        &ConfigPatch {
+            interval_seconds: Some(0),
+            ..Default::default()
+        },
+    )
+    .expect_err("zero intervalSeconds must fail");
+    assert_eq!(zero_err.code, "INVALID_INPUT");
+}
+
+#[tokio::test]
+async fn updater_download_early_error_transitions_to_error_instead_of_wedging() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let _env_guard = UPDATER_ENV_LOCK.lock().await;
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+
+    // Manifest intentionally omits platform assets so download_and_stage hits early `?` MISSING_ARCH_ASSET
+    let manifest_body = json!({
+        "schemaVersion": 1,
+        "version": "0.3.5",
+        "tag": "v0.3.5",
+        "name": "Huma v0.3.5",
+        "checksumsFile": "SHA256SUMS",
+        "assets": {}
+    })
+    .to_string();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                manifest_body.len(),
+                manifest_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    std::env::set_var("HUMA_UPDATE_ALLOW_LOOPBACK", "1");
+    std::env::set_var("HUMA_UPDATE_MANIFEST_URL", format!("{base}/latest.json"));
+
+    let mgr = UpdaterManager::new(paths.clone(), None, "0.3.0".to_string());
+    mgr.force_can_self_update_for_test().await;
+    mgr.check_for_updates(true, |_| {})
+        .await
+        .expect("check_for_updates");
+
+    let dl_err = mgr
+        .download_and_stage(|_| {})
+        .await
+        .expect_err("missing platform asset must fail");
+
+    std::env::remove_var("HUMA_UPDATE_MANIFEST_URL");
+    std::env::remove_var("HUMA_UPDATE_ALLOW_LOOPBACK");
+    let _ = server.await;
+
+    assert_eq!(dl_err.code, "MISSING_ARCH_ASSET");
+    let final_state = mgr.get_state().await;
+    assert_eq!(
+        final_state.phase,
+        UpdatePhase::Error,
+        "updater must transition to Error instead of wedging in Downloading"
+    );
+    assert!(final_state.error.is_some());
+}
+
+#[test]
+fn option_injection_and_reveal_canonicalization_guards() {
+    assert!(validate_remote_name("-origin").is_err());
+    assert!(validate_remote_name("--upload-pack=id").is_err());
+    assert!(validate_remote_name("origin_1-a.b").is_ok());
+
+    assert!(validate_safe_segment("-evil", "sessionSlug").is_err());
+    assert!(validate_safe_segment("ok-slug", "sessionSlug").is_ok());
+
+    assert!(validate_cli_value("--to-flag", "to").is_err());
+    assert!(validate_cli_value("codex", "to").is_ok());
+
+    assert!(normalize_remote_url_for_provider("git-remote", "--upload-pack=id").is_err());
+    assert!(normalize_remote_url_for_provider("local-folder", "-evil-dir").is_err());
+    assert!(
+        normalize_remote_url_for_provider("git-remote", "https://github.com/org/repo.git").is_ok()
+    );
+
+    let (tmp, _paths) = setup_temp_huma_home();
+    let canonical = canonicalize_reveal_target(&tmp.path().to_string_lossy()).expect("canonical");
+    assert!(canonical.is_absolute());
+    assert!(!canonical.to_string_lossy().starts_with('-'));
+}
+
+#[test]
+fn git_pull_and_push_resolve_default_remote_when_branch_given_without_remote() {
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+    update_config(
+        &paths,
+        &ConfigPatch {
+            default_remote: Some(Some("r2-backup".to_string())),
+            ..Default::default()
+        },
+    )
+    .expect("set defaultRemote");
+
+    let pull_args = build_git_pull_args(&paths, None, Some("dev"), Some(false)).expect("pull args");
+    assert_eq!(pull_args, vec!["pull", "r2-backup", "dev", "--no-auto-merge"]);
+
+    let push_args =
+        build_git_push_args(&paths, None, Some("dev"), true, Some(false)).expect("push args");
+    assert_eq!(
+        push_args,
+        vec!["push", "r2-backup", "dev", "--force", "--no-fork"]
+    );
+
+    // Without defaultRemote, falls back to "origin"
+    update_config(
+        &paths,
+        &ConfigPatch {
+            default_remote: Some(None),
+            ..Default::default()
+        },
+    )
+    .expect("clear defaultRemote");
+    let fallback_pull = build_git_pull_args(&paths, None, Some("feature/x"), None).unwrap();
+    assert_eq!(fallback_pull, vec!["pull", "origin", "feature/x"]);
+}
+
+#[tokio::test]
+async fn updater_rejects_non_canonical_github_redirect_and_fixes_empty_assets_checksum_url() {
+    use reqwest::header::HeaderMap;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Canonical GitHub redirect check rejects redirect to non-GitHub host even with allow_loopback=true
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let redirect_url = Url::parse(&format!("http://127.0.0.1:{}/SHA256SUMS", addr.port())).unwrap();
+
+    let server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/SHA256SUMS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let client = build_updater_http_client(None).expect("http client");
+    let err = send_safe_get(
+        &client,
+        redirect_url,
+        &HeaderMap::new(),
+        "SHA256SUMS",
+        true,
+        true,
+    )
+    .await
+    .expect_err("redirect to non-canonical host must be rejected");
+    let _ = server.await;
+    assert_eq!(err.code, "UNTRUSTED_HOST");
+
+    // 2. Empty assets + *.githubusercontent.com manifest_source_url constructs canonical github.com SHA256SUMS URL
+    let signed_source = Url::parse(
+        "https://release-assets.githubusercontent.com/github-production-release-asset-123/latest.json?jwt=secret",
+    )
+    .unwrap();
+    let raw = serde_json::to_vec(&json!({
+        "schemaVersion": 1,
+        "version": "0.3.2",
+        "tag": "v0.3.2",
+        "checksumsFile": "SHA256SUMS",
+        "assets": {}
+    }))
+    .unwrap();
+    let parsed = parse_latest_manifest_json(&raw, "langchou/huma", &signed_source, false)
+        .expect("parse empty-assets manifest");
+    let checksum_asset = parsed
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS")
+        .expect("SHA256SUMS synthesized");
+    assert_eq!(
+        checksum_asset.download_url,
+        "https://github.com/langchou/huma/releases/download/v0.3.2/SHA256SUMS"
+    );
+}
+
+#[test]
+fn windows_tasklist_csv_exact_pid_match_and_linux_relaunch_script() {
+    let sample = "\"huma.exe\",\"1234\",\"Console\",\"1\",\"123 K\"\r\n\"node.exe\",\"567\",\"Console\",\"1\",\"45,123 K\"\r\n";
+    assert!(parse_windows_tasklist_csv_contains_pid(sample, 1234));
+    assert!(parse_windows_tasklist_csv_contains_pid(sample, 567));
+    assert!(!parse_windows_tasklist_csv_contains_pid(sample, 123));
+    assert!(!parse_windows_tasklist_csv_contains_pid(
+        "INFO: No tasks are running which match the specified criteria.\r\n",
+        1234
+    ));
+
+    let script = build_linux_appimage_relaunch_script();
+    assert!(script.contains("kill -0 \"$pid\""));
+    assert!(script.contains("exec \"$app\""));
+}
+
+#[tokio::test]
+async fn local_folder_remote_refuses_bare_init_on_non_empty_dir() {
+    let (tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+    fs::create_dir_all(paths.repo_dir.join(".git")).unwrap();
+    let non_empty_dir = tmp.path().join("existing-files");
+    fs::create_dir_all(&non_empty_dir).unwrap();
+    fs::write(non_empty_dir.join("notes.txt"), "do not pollute").unwrap();
+
+    let err = upsert_remote(
+        &paths,
+        None,
+        UpsertRemoteParams {
+            name: "local-backup".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: non_empty_dir.to_string_lossy().into_owned(),
+            set_as_default: None,
+            endpoint: None,
+            region: None,
+            account_id: None,
+            access_key_id: None,
+            secret_access_key: None,
+            session_token: None,
+            username: None,
+            password: None,
+            bearer_token: None,
+            encryption_passphrase: None,
+            clear_encryption: None,
+            init_local_bare_repo: Some(true),
+        },
+    )
+    .await
+    .expect_err("non-empty directory must refuse git init --bare");
+
+    assert_eq!(err.code, "INVALID_INPUT");
+    assert!(!non_empty_dir.join("HEAD").exists());
 }

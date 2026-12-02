@@ -213,8 +213,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       s.tools.humaCliPath = "~/.local/bin/huma";
       return {
         installed: true,
-        path: "~/.local/bin/huma",
-        version: s.bootstrap.appVersion,
+        sourcePath: "/Applications/Huma.app/Contents/Resources/bin/huma",
+        targetPath: "~/.local/bin/huma",
+        cliVersion: s.bootstrap.appVersion,
       } satisfies InstallBundledCliResult as T;
     }
 

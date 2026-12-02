@@ -2,6 +2,56 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.3.0] - 2026-12-02
+
+<!-- lang:en -->
+### Features
+
+- **Cross-platform Huma Desktop GUI (Tauri v2 + React 19 for macOS, Windows, and Linux)**: Unified and replaced the legacy macOS-only Swift menu bar companion with a full native cross-platform desktop application shipping `.dmg` / `.zip` (macOS arm64 & x64), NSIS `.exe` (Windows x64), and `.AppImage` / `.deb` (Linux x64) installers, complete with bundled `huma` CLI and System Tray integration.
+- **Five visual desktop workspaces**:
+  - **Overview**: Real-time repository status, idle-aware background daemon telemetry and controls (`Start` / `Pause` / `Resume` / `Sync Now`), live session summary, and quick actions.
+  - **Sessions**: Browse tracked and live sessions grouped by AI harness, inspect turn history, artifacts, and `context.md`, view chronological multi-device snapshot and merge timelines, and restore or hand off sessions natively or across harnesses.
+  - **Git Commit History**: Interactive multi-lane SVG commit DAG graph, branch and checkpoint management, one-click structural 3-way merge, and dual **Semantic Diff** / **Raw Git Diff** inspection with direct session jump links.
+  - **Upload Destinations**: Visual configuration and verification for 7 storage presets (**Cloudflare R2 Browser OAuth**, **Cloudflare R2 S3**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**) with isolated `0600` credential storage and client-side AES-256-GCM encryption passphrases.
+  - **Settings & System Tray**: Four-tab preferences (General, Sync & Daemon, AI Agents, Updates) with live bilingual (`en` / `zh-CN`) and Light/Dark/System switching, Login Autostart, Close-to-Tray, persisted idle delay and poll interval sliders, and tray quick-controls.
+- **Multi-version aggregated in-app & CLI updater**: Upgraded `latest.json` to carry structured bilingual `recentReleases`, allowing both Huma Desktop (with a persistent Header Update Pill and Magpie-inspired Update Modal) and `huma update --check` to stack, deduplicate, and categorize all intermediate release notes between the installed version and the latest release (`Features`, `Improvements`, `Bug Fixes`, `Security`) tagged with originating version badges.
+- **One-line quarantine-free desktop installer (`install-desktop.sh`)**: Added `curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-desktop.sh | sh` for macOS and Linux, supporting automatic OS/arch and Rosetta arm64 detection, canonical `SHA256SUMS` verification, macOS `codesign` verification and quarantine removal, atomic replacement, and bundled CLI installation to `~/.local/bin/huma`.
+
+### Improvements
+
+- **Unified cross-platform release pipeline**: Added `scripts/build-desktop.ts` (`bun run build:desktop`) and upgraded `.github/workflows/ci.yml` and `.github/workflows/release.yml` to build, verify, and publish all 18 CLI and Desktop artifacts across macOS (`arm64` & `x64`), Windows (`x64`), and Linux (`x64`) with SLSA build provenance attestations.
+- **Cross-platform updater and daemon hardening**: Added detached wait-for-PID AppImage relaunch and parent-directory writability checks on Linux, silent `/S` NSIS installation on explicit quit on Windows, and exact CSV PID matching (`tasklist /FO CSV /NH`) with `taskkill` fallback for Windows daemon control.
+
+### Security
+
+- **End-to-end updater, installer, and IPC hardening**: Enforced canonical GitHub host allowlists on every redirect hop for `latest.json` and `SHA256SUMS`, enforced `--proto '=https' --tlsv1.2` and symlink guards in `install-desktop.sh`, hardened CLI/Git argument validation against leading-`-` option injection (including `--` separators in `GitEngine` remote operations), canonicalized file manager reveal targets, and prevented auto-initializing bare Git repositories inside non-empty directories.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 新功能
+
+- **跨平台 Huma Desktop 桌面端（Tauri v2 + React 19，支持 macOS / Windows / Linux）**：以全新跨平台桌面应用统一并取代旧版仅支持 macOS 的 Swift 菜单栏程序，提供 macOS（arm64 / x64 `.dmg` 与 `.zip`）、Windows（x64 NSIS `.exe`）和 Linux（x64 `.AppImage` 与 `.deb`）全平台安装包，内置 `huma` CLI 与原生系统托盘常驻能力。
+- **五大可视化功能模块**：
+  - **概览（Overview）**：实时展示仓库状态、空闲感知后台守护进程遥测与控制（启动 / 暂停 / 恢复 / 立即同步）、活跃会话统计与快捷操作。
+  - **会话（Sessions）**：按 AI Agent 分类浏览已追踪与实时会话，查看对话轮次、产物与 `context.md`，完整呈现跨设备快照与合并时间线，并支持本机原生还原与跨工具接力。
+  - **Git 提交历史（History）**：交互式多泳道 SVG 提交 DAG 图谱、分支与里程碑管理、一键结构化三方合并，以及 **语义 Diff** / **原始 Git Diff** 双视图与会话直达跳转。
+  - **云端存储目标（Remotes）**：可视化配置与连通性校验 7 种存储后端（**Cloudflare R2 浏览器 OAuth**、**Cloudflare R2 S3**、**通用 S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**），凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件。
+  - **设置与系统托盘（Settings）**：四标签页设置中心（通用、同步与守护进程、AI 工具管理、更新与版本），支持中英双语与浅色/深色/跟随系统实时切换、开机自启、关闭窗口最小化至托盘、持久化空闲上传延迟与轮询间隔调节，以及托盘快捷菜单。
+- **多版本跨代聚合更新体验（桌面端与 CLI）**：升级 `latest.json` 携带最近多个版本的双语 `recentReleases`，Huma Desktop（顶栏常驻更新胶囊 + 独立更新弹窗）与 `huma update --check` 可自动聚合、去重并按「新功能 / 改进与优化 / 问题修复 / 安全增强」分类展示当前版本至最新版本之间的全部跨代变更，并标注每条变更所属版本号。
+- **一键免隔离桌面端安装脚本（`install-desktop.sh`）**：新增 `curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-desktop.sh | sh`，自动识别 macOS/Linux 系统与架构（含 Rosetta 下自动选择原生 arm64）、强制校验官方 `SHA256SUMS` 与 macOS `codesign` 签名、自动清除隔离属性、原子替换应用并同步安装内置 `huma` CLI 至 `~/.local/bin/huma`。
+
+### 改进与优化
+
+- **统一跨平台构建与发布流水线**：新增 `scripts/build-desktop.ts`（`bun run build:desktop`），升级 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml`，一站式构建、校验并原子发布覆盖 macOS（arm64 / x64）、Windows（x64）与 Linux（x64）的 18 个 CLI 与桌面端产物，并附带 SLSA 构建溯源证明。
+- **跨平台自更新与守护进程体验优化**：在 Linux 上新增等待旧进程退出再拉起新 AppImage 的独立会话重启器与父目录可写性检测；在 Windows 上支持退出时通过 NSIS `/S` 静默安装更新，并将守护进程 PID 探测升级为 `tasklist /FO CSV /NH` 精确列匹配及 `taskkill` 回退停止。
+
+### 安全增强
+
+- **更新链路、安装脚本与 IPC 全方位安全加固**：在 `latest.json` 与 `SHA256SUMS` 的每一跳重定向中强制校验官方 GitHub 域名白名单；在 `install-desktop.sh` 中强制启用 `--proto '=https' --tlsv1.2`、签名校验与符号链接防护；全面拦截以 `-` 开头的 CLI/Git 参数注入（含 `GitEngine` 远端操作补充 `--` 分隔符），对文件管理器定位路径执行规范化解析，并拒绝在非空目录自动执行 `git init --bare`。
+<!-- /lang:zh-CN -->
+
 ## [v0.2.7] - 2026-12-02
 
 <!-- lang:en -->

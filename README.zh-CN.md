@@ -18,7 +18,7 @@
 
 [English](./README.md) · **简体中文**
 
-[快速安装](#快速安装) · [浏览器一键挂载 R2](#零服务端一键挂载-cloudflare-r2) · [支持的 AI Harness](#支持的-ai-harness) · [第二台电脑一键接入](#第二台电脑一键克隆接入) · [自由选择存储后端](#自由选择存储后端) · [使用指南](#使用指南) · [架构设计](#架构设计)
+[快速安装](#快速安装) · [Huma Desktop 桌面端](#huma-desktop-桌面端macos--windows--linux) · [浏览器一键挂载 R2](#零服务端一键挂载-cloudflare-r2) · [支持的 AI Harness](#支持的-ai-harness) · [第二台电脑一键接入](#第二台电脑一键克隆接入) · [自由选择存储后端](#自由选择存储后端) · [使用指南](#使用指南) · [架构设计](#架构设计)
 
 </div>
 
@@ -70,13 +70,31 @@ curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 脚本自动识别系统与架构（`darwin-arm64` / `darwin-x64` / `linux-x64` / `linux-arm64`），下载 GitHub Releases 预编译单文件二进制并校验 SHA-256，安装至 `~/.local/bin/huma`（未命中 Release 时自动回退源码编译）。
 
-### macOS 独立菜单栏应用（`Huma.app`）
+### Huma Desktop 桌面端（macOS / Windows / Linux）
 
-前往 [GitHub Releases](https://github.com/langchou/huma/releases/latest) 下载 **`Huma-darwin-arm64.dmg`**（Apple Silicon）或 **`Huma-darwin-x64.dmg`**（Intel）（亦提供 `.zip` 压缩包），打开 `.dmg` 后将 **`Huma.app`** 拖入 `/Applications` 即可使用。
+Huma Desktop 是基于 **Tauri v2 + React 19** 构建的跨平台原生桌面客户端，内置系统托盘常驻能力与独立 `huma` CLI。
 
-- **零依赖原生 Swift/AppKit 桌面伴侣**：`Huma.app` 内置独立 `huma` CLI 二进制（菜单内支持一键原子安装至 `~/.local/bin/huma`），无需先配置终端环境即可开箱即用。
-- **应用内原生一键自更新**：配备独立更新窗口，支持双语更新说明、实时下载进度与速率、后台静默暂存、退出时无感安装、3 天稍后提醒与跳过版本、自动检查/下载与镜像偏好设置、CLI 与守护进程同步交接，以及强制 SHA-256 与 `codesign` 校验。
-- **自动拉起同步与开机自启**：启动即自动拉起空闲感知后台守护进程，提供一键挂载 Cloudflare R2（`huma mount cloudflare`）、实时同步状态、最近会话快捷还原以及独立的开机自启管理（`~/Library/LaunchAgents/dev.huma.menubar.plist`）。
+**一键免隔离安装（macOS & Linux）：**
+
+```bash
+curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-desktop.sh | sh
+```
+
+脚本强制校验官方 `SHA256SUMS`（macOS 同时验证 `codesign --verify --deep --strict`），自动清除 macOS 隔离属性，原子安装 `Huma.app` 或 `Huma.AppImage`，并同步将内置 `huma` CLI 安装至 `~/.local/bin/huma`。
+
+**前往 [GitHub Releases](https://github.com/langchou/huma/releases/latest) 直接下载各平台安装包：**
+
+- **macOS（Apple Silicon & Intel）**：`Huma-darwin-arm64.dmg` / `Huma-darwin-x64.dmg`（亦提供 `.zip`）
+- **Windows（x64）**：`Huma-windows-x64-setup.exe`（NSIS 安装包）
+- **Linux（x64）**：`Huma-linux-x64.AppImage`（支持应用内自更新）或 `Huma-linux-x64.deb`
+
+**核心功能模块：**
+
+- **概览与系统托盘**：实时仓库状态、空闲感知后台守护进程控制（启动 / 暂停 / 恢复 / 立即同步）、托盘快捷操作与关闭窗口最小化至托盘。
+- **按 Agent 分类的会话管理**：浏览全部已追踪与实时 AI 会话，查看对话轮次、产物与 `context.md`，展示跨设备快照与合并时间线，并支持本机原生还原与跨工具接力。
+- **Git 提交历史与双视图 Diff**：多泳道 SVG 提交 DAG 图谱、分支与里程碑管理、一键结构化三方合并，以及 **语义 Diff** / **原始 Git Diff** 双视图与会话直达跳转。
+- **7 种可视化云端存储目标**：向导式配置、连通性校验与热切换 **Cloudflare R2（浏览器 OAuth）**、**Cloudflare R2（S3 密钥）**、**S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件。
+- **四标签设置中心与多版本聚合自更新**：包含通用、同步与守护进程、AI 工具管理、更新与版本四个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
 
 <details>
 <summary>其他安装方式（Bun / npm / 源码编译）</summary>
@@ -87,18 +105,18 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.7 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.0 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
-# 从源码编译（需 Bun >= 1.3）
+# 从源码编译 CLI（需 Bun >= 1.3）
 git clone https://github.com/langchou/huma.git
 cd huma
 bun install
 bun run build:binary
 install -m 755 dist/huma ~/.local/bin/huma
 
-# 从源码打包独立 macOS Huma.app 与 DMG/ZIP（需 macOS >= 13）
-bun run build:macos-app -- --arch=arm64
+# 从源码构建跨平台 Huma Desktop 安装包（需 Bun >= 1.3 与 Rust stable）
+bun run build:desktop
 ```
 
 </details>
@@ -254,7 +272,7 @@ huma daemon status
 huma daemon stop
 ```
 
-> 在 macOS 上，你也可以直接运行 `/Applications/Huma.app` 使用独立原生菜单栏应用（内置 CLI、自动拉起守护进程与独立开机自启开关）。
+> 更偏好图形界面？在 macOS、Windows 或 Linux 上直接运行 **Huma Desktop**，即可一站式使用会话浏览、Git DAG 与语义 Diff 检视、7 种云端目标配置、守护进程控制与系统托盘常驻。
 
 ### 分支、合并、里程碑、语义 Diff 与历史还原续聊
 
@@ -299,7 +317,7 @@ huma update --check
 # 一键原地升级（强制校验 SHA256SUMS 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.2.7   # 查看或安装指定发布版本
+huma update --version v0.3.0   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -396,7 +414,7 @@ bun install
 bun run typecheck    # 全仓 TypeScript 严格检查
 bun test             # 完整隔离单元测试与集成测试
 bun run build:binary             # 编译当前平台单文件二进制 (dist/huma)
-bun run build:macos-app -- --arch=arm64 # 打包独立 macOS Huma.app 与 DMG/ZIP
+bun run build:desktop            # 构建跨平台 Huma Desktop 安装包（Tauri v2）
 bun run build:npm                # 生成可发布的 huma-git npm 包 (dist/npm)
 ```
 

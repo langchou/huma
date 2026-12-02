@@ -297,7 +297,7 @@ export function SettingsView({
               <input
                 type="checkbox"
                 className="toggle-check"
-                checked={config?.closeToTray ?? true}
+                checked={config?.closeToTray ?? bootstrap?.closeToTray ?? true}
                 onChange={(e) => void onUpdateConfig({ closeToTray: e.target.checked })}
               />
             </label>

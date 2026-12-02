@@ -18,7 +18,7 @@ Branch, checkpoint, diff, sync, and hand off AI coding conversations across mach
 
 **English** · [简体中文](./README.zh-CN.md)
 
-[Install](#installation) · [1-Command Cloud Mount](#zero-server-cloudflare-r2-mount) · [Supported Harnesses](#supported-harnesses) · [Connect a Second Device](#connect-a-second-computer-in-1-command) · [BYO Storage](#bring-your-own-storage) · [CLI Usage](#usage) · [Architecture](#architecture)
+[Install](#installation) · [Huma Desktop](#huma-desktop-macos-windows-linux) · [1-Command Cloud Mount](#zero-server-cloudflare-r2-mount) · [Supported Harnesses](#supported-harnesses) · [Connect a Second Device](#connect-a-second-computer-in-1-command) · [BYO Storage](#bring-your-own-storage) · [CLI Usage](#usage) · [Architecture](#architecture)
 
 </div>
 
@@ -70,13 +70,31 @@ curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 Automatically detects your OS/arch (`darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`), verifies SHA-256 checksums against GitHub Releases, and installs into `~/.local/bin/huma` (with automatic source-build fallback).
 
-### macOS Menu Bar App (`Huma.app`)
+### Huma Desktop (macOS, Windows, Linux)
 
-Download **`Huma-darwin-arm64.dmg`** (Apple Silicon) or **`Huma-darwin-x64.dmg`** (Intel) — or the `.zip` archive — from [GitHub Releases](https://github.com/langchou/huma/releases/latest), open the `.dmg`, and drag **`Huma.app`** into `/Applications`.
+Huma Desktop is a native **Tauri v2 + React 19** cross-platform GUI with System Tray integration and a bundled `huma` CLI.
 
-- **Zero-dependency native Swift/AppKit app**: Bundles the standalone `huma` CLI inside `Huma.app` (with one-click atomic install to `~/.local/bin/huma` from the menu) so you can use Huma immediately without opening a terminal.
-- **One-click native in-app self-update**: Dedicated Update Window with bilingual What's New notes, live download progress and speed, background staging, quit-time silent install, 3-day snooze and skip-version controls, configurable auto-check / auto-download / mirror preferences, automatic CLI/daemon sync, and fail-closed SHA-256 + `codesign` verification.
-- **Automatic background sync & Login Autostart**: Automatically launches the idle-aware sync daemon on startup, offers one-click Cloudflare R2 setup (`huma mount cloudflare`), live sync status, recent session quick-checkout, and built-in Login Autostart (`~/Library/LaunchAgents/dev.huma.menubar.plist`).
+**One-line quarantine-free installer (macOS & Linux):**
+
+```bash
+curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-desktop.sh | sh
+```
+
+Verifies canonical `SHA256SUMS` (and `codesign --verify --deep --strict` on macOS), clears macOS quarantine attributes automatically, installs `Huma.app` or `Huma.AppImage` atomically, and installs the bundled `huma` CLI to `~/.local/bin/huma`.
+
+**Direct downloads from [GitHub Releases](https://github.com/langchou/huma/releases/latest):**
+
+- **macOS (Apple Silicon & Intel)**: `Huma-darwin-arm64.dmg` / `Huma-darwin-x64.dmg` (or `.zip`)
+- **Windows (x64)**: `Huma-windows-x64-setup.exe` (NSIS installer)
+- **Linux (x64)**: `Huma-linux-x64.AppImage` (in-app self-updating) or `Huma-linux-x64.deb`
+
+**What's included in Huma Desktop:**
+
+- **Overview & System Tray**: Live repository telemetry, idle-aware background daemon controls (`Start` / `Pause` / `Resume` / `Sync Now`), tray quick actions, and Close-to-Tray.
+- **Sessions by Agent**: Filter tracked and live sessions across all supported AI harnesses, inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
+- **Git Commit History & Dual Diff**: Multi-lane SVG commit DAG graph, branch and checkpoint management, one-click structural 3-way merge, and Semantic Diff / Raw Git Diff inspection with direct session jump links.
+- **7 Visual Upload Destinations**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials and optional client-side AES-256-GCM encryption.
+- **4-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
 
 <details>
 <summary>Alternative: Bun / npm or build from source</summary>
@@ -87,18 +105,18 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.2.7 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.0 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
-# Build from source (requires Bun >= 1.3)
+# Build CLI from source (requires Bun >= 1.3)
 git clone https://github.com/langchou/huma.git
 cd huma
 bun install
 bun run build:binary
 install -m 755 dist/huma ~/.local/bin/huma
 
-# Build standalone macOS Huma.app + DMG/ZIP from source (macOS >= 13)
-bun run build:macos-app -- --arch=arm64
+# Build Huma Desktop installer from source (requires Bun >= 1.3 and Rust stable)
+bun run build:desktop
 ```
 
 </details>
@@ -249,7 +267,7 @@ huma daemon status
 huma daemon stop
 ```
 
-> On macOS, you can also run `/Applications/Huma.app` for a native Menu Bar interface with bundled CLI, automatic daemon startup, and built-in Login Autostart.
+> Prefer a visual interface? Launch **Huma Desktop** on macOS, Windows, or Linux for full session browsing, Git DAG & Semantic Diff inspection, 7 guided cloud destinations, idle daemon controls, and System Tray integration.
 
 ### Branching, Merging, Checkpoints, Semantic Diff & Time-Travel Checkout
 
@@ -294,7 +312,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against SHA256SUMS + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.2.7   # Inspect or install a specific release tag
+huma update --version v0.3.0   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -391,7 +409,7 @@ bun install
 bun run typecheck    # Strict TypeScript check across all workspaces
 bun test             # Full hermetic unit & integration test suite
 bun run build:binary             # Compile standalone single-file executable (dist/huma)
-bun run build:macos-app -- --arch=arm64 # Package standalone macOS Huma.app + DMG/ZIP
+bun run build:desktop            # Build cross-platform Huma Desktop installer (Tauri v2)
 bun run build:npm                # Stage publishable huma-git npm package (dist/npm)
 ```
 

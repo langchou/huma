@@ -133,14 +133,18 @@ pub fn load_config(paths: &HumaPaths) -> IpcResult<Value> {
     if !paths.config_path.is_file() {
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
     }
-    let map = read_json_object(&paths.config_path)?;
+    let mut map = read_json_object(&paths.config_path)?;
+    let prefs = load_desktop_prefs(paths);
+    map.insert("closeToTray".to_string(), Value::Bool(prefs.close_to_tray));
     Ok(Value::Object(map))
 }
 
 pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value> {
     // Update desktop-only preferences even if Huma isn't initialized yet
-    if patch.close_to_tray.is_some() || patch.daemon_user_stopped.is_some() {
-        let mut prefs = load_desktop_prefs(paths);
+    let mut prefs = load_desktop_prefs(paths);
+    let touches_desktop_prefs =
+        patch.close_to_tray.is_some() || patch.daemon_user_stopped.is_some();
+    if touches_desktop_prefs {
         if let Some(close_to_tray) = patch.close_to_tray {
             prefs.close_to_tray = close_to_tray;
         }
@@ -150,7 +154,20 @@ pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value>
         save_desktop_prefs(paths, &prefs)?;
     }
 
+    let touches_core_config = patch.device_name.is_some()
+        || patch.default_branch.is_some()
+        || patch.auto_sync.is_some()
+        || patch.default_remote.is_some()
+        || patch.update.is_some()
+        || patch.idle_seconds.is_some()
+        || patch.interval_seconds.is_some();
+
     if !paths.config_path.is_file() {
+        if touches_desktop_prefs && !touches_core_config {
+            return Ok(json!({
+                "closeToTray": prefs.close_to_tray,
+            }));
+        }
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
     }
 
@@ -179,6 +196,17 @@ pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value>
         root.insert("autoSync".to_string(), Value::Bool(auto_sync));
     }
 
+    if let Some(idle_seconds) = patch.idle_seconds {
+        root.insert("idleSeconds".to_string(), json!(idle_seconds));
+    }
+
+    if let Some(interval_seconds) = patch.interval_seconds {
+        if interval_seconds == 0 {
+            return Err(IpcError::invalid_input("intervalSeconds must be greater than 0"));
+        }
+        root.insert("intervalSeconds".to_string(), json!(interval_seconds));
+    }
+
     if let Some(default_remote_opt) = &patch.default_remote {
         match default_remote_opt {
             Some(remote_name) => {
@@ -186,10 +214,8 @@ pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value>
                 if trimmed.is_empty() {
                     root.insert("defaultRemote".to_string(), Value::Null);
                 } else {
-                    root.insert(
-                        "defaultRemote".to_string(),
-                        Value::String(trimmed.to_string()),
-                    );
+                    let valid = crate::paths::validate_remote_name(trimmed)?;
+                    root.insert("defaultRemote".to_string(), Value::String(valid));
                 }
             }
             None => {
@@ -212,10 +238,15 @@ pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value>
         }
     }
 
-    root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
-    let value = Value::Object(root);
-    write_json_atomic(&paths.config_path, &value, 0o644)?;
-    Ok(value)
+    if touches_core_config {
+        root.remove("closeToTray");
+        root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
+        let disk_value = Value::Object(root.clone());
+        write_json_atomic(&paths.config_path, &disk_value, 0o644)?;
+    }
+
+    root.insert("closeToTray".to_string(), Value::Bool(prefs.close_to_tray));
+    Ok(Value::Object(root))
 }
 
 pub fn set_harness_enabled(paths: &HumaPaths, harness: &str, enabled: bool) -> IpcResult<Value> {
@@ -251,9 +282,12 @@ pub fn set_harness_enabled(paths: &HumaPaths, harness: &str, enabled: bool) -> I
     root.insert("harnesses".to_string(), Value::Object(harnesses));
     root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
 
-    let value = Value::Object(root);
-    write_json_atomic(&paths.config_path, &value, 0o644)?;
-    Ok(value)
+    let disk_value = Value::Object(root.clone());
+    write_json_atomic(&paths.config_path, &disk_value, 0o644)?;
+
+    let prefs = load_desktop_prefs(paths);
+    root.insert("closeToTray".to_string(), Value::Bool(prefs.close_to_tray));
+    Ok(Value::Object(root))
 }
 
 // ---------------------------------------------------------------------------

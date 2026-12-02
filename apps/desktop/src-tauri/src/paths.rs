@@ -108,15 +108,19 @@ pub fn default_local_cli_path() -> PathBuf {
     }
 }
 
-/// Validates a single filesystem path segment (project fingerprint, session slug) against traversal.
+/// Validates a single filesystem path segment (project fingerprint, session slug) against traversal
+/// and CLI option injection (leading `-`).
 pub fn validate_safe_segment(segment: &str, label: &str) -> IpcResult<String> {
     let trimmed = segment.trim();
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
+        || trimmed.starts_with('-')
         || trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
     {
         return Err(IpcError::invalid_input(format!(
             "Invalid {label}: \"{segment}\""
@@ -125,8 +129,8 @@ pub fn validate_safe_segment(segment: &str, label: &str) -> IpcResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Validates a git ref / branch / SHA parameter so it cannot be interpreted as a CLI flag.
-pub fn validate_git_ref_arg(value: &str, label: &str) -> IpcResult<String> {
+/// Validates an arbitrary CLI string option value so it cannot be interpreted as a flag or contain control chars.
+pub fn validate_cli_value(value: &str, label: &str) -> IpcResult<String> {
     let trimmed = value.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -141,18 +145,24 @@ pub fn validate_git_ref_arg(value: &str, label: &str) -> IpcResult<String> {
     Ok(trimmed.to_string())
 }
 
-/// Validates a remote name matching `^[a-zA-Z0-9._-]+$` (mirrors `packages/storage/src/manager.ts`).
+/// Validates a git ref / branch / SHA parameter so it cannot be interpreted as a CLI flag.
+pub fn validate_git_ref_arg(value: &str, label: &str) -> IpcResult<String> {
+    validate_cli_value(value, label)
+}
+
+/// Validates a remote name matching `^[a-zA-Z0-9._-]+$` (and not starting with `-`).
 pub fn validate_remote_name(name: &str) -> IpcResult<String> {
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed == "."
         || trimmed == ".."
+        || trimmed.starts_with('-')
         || !trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
     {
         return Err(IpcError::invalid_input(format!(
-            "Invalid remote name \"{name}\". Use alphanumeric, '.', '_', or '-'."
+            "Invalid remote name \"{name}\". Use alphanumeric, '.', '_', or '-' (cannot start with '-')."
         )));
     }
     Ok(trimmed.to_string())

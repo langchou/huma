@@ -49,3 +49,8 @@ tokio = { version = "1", features = ["net"] }
 [features]
 # Used for production bundles via `tauri build`
 custom-protocol = ["tauri/custom-protocol"]
+
+# Prevent Cargo's default release `strip = "debuginfo"` from stripping proc-macro dylib
+# metadata on macOS LLVM 22 / Rust 1.96+ (avoids E0463 loading `phf_macros`).
+[profile.release.build-override]
+strip = "none"

@@ -1,7 +1,7 @@
 use crate::cli::{run_git_checked, run_git_sync, run_huma_json};
 use crate::error::{IpcError, IpcResult};
 use crate::git::git_session_commits_sync;
-use crate::paths::{validate_git_ref_arg, validate_safe_segment, HumaPaths};
+use crate::paths::{validate_cli_value, validate_git_ref_arg, validate_safe_segment, HumaPaths};
 use crate::types::{
     ListSessionsResponse, ProjectSummary, SessionArtifactEntry, SessionDetailResponse,
 };
@@ -127,7 +127,7 @@ pub async fn list_sessions(
         let trimmed = h.trim();
         if !trimmed.is_empty() {
             args.push("--harness".to_string());
-            args.push(trimmed.to_string());
+            args.push(validate_cli_value(trimmed, "harness")?);
         }
     }
     if include_live == Some(false) {
@@ -549,7 +549,7 @@ pub async fn snapshot_now(
         let trimmed = h.trim();
         if !trimmed.is_empty() {
             args.push("--harness".to_string());
-            args.push(trimmed.to_string());
+            args.push(validate_cli_value(trimmed, "harness")?);
         }
     }
     if include_full_transcript == Some(true) {
@@ -589,14 +589,14 @@ pub async fn checkout_session(
         let trimmed = t.trim();
         if !trimmed.is_empty() {
             args.push("--to".to_string());
-            args.push(trimmed.to_string());
+            args.push(validate_cli_value(trimmed, "to")?);
         }
     }
     if let Some(m) = mode {
         let trimmed = m.trim();
         if !trimmed.is_empty() {
             args.push("--mode".to_string());
-            args.push(trimmed.to_string());
+            args.push(validate_cli_value(trimmed, "mode")?);
         }
     }
     if force == Some(true) {
@@ -609,7 +609,7 @@ pub async fn checkout_session(
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
             args.push("--out-dir".to_string());
-            args.push(trimmed.to_string());
+            args.push(validate_cli_value(trimmed, "outDir")?);
         }
     }
     run_huma_json(paths.clone(), resource_dir, args).await

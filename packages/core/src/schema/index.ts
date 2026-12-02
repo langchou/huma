@@ -214,20 +214,24 @@ export const HumaUpdateConfigSchema = z
   .passthrough();
 export type HumaUpdateConfig = z.infer<typeof HumaUpdateConfigSchema>;
 
-export const HumaConfigSchema = z.object({
-  schemaVersion: z.literal(HUMA_SCHEMA_VERSION).default(HUMA_SCHEMA_VERSION),
-  deviceId: z.string().min(1),
-  deviceName: z.string().min(1),
-  defaultBranch: z.string().min(1).default("main"),
-  autoSync: z.boolean().default(false),
-  defaultRemote: z.string().nullable().default(null),
-  language: LocaleSchema.optional(),
-  update: HumaUpdateConfigSchema.optional(),
-  harnesses: z.record(HarnessTypeSchema, HarnessConfigEntrySchema).default({}),
-  remotes: z.record(z.string(), RemoteConfigEntrySchema).default({}),
-  createdAt: z.string().datetime(),
-  updatedAt: z.string().datetime(),
-});
+export const HumaConfigSchema = z
+  .object({
+    schemaVersion: z.literal(HUMA_SCHEMA_VERSION).default(HUMA_SCHEMA_VERSION),
+    deviceId: z.string().min(1),
+    deviceName: z.string().min(1),
+    defaultBranch: z.string().min(1).default("main"),
+    autoSync: z.boolean().default(false),
+    defaultRemote: z.string().nullable().default(null),
+    language: LocaleSchema.optional(),
+    update: HumaUpdateConfigSchema.optional(),
+    idleSeconds: z.number().int().nonnegative().optional(),
+    intervalSeconds: z.number().int().positive().optional(),
+    harnesses: z.record(HarnessTypeSchema, HarnessConfigEntrySchema).default({}),
+    remotes: z.record(z.string(), RemoteConfigEntrySchema).default({}),
+    createdAt: z.string().datetime(),
+    updatedAt: z.string().datetime(),
+  })
+  .passthrough();
 export type HumaConfig = z.infer<typeof HumaConfigSchema>;
 
 export const DeviceProjectPathEntrySchema = z.object({

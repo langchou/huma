@@ -13,7 +13,9 @@ use crate::daemon::{
 };
 use crate::error::{IpcError, IpcResult};
 use crate::git;
-use crate::paths::{expand_tilde, resolve_huma_cli};
+use crate::paths::{
+    expand_tilde, resolve_huma_cli, validate_cli_value, validate_git_ref_arg,
+};
 use crate::remotes::{self, UpsertRemoteParams};
 use crate::sessions;
 use crate::tray::refresh_tray_menu;
@@ -116,11 +118,11 @@ pub async fn init_huma(
     let mut args = vec!["init".to_string()];
     if let Some(branch) = default_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--branch".to_string());
-        args.push(branch.to_string());
+        args.push(validate_git_ref_arg(branch, "defaultBranch")?);
     }
     if let Some(id) = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--device-id".to_string());
-        args.push(id.to_string());
+        args.push(validate_cli_value(id, "deviceId")?);
     }
 
     let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
@@ -140,9 +142,10 @@ pub async fn init_huma(
         };
         update_config_sync(&state.paths, &patch)?
     } else {
-        val.get("config")
-            .cloned()
-            .unwrap_or_else(|| load_config(&state.paths).unwrap_or_else(|_| json!({})))
+        load_config(&state.paths)
+            .ok()
+            .or_else(|| val.get("config").cloned())
+            .unwrap_or_else(|| json!({}))
     };
 
     Ok(InitHumaResponse {
@@ -1067,19 +1070,39 @@ pub async fn open_external_url(url: String) -> IpcResult<OkResponse> {
     .map_err(|e| IpcError::internal(format!("open_external_url failed: {e}")))?
 }
 
-#[tauri::command]
-pub async fn reveal_in_file_manager(path: String) -> IpcResult<OkResponse> {
+pub fn canonicalize_reveal_target(path: &str) -> IpcResult<PathBuf> {
     let trimmed = path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(IpcError::invalid_input("Path cannot be empty."));
     }
-    let target: PathBuf = expand_tilde(trimmed);
-    if !target.exists() {
+    let raw_target: PathBuf = expand_tilde(trimmed);
+    if !raw_target.exists() {
         return Err(IpcError::not_found(format!(
             "Path does not exist: {}",
-            target.display()
+            raw_target.display()
         )));
     }
+    let canonical = std::fs::canonicalize(&raw_target).map_err(|e| {
+        IpcError::io(
+            format!("Failed to canonicalize path {}", raw_target.display()),
+            e,
+        )
+    })?;
+    #[cfg(windows)]
+    let canonical = {
+        let s = canonical.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            PathBuf::from(stripped)
+        } else {
+            canonical
+        }
+    };
+    Ok(canonical)
+}
+
+#[tauri::command]
+pub async fn reveal_in_file_manager(path: String) -> IpcResult<OkResponse> {
+    let target = canonicalize_reveal_target(&path)?;
 
     tokio::task::spawn_blocking(move || -> IpcResult<OkResponse> {
         #[cfg(target_os = "macos")]

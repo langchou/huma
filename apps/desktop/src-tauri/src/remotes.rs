@@ -5,7 +5,7 @@ use crate::config::{
     StoredRemoteCredential,
 };
 use crate::error::{IpcError, IpcResult};
-use crate::paths::{expand_tilde, validate_remote_name, HumaPaths};
+use crate::paths::{expand_tilde, validate_cli_value, validate_remote_name, HumaPaths};
 use crate::types::{
     ClearRemoteCredentialsResponse, ConfigPatch, ConfiguredRemote, ListRemotesResponse,
     MountCloudflareOauthResponse, RemoveRemoteResponse, SetDefaultRemoteResponse,
@@ -120,8 +120,12 @@ pub fn list_remotes_sync(paths: &HumaPaths) -> IpcResult<ListRemotesResponse> {
 /// Normalizes and sanitizes the remote URL for the chosen provider preset, stripping any inline credentials.
 pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcResult<String> {
     let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        return Err(IpcError::invalid_input("Remote URL cannot be empty."));
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+    {
+        return Err(IpcError::invalid_input("Remote URL cannot be empty or contain control characters."));
     }
 
     match provider {
@@ -185,10 +189,22 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
         }
         "local-folder" => {
             let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+            if stripped.starts_with('-') {
+                return Err(IpcError::invalid_input(
+                    "Local folder path cannot start with '-'.",
+                ));
+            }
             let expanded = expand_tilde(stripped);
             Ok(expanded.to_string_lossy().into_owned())
         }
-        "git-remote" => Ok(trimmed.to_string()),
+        "git-remote" => {
+            if trimmed.starts_with('-') {
+                return Err(IpcError::invalid_input(
+                    "Git remote URL cannot start with '-'.",
+                ));
+            }
+            Ok(trimmed.to_string())
+        }
         other => Err(IpcError::invalid_input(format!(
             "Unsupported remote provider preset: \"{other}\""
         ))),
@@ -264,6 +280,29 @@ pub async fn upsert_remote(
                 })?;
             }
             if !dir_for_init.join("HEAD").exists() && !dir_for_init.join(".git").exists() {
+                let mut entries = fs::read_dir(&dir_for_init).map_err(|e| {
+                    IpcError::io(
+                        format!(
+                            "Failed to inspect local remote directory {}",
+                            dir_for_init.display()
+                        ),
+                        e,
+                    )
+                })?;
+                if entries.next().transpose().map_err(|e| {
+                    IpcError::io(
+                        format!(
+                            "Failed to inspect local remote directory {}",
+                            dir_for_init.display()
+                        ),
+                        e,
+                    )
+                })?.is_some() {
+                    return Err(IpcError::invalid_input(format!(
+                        "Refusing to initialize a bare Git repository in non-empty directory \"{}\". Choose an empty folder or an existing Git repository.",
+                        dir_for_init.display()
+                    )));
+                }
                 run_git_checked(&dir_for_init, &["init".to_string(), "--bare".to_string()])?;
             }
             Ok(())
@@ -278,9 +317,18 @@ pub async fn upsert_remote(
     let previous_remote_cred = previous_creds.remotes.get(&name).cloned();
 
     // Build non-secret CLI arguments ONLY — NEVER pass secrets on CLI argv!
-    let endpoint = trim_opt(params.endpoint);
-    let region = trim_opt(params.region);
-    let account_id = trim_opt(params.account_id);
+    let endpoint = match trim_opt(params.endpoint) {
+        Some(ep) => Some(validate_cli_value(&ep, "endpoint")?),
+        None => None,
+    };
+    let region = match trim_opt(params.region) {
+        Some(reg) => Some(validate_cli_value(&reg, "region")?),
+        None => None,
+    };
+    let account_id = match trim_opt(params.account_id) {
+        Some(aid) => Some(validate_cli_value(&aid, "accountId")?),
+        None => None,
+    };
 
     let subcmd = if mode == "add" { "add" } else { "set-url" };
     let mut cli_args = vec![
@@ -561,7 +609,7 @@ pub async fn mount_cloudflare_oauth(
     ];
     if let Some(p) = prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         args.push("--prefix".to_string());
-        args.push(p.to_string());
+        args.push(validate_cli_value(p, "prefix")?);
     }
     if relogin == Some(true) {
         args.push("--relogin".to_string());

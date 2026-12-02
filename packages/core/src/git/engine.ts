@@ -616,15 +616,15 @@ export class GitEngine {
   }
 
   async addRemote(name: string, url: string): Promise<void> {
-    await this.exec(["remote", "add", name, url]);
+    await this.exec(["remote", "add", "--", name, url]);
   }
 
   async setRemoteUrl(name: string, url: string): Promise<void> {
-    await this.exec(["remote", "set-url", name, url]);
+    await this.exec(["remote", "set-url", "--", name, url]);
   }
 
   async removeRemote(name: string): Promise<void> {
-    await this.exec(["remote", "remove", name]);
+    await this.exec(["remote", "remove", "--", name]);
   }
 
   async isAncestor(ancestorRef: string, descendantRef: string): Promise<boolean> {

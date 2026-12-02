@@ -461,7 +461,12 @@ export function App() {
   const handleUpdateConfig = async (patch: ConfigPatch) => {
     try {
       const next = await humaApi.updateConfig(patch);
-      setConfig(next);
+      setConfig((prev) => (prev ? { ...prev, ...next } : next));
+      if (patch.closeToTray !== undefined) {
+        setBootstrap((prev) =>
+          prev ? { ...prev, closeToTray: patch.closeToTray } : prev,
+        );
+      }
       notify(tr.toasts.configSaved, "success");
     } catch (err) {
       notify(formatIpcError(err), "error");
@@ -491,9 +496,12 @@ export function App() {
     try {
       const res = await humaApi.installBundledCli();
       setBootstrap((prev) =>
-        prev ? { ...prev, cliVersion: res.version ?? prev.appVersion } : prev,
+        prev ? { ...prev, cliVersion: res.cliVersion ?? prev.appVersion } : prev,
       );
-      notify(res.message || `${res.path}`, "success");
+      const label = res.cliVersion
+        ? `${res.targetPath} (v${res.cliVersion})`
+        : res.targetPath;
+      notify(label, "success");
     } catch (err) {
       notify(formatIpcError(err), "error");
     }

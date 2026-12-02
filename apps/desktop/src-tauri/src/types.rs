@@ -65,6 +65,8 @@ pub struct ConfigPatch {
     pub update: Option<Value>,
     pub close_to_tray: Option<bool>,
     pub daemon_user_stopped: Option<bool>,
+    pub idle_seconds: Option<u64>,
+    pub interval_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

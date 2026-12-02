@@ -18,6 +18,7 @@ import {
   type TranslationBundle,
 } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
+import { parseSessionTouchedEntry } from "../lib/session-helpers.ts";
 import type {
   GitCommitDetail,
   GitLogEntry,
@@ -803,23 +804,29 @@ export function HistoryView({
                       </div>
                     ) : activeCommit.sessionsTouched.length > 0 ? (
                       <div className="list">
-                        {activeCommit.sessionsTouched.map((slug) => (
-                          <div key={slug} className="list-row">
-                            <span className="mono" style={{ fontSize: 12.5 }}>
-                              {slug}
-                            </span>
-                            <button
-                              type="button"
-                              className="btn btn-sm chrome"
-                              onClick={() =>
-                                onOpenSession(activeCommit.projectsTouched[0] ?? "", slug)
-                              }
-                            >
-                              <span>{tr.history.jumpSession}</span>
-                              <IconArrowUpRight size={12} />
-                            </button>
-                          </div>
-                        ))}
+                        {activeCommit.sessionsTouched.map((entry) => {
+                          const parsed = parseSessionTouchedEntry(
+                            entry,
+                            activeCommit.projectsTouched[0] ?? "",
+                          );
+                          return (
+                            <div key={entry} className="list-row">
+                              <span className="mono" style={{ fontSize: 12.5 }}>
+                                {entry}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-sm chrome"
+                                onClick={() =>
+                                  onOpenSession(parsed.projectFingerprint, parsed.sessionSlug)
+                                }
+                              >
+                                <span>{tr.history.jumpSession}</span>
+                                <IconArrowUpRight size={12} />
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : (
                       <div className="list" style={{ padding: "14px 16px", fontSize: 12, color: "var(--muted)" }}>

@@ -85,6 +85,23 @@ validate_repo() {
   esac
 }
 
+is_loopback_url() {
+  case "$1" in
+    http://127.0.0.1:*|http://localhost:*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+curl_fetch() {
+  target_url="$1"
+  shift
+  if is_loopback_url "$target_url"; then
+    curl "$@" "$target_url"
+  else
+    curl --proto '=https' --tlsv1.2 "$@" "$target_url"
+  fi
+}
+
 validate_base_url() {
   url_val="$1"
   label="$2"
@@ -254,7 +271,7 @@ resolve_release_tag() {
   say "Checking latest Huma release via ${manifest_url}..."
 
   RESOLVED_TAG=""
-  if curl -fsSL --connect-timeout 15 --max-time 30 "$manifest_url" -o "$latest_json" 2>/dev/null; then
+  if curl_fetch "$manifest_url" -fsSL --connect-timeout 15 --max-time 30 -o "$latest_json" 2>/dev/null; then
     RESOLVED_TAG="$(extract_first_json_string "tag" "$latest_json" || true)"
   fi
 
@@ -262,10 +279,10 @@ resolve_release_tag() {
     api_json="${TMPDIR_WORK}/release-api.json"
     api_url="${GITHUB_API_BASE}/repos/${REPO}/releases/latest"
     say "Falling back to GitHub Releases API (${api_url})..."
-    if ! curl -fsSL --connect-timeout 15 --max-time 30 \
+    if ! curl_fetch "$api_url" -fsSL --connect-timeout 15 --max-time 30 \
       -H "Accept: application/vnd.github+json" \
       -H "User-Agent: huma-desktop-installer" \
-      "$api_url" -o "$api_json"; then
+      -o "$api_json"; then
       err "failed to resolve latest Huma release from GitHub"
     fi
     RESOLVED_TAG="$(extract_first_json_string "tag_name" "$api_json" || true)"
@@ -285,10 +302,10 @@ download_and_verify_asset() {
   sums_url="${download_base}/SHA256SUMS"
 
   say "Fetching canonical SHA-256 checksums for ${RESOLVED_TAG}..."
-  if ! curl -fsSL --connect-timeout 15 --max-time 30 "$sums_url" -o "$sums_file"; then
+  if ! curl_fetch "$sums_url" -fsSL --connect-timeout 15 --max-time 30 -o "$sums_file"; then
     if [ "$PLATFORM" = "darwin" ]; then
       legacy_sums_url="${download_base}/checksums-macos-app.txt"
-      if ! curl -fsSL --connect-timeout 15 --max-time 30 "$legacy_sums_url" -o "$sums_file"; then
+      if ! curl_fetch "$legacy_sums_url" -fsSL --connect-timeout 15 --max-time 30 -o "$sums_file"; then
         err "failed to download SHA256SUMS or checksums-macos-app.txt for ${RESOLVED_TAG}; refusing unverified install"
       fi
     else
@@ -311,7 +328,7 @@ download_and_verify_asset() {
       https://github.com/*)
         mirrored_url="${MIRROR}/${canonical_asset_url}"
         say "Downloading ${ASSET} via mirror..."
-        if curl -fL --retry 2 --connect-timeout 15 "$mirrored_url" -o "$DOWNLOADED_ASSET" 2>/dev/null; then
+        if curl_fetch "$mirrored_url" -fL --retry 2 --connect-timeout 15 -o "$DOWNLOADED_ASSET" 2>/dev/null; then
           actual_sha="$(compute_sha256 "$sha_tool" "$DOWNLOADED_ASSET")"
           if [ "$actual_sha" = "$EXPECTED_SHA256" ]; then
             verified="1"
@@ -329,7 +346,7 @@ download_and_verify_asset() {
 
   if [ "$verified" != "1" ]; then
     say "Downloading ${ASSET} (${RESOLVED_TAG})..."
-    if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 15 "$canonical_asset_url" -o "$DOWNLOADED_ASSET"; then
+    if ! curl_fetch "$canonical_asset_url" -fL --retry 3 --retry-delay 2 --connect-timeout 15 -o "$DOWNLOADED_ASSET"; then
       err "failed to download ${canonical_asset_url}"
     fi
     if [ ! -s "$DOWNLOADED_ASSET" ]; then
@@ -353,8 +370,18 @@ install_macos_app() {
   ditto -xk "$DOWNLOADED_ASSET" "$extract_dir"
 
   extracted_app="${extract_dir}/Huma.app"
+  if [ -L "$extracted_app" ]; then
+    err "refusing symlinked Huma.app in extracted archive"
+  fi
   if [ ! -d "$extracted_app" ] || [ ! -f "${extracted_app}/Contents/Info.plist" ]; then
     err "extracted archive does not contain a valid Huma.app bundle"
+  fi
+
+  # Verify macOS code signature integrity before installing
+  if command -v codesign >/dev/null 2>&1; then
+    if ! codesign --verify --deep --strict "$extracted_app" >/dev/null 2>&1; then
+      err "codesign verification failed for extracted Huma.app; refusing unverified install"
+    fi
   fi
 
   # Clear quarantine attribute before installation so Gatekeeper does not block launch
@@ -364,16 +391,25 @@ install_macos_app() {
 
   if [ -n "${HUMA_APP_DIR:-}" ]; then
     app_dir="$HUMA_APP_DIR"
+    if [ -L "$app_dir" ]; then
+      err "refusing to install into symlinked app directory ${app_dir}"
+    fi
     mkdir -p "$app_dir"
   elif [ -d "/Applications" ] && [ -w "/Applications" ]; then
     app_dir="/Applications"
   else
     app_dir="${HOME}/Applications"
+    if [ -L "$app_dir" ]; then
+      err "refusing to install into symlinked app directory ${app_dir}"
+    fi
     mkdir -p "$app_dir"
     say "Note: /Applications is not writable; installing Huma.app into ${app_dir}."
   fi
 
   dest_app="${app_dir}/Huma.app"
+  if [ -L "$dest_app" ]; then
+    err "refusing to replace symlink at ${dest_app}"
+  fi
   SAME_FS_STAGE="${app_dir}/.Huma.app.staging.$$"
   backup_app="${app_dir}/.Huma.app.backup.$$"
 
@@ -411,8 +447,14 @@ install_macos_app() {
 
   cli_installed="0"
   bundled_cli="${dest_app}/Contents/Resources/bin/huma"
-  if [ "$NO_CLI" != "1" ] && [ -f "$bundled_cli" ]; then
+  if [ "$NO_CLI" != "1" ] && [ -f "$bundled_cli" ] && [ ! -L "$bundled_cli" ]; then
+    if [ -L "$BIN_DIR" ]; then
+      err "refusing to install bundled CLI into symlinked directory ${BIN_DIR}"
+    fi
     mkdir -p "$BIN_DIR"
+    if [ -L "${BIN_DIR}/huma" ]; then
+      err "refusing to overwrite symlink at ${BIN_DIR}/huma"
+    fi
     CLI_STAGE="${BIN_DIR}/.huma.tmp.$$"
     cp "$bundled_cli" "$CLI_STAGE"
     chmod 0755 "$CLI_STAGE"
@@ -455,9 +497,15 @@ install_macos_app() {
 
 install_linux_appimage() {
   app_dir="${HUMA_APP_DIR:-$HOME/.local/bin}"
+  if [ -L "$app_dir" ]; then
+    err "refusing to install into symlinked directory ${app_dir}"
+  fi
   mkdir -p "$app_dir"
 
   dest_app="${app_dir}/Huma.AppImage"
+  if [ -L "$dest_app" ]; then
+    err "refusing to replace symlink at ${dest_app}"
+  fi
   SAME_FS_STAGE="${app_dir}/.Huma.AppImage.staging.$$"
   backup_app="${app_dir}/.Huma.AppImage.backup.$$"
 

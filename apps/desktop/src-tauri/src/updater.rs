@@ -1016,10 +1016,18 @@ pub fn parse_latest_manifest_json(
     // Ensure checksums manifest URL is registered and strictly canonical
     if !assets.iter().any(|a| a.name == checksums_file) {
         let base = sample_parent_base.unwrap_or_else(|| {
-            let s = manifest_source_url.as_str();
-            s.rfind('/').map(|i| s[..i].to_string()).unwrap_or_else(|| {
+            let host = manifest_source_url
+                .host_str()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if host.ends_with(".githubusercontent.com") || host == "github.com" {
                 format!("https://github.com/{repo}/releases/download/{tag}")
-            })
+            } else {
+                let s = manifest_source_url.as_str();
+                s.rfind('/').map(|i| s[..i].to_string()).unwrap_or_else(|| {
+                    format!("https://github.com/{repo}/releases/download/{tag}")
+                })
+            }
         });
         let checksum_url = format!("{}/{}", base.trim_end_matches('/'), checksums_file);
         let validated = validate_manifest_asset_url(&checksum_url, &checksums_file, allow_loopback)?;
@@ -1172,20 +1180,39 @@ pub fn build_updater_http_client(config_proxy: Option<&str>) -> IpcResult<Client
     })
 }
 
+fn validate_canonical_github_host(url: &Url, label: &str, allow_loopback: bool) -> IpcResult<()> {
+    let host = url.host_str().unwrap_or("");
+    if is_canonical_github_host(host) || (allow_loopback && is_loopback_host(host)) {
+        Ok(())
+    } else {
+        Err(IpcError::updater(
+            "UNTRUSTED_HOST",
+            format!(
+                "Refusing {label} host \"{host}\" (must be an official GitHub host)"
+            ),
+        ))
+    }
+}
+
 /// Executes a GET request with manual redirect validation:
 /// - Max 5 redirects
 /// - Rejects HTTPS -> HTTP protocol downgrades
-/// - Validates every redirect target URL
+/// - Validates every redirect target URL (and enforces canonical GitHub hosts when requested)
 /// - Strips `Authorization` & `Proxy-Authorization` across origins
-async fn send_safe_get(
+pub(crate) async fn send_safe_get(
     client: &Client,
     initial_url: Url,
     base_headers: &HeaderMap,
     label: &str,
     allow_loopback: bool,
+    require_canonical_github: bool,
 ) -> IpcResult<(reqwest::Response, Url)> {
     let mut current_url = initial_url.clone();
     let mut current_headers = base_headers.clone();
+
+    if require_canonical_github {
+        validate_canonical_github_host(&current_url, label, allow_loopback)?;
+    }
 
     for redirect_step in 0..=MAX_REDIRECTS {
         let resp = client
@@ -1215,6 +1242,9 @@ async fn send_safe_get(
                 IpcError::updater("INSECURE_URL", format!("Malformed redirect target \"{loc}\""))
             })?;
             validate_updater_url(next_url.as_str(), label, allow_loopback)?;
+            if require_canonical_github {
+                validate_canonical_github_host(&next_url, label, allow_loopback)?;
+            }
 
             if current_url.scheme() == "https" && next_url.scheme() != "https" {
                 return Err(IpcError::updater(
@@ -1250,8 +1280,17 @@ async fn fetch_bounded_bytes(
     label: &str,
     max_bytes: usize,
     allow_loopback: bool,
+    require_canonical_github: bool,
 ) -> IpcResult<(Vec<u8>, StatusCode, Url)> {
-    let (resp, final_url) = send_safe_get(client, url, headers, label, allow_loopback).await?;
+    let (resp, final_url) = send_safe_get(
+        client,
+        url,
+        headers,
+        label,
+        allow_loopback,
+        require_canonical_github,
+    )
+    .await?;
     let status = resp.status();
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
@@ -1339,17 +1378,25 @@ pub fn check_self_update_capability() -> (bool, Option<String>) {
     }
     #[cfg(target_os = "linux")]
     {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
         match std::env::var("APPIMAGE") {
             Ok(p) if !p.trim().is_empty() => {
                 let path = PathBuf::from(p.trim());
-                if let Ok(meta) = fs::symlink_metadata(&path) {
-                    if meta.file_type().is_file() && !meta.file_type().is_symlink() {
-                        return (true, None);
-                    }
+                let is_regular = fs::symlink_metadata(&path)
+                    .map(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                let parent_writable = path
+                    .parent()
+                    .and_then(|parent| CString::new(parent.as_os_str().as_bytes()).ok())
+                    .map(|c_parent| unsafe { libc::access(c_parent.as_ptr(), libc::W_OK) == 0 })
+                    .unwrap_or(false);
+                if is_regular && parent_writable {
+                    return (true, None);
                 }
                 (
                     false,
-                    Some("AppImage path is not a writable regular file; download manually from GitHub Releases.".to_string()),
+                    Some("AppImage path or its parent directory is not writable; download manually from GitHub Releases.".to_string()),
                 )
             }
             _ => (
@@ -2156,6 +2203,13 @@ impl UpdaterManager {
         guard.state.clone()
     }
 
+    #[cfg(test)]
+    pub async fn force_can_self_update_for_test(&self) {
+        let mut guard = self.inner.lock().await;
+        guard.state.can_self_update = true;
+        guard.state.stuck_reason = None;
+    }
+
     pub async fn has_staged_update(&self) -> bool {
         let guard = self.inner.lock().await;
         guard.staged.is_some() && guard.state.phase == UpdatePhase::ReadyToRestart
@@ -2382,6 +2436,7 @@ impl UpdaterManager {
                 "latest.json",
                 MAX_METADATA_BYTES,
                 allow_loopback,
+                true,
             )
             .await
             {
@@ -2432,6 +2487,7 @@ impl UpdaterManager {
             "GitHub Releases API",
             MAX_METADATA_BYTES,
             allow_loopback,
+            true,
         )
         .await?;
 
@@ -2545,6 +2601,7 @@ impl UpdaterManager {
             "GitHub Releases list",
             MAX_METADATA_BYTES,
             allow_loopback,
+            true,
         )
         .await?;
         if !status.is_success() {
@@ -2632,6 +2689,7 @@ impl UpdaterManager {
                 &cand.name,
                 MAX_CHECKSUMS_BYTES,
                 allow_loopback,
+                true,
             )
             .await
             {
@@ -2681,7 +2739,7 @@ impl UpdaterManager {
     async fn download_with_resilient_resume<F>(
         &self,
         client: &Client,
-        candidate_urls: &[Url],
+        candidate_urls: &[(Url, bool)],
         dest_path: &Path,
         expected_total_hint: Option<u64>,
         cancel_flag: &Arc<AtomicBool>,
@@ -2703,7 +2761,7 @@ impl UpdaterManager {
                 .unwrap_or_else(|_| HeaderValue::from_static("Huma/0.3.0")),
         );
 
-        for (cand_idx, cand_url) in candidate_urls.iter().enumerate() {
+        for (cand_idx, (cand_url, require_canonical_github)) in candidate_urls.iter().enumerate() {
             if cand_idx > 0 {
                 let _ = fs::remove_file(&part_path);
                 speed_tracker.reset();
@@ -2731,6 +2789,7 @@ impl UpdaterManager {
                     &req_headers,
                     "update package",
                     allow_loopback,
+                    *require_canonical_github,
                 )
                 .await;
 
@@ -2968,6 +3027,50 @@ impl UpdaterManager {
             (rel, flag)
         };
 
+        // Funnel ALL post-Downloading errors (except explicit user CANCELLED) through
+        // `set_error_state` so the updater state machine can NEVER wedge in Downloading/Verifying.
+        match self
+            .download_and_stage_inner(&release, &prefs, allow_loopback, &cancel_flag, &emit)
+            .await
+        {
+            Ok(state) => Ok(state),
+            Err(err) => {
+                if err.code != "CANCELLED" {
+                    self.set_error_state(&err.message, &emit).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn download_and_stage_inner<F>(
+        &self,
+        release: &ReleaseInfo,
+        prefs: &UpdatePreferences,
+        allow_loopback: bool,
+        cancel_flag: &Arc<AtomicBool>,
+        emit: &F,
+    ) -> IpcResult<DesktopUpdateState>
+    where
+        F: Fn(&DesktopUpdateState) + Send + Sync,
+    {
+        struct WorkDirCleanup(Option<PathBuf>);
+        impl WorkDirCleanup {
+            fn new(dir: PathBuf) -> Self {
+                Self(Some(dir))
+            }
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+        }
+        impl Drop for WorkDirCleanup {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = fs::remove_dir_all(&dir);
+                }
+            }
+        }
+
         let target_asset_name = resolve_platform_asset_name();
         let asset = release
             .assets
@@ -2977,37 +3080,34 @@ impl UpdaterManager {
             .ok_or_else(|| {
                 IpcError::updater(
                     "MISSING_ARCH_ASSET",
-                    format!("Release {} does not include asset \"{target_asset_name}\".", release.tag),
+                    format!(
+                        "Release {} does not include asset \"{target_asset_name}\".",
+                        release.tag
+                    ),
                 )
             })?;
 
         let client = build_updater_http_client(prefs.proxy.as_deref())?;
 
         // 1. Fetch canonical SHA256SUMS directly from GitHub (NEVER via mirror!)
-        let expected_sha256 = match self
-            .fetch_expected_sha256_canonical(&client, &release, &target_asset_name, allow_loopback)
-            .await
-        {
-            Ok(sha) => sha,
-            Err(err) => {
-                self.set_error_state(&err.message, &emit).await;
-                return Err(err);
-            }
-        };
+        let expected_sha256 = self
+            .fetch_expected_sha256_canonical(&client, release, &target_asset_name, allow_loopback)
+            .await?;
 
         // 2. Build candidate download URLs: optional mirror FIRST, canonical direct GitHub failover SECOND
         let direct_url =
             validate_manifest_asset_url(&asset.download_url, &asset.name, allow_loopback)?;
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<(Url, bool)> = Vec::new();
         if let Some(mirrored) =
             apply_mirror_prefix(direct_url.as_str(), prefs.mirror.as_deref(), allow_loopback)
         {
-            candidates.push(mirrored);
+            candidates.push((mirrored, false));
         }
-        candidates.push(direct_url.clone());
+        candidates.push((direct_url.clone(), true));
 
-        // 3. Prepare staging work directory
+        // 3. Prepare staging work directory (auto-cleaned on ANY early error via RAII guard!)
         let work_dir = self.create_work_dir()?;
+        let mut work_dir_guard = WorkDirCleanup::new(work_dir.clone());
         let downloaded_path = work_dir.join(&target_asset_name);
         let expected_size = (asset.size > 0).then_some(asset.size);
 
@@ -3024,27 +3124,17 @@ impl UpdaterManager {
             }
         };
 
-        let winning_idx = match self
+        let winning_idx = self
             .download_with_resilient_resume(
                 &client,
                 &candidates,
                 &downloaded_path,
                 expected_size,
-                &cancel_flag,
+                cancel_flag,
                 allow_loopback,
                 &emit_progress,
             )
-            .await
-        {
-            Ok(idx) => idx,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&work_dir);
-                if err.code != "CANCELLED" {
-                    self.set_error_state(&err.message, &emit).await;
-                }
-                return Err(err);
-            }
-        };
+            .await?;
 
         // 4. Fail-closed streaming SHA-256 verification (auto failover to direct GitHub if mirror mismatched!)
         {
@@ -3065,36 +3155,31 @@ impl UpdaterManager {
             let _ = self
                 .download_with_resilient_resume(
                     &client,
-                    &[direct_url],
+                    &[(direct_url, true)],
                     &downloaded_path,
                     expected_size,
-                    &cancel_flag,
+                    cancel_flag,
                     allow_loopback,
                     &emit_progress,
                 )
-                .await
-                .inspect_err(|_| {
-                    let _ = fs::remove_dir_all(&work_dir);
-                })?;
+                .await?;
 
             let path_for_rehash = downloaded_path.clone();
-            actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&path_for_rehash))
-                .await
-                .map_err(|e| IpcError::internal(format!("Hash task failed: {e}")))??;
+            actual_sha =
+                tokio::task::spawn_blocking(move || compute_file_sha256(&path_for_rehash))
+                    .await
+                    .map_err(|e| IpcError::internal(format!("Hash task failed: {e}")))??;
         }
 
         if actual_sha != expected_sha256 {
-            let _ = fs::remove_dir_all(&work_dir);
-            let err = IpcError::updater(
+            return Err(IpcError::updater(
                 "CHECKSUM_MISMATCH",
                 format!(
                     "SHA-256 verification failed (expected {}…, got {}…). Update aborted.",
                     &expected_sha256[..12],
                     &actual_sha[..12]
                 ),
-            );
-            self.set_error_state(&err.message, &emit).await;
-            return Err(err);
+            ));
         }
 
         // 5. Platform-specific unpacking & staging
@@ -3104,18 +3189,12 @@ impl UpdaterManager {
             emit(&guard.state);
         }
 
-        let staged_res = self
+        let staged = self
             .stage_verified_artifact(&downloaded_path, &work_dir, &release.version, &actual_sha)
-            .await;
+            .await?;
 
-        let staged = match staged_res {
-            Ok(s) => s,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&work_dir);
-                self.set_error_state(&err.message, &emit).await;
-                return Err(err);
-            }
-        };
+        // Disarm RAII cleanup only after staging has taken ownership of or cleaned work_dir
+        work_dir_guard.disarm();
 
         let mut guard = self.inner.lock().await;
         guard.staged = Some(staged);
@@ -3377,15 +3456,18 @@ impl UpdaterManager {
             #[cfg(target_os = "windows")]
             StagedUpdatePayload::WindowsInstaller { installer_path } => {
                 let _ = stop_daemon(&self.paths, self.resource_dir.clone(), false).await;
-                std::process::Command::new(&installer_path)
-                    .spawn()
-                    .map_err(|e| {
-                        IpcError::with_detail(
-                            "SWAP_LAUNCH_FAILED",
-                            "Failed to launch Windows installer",
-                            e.to_string(),
-                        )
-                    })?;
+                let mut cmd = std::process::Command::new(&installer_path);
+                if !relaunch {
+                    // Silent NSIS install when applying on explicit Quit
+                    cmd.arg("/S");
+                }
+                cmd.spawn().map_err(|e| {
+                    IpcError::with_detail(
+                        "SWAP_LAUNCH_FAILED",
+                        "Failed to launch Windows installer",
+                        e.to_string(),
+                    )
+                })?;
                 Ok(true)
             }
 
@@ -3397,7 +3479,7 @@ impl UpdaterManager {
                 let _ = stop_daemon(&self.paths, self.resource_dir.clone(), false).await;
                 fs::rename(&staged_appimage, &target_appimage)?;
                 if relaunch {
-                    let _ = std::process::Command::new(&target_appimage).spawn();
+                    spawn_linux_appimage_relaunch(std::process::id(), &target_appimage)?;
                 }
                 Ok(true)
             }
@@ -3405,4 +3487,41 @@ impl UpdaterManager {
             StagedUpdatePayload::Unsupported => Ok(false),
         }
     }
+}
+
+/// Shell script used on Linux to wait for the exiting Huma process PID to terminate
+/// before relaunching the replaced AppImage (avoiding single-instance collision).
+pub fn build_linux_appimage_relaunch_script() -> &'static str {
+    "pid=\"$1\"; app=\"$2\"; i=0; while kill -0 \"$pid\" 2>/dev/null; do i=$((i + 1)); if [ \"$i\" -gt 300 ]; then break; fi; sleep 0.1; done; exec \"$app\""
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_appimage_relaunch(current_pid: u32, target_appimage: &Path) -> IpcResult<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(build_linux_appimage_relaunch_script())
+        .arg("_")
+        .arg(current_pid.to_string())
+        .arg(target_appimage)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid()` is async-signal-safe and detaches the helper into its own session.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().map_err(|e| {
+        IpcError::with_detail(
+            "RELAUNCH_FAILED",
+            "Failed to spawn detached Linux AppImage relaunch helper",
+            e.to_string(),
+        )
+    })?;
+    Ok(())
 }

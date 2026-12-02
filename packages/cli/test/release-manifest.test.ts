@@ -1,6 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -729,8 +738,15 @@ describe("build-desktop.ts target resolution & install-desktop.sh verification",
     expect(computeExplicitDmgSizeMb(80 * 1024 * 1024)).toBe(144);
   });
 
-  test("install-desktop.sh installs atomically, strips quarantine, syncs bundled CLI, and fails closed on bad SHA-256", async () => {
+  test("install-desktop.sh installs atomically, verifies codesign, rejects symlinks, strips quarantine, syncs bundled CLI, and fails closed on bad SHA-256", async () => {
     const scriptPath = join(REPO_ROOT, "scripts", "install-desktop.sh");
+    const scriptText = readFileSync(scriptPath, "utf-8");
+    expect(scriptText).toContain("--proto '=https' --tlsv1.2");
+    expect(scriptText).toContain("codesign --verify --deep --strict");
+    expect(scriptText).toContain('[ -L "$extracted_app" ]');
+    expect(scriptText).toContain('[ -L "$dest_app" ]');
+    expect(scriptText).toContain('[ -L "${BIN_DIR}/huma" ]');
+
     const shCheck = Bun.spawnSync(["sh", "-n", scriptPath], { stdout: "pipe", stderr: "pipe" });
     expect(shCheck.exitCode).toBe(0);
 
@@ -739,28 +755,73 @@ describe("build-desktop.ts target resolution & install-desktop.sh verification",
     }
 
     const workDir = makeTempDir("huma-install-desktop-e2e-");
-    const srcApp = join(workDir, "src", "Huma.app");
-    mkdirSync(join(srcApp, "Contents", "Resources", "bin"), { recursive: true });
-    writeFileSync(join(srcApp, "Contents", "Info.plist"), "<plist>v0.3.0</plist>\n", "utf-8");
-    const fakeCliPath = join(srcApp, "Contents", "Resources", "bin", "huma");
-    writeFileSync(fakeCliPath, "#!/usr/bin/env sh\necho '0.3.0'\n", "utf-8");
+    const makeBundleZip = (name: string, signed: boolean): { bytes: Buffer; sha: string } => {
+      const bundleRoot = join(workDir, name);
+      const srcApp = join(bundleRoot, "Huma.app");
+      mkdirSync(join(srcApp, "Contents", "MacOS"), { recursive: true });
+      mkdirSync(join(srcApp, "Contents", "Resources", "bin"), { recursive: true });
+      writeFileSync(
+        join(srcApp, "Contents", "Info.plist"),
+        `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>Huma</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.huma.desktop</string>
+  <key>CFBundleName</key>
+  <string>Huma</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.3.0</string>
+  <key>CFBundleVersion</key>
+  <string>0.3.0</string>
+</dict>
+</plist>
+`,
+        "utf-8",
+      );
+      const mainBin = join(srcApp, "Contents", "MacOS", "Huma");
+      copyFileSync("/usr/bin/true", mainBin);
+      chmodSync(mainBin, 0o755);
+
+      const fakeCliPath = join(srcApp, "Contents", "Resources", "bin", "huma");
+      writeFileSync(fakeCliPath, "#!/usr/bin/env sh\necho '0.3.0'\n", "utf-8");
+      chmodSync(fakeCliPath, 0o755);
+
+      if (signed) {
+        const signProc = Bun.spawnSync(
+          ["codesign", "--force", "--deep", "--sign", "-", srcApp],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        expect(signProc.exitCode).toBe(0);
+      }
+
+      const zipPath = join(workDir, `${name}.zip`);
+      const dittoProc = Bun.spawnSync(
+        ["/usr/bin/ditto", "-c", "-k", "--keepParent", srcApp, zipPath],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      expect(dittoProc.exitCode).toBe(0);
+      const bytes = readFileSync(zipPath);
+      return { bytes, sha: sha256Hex(bytes) };
+    };
+
     const arch = process.arch === "arm64" ? "arm64" : "x64";
     const assetName = `Huma-darwin-${arch}.zip`;
-    const zipPath = join(workDir, assetName);
-    const dittoProc = Bun.spawnSync(
-      ["/usr/bin/ditto", "-c", "-k", "--keepParent", srcApp, zipPath],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(dittoProc.exitCode).toBe(0);
-    const zipBytes = readFileSync(zipPath);
-    const validSha = sha256Hex(zipBytes);
+    const signedBundle = makeBundleZip("signed", true);
+    const unsignedBundle = makeBundleZip("unsigned", false);
 
     let corruptSums = false;
+    let serveUnsigned = false;
     const mockServer = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req) {
         const path = new URL(req.url).pathname;
+        const active = serveUnsigned ? unsignedBundle : signedBundle;
         if (path === "/langchou/huma/releases/latest/download/latest.json") {
           return Response.json({
             schemaVersion: 1,
@@ -773,11 +834,11 @@ describe("build-desktop.ts target resolution & install-desktop.sh verification",
           });
         }
         if (path === "/langchou/huma/releases/download/v0.3.0/SHA256SUMS") {
-          const hash = corruptSums ? "0".repeat(64) : validSha;
+          const hash = corruptSums ? "0".repeat(64) : active.sha;
           return new Response(`${hash}  ${assetName}\n`, { status: 200 });
         }
         if (path === `/langchou/huma/releases/download/v0.3.0/${assetName}`) {
-          return new Response(zipBytes, { status: 200 });
+          return new Response(active.bytes, { status: 200 });
         }
         return new Response("Not Found", { status: 404 });
       },
@@ -804,9 +865,9 @@ describe("build-desktop.ts target resolution & install-desktop.sh verification",
       baseEnv.HUMA_APP_DIR = appDir;
       baseEnv.HUMA_BIN_DIR = binDir;
 
-      const runInstaller = async () => {
+      const runInstaller = async (extraEnv: Record<string, string> = {}) => {
         const proc = Bun.spawn(["sh", scriptPath], {
-          env: baseEnv,
+          env: { ...baseEnv, ...extraEnv },
           stdout: "pipe",
           stderr: "pipe",
         });
@@ -820,6 +881,7 @@ describe("build-desktop.ts target resolution & install-desktop.sh verification",
 
       // 1. Fail-closed on SHA-256 mismatch (leaves existing v0.2.7 untouched)
       corruptSums = true;
+      serveUnsigned = false;
       const failRun = await runInstaller();
       expect(failRun.exitCode).not.toBe(0);
       expect(failRun.stderr).toContain("SHA-256 checksum mismatch");
@@ -827,13 +889,42 @@ describe("build-desktop.ts target resolution & install-desktop.sh verification",
         "v0.2.7",
       );
 
-      // 2. Valid install resolves v0.3.0 (not v0.2.7 from recentReleases!), swaps atomically, syncs CLI
+      // 2. Fail-closed on unsigned Huma.app (codesign verification)
       corruptSums = false;
+      serveUnsigned = true;
+      const unsignedRun = await runInstaller();
+      expect(unsignedRun.exitCode).not.toBe(0);
+      expect(unsignedRun.stderr).toContain("codesign verification failed");
+      expect(readFileSync(join(appDir, "Huma.app", "Contents", "Info.plist"), "utf-8")).toContain(
+        "v0.2.7",
+      );
+
+      // 3. Reject symlinked dest_app before atomic swap
+      serveUnsigned = false;
+      const symAppDir = join(workDir, "SymApps");
+      mkdirSync(symAppDir, { recursive: true });
+      symlinkSync(join(workDir, "signed", "Huma.app"), join(symAppDir, "Huma.app"));
+      const symAppRun = await runInstaller({ HUMA_APP_DIR: symAppDir });
+      expect(symAppRun.exitCode).not.toBe(0);
+      expect(symAppRun.stderr).toContain("refusing to replace symlink");
+
+      // 4. Reject symlinked CLI destination (${BIN_DIR}/huma)
+      const symBinDir = join(workDir, "SymBin");
+      mkdirSync(symBinDir, { recursive: true });
+      const sentinel = join(workDir, "sentinel.txt");
+      writeFileSync(sentinel, "UNTOUCHED", "utf-8");
+      symlinkSync(sentinel, join(symBinDir, "huma"));
+      const symBinRun = await runInstaller({ HUMA_BIN_DIR: symBinDir });
+      expect(symBinRun.exitCode).not.toBe(0);
+      expect(symBinRun.stderr).toContain("refusing to overwrite symlink");
+      expect(readFileSync(sentinel, "utf-8")).toBe("UNTOUCHED");
+
+      // 5. Valid signed install resolves v0.3.0, swaps atomically, and syncs CLI
       const okRun = await runInstaller();
       expect(okRun.exitCode).toBe(0);
       expect(okRun.stdout).toContain("Installed Huma.app (v0.3.0)");
       expect(readFileSync(join(appDir, "Huma.app", "Contents", "Info.plist"), "utf-8")).toContain(
-        "v0.3.0",
+        "0.3.0",
       );
       const cliOut = Bun.spawnSync([join(binDir, "huma")], { stdout: "pipe", stderr: "pipe" });
       expect(cliOut.exitCode).toBe(0);

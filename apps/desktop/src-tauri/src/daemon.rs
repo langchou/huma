@@ -10,6 +10,46 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 
+/// Parses `tasklist /FI "PID eq <pid>" /FO CSV /NH` output and matches the exact 2nd CSV column (PID).
+/// Prevents substring false positives (e.g. PID `123` matching PID `1234` or memory `"123,456 K"`).
+pub fn parse_windows_tasklist_csv_contains_pid(stdout: &str, pid: u32) -> bool {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        // Extract CSV fields respecting quoted strings (`"Image Name","PID","Session Name",...`)
+        let mut fields: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    if in_quotes && chars.peek() == Some(&'"') {
+                        current.push('"');
+                        let _ = chars.next();
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                }
+                ',' if !in_quotes => {
+                    fields.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            }
+        }
+        fields.push(current);
+
+        if let Some(pid_col) = fields.get(1) {
+            if pid_col.trim().parse::<u32>().ok() == Some(pid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -30,14 +70,14 @@ pub fn is_process_alive(pid: u32) -> bool {
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         let filter = format!("PID eq {pid}");
         let Ok(out) = std::process::Command::new("tasklist")
-            .args(["/FI", &filter, "/NH"])
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         else {
             return false;
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
-        stdout.contains(&pid.to_string())
+        parse_windows_tasklist_csv_contains_pid(&stdout, pid)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -162,7 +202,7 @@ pub async fn start_daemon(
         let trimmed = remote.trim();
         if !trimmed.is_empty() {
             args.push("--remote".to_string());
-            args.push(trimmed.to_string());
+            args.push(crate::paths::validate_remote_name(trimmed)?);
         }
     }
     if auto_push == Some(false) {
@@ -224,6 +264,15 @@ pub async fn stop_daemon(
                     }
                 }
             }
+            #[cfg(windows)]
+            if pid > 0 {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+            }
             let _ = fs::remove_file(&paths.daemon_pid_path);
             Ok(DaemonStopResponse {
                 stopped: true,
@@ -281,7 +330,7 @@ pub async fn sync_now_daemon(
         let trimmed = remote.trim();
         if !trimmed.is_empty() {
             args.push("--remote".to_string());
-            args.push(trimmed.to_string());
+            args.push(crate::paths::validate_remote_name(trimmed)?);
         }
     }
     if auto_push == Some(false) {

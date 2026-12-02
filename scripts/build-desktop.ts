@@ -404,7 +404,7 @@ function invokeTauriBuild(params: {
   const versionConfigPath = join(params.stagingRoot, "tauri-version-override.json");
   writeFileSync(
     versionConfigPath,
-    `${JSON.stringify({ version: params.version }, null, 2)}\n`,
+    `${JSON.stringify({ version: params.version, build: { beforeBuildCommand: "" } }, null, 2)}\n`,
     "utf-8",
   );
 
