@@ -143,6 +143,8 @@ const enMessages = {
   "update.installMethod.source": "Running from source checkout. Update with: {{command}}",
   "update.runningPackageManager": "Running: {{command}}",
   "update.error.fetchFailed": "Failed to fetch release info from GitHub: {{reason}}",
+  "update.error.networkHint":
+    "Hint: Check your network connection or set HTTPS_PROXY (e.g. HTTPS_PROXY=http://127.0.0.1:7890 huma update).",
   "update.error.noAsset": "No prebuilt binary found for {{platform}}-{{arch}} in release {{tag}}.",
   "update.error.downloadFailed": "Failed to download {{asset}}: {{reason}}",
   "update.error.emptyDownload": "Downloaded binary {{asset}} is empty.",
@@ -577,6 +579,8 @@ const zhCNMessages: Record<MessageKey, string> = {
   "update.installMethod.source": "当前正从源码运行，请使用以下命令更新：{{command}}",
   "update.runningPackageManager": "正在执行：{{command}}",
   "update.error.fetchFailed": "无法从 GitHub 获取版本信息：{{reason}}",
+  "update.error.networkHint":
+    "提示：请检查网络连接，或设置 HTTPS_PROXY 代理后重试（例如：HTTPS_PROXY=http://127.0.0.1:7890 huma update）。",
   "update.error.noAsset": "版本 {{tag}} 中未找到适用于 {{platform}}-{{arch}} 的预编译二进制文件。",
   "update.error.downloadFailed": "下载 {{asset}} 失败：{{reason}}",
   "update.error.emptyDownload": "下载的二进制文件 {{asset}} 为空。",

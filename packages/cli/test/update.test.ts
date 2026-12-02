@@ -20,6 +20,7 @@ import {
   writeDaemonState,
 } from "@huma/core";
 import {
+  clearScutilProxyCache,
   compareSemver,
   computeSha256,
   configureUpdateI18n,
@@ -33,16 +34,26 @@ import {
   getUpdateCheckCachePath,
   maybeNotifyUpdate,
   parseChecksumsFile,
+  parseScutilProxyOutput,
   parseSemver,
   performSelfUpdate,
   readUpdateCheckCache,
+  resolveProxyForUrl,
   resolveUpdateLocale,
   restartBackgroundServicesAfterUpdate,
+  shouldBypassProxy,
   SOURCE_UPDATE_COMMAND,
+  validateProxyUrl,
   validateReleaseUrl,
   validateRepoSlug,
   writeUpdateCheckCache,
 } from "../src/update.ts";
+import {
+  buildCurlArgv,
+  fetchSingleHopWithCurl,
+  parseCurlHeaderDump,
+  resilientFetchWithRedirects,
+} from "../src/update-network.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/index.ts");
 const tempDirs: string[] = [];
@@ -87,6 +98,7 @@ interface MockServerState {
     | "redirect-loopback";
   latestHtmlUrl: string | null;
   apiStatus: number;
+  apiStatusQueue: number[];
   apiDelayMs: number;
   latestRequestCount: number;
   downloadRequestCount: number;
@@ -102,6 +114,7 @@ const mockState: MockServerState = {
   latestAssetsMode: "valid",
   latestHtmlUrl: null,
   apiStatus: 200,
+  apiStatusQueue: [],
   apiDelayMs: 0,
   latestRequestCount: 0,
   downloadRequestCount: 0,
@@ -123,6 +136,7 @@ function resetMockState(): void {
   mockState.latestAssetsMode = "valid";
   mockState.latestHtmlUrl = null;
   mockState.apiStatus = 200;
+  mockState.apiStatusQueue = [];
   mockState.apiDelayMs = 0;
   mockState.latestRequestCount = 0;
   mockState.downloadRequestCount = 0;
@@ -182,10 +196,12 @@ beforeAll(() => {
         if (mockState.apiDelayMs > 0) {
           await Bun.sleep(mockState.apiDelayMs);
         }
-        if (mockState.apiStatus !== 200) {
+        const statusToReturn =
+          mockState.apiStatusQueue.length > 0 ? mockState.apiStatusQueue.shift()! : mockState.apiStatus;
+        if (statusToReturn !== 200) {
           return Response.json(
-            { message: `Simulated error ${mockState.apiStatus}` },
-            { status: mockState.apiStatus },
+            { message: `Simulated error ${statusToReturn}` },
+            { status: statusToReturn },
           );
         }
         return Response.json(
@@ -261,6 +277,7 @@ afterAll(() => {
 afterEach(() => {
   resetMockState();
   configureUpdateI18n(null);
+  clearScutilProxyCache();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -1302,5 +1319,543 @@ describe("non-intrusive cached update reminder notifier", () => {
         // already stopped by stopDaemonProcess
       }
     }
+  });
+});
+
+describe("update network resilience: proxy discovery, retries, and curl fallback", () => {
+  const SAMPLE_SCUTIL_OUTPUT = `<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : 192.168.0.0/16
+    2 : 10.0.0.0/8
+    3 : 172.16.0.0/12
+    4 : localhost
+    5 : *.local
+    6 : *.crashlytics.com
+    7 : <local>
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  ProxyAutoConfigEnable : 0
+  ProxyAutoDiscoveryEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}`;
+
+  test("parseScutilProxyOutput parses HTTPS, HTTP, SOCKS, ExceptionsList, nested blocks, and disabled entries", () => {
+    const parsed = parseScutilProxyOutput(SAMPLE_SCUTIL_OUTPUT);
+    expect(parsed.httpEnable).toBe(true);
+    expect(parsed.httpProxy).toBe("127.0.0.1");
+    expect(parsed.httpPort).toBe(7890);
+    expect(parsed.httpsEnable).toBe(true);
+    expect(parsed.httpsProxy).toBe("127.0.0.1");
+    expect(parsed.httpsPort).toBe(7890);
+    expect(parsed.socksEnable).toBe(true);
+    expect(parsed.socksProxy).toBe("127.0.0.1");
+    expect(parsed.socksPort).toBe(7891);
+    expect(parsed.exceptionsList).toEqual([
+      "127.0.0.1",
+      "192.168.0.0/16",
+      "10.0.0.0/8",
+      "172.16.0.0/12",
+      "localhost",
+      "*.local",
+      "*.crashlytics.com",
+      "<local>",
+    ]);
+
+    // Disabled entries with stale host/port values + unrelated nested dictionary must be respected
+    const disabledOutput = `<dictionary> {
+  ExceptionsList : <array> {
+  }
+  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      HTTPSEnable : 1
+      HTTPSProxy : 10.9.9.9
+      HTTPSPort : 8888
+    }
+  }
+  HTTPEnable : 0
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 0
+  HTTPSPort : 0
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 0
+  SOCKSPort : 99999
+  SOCKSProxy : 127.0.0.1
+}`;
+    const disabled = parseScutilProxyOutput(disabledOutput);
+    expect(disabled.httpEnable).toBe(false);
+    expect(disabled.httpsEnable).toBe(false);
+    expect(disabled.httpsPort).toBeUndefined();
+    expect(disabled.socksEnable).toBe(false);
+    expect(disabled.socksPort).toBeUndefined();
+    expect(disabled.exceptionsList).toEqual([]);
+    expect(
+      resolveProxyForUrl("https://api.github.com/repos/langchou/huma/releases/latest", {
+        env: {},
+        platform: "darwin",
+        scutilConfig: disabled,
+      }),
+    ).toBeNull();
+
+    // SOCKS-only scutil config resolves to socks5h://
+    const socksOnly = parseScutilProxyOutput(`<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSProxy : 127.0.0.1
+  SOCKSPort : 1080
+}`);
+    expect(
+      resolveProxyForUrl("https://api.github.com/repos/langchou/huma/releases/latest", {
+        env: {},
+        platform: "darwin",
+        scutilConfig: socksOnly,
+      }),
+    ).toEqual({
+      url: "socks5h://127.0.0.1:1080",
+      protocol: "socks5h:",
+      source: "macos-scutil",
+    });
+  });
+
+  test("shouldBypassProxy handles loopback, NO_PROXY, *.local, .domain, IPv4 CIDR, and <local>", () => {
+    // Loopback is ALWAYS bypassed regardless of NO_PROXY or proxy env
+    for (const loopbackUrl of [
+      "http://127.0.0.1:8080/api",
+      "http://127.0.1.5:3000/api",
+      "http://localhost:9000/api",
+      "http://sub.localhost:9000/api",
+      "http://[::1]:8080/api",
+      "https://[::1]/api",
+    ]) {
+      expect(shouldBypassProxy(loopbackUrl, { env: {} })).toBe(true);
+      expect(
+        resolveProxyForUrl(loopbackUrl, {
+          env: {
+            HTTP_PROXY: "http://127.0.0.1:7890",
+            HTTPS_PROXY: "http://127.0.0.1:7890",
+            ALL_PROXY: "socks5://127.0.0.1:7890",
+          },
+        }),
+      ).toBeNull();
+    }
+
+    // NO_PROXY exact host, .domain, *.local, port-scoped, CIDR, and wildcard
+    const noProxyEnv = {
+      NO_PROXY: "exact.example.com, .corp.example, *.local, port.example:8443, 192.168.0.0/16, 172.16.0.0/12",
+    };
+    expect(shouldBypassProxy("https://exact.example.com/v1", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("https://sub.exact.example.com/v1", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("https://corp.example/v1", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("https://api.corp.example/v1", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("https://notcorp.example/v1", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("http://printer.local/status", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("http://a.b.local/status", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("http://local/status", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("https://port.example:8443/v1", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("https://port.example/v1", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("http://192.168.10.25/test", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("http://192.169.0.1/test", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("http://172.16.0.1/test", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("http://172.31.255.255/test", { env: noProxyEnv })).toBe(true);
+    expect(shouldBypassProxy("http://172.32.0.1/test", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("https://api.github.com/repos/langchou/huma", { env: noProxyEnv })).toBe(false);
+    expect(shouldBypassProxy("https://api.github.com/repos/langchou/huma", { env: { no_proxy: "*" } })).toBe(true);
+
+    // <local> matches unqualified hostnames without dots and excludes FQDNs / IPs
+    expect(shouldBypassProxy("http://intranet/releases", { env: {}, exceptionsList: ["<local>"] })).toBe(true);
+    expect(shouldBypassProxy("https://myserver:8443/api", { env: {}, exceptionsList: ["<local>"] })).toBe(true);
+    expect(shouldBypassProxy("https://api.github.com/api", { env: {}, exceptionsList: ["<local>"] })).toBe(false);
+    expect(shouldBypassProxy("http://192.168.1.1/api", { env: {}, exceptionsList: ["<local>"] })).toBe(false);
+  });
+
+  test("resolveProxyForUrl prioritizes explicit env, falls back to macOS scutil, and validates proxy URLs", () => {
+    const scutil = parseScutilProxyOutput(SAMPLE_SCUTIL_OUTPUT);
+
+    // 1. Explicit env wins over macOS scutil
+    expect(
+      resolveProxyForUrl("https://api.github.com/repos/langchou/huma/releases/latest", {
+        env: { HTTPS_PROXY: "http://127.0.0.1:8888" },
+        platform: "darwin",
+        scutilConfig: scutil,
+      }),
+    ).toEqual({
+      url: "http://127.0.0.1:8888",
+      protocol: "http:",
+      source: "env",
+    });
+
+    // 2. Falls back to macOS scutil when env has no proxy
+    expect(
+      resolveProxyForUrl("https://api.github.com/repos/langchou/huma/releases/latest", {
+        env: {},
+        platform: "darwin",
+        scutilConfig: scutil,
+      }),
+    ).toEqual({
+      url: "http://127.0.0.1:7890",
+      protocol: "http:",
+      source: "macos-scutil",
+    });
+
+    // 3. Respects scutil ExceptionsList (e.g., *.crashlytics.com, 192.168.0.0/16, <local>)
+    expect(
+      resolveProxyForUrl("https://reports.crashlytics.com/v1", {
+        env: {},
+        platform: "darwin",
+        scutilConfig: scutil,
+      }),
+    ).toBeNull();
+    expect(
+      resolveProxyForUrl("http://192.168.1.10/asset", {
+        env: {},
+        platform: "darwin",
+        scutilConfig: scutil,
+      }),
+    ).toBeNull();
+    expect(
+      resolveProxyForUrl("http://intranet/asset", {
+        env: {},
+        platform: "darwin",
+        scutilConfig: scutil,
+      }),
+    ).toBeNull();
+
+    // 4. Non-darwin platforms do not query macOS system proxy even on a macOS host with scutil active
+    expect(
+      resolveProxyForUrl("https://api.github.com/repos/langchou/huma/releases/latest", {
+        env: {},
+        platform: "linux",
+      }),
+    ).toBeNull();
+
+    // 5. Proxy URL validation allows http/https/socks* and rejects bad schemes / control chars
+    expect(validateProxyUrl("http://127.0.0.1:7890")).toBe("http://127.0.0.1:7890");
+    expect(validateProxyUrl("https://proxy.example.com:8443")).toBe("https://proxy.example.com:8443");
+    expect(validateProxyUrl("socks4://127.0.0.1:1080")).toBe("socks4://127.0.0.1:1080");
+    expect(validateProxyUrl("socks4a://127.0.0.1:1080")).toBe("socks4a://127.0.0.1:1080");
+    expect(validateProxyUrl("socks5://127.0.0.1:1080")).toBe("socks5://127.0.0.1:1080");
+    expect(validateProxyUrl("socks5h://127.0.0.1:1080")).toBe("socks5h://127.0.0.1:1080");
+    expect(validateProxyUrl("127.0.0.1:7890")).toBe("http://127.0.0.1:7890");
+    expect(validateProxyUrl("file:///etc/passwd")).toBeNull();
+    expect(validateProxyUrl("ftp://127.0.0.1:21")).toBeNull();
+    expect(validateProxyUrl("javascript:alert(1)")).toBeNull();
+    expect(validateProxyUrl("http://127.0.0.1:7890\r\nX-Injected: 1")).toBeNull();
+    expect(validateProxyUrl("http://127.0.0.1:7890 --evil")).toBeNull();
+  });
+
+  test("retries transient ECONNRESET and HTTP 503/502 errors, skips retries on fast checks, and appends bilingual hints", async () => {
+    // 1. Transient ECONNRESET on mock fetchImpl succeeds on attempt 3 (without hijacking fetchImpl!)
+    let econnresetAttempts = 0;
+    const econnresetRelease = await fetchReleaseInfo({
+      apiBase: "https://api.github.com",
+      timeoutMs: 5_000,
+      env: {},
+      fetchImpl: (async () => {
+        econnresetAttempts += 1;
+        if (econnresetAttempts < 3) {
+          const err = new Error("The socket connection was closed unexpectedly") as Error & { code?: string };
+          err.code = "ECONNRESET";
+          throw err;
+        }
+        return Response.json(buildMockReleaseJson("v0.3.0", BILINGUAL_RELEASE_BODY, "https://api.github.com"));
+      }) as unknown as typeof fetch,
+    });
+    expect(econnresetAttempts).toBe(3);
+    expect(econnresetRelease.tagName).toBe("v0.3.0");
+
+    // 2. Hermetic local server returning HTTP 503 then 502 then 200 succeeds on attempt 3
+    mockState.apiStatusQueue = [503, 502];
+    const retry503Release = await fetchReleaseInfo({
+      apiBase: serverBaseUrl,
+      timeoutMs: 5_000,
+      env: {},
+    });
+    expect(retry503Release.tagName).toBe("v0.3.0");
+    expect(mockState.latestRequestCount).toBe(3);
+
+    // 3. Fast startup notify check (timeoutMs <= 2500) performs 0 retries so startup stays instant
+    let fastAttempts = 0;
+    await expect(
+      fetchReleaseInfo({
+        apiBase: "https://api.github.com",
+        timeoutMs: 1_500,
+        locale: "en",
+        env: {},
+        fetchImpl: (async () => {
+          fastAttempts += 1;
+          const err = new Error("read ECONNRESET") as Error & { code?: string };
+          err.code = "ECONNRESET";
+          throw err;
+        }) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/HTTPS_PROXY/);
+    expect(fastAttempts).toBe(1);
+
+    // 4. Caller-supplied fetchImpl mock is NEVER hijacked by curl fallback even on loopback URLs,
+    //    and localized bilingual network error hints appear for both en and zh-CN
+    let mockAttempts = 0;
+    let enErrMsg = "";
+    try {
+      await fetchReleaseInfo({
+        apiBase: serverBaseUrl,
+        timeoutMs: 1_500,
+        locale: "en",
+        env: {},
+        fetchImpl: (async () => {
+          mockAttempts += 1;
+          throw new Error("ECONNRESET simulated");
+        }) as unknown as typeof fetch,
+      });
+    } catch (err) {
+      enErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(mockAttempts).toBe(1);
+    expect(enErrMsg).toContain("ECONNRESET simulated");
+    expect(enErrMsg).toContain("HTTPS_PROXY");
+    expect(enErrMsg).toContain("Check your network connection");
+
+    let zhErrMsg = "";
+    try {
+      await fetchReleaseInfo({
+        apiBase: serverBaseUrl,
+        timeoutMs: 1_500,
+        locale: "zh-CN",
+        env: {},
+        fetchImpl: (async () => {
+          throw new Error("ECONNRESET simulated");
+        }) as unknown as typeof fetch,
+      });
+    } catch (err) {
+      zhErrMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(zhErrMsg).toContain("HTTPS_PROXY");
+    expect(zhErrMsg).toContain("请检查网络连接");
+  });
+
+  test("curl fallback enforces security invariants, handles binary downloads, rejects downgrades, and strips cross-origin Authorization", async () => {
+    // 1. Verify curl argv security invariants (no -L, strict --proto, -- before URL, Authorization via stdin config)
+    const httpsArgs = buildCurlArgv({
+      curlBin: "/usr/bin/curl",
+      url: new URL("https://api.github.com/repos/langchou/huma/releases/latest"),
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: "Bearer ghp_super_secret",
+      },
+      timeoutMs: 15_000,
+      proxyUrl: "http://127.0.0.1:7890",
+      headerFile: "/tmp/h.txt",
+      bodyFile: "/tmp/b.bin",
+    });
+    expect(httpsArgs.argv[1]).toBe("-q");
+    expect(httpsArgs.argv).toContain("--proto");
+    expect(httpsArgs.argv[httpsArgs.argv.indexOf("--proto") + 1]).toBe("=https");
+    expect(httpsArgs.argv).toContain("--proxy");
+    expect(httpsArgs.argv[httpsArgs.argv.indexOf("--proxy") + 1]).toBe("http://127.0.0.1:7890");
+    expect(httpsArgs.argv).not.toContain("-L");
+    expect(httpsArgs.argv).not.toContain("--location");
+    expect(httpsArgs.argv.slice(-2)).toEqual([
+      "--",
+      "https://api.github.com/repos/langchou/huma/releases/latest",
+    ]);
+    // Secret Authorization token is NOT leaked in process argv; passed via stdin --config -
+    expect(httpsArgs.argv.join(" ")).not.toContain("ghp_super_secret");
+    expect(httpsArgs.argv).toContain("--config");
+    expect(httpsArgs.stdinConfig).toContain("Authorization: Bearer ghp_super_secret");
+
+    const loopbackArgs = buildCurlArgv({
+      curlBin: "/usr/bin/curl",
+      url: new URL(`${serverBaseUrl}/repos/langchou/huma/releases/latest`),
+      headers: { "User-Agent": "huma-cli/test" },
+      timeoutMs: 5_000,
+      proxyUrl: null,
+      headerFile: "/tmp/h.txt",
+      bodyFile: "/tmp/b.bin",
+    });
+    expect(loopbackArgs.argv[loopbackArgs.argv.indexOf("--proto") + 1]).toBe("=http,https");
+    expect(loopbackArgs.argv).toContain("--noproxy");
+
+    // 2. parseCurlHeaderDump ignores proxy CONNECT tunnel header block and parses final origin status/headers
+    const parsedProxyDump = parseCurlHeaderDump(
+      "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 302 \r\nLocation: https://objects.githubusercontent.com/bin\r\nX-Test: ok\r\n\r\n",
+    );
+    expect(parsedProxyDump.status).toBe(302);
+    expect(parsedProxyDump.headers.get("location")).toBe("https://objects.githubusercontent.com/bin");
+    expect(parsedProxyDump.headers.get("x-test")).toBe("ok");
+
+    // 3. Real /usr/bin/curl fallback succeeds for JSON metadata AND binary download when Bun fetch fails
+    const failingFetch = (async () => {
+      const err = new Error("The socket connection was closed unexpectedly") as Error & { code?: string };
+      err.code = "ECONNRESET";
+      throw err;
+    }) as unknown as typeof fetch;
+
+    const curlJsonRes = await resilientFetchWithRedirects(
+      `${serverBaseUrl}/repos/langchou/huma/releases/latest`,
+      {
+        label: "release metadata",
+        headers: { Accept: "application/vnd.github+json", "User-Agent": "huma-cli/test" },
+        timeoutMs: 5_000,
+        env: {},
+        fetchImpl: failingFetch,
+        allowCurlFallback: true,
+        validateUrl: validateReleaseUrl,
+        retryDelayMs: () => 5,
+      },
+    );
+    expect(curlJsonRes.status).toBe(200);
+    const curlJsonBody = (await curlJsonRes.json()) as { tag_name: string };
+    expect(curlJsonBody.tag_name).toBe("v0.3.0");
+
+    // Binary download via real /usr/bin/curl fallback preserves exact bytes & SHA-256
+    const binaryPayload = new Uint8Array([0, 1, 2, 3, 255, 254, 127, 64, 99, 100]);
+    mockState.binaryPayload = binaryPayload;
+    const curlBinRes = await resilientFetchWithRedirects(
+      `${serverBaseUrl}/downloads/v0.3.0/${CURRENT_PLATFORM_ASSET}`,
+      {
+        label: "asset download",
+        headers: { "User-Agent": "huma-cli/test" },
+        timeoutMs: 5_000,
+        env: {},
+        fetchImpl: failingFetch,
+        allowCurlFallback: true,
+        validateUrl: validateReleaseUrl,
+        retryDelayMs: () => 5,
+      },
+    );
+    expect(curlBinRes.status).toBe(200);
+    const downloadedBytes = new Uint8Array(await curlBinRes.arrayBuffer());
+    expect(computeSha256(downloadedBytes)).toBe(computeSha256(binaryPayload));
+    expect(downloadedBytes.byteLength).toBe(binaryPayload.byteLength);
+
+    // 4. Real /usr/bin/curl fallback rejects insecure redirect to remote HTTP host (manual redirect loop!)
+    mockState.latestAssetsMode = "redirect-insecure";
+    await expect(
+      resilientFetchWithRedirects(
+        `${serverBaseUrl}/downloads/v0.3.0/${CURRENT_PLATFORM_ASSET}`,
+        {
+          label: "asset download",
+          headers: { "User-Agent": "huma-cli/test" },
+          timeoutMs: 5_000,
+          env: {},
+          fetchImpl: failingFetch,
+          allowCurlFallback: true,
+          validateUrl: validateReleaseUrl,
+          retryDelayMs: () => 5,
+        },
+      ),
+    ).rejects.toThrow(/Refusing insecure redirected asset download URL/);
+    mockState.latestAssetsMode = "valid";
+
+    // 5. Protocol downgrade rejection (HTTPS -> HTTP even on loopback) on curl fallback path
+    let curlCallsOnDowngrade = 0;
+    await expect(
+      resilientFetchWithRedirects("https://api.github.com/repos/langchou/huma/releases/latest", {
+        label: "release metadata",
+        headers: { Authorization: "Bearer secret" },
+        timeoutMs: 5_000,
+        env: { HTTPS_PROXY: "socks5://127.0.0.1:1080" },
+        fetchImpl: (async () => {
+          throw new Error("Bun fetch should be bypassed for SOCKS proxy");
+        }) as unknown as typeof fetch,
+        allowCurlFallback: true,
+        curlRunner: async (req) => {
+          curlCallsOnDowngrade += 1;
+          expect(req.proxyUrl).toBe("socks5://127.0.0.1:1080");
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "http://127.0.0.1:9999/downgrade" },
+          });
+        },
+        validateUrl: validateReleaseUrl,
+        retryDelayMs: () => 5,
+      }),
+    ).rejects.toThrow(/Refusing protocol downgrade/);
+    expect(curlCallsOnDowngrade).toBe(1);
+
+    // 6. Cross-origin redirect via real /usr/bin/curl strips Authorization header while preserving User-Agent
+    const observed: {
+      hop1Auth: string | null;
+      hop2Auth: string | null;
+      hop2UserAgent: string | null;
+    } = {
+      hop1Auth: null,
+      hop2Auth: "not-called",
+      hop2UserAgent: null,
+    };
+
+    const targetServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        observed.hop2Auth = req.headers.get("authorization");
+        observed.hop2UserAgent = req.headers.get("user-agent");
+        return Response.json({ ok: true });
+      },
+    });
+    const redirectServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        observed.hop1Auth = req.headers.get("authorization");
+        return new Response(null, {
+          status: 302,
+          headers: { Location: `http://127.0.0.1:${targetServer.port}/final` },
+        });
+      },
+    });
+
+    try {
+      const crossOriginRes = await resilientFetchWithRedirects(
+        `http://127.0.0.1:${redirectServer.port}/start`,
+        {
+          label: "release metadata",
+          headers: {
+            Authorization: "Bearer top-secret-token",
+            "User-Agent": "huma-cli/curl-test",
+          },
+          timeoutMs: 5_000,
+          env: {},
+          fetchImpl: failingFetch,
+          allowCurlFallback: true,
+          validateUrl: validateReleaseUrl,
+          retryDelayMs: () => 5,
+        },
+      );
+      expect(crossOriginRes.status).toBe(200);
+      expect(await crossOriginRes.json()).toEqual({ ok: true });
+      expect(observed.hop1Auth).toBe("Bearer top-secret-token");
+      expect(observed.hop2Auth).toBeNull();
+      expect(observed.hop2UserAgent).toBe("huma-cli/curl-test");
+    } finally {
+      redirectServer.stop(true);
+      targetServer.stop(true);
+    }
+
+    // 7. Verify fetchSingleHopWithCurl cleans up temporary directories even on errors
+    const beforeTmpCount = readdirSync(tmpdir()).filter((name) =>
+      name.startsWith("huma-update-curl-"),
+    ).length;
+    await expect(
+      fetchSingleHopWithCurl({
+        url: new URL("http://127.0.0.1:1/unreachable"),
+        headers: { "User-Agent": "huma-cli/test" },
+        timeoutMs: 500,
+        proxyUrl: null,
+        env: {},
+      }),
+    ).rejects.toThrow(/curl/);
+    const afterTmpCount = readdirSync(tmpdir()).filter((name) =>
+      name.startsWith("huma-update-curl-"),
+    ).length;
+    expect(afterTmpCount).toBe(beforeTmpCount);
   });
 });

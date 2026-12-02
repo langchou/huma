@@ -34,6 +34,27 @@ import {
   resolveLocale,
   t,
 } from "./i18n.ts";
+import {
+  clearScutilProxyCache,
+  LOOPBACK_HOSTS,
+  parseScutilProxyOutput,
+  type ResolvedProxy,
+  resilientFetchWithRedirects,
+  resolveProxyForUrl,
+  type ScutilProxyConfig,
+  shouldBypassProxy,
+  validateProxyUrl,
+} from "./update-network.ts";
+
+export {
+  clearScutilProxyCache,
+  parseScutilProxyOutput,
+  type ResolvedProxy,
+  resolveProxyForUrl,
+  type ScutilProxyConfig,
+  shouldBypassProxy,
+  validateProxyUrl,
+};
 
 export type UpdateLocale = HumaLocale;
 
@@ -162,7 +183,8 @@ export type UpdateMessageKey =
   | "runWithForce"
   | "bannerUpgradeHint"
   | "bannerSilenceHint"
-  | "packageManagerUpdated";
+  | "packageManagerUpdated"
+  | "networkErrorHint";
 
 const UPDATE_MESSAGE_KEY_MAP: Record<UpdateMessageKey, MessageKey> = {
   updateAvailable: "update.banner.available",
@@ -185,6 +207,7 @@ const UPDATE_MESSAGE_KEY_MAP: Record<UpdateMessageKey, MessageKey> = {
   bannerUpgradeHint: "update.banner.action",
   bannerSilenceHint: "update.banner.silence",
   packageManagerUpdated: "update.packageManagerUpdated",
+  networkErrorHint: "update.error.networkHint",
 };
 
 export interface UpdateI18nAdapter {
@@ -537,6 +560,7 @@ export interface FetchReleaseOptions {
   readonly timeoutMs?: number;
   readonly token?: string;
   readonly currentVersion?: string;
+  readonly locale?: string | null;
   readonly env?: Record<string, string | undefined>;
   readonly fetchImpl?: typeof fetch;
 }
@@ -559,10 +583,7 @@ interface GitHubReleasePayload {
   message?: unknown;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const REPO_SLUG_REGEX = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
-const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const MAX_REDIRECTS = 5;
 
 export function validateRepoSlug(raw: string): string {
   const trimmed = raw.trim();
@@ -595,75 +616,26 @@ export function validateReleaseUrl(urlString: string, label: string): URL {
   );
 }
 
-function validateRedirectResponseUrl(requestUrl: URL, responseUrl: string | undefined, label: string): void {
-  if (!responseUrl || responseUrl.trim().length === 0) {
-    return;
-  }
-  const finalUrl = validateReleaseUrl(responseUrl, `redirected ${label}`);
-  if (requestUrl.protocol === "https:" && finalUrl.protocol !== "https:") {
-    throw new Error(
-      `Refusing protocol downgrade on ${label} redirect from ${requestUrl.href} to ${finalUrl.href}.`,
-    );
-  }
-}
-
 async function fetchWithSafeRedirects(
   urlString: string,
   options: {
     label: string;
     headers: Record<string, string>;
     timeoutMs: number;
-    fetchImpl: typeof fetch;
+    fetchImpl?: typeof fetch;
+    env?: Record<string, string | undefined>;
+    locale: UpdateLocale;
   },
 ): Promise<Response> {
-  let currentUrl = validateReleaseUrl(urlString, options.label);
-  const hopHeaders: Record<string, string> = { ...options.headers };
-
-  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
-    let response: Response;
-    try {
-      response = await options.fetchImpl(currentUrl.href, {
-        headers: hopHeaders,
-        redirect: "manual",
-        signal: AbortSignal.timeout(options.timeoutMs),
-      });
-    } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`Failed to fetch ${options.label} from ${currentUrl.href}: ${detail}`);
-    }
-
-    if (REDIRECT_STATUSES.has(response.status)) {
-      const location = response.headers.get("location");
-      if (!location) {
-        return response;
-      }
-      if (redirects >= MAX_REDIRECTS) {
-        throw new Error(`Too many redirects while fetching ${options.label} from ${urlString}.`);
-      }
-      let nextUrl: URL;
-      try {
-        nextUrl = new URL(location, currentUrl);
-      } catch {
-        throw new Error(`Invalid redirect location "${location}" while fetching ${options.label}.`);
-      }
-      validateReleaseUrl(nextUrl.href, `redirected ${options.label}`);
-      if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
-        throw new Error(
-          `Refusing protocol downgrade on ${options.label} redirect from ${currentUrl.href} to ${nextUrl.href}.`,
-        );
-      }
-      if (nextUrl.origin !== currentUrl.origin) {
-        delete hopHeaders.Authorization;
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    validateRedirectResponseUrl(currentUrl, response.url, options.label);
-    return response;
-  }
-
-  throw new Error(`Too many redirects while fetching ${options.label} from ${urlString}.`);
+  return resilientFetchWithRedirects(urlString, {
+    label: options.label,
+    headers: options.headers,
+    timeoutMs: options.timeoutMs,
+    fetchImpl: options.fetchImpl,
+    env: options.env,
+    validateUrl: validateReleaseUrl,
+    networkErrorHint: translateUpdate("networkErrorHint", options.locale),
+  });
 }
 
 function isGitHubApiHost(urlString: string): boolean {
@@ -690,8 +662,9 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
   }
 
   const timeoutMs = options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = options?.fetchImpl;
   const currentVersion = options?.currentVersion ?? getCurrentVersion(env);
+  const locale = resolveUpdateLocale({ locale: options?.locale, env });
 
   let requestedTag: string | undefined;
   if (options?.version !== undefined) {
@@ -726,6 +699,8 @@ export async function fetchReleaseInfo(options?: FetchReleaseOptions): Promise<R
     headers,
     timeoutMs,
     fetchImpl,
+    env,
+    locale,
   });
 
   if (!response.ok) {
@@ -965,7 +940,13 @@ export function parseChecksumsFile(content: string): Map<string, string> {
 
 async function downloadBytes(
   url: string,
-  options: { fetchImpl: typeof fetch; timeoutMs: number; currentVersion: string },
+  options: {
+    fetchImpl?: typeof fetch;
+    timeoutMs: number;
+    currentVersion: string;
+    env?: Record<string, string | undefined>;
+    locale: UpdateLocale;
+  },
 ): Promise<Uint8Array> {
   validateReleaseUrl(url, "asset download");
 
@@ -976,6 +957,8 @@ async function downloadBytes(
     },
     timeoutMs: options.timeoutMs,
     fetchImpl: options.fetchImpl,
+    env: options.env,
+    locale: options.locale,
   });
 
   if (!response.ok) {
@@ -1240,6 +1223,7 @@ export async function maybeNotifyUpdate(
         apiBase: options?.apiBase,
         timeoutMs: options?.timeoutMs ?? DEFAULT_NOTIFY_TIMEOUT_MS,
         currentVersion,
+        locale,
         env,
         fetchImpl: options?.fetchImpl,
       });
@@ -1417,7 +1401,7 @@ export async function performSelfUpdate(
   const checkOnly = Boolean(options?.checkOnly);
   const force = Boolean(options?.force);
   const dryRun = Boolean(options?.dryRun);
-  const fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+  const fetchImpl = options?.fetchImpl;
 
   const release = await fetchReleaseInfo({
     repo: options?.repo,
@@ -1426,6 +1410,7 @@ export async function performSelfUpdate(
     version: options?.version,
     timeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
     currentVersion,
+    locale,
     env,
     fetchImpl,
   });
@@ -1601,6 +1586,8 @@ export async function performSelfUpdate(
     fetchImpl,
     timeoutMs: downloadTimeoutMs,
     currentVersion,
+    env,
+    locale,
   });
 
   const actualSha256 = computeSha256(binaryBytes);
@@ -1609,6 +1596,8 @@ export async function performSelfUpdate(
     fetchImpl,
     timeoutMs: options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS,
     currentVersion,
+    env,
+    locale,
   });
   const checksumsText = new TextDecoder("utf-8").decode(checksumsBytes);
   const checksumsMap = parseChecksumsFile(checksumsText);
