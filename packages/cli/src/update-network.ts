@@ -5,9 +5,11 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHumaPaths } from "@huma/core";
 
 export const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 export const ALLOWED_PROXY_PROTOCOLS = new Set([
@@ -26,6 +28,10 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 export const MAX_REDIRECTS = 5;
 export const FAST_CHECK_NO_RETRY_THRESHOLD_MS = 2_500;
 export const DEFAULT_MAX_RETRIES = 2;
+export const DEFAULT_DOWNLOAD_IDLE_STALL_MS = 30_000;
+export const DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_MS = 15_000;
+export const DEFAULT_DOWNLOAD_MAX_RESUME_RETRIES = 4;
+const DOWNLOAD_RESUME_BACKOFF_MS = [2_000, 4_000, 8_000, 16_000] as const;
 
 const SCUTIL_PATH = "/usr/sbin/scutil";
 const SCUTIL_TIMEOUT_MS = 1_500;
@@ -75,7 +81,12 @@ export interface ScutilProxyConfig {
   readonly exceptionsList: readonly string[];
 }
 
-export type ProxySource = "env" | "macos-scutil";
+export interface UpdatePreferences {
+  readonly mirror?: string;
+  readonly proxy?: string;
+}
+
+export type ProxySource = "update-config" | "env" | "macos-scutil";
 
 export interface ResolvedProxy {
   readonly url: string;
@@ -90,6 +101,7 @@ export interface ShouldBypassProxyOptions {
 
 export interface ResolveProxyOptions {
   readonly env?: Record<string, string | undefined>;
+  readonly updateProxy?: string;
   readonly platform?: NodeJS.Platform;
   readonly scutilConfig?: ScutilProxyConfig | null;
   readonly readSystemProxy?: () => ScutilProxyConfig | null;
@@ -112,6 +124,7 @@ export interface ResilientFetchOptions {
   readonly timeoutMs: number;
   readonly env?: Record<string, string | undefined>;
   readonly ambientEnv?: Record<string, string | undefined>;
+  readonly updateProxy?: string;
   readonly fetchImpl?: typeof fetch;
   readonly validateUrl: (urlString: string, label: string) => URL;
   readonly networkErrorHint?: string;
@@ -122,6 +135,30 @@ export interface ResilientFetchOptions {
   readonly curlBinaryPath?: string;
   readonly curlRunner?: CurlSingleHopRunner;
   readonly retryDelayMs?: (retryIndex: number) => number;
+}
+
+export interface ResilientDownloadOptions {
+  readonly label: string;
+  readonly headers: Record<string, string>;
+  readonly idleTimeoutMs?: number;
+  readonly connectTimeoutMs?: number;
+  readonly maxResumeRetries?: number;
+  readonly expectedSize?: number;
+  readonly env?: Record<string, string | undefined>;
+  readonly ambientEnv?: Record<string, string | undefined>;
+  readonly updateProxy?: string;
+  readonly mirrorUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly validateUrl: (urlString: string, label: string) => URL;
+  readonly networkErrorHint?: string;
+  readonly platform?: NodeJS.Platform;
+  readonly scutilConfig?: ScutilProxyConfig | null;
+  readonly readSystemProxy?: () => ScutilProxyConfig | null;
+  readonly allowCurlFallback?: boolean;
+  readonly curlBinaryPath?: string;
+  readonly retryDelayMs?: (retryIndex: number) => number;
+  readonly onProgress?: (receivedBytes: number, totalBytes: number | null) => void;
+  readonly onResetProgress?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +305,101 @@ export function validateProxyUrl(raw: string): string | null {
     return href.slice(0, -1);
   }
   return href;
+}
+
+/**
+ * Safely reads optional `update` preferences (`mirror`, `proxy`) from `~/.huma/config.json`
+ * without mutating or failing on unrelated/missing config files.
+ */
+export function readUpdatePreferences(humaHome?: string): UpdatePreferences {
+  try {
+    const { configPath } = createHumaPaths(humaHome);
+    if (!existsSync(configPath)) {
+      return {};
+    }
+    const raw = JSON.parse(readFileSync(configPath, "utf-8")) as { update?: unknown };
+    if (!raw || typeof raw !== "object" || !raw.update || typeof raw.update !== "object" || Array.isArray(raw.update)) {
+      return {};
+    }
+    const updateObj = raw.update as Record<string, unknown>;
+    const mirror =
+      typeof updateObj.mirror === "string" && updateObj.mirror.trim().length > 0
+        ? updateObj.mirror.trim()
+        : undefined;
+    const proxy =
+      typeof updateObj.proxy === "string" && updateObj.proxy.trim().length > 0
+        ? updateObj.proxy.trim()
+        : undefined;
+    return {
+      ...(mirror !== undefined ? { mirror } : {}),
+      ...(proxy !== undefined ? { proxy } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Validates a download mirror prefix URL.
+ * Allows https: (or http: strictly on loopback hosts for hermetic tests),
+ * rejecting credentials, query strings, fragments, whitespace, and control characters.
+ */
+export function validateMirrorUrl(raw: string): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_OR_WHITESPACE_RE.test(trimmed)) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  const allowedScheme =
+    protocol === "https:" || (protocol === "http:" && LOOPBACK_HOSTS.has(hostname));
+  if (!allowedScheme || !hostname) {
+    return null;
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return null;
+  }
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    return null;
+  }
+  if (parsed.port && parseValidPort(parsed.port) === undefined) {
+    return null;
+  }
+
+  return parsed.href.replace(/\/+$/, "");
+}
+
+/**
+ * Rewrites an `https://github.com/...` release download URL through a validated mirror prefix
+ * (`<mirrorPrefix>/https://github.com/...`). Returns `null` if the target is not an HTTPS
+ * `github.com` URL or if the mirror prefix fails validation.
+ */
+export function rewriteUrlWithMirror(targetUrl: string, mirrorRaw: string): string | null {
+  const normalizedMirror = validateMirrorUrl(mirrorRaw);
+  if (!normalizedMirror) {
+    return null;
+  }
+  let target: URL;
+  try {
+    target = new URL(targetUrl);
+  } catch {
+    return null;
+  }
+  if (target.protocol.toLowerCase() !== "https:" || target.hostname.toLowerCase() !== "github.com") {
+    return null;
+  }
+  return `${normalizedMirror}/${target.href}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -647,7 +779,32 @@ export function resolveProxyForUrl(
     return null;
   }
 
-  // 1. Explicit proxy environment variables take precedence
+  // 1. Dedicated Huma update proxy (`HUMA_UPDATE_PROXY` env > `config.update.proxy`) takes highest priority
+  if (typeof env.HUMA_UPDATE_PROXY === "string" && env.HUMA_UPDATE_PROXY.trim().length > 0) {
+    const validated = validateProxyUrl(env.HUMA_UPDATE_PROXY);
+    if (!validated) {
+      return null;
+    }
+    return {
+      url: validated,
+      protocol: new URL(validated).protocol.toLowerCase(),
+      source: "env",
+    };
+  }
+
+  if (typeof options?.updateProxy === "string" && options.updateProxy.trim().length > 0) {
+    const validated = validateProxyUrl(options.updateProxy);
+    if (!validated) {
+      return null;
+    }
+    return {
+      url: validated,
+      protocol: new URL(validated).protocol.toLowerCase(),
+      source: "update-config",
+    };
+  }
+
+  // 2. Explicit standard proxy environment variables take precedence over system proxy
   const envCandidates =
     targetProtocol === "https:"
       ? [env.HTTPS_PROXY, env.https_proxy, env.ALL_PROXY, env.all_proxy]
@@ -753,7 +910,7 @@ const RETRYABLE_ERROR_CODES = new Set([
 ]);
 
 const RETRYABLE_ERROR_MESSAGE_RE =
-  /econnreset|connection reset|socket.*closed|closed unexpectedly|etimedout|timed?\s*out|timeout|epipe|broken pipe|eai_again|temporary failure in name resolution|could not resolve host|dns.*(temp|fail|timeout)|econnaborted|abort(ed)?|network error|fetch failed|empty reply|recv failure|send failure/i;
+  /econnreset|connection reset|socket.*closed|closed unexpectedly|transfer closed|partial file|stalled|etimedout|timed?\s*out|timeout|epipe|broken pipe|eai_again|temporary failure in name resolution|could not resolve host|dns.*(temp|fail|timeout)|econnaborted|abort(ed)?|network error|fetch failed|empty reply|recv failure|send failure|exit (?:18|28|52|55|56)/i;
 
 const FALLBACK_EXTRA_ERROR_CODES = new Set([
   "ECONNREFUSED",
@@ -1234,6 +1391,7 @@ export async function resilientFetchWithRedirects(
       isDefaultFetch || allowCurlFallback
         ? resolveProxyForUrl(currentUrl, {
             env: options.env,
+            updateProxy: options.updateProxy,
             platform: options.platform,
             scutilConfig: options.scutilConfig,
             readSystemProxy: options.readSystemProxy,
@@ -1439,4 +1597,671 @@ export async function resilientFetchWithRedirects(
   }
 
   throw new UpdateSecurityError(`Too many redirects while fetching ${options.label} from ${urlString}.`);
+}
+
+// ---------------------------------------------------------------------------
+// Magpie-style resilient download: idle stall watchdog, HTTP Range resume & mirror failover
+// ---------------------------------------------------------------------------
+
+class NonRetryableHttpDownloadError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "NonRetryableHttpDownloadError";
+    this.status = status;
+  }
+}
+
+function defaultDownloadResumeDelayMs(retryIndex: number): number {
+  const base = DOWNLOAD_RESUME_BACKOFF_MS[Math.min(retryIndex, DOWNLOAD_RESUME_BACKOFF_MS.length - 1)]!;
+  const jitter = Math.floor(Math.random() * Math.min(500, Math.floor(base * 0.15)));
+  return base + jitter;
+}
+
+function concatUint8Arrays(chunks: readonly Uint8Array[], totalLength: number): Uint8Array {
+  const out = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function parseContentLength(headers: Headers): number | null {
+  const raw = headers.get("content-length");
+  if (!raw || !/^\d+$/.test(raw.trim())) {
+    return null;
+  }
+  const n = Number.parseInt(raw.trim(), 10);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function parseContentRange(headers: Headers): { start: number; end: number; total: number | null } | null {
+  const raw = headers.get("content-range");
+  if (!raw) {
+    return null;
+  }
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(raw.trim());
+  if (!match) {
+    return null;
+  }
+  const start = Number.parseInt(match[1]!, 10);
+  const end = Number.parseInt(match[2]!, 10);
+  const total = match[3] === "*" ? null : Number.parseInt(match[3]!, 10);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+    return null;
+  }
+  if (total !== null && (!Number.isSafeInteger(total) || total <= end)) {
+    return null;
+  }
+  return { start, end, total };
+}
+
+function extractStrongEtag(headers: Headers): string | null {
+  const raw = headers.get("etag")?.trim();
+  if (!raw || raw.startsWith("W/") || raw.startsWith("w/")) {
+    return null;
+  }
+  return raw;
+}
+
+interface CurlStreamHopResult {
+  readonly status: number;
+  readonly headers: Headers;
+  readonly bodyBytes: Uint8Array;
+  readonly error?: Error;
+}
+
+function buildCurlStreamingDownloadArgv(params: {
+  readonly curlBin: string;
+  readonly url: URL;
+  readonly headers: Record<string, string>;
+  readonly idleTimeoutMs: number;
+  readonly connectTimeoutMs: number;
+  readonly proxyUrl: string | null;
+  readonly headerFile: string;
+  readonly bodyFile: string;
+}): { readonly argv: string[]; readonly stdinConfig: string | null } {
+  const isLoopback = LOOPBACK_HOSTS.has(params.url.hostname.toLowerCase());
+  const protoValue = params.url.protocol === "http:" && isLoopback ? "=http,https" : "=https";
+  const connectSec = Math.max(0.1, Math.min(params.connectTimeoutMs, params.idleTimeoutMs) / 1000);
+  const speedTimeSec = Math.max(1, Math.ceil(params.idleTimeoutMs / 1000));
+
+  const argv: string[] = [
+    params.curlBin,
+    "-q",
+    "--silent",
+    "--show-error",
+    "--proto",
+    protoValue,
+    "--connect-timeout",
+    formatCurlSeconds(connectSec),
+    "--speed-time",
+    String(speedTimeSec),
+    "--speed-limit",
+    "1",
+    "--dump-header",
+    params.headerFile,
+    "--output",
+    params.bodyFile,
+  ];
+
+  const stdinConfigLines: string[] = [];
+  if (params.proxyUrl) {
+    const validatedProxy = validateProxyUrl(params.proxyUrl);
+    if (!validatedProxy) {
+      throw new UpdateSecurityError(`Refusing invalid proxy URL "${params.proxyUrl}".`);
+    }
+    stdinConfigLines.push(`proxy = "${escapeCurlConfigString(validatedProxy)}"`);
+  } else {
+    argv.push("--noproxy", "*");
+  }
+
+  for (const [name, value] of Object.entries(params.headers)) {
+    if (name.length === 0 || HEADER_NAME_INVALID_RE.test(name) || HEADER_VALUE_CTL_RE.test(value)) {
+      throw new UpdateSecurityError(`Invalid HTTP header "${name}" contains control characters.`);
+    }
+    const lower = name.toLowerCase();
+    if (lower === "authorization" || lower === "proxy-authorization") {
+      stdinConfigLines.push(`header = "${escapeCurlConfigString(`${name}: ${value}`)}"`);
+    } else {
+      argv.push("-H", `${name}: ${value}`);
+    }
+  }
+
+  if (stdinConfigLines.length > 0) {
+    argv.push("--config", "-");
+  }
+
+  argv.push("--", params.url.href);
+  return {
+    argv,
+    stdinConfig: stdinConfigLines.length > 0 ? `${stdinConfigLines.join("\n")}\n` : null,
+  };
+}
+
+async function runCurlDownloadHop(params: {
+  readonly curlBin: string;
+  readonly url: URL;
+  readonly headers: Record<string, string>;
+  readonly idleTimeoutMs: number;
+  readonly connectTimeoutMs: number;
+  readonly proxyUrl: string | null;
+  readonly env?: Record<string, string | undefined>;
+  readonly baseOffset: number;
+  readonly knownTotalBytes: number | null;
+  readonly onProgress?: (receivedBytes: number, totalBytes: number | null) => void;
+}): Promise<CurlStreamHopResult> {
+  const tmpDir = mkdtempSync(join(tmpdir(), "huma-update-curl-"));
+  const headerFile = join(tmpDir, "headers.txt");
+  const bodyFile = join(tmpDir, "body.bin");
+  let pollTimer: ReturnType<typeof setInterval> | undefined;
+
+  try {
+    const { argv, stdinConfig } = buildCurlStreamingDownloadArgv({
+      curlBin: params.curlBin,
+      url: params.url,
+      headers: params.headers,
+      idleTimeoutMs: params.idleTimeoutMs,
+      connectTimeoutMs: params.connectTimeoutMs,
+      proxyUrl: params.proxyUrl,
+      headerFile,
+      bodyFile,
+    });
+
+    const proc = Bun.spawn(argv, {
+      stdin: stdinConfig !== null ? new TextEncoder().encode(stdinConfig) : "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+      env: sanitizeCurlEnv(params.env),
+    });
+
+    let lastFileSize = 0;
+    let lastActivityAt = Date.now();
+    let stalled = false;
+    let dynamicTotalBytes = params.knownTotalBytes;
+    const pollIntervalMs = Math.min(100, Math.max(20, Math.floor(params.idleTimeoutMs / 4)));
+
+    pollTimer = setInterval(() => {
+      try {
+        if (dynamicTotalBytes === null && existsSync(headerFile)) {
+          const parsedSoFar = parseCurlHeaderDump(readFileSync(headerFile, "utf-8"));
+          const rangeInfo = parseContentRange(parsedSoFar.headers);
+          if (rangeInfo?.total !== null && rangeInfo?.total !== undefined) {
+            dynamicTotalBytes = rangeInfo.total;
+          } else if (parsedSoFar.status === 200) {
+            const cl = parseContentLength(parsedSoFar.headers);
+            if (cl !== null && cl > 0) {
+              dynamicTotalBytes = cl;
+            }
+          }
+        }
+      } catch {
+        // headers may still be incomplete while streaming
+      }
+
+      try {
+        if (existsSync(bodyFile)) {
+          const currentSize = statSync(bodyFile).size;
+          if (currentSize > lastFileSize) {
+            lastFileSize = currentSize;
+            lastActivityAt = Date.now();
+            params.onProgress?.(params.baseOffset + currentSize, dynamicTotalBytes);
+          }
+        }
+      } catch {
+        // ignore transient stat error
+      }
+
+      if (Date.now() - lastActivityAt >= params.idleTimeoutMs) {
+        stalled = true;
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      }
+    }, pollIntervalMs);
+
+    const [stderrText, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+
+    if (pollTimer !== undefined) {
+      clearInterval(pollTimer);
+      pollTimer = undefined;
+    }
+
+    const bodyBytes = existsSync(bodyFile) ? new Uint8Array(readFileSync(bodyFile)) : new Uint8Array(0);
+    let parsedHeaders: { status: number; statusText: string; headers: Headers } | null = null;
+    if (existsSync(headerFile)) {
+      try {
+        parsedHeaders = parseCurlHeaderDump(readFileSync(headerFile, "utf-8"));
+      } catch {
+        parsedHeaders = null;
+      }
+    }
+
+    if (exitCode !== 0) {
+      const detail = stderrText.trim();
+      const err =
+        stalled || exitCode === 28
+          ? new Error(`Download stalled (idle timeout after ${params.idleTimeoutMs}ms)${detail ? `: ${detail}` : ""}`)
+          : new Error(`curl failed (exit ${exitCode})${detail ? `: ${detail}` : ""}`);
+
+      if (parsedHeaders && (parsedHeaders.status === 200 || parsedHeaders.status === 206) && bodyBytes.byteLength > 0) {
+        return {
+          status: parsedHeaders.status,
+          headers: parsedHeaders.headers,
+          bodyBytes,
+          error: err,
+        };
+      }
+      throw err;
+    }
+
+    if (!parsedHeaders) {
+      throw new Error("curl did not return a valid HTTP response status line.");
+    }
+
+    return {
+      status: parsedHeaders.status,
+      headers: parsedHeaders.headers,
+      bodyBytes,
+    };
+  } finally {
+    if (pollTimer !== undefined) {
+      clearInterval(pollTimer);
+    }
+    try {
+      rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
+  }
+}
+
+async function downloadSingleUrlWithResume(
+  urlString: string,
+  options: ResilientDownloadOptions,
+  maxResumeRetries: number,
+  stripSensitiveHeaders: boolean,
+): Promise<Uint8Array> {
+  options.validateUrl(urlString, options.label);
+
+  const idleTimeoutMs = Math.max(50, options.idleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_STALL_MS);
+  const connectTimeoutMs = Math.max(50, options.connectTimeoutMs ?? DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_MS);
+  const isDefaultFetch = !options.fetchImpl || options.fetchImpl === globalThis.fetch;
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  const allowCurlFallback = options.allowCurlFallback ?? isDefaultFetch;
+  const curlBin = allowCurlFallback ? findExecutableCurl(options.curlBinaryPath) : null;
+  const getRetryDelay = options.retryDelayMs ?? defaultDownloadResumeDelayMs;
+
+  let chunks: Uint8Array[] = [];
+  let receivedBytes = 0;
+  let totalBytes: number | null =
+    options.expectedSize !== undefined && options.expectedSize > 0 ? options.expectedSize : null;
+  let expectedWireTotalBytes: number | null = null;
+  let etag: string | null = null;
+  let preferCurl = false;
+  let fullRestartCount = 0;
+  let lastError: unknown = null;
+
+  const resetAccumulator = (): void => {
+    chunks = [];
+    receivedBytes = 0;
+    expectedWireTotalBytes = null;
+    etag = null;
+    options.onResetProgress?.();
+  };
+
+  for (let attempt = 0; attempt <= maxResumeRetries; attempt += 1) {
+    let currentUrl = options.validateUrl(urlString, options.label);
+    const hopHeaders: Record<string, string> = { ...options.headers };
+    if (stripSensitiveHeaders) {
+      stripAuthorizationHeaders(hopHeaders);
+    }
+    if (receivedBytes > 0) {
+      hopHeaders.Range = `bytes=${receivedBytes}-`;
+      if (etag) {
+        hopHeaders["If-Range"] = etag;
+      }
+    }
+
+    try {
+      let restartFullFromZero = false;
+
+      for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+        const resolvedProxy =
+          isDefaultFetch || allowCurlFallback
+            ? resolveProxyForUrl(currentUrl, {
+                env: options.env,
+                updateProxy: options.updateProxy,
+                platform: options.platform,
+                scutilConfig: options.scutilConfig,
+                readSystemProxy: options.readSystemProxy,
+              })
+            : null;
+
+        const proxyIsSocks = resolvedProxy !== null && isSocksProxyProtocol(resolvedProxy.protocol);
+        if (proxyIsSocks && !curlBin && allowCurlFallback) {
+          throw formatFetchFailure(
+            options.label,
+            currentUrl,
+            `SOCKS proxy (${resolvedProxy.protocol}) requires an executable curl binary at /usr/bin/curl`,
+            options.networkErrorHint,
+            true,
+          );
+        }
+
+        const mustBypassAmbientProxyViaCurl =
+          isDefaultFetch && resolvedProxy === null && hasAmbientProxyEnv(options.ambientEnv);
+
+        const useCurl = Boolean(curlBin) && (preferCurl || proxyIsSocks || mustBypassAmbientProxyViaCurl);
+
+        let status: number;
+        let headers: Headers;
+        let curlResult: CurlStreamHopResult | null = null;
+        let fetchRes: Response | null = null;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        let controller: AbortController | null = null;
+        let activeReader: { cancel: (reason?: unknown) => Promise<void> } | null = null;
+        let stalledError: Error | null = null;
+
+        const armIdleTimer = (): void => {
+          if (idleTimer !== undefined) {
+            clearTimeout(idleTimer);
+          }
+          idleTimer = setTimeout(() => {
+            const err = new Error(`Download stalled (idle timeout after ${idleTimeoutMs}ms)`);
+            stalledError = err;
+            controller?.abort(err);
+            void activeReader?.cancel(err).catch(() => {});
+          }, idleTimeoutMs);
+        };
+
+        try {
+          if (useCurl && curlBin) {
+            curlResult = await runCurlDownloadHop({
+              curlBin,
+              url: currentUrl,
+              headers: hopHeaders,
+              idleTimeoutMs,
+              connectTimeoutMs,
+              proxyUrl: resolvedProxy?.url ?? null,
+              env: options.env,
+              baseOffset: receivedBytes,
+              knownTotalBytes: totalBytes,
+              onProgress: options.onProgress,
+            });
+            status = curlResult.status;
+            headers = curlResult.headers;
+          } else {
+            controller = new AbortController();
+            armIdleTimer();
+
+            const requestHeaders: Record<string, string> = isDefaultFetch
+              ? { ...hopHeaders, Connection: "close" }
+              : hopHeaders;
+            const init: RequestInit & { proxy?: string } = {
+              headers: requestHeaders,
+              redirect: "manual",
+              signal: controller.signal,
+            };
+            if (isDefaultFetch && resolvedProxy && !proxyIsSocks) {
+              init.proxy = resolvedProxy.url;
+            }
+
+            fetchRes = await fetchFn(currentUrl.href, init);
+            armIdleTimer();
+            validateRedirectResponseUrl(currentUrl, fetchRes.url, options.label, options.validateUrl);
+            status = fetchRes.status;
+            headers = fetchRes.headers;
+          }
+
+          if (REDIRECT_STATUSES.has(status)) {
+            const location = headers.get("location");
+            await fetchRes?.body?.cancel().catch(() => {});
+            if (!location) {
+              throw new NonRetryableHttpDownloadError(status, `Failed to download ${urlString}: HTTP ${status}.`);
+            }
+            if (redirects >= MAX_REDIRECTS) {
+              throw new UpdateSecurityError(
+                `Too many redirects while fetching ${options.label} from ${urlString}.`,
+              );
+            }
+            let nextUrl: URL;
+            try {
+              nextUrl = new URL(location, currentUrl);
+            } catch {
+              throw new UpdateSecurityError(
+                `Invalid redirect location "${location}" while fetching ${options.label}.`,
+              );
+            }
+            try {
+              options.validateUrl(nextUrl.href, `redirected ${options.label}`);
+            } catch (err) {
+              throw new UpdateSecurityError(errorMessage(err));
+            }
+            if (currentUrl.protocol === "https:" && nextUrl.protocol !== "https:") {
+              throw new UpdateSecurityError(
+                `Refusing protocol downgrade on ${options.label} redirect from ${currentUrl.href} to ${nextUrl.href}.`,
+              );
+            }
+            if (nextUrl.origin !== currentUrl.origin) {
+              stripAuthorizationHeaders(hopHeaders);
+            }
+            currentUrl = nextUrl;
+            continue;
+          }
+
+          if (status === 416) {
+            await fetchRes?.body?.cancel().catch(() => {});
+            if (receivedBytes > 0 && fullRestartCount < 2) {
+              fullRestartCount += 1;
+              resetAccumulator();
+              restartFullFromZero = true;
+              break;
+            }
+            throw new NonRetryableHttpDownloadError(416, `Failed to download ${urlString}: HTTP 416.`);
+          }
+
+          if (isRetryableHttpStatus(status)) {
+            await fetchRes?.body?.cancel().catch(() => {});
+            throw new Error(`HTTP ${status} while downloading ${currentUrl.href} (transient server error)`);
+          }
+
+          if (status < 200 || status >= 300) {
+            await fetchRes?.body?.cancel().catch(() => {});
+            throw new NonRetryableHttpDownloadError(status, `Failed to download ${urlString}: HTTP ${status}.`);
+          }
+
+          // Validate 206 Partial Content vs 200 OK full body
+          if (status === 206) {
+            const rangeInfo = parseContentRange(headers);
+            if (!rangeInfo || rangeInfo.start !== receivedBytes) {
+              await fetchRes?.body?.cancel().catch(() => {});
+              if (fullRestartCount >= 2) {
+                throw new Error(`Invalid Content-Range response while resuming ${urlString}.`);
+              }
+              fullRestartCount += 1;
+              resetAccumulator();
+              restartFullFromZero = true;
+              break;
+            }
+            if (rangeInfo.total !== null) {
+              totalBytes = rangeInfo.total;
+              expectedWireTotalBytes = rangeInfo.total;
+            } else {
+              expectedWireTotalBytes = rangeInfo.end + 1;
+            }
+          } else {
+            // 200 OK (full body from byte 0)
+            if (receivedBytes > 0) {
+              resetAccumulator();
+            }
+            const cl = parseContentLength(headers);
+            if (cl !== null) {
+              expectedWireTotalBytes = cl;
+              totalBytes = cl > 0 ? cl : null;
+            } else {
+              expectedWireTotalBytes = null;
+            }
+            etag = extractStrongEtag(headers);
+          }
+
+          // Consume stream or curl body bytes
+          if (curlResult) {
+            if (curlResult.bodyBytes.byteLength > 0) {
+              chunks.push(curlResult.bodyBytes);
+              receivedBytes += curlResult.bodyBytes.byteLength;
+              options.onProgress?.(receivedBytes, totalBytes);
+            }
+            if (curlResult.error) {
+              throw curlResult.error;
+            }
+          } else if (fetchRes) {
+            if (fetchRes.body) {
+              const reader = fetchRes.body.getReader();
+              activeReader = reader;
+              try {
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (stalledError) {
+                    throw stalledError;
+                  }
+                  if (done) {
+                    break;
+                  }
+                  if (value && value.byteLength > 0) {
+                    armIdleTimer();
+                    chunks.push(value);
+                    receivedBytes += value.byteLength;
+                    options.onProgress?.(receivedBytes, totalBytes);
+                  }
+                }
+              } finally {
+                activeReader = null;
+                try {
+                  reader.releaseLock();
+                } catch {
+                  // ignore
+                }
+              }
+            } else {
+              const buf = new Uint8Array(await fetchRes.arrayBuffer());
+              if (stalledError) {
+                throw stalledError;
+              }
+              if (buf.byteLength > 0) {
+                chunks.push(buf);
+                receivedBytes += buf.byteLength;
+                options.onProgress?.(receivedBytes, totalBytes);
+              }
+            }
+          }
+
+          // Detect premature EOF / silent truncation or overflow against actual HTTP wire length
+          if (expectedWireTotalBytes !== null && receivedBytes < expectedWireTotalBytes) {
+            throw new Error(
+              `Download truncated at ${receivedBytes}/${expectedWireTotalBytes} bytes (socket closed unexpectedly)`,
+            );
+          }
+          if (expectedWireTotalBytes !== null && receivedBytes > expectedWireTotalBytes) {
+            resetAccumulator();
+            throw new Error(
+              `Download exceeded Content-Length (${receivedBytes}/${expectedWireTotalBytes} bytes; socket closed unexpectedly)`,
+            );
+          }
+
+          return concatUint8Arrays(chunks, receivedBytes);
+        } finally {
+          if (idleTimer !== undefined) {
+            clearTimeout(idleTimer);
+          }
+        }
+      }
+
+      if (restartFullFromZero) {
+        // Retry immediately from byte 0 without consuming a retry slot
+        attempt -= 1;
+        continue;
+      }
+
+      throw new UpdateSecurityError(`Too many redirects while fetching ${options.label} from ${urlString}.`);
+    } catch (err: unknown) {
+      if (err instanceof UpdateSecurityError || err instanceof NonRetryableHttpDownloadError) {
+        throw err;
+      }
+      lastError = err;
+
+      // On transient / curl-eligible errors, retry with Range resume (and switch to curl on fallback)
+      const isRetryable = isRetryableTransportError(err) || /HTTP 50[234]/.test(errorMessage(err));
+      const canTryCurl = Boolean(curlBin) && !preferCurl && isCurlFallbackEligibleError(err);
+
+      if (canTryCurl && (!isRetryable || attempt >= maxResumeRetries)) {
+        preferCurl = true;
+        // Give curl a fresh attempt resuming from `receivedBytes`
+        attempt = Math.max(attempt - 1, -1);
+        continue;
+      }
+
+      if (isRetryable && attempt < maxResumeRetries) {
+        if (canTryCurl && attempt === maxResumeRetries - 1) {
+          preferCurl = true;
+        }
+        await Bun.sleep(getRetryDelay(attempt));
+        continue;
+      }
+
+      throw formatFetchFailure(
+        options.label,
+        new URL(urlString),
+        errorMessage(lastError),
+        options.networkErrorHint,
+        isCurlFallbackEligibleError(lastError),
+      );
+    }
+  }
+
+  throw formatFetchFailure(
+    options.label,
+    new URL(urlString),
+    errorMessage(lastError),
+    options.networkErrorHint,
+    isCurlFallbackEligibleError(lastError),
+  );
+}
+
+/**
+ * Downloads bytes with:
+ * - Optional validated HTTPS mirror prefix with automatic failover to direct GitHub URL
+ * - 30s idle stall watchdog (resets on every received chunk — no fixed total-time ceiling)
+ * - HTTP `Range` resume (`206 Partial Content`, `416` full restart, premature EOF detection)
+ * - Live chunk progress callbacks & curl streaming fallback
+ */
+export async function downloadBytesResilient(
+  urlString: string,
+  options: ResilientDownloadOptions,
+): Promise<Uint8Array> {
+  // Always validate the primary target URL first so insecure release URLs fail closed immediately.
+  options.validateUrl(urlString, options.label);
+
+  const maxResumeRetries = options.maxResumeRetries ?? DEFAULT_DOWNLOAD_MAX_RESUME_RETRIES;
+
+  if (options.mirrorUrl) {
+    const mirroredUrl = rewriteUrlWithMirror(urlString, options.mirrorUrl);
+    if (mirroredUrl) {
+      try {
+        // Keep mirror retry budget tight so dead mirrors fail over quickly to direct GitHub
+        return await downloadSingleUrlWithResume(mirroredUrl, options, Math.min(1, maxResumeRetries), true);
+      } catch {
+        options.onResetProgress?.();
+      }
+    }
+  }
+
+  return downloadSingleUrlWithResume(urlString, options, maxResumeRetries, false);
 }
