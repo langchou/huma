@@ -262,21 +262,40 @@ export function buildMacOsApp(options: BuildMacOsAppOptions): BuildMacOsAppResul
       symlinkSync("/Applications", join(dmgStagingDir, "Applications"));
 
       console.log(`      Packaging ${dmgPath}...`);
-      runChecked(
-        [
-          hdiutil,
-          "create",
-          "-volname",
-          "Huma",
-          "-srcfolder",
-          dmgStagingDir,
-          "-ov",
-          "-format",
-          "UDZO",
-          dmgPath,
-        ],
-        "hdiutil create DMG",
-      );
+      const maxDmgAttempts = 5;
+      for (let attempt = 1; attempt <= maxDmgAttempts; attempt += 1) {
+        rmSync(dmgPath, { force: true });
+        try {
+          runChecked(
+            [
+              hdiutil,
+              "create",
+              "-volname",
+              "Huma",
+              "-srcfolder",
+              dmgStagingDir,
+              "-fs",
+              "HFS+",
+              "-ov",
+              "-format",
+              "UDZO",
+              dmgPath,
+            ],
+            "hdiutil create DMG",
+          );
+          break;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const isBusy = /Resource busy/i.test(message);
+          if (!isBusy || attempt >= maxDmgAttempts) {
+            throw err;
+          }
+          console.warn(
+            `      hdiutil create hit transient Resource busy (attempt ${attempt}/${maxDmgAttempts}); retrying in ${attempt * 2}s...`,
+          );
+          Bun.sleepSync(attempt * 2_000);
+        }
+      }
     }
 
     const zipSizeMb = (statSync(zipPath).size / (1024 * 1024)).toFixed(2);
