@@ -33,22 +33,27 @@ const SCUTIL_CACHE_TTL_MS = 30_000;
 const SCUTIL_FAILURE_CACHE_TTL_MS = 5_000;
 const CURL_CANDIDATE_PATHS = ["/usr/bin/curl", "/bin/curl"] as const;
 
-const PROXY_ENV_KEYS_TO_STRIP = [
+const AMBIENT_PROXY_ENV_KEYS = [
   "HTTP_PROXY",
   "http_proxy",
   "HTTPS_PROXY",
   "https_proxy",
   "ALL_PROXY",
   "all_proxy",
+] as const;
+
+const PROXY_ENV_KEYS_TO_STRIP = [
+  ...AMBIENT_PROXY_ENV_KEYS,
   "NO_PROXY",
   "no_proxy",
 ] as const;
 
 const CONTROL_CHAR_OR_WHITESPACE_RE = /[\x00-\x1f\x7f\s]/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const HEADER_NEWLINE_OR_NUL_RE = /[\r\n\0]/;
+const HEADER_NAME_INVALID_RE = /[\x00-\x1f\x7f\s:]/;
+const HEADER_VALUE_CTL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 const BARE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+):(\d{1,5})$/;
-const IPV4_CIDR_RE = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/;
+const IPV4_CIDR_RE = /^(\d{1,3}(?:\.\d{1,3}){0,3})\/(\d{1,2})$/;
 
 export class UpdateSecurityError extends Error {
   constructor(message: string) {
@@ -106,6 +111,7 @@ export interface ResilientFetchOptions {
   readonly headers: Record<string, string>;
   readonly timeoutMs: number;
   readonly env?: Record<string, string | undefined>;
+  readonly ambientEnv?: Record<string, string | undefined>;
   readonly fetchImpl?: typeof fetch;
   readonly validateUrl: (urlString: string, label: string) => URL;
   readonly networkErrorHint?: string;
@@ -131,13 +137,23 @@ function normalizeHostForMatching(hostname: string): string {
   return unbracketed.endsWith(".") ? unbracketed.slice(0, -1) : unbracketed;
 }
 
-function parseIpv4(host: string): number | null {
-  const parts = host.split(".");
-  if (parts.length !== 4) {
+function parseIpv4Parts(raw: string, allowShortPrefix: boolean): number | null {
+  const parts = raw.split(".");
+  if (allowShortPrefix) {
+    if (parts.length < 1 || parts.length > 4) {
+      return null;
+    }
+  } else if (parts.length !== 4) {
     return null;
   }
+
   let value = 0;
-  for (const part of parts) {
+  for (let i = 0; i < 4; i += 1) {
+    const part = parts[i];
+    if (part === undefined) {
+      value = (value << 8) >>> 0;
+      continue;
+    }
     if (!/^\d{1,3}$/.test(part)) {
       return null;
     }
@@ -153,12 +169,16 @@ function parseIpv4(host: string): number | null {
   return value;
 }
 
+function parseIpv4(host: string): number | null {
+  return parseIpv4Parts(host, false);
+}
+
 function matchesIpv4Cidr(host: string, cidrPattern: string): boolean {
   const match = IPV4_CIDR_RE.exec(cidrPattern);
   if (!match) {
     return false;
   }
-  const netIp = parseIpv4(match[1]!);
+  const netIp = parseIpv4Parts(match[1]!, true);
   const hostIp = parseIpv4(host);
   const prefix = Number.parseInt(match[2]!, 10);
   if (netIp === null || hostIp === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
@@ -280,9 +300,9 @@ export function parseScutilProxyOutput(output: string): ScutilProxyConfig {
       continue;
     }
 
-    if (/^<dictionary>\s*\{$/.test(line)) {
+    if (/^<(dictionary|array)>\s*\{$/.test(line)) {
       depth += 1;
-      if (rootDepth === 0) {
+      if (rootDepth === 0 && line.startsWith("<dictionary>")) {
         rootDepth = depth;
       }
       continue;
@@ -308,9 +328,9 @@ export function parseScutilProxyOutput(output: string): ScutilProxyConfig {
       continue;
     }
 
-    const nestedStart = /^([A-Za-z0-9_]+)\s*:\s*<(array|dictionary)>\s*\{$/.exec(line);
+    const nestedStart = /^([^:]+?)\s*:\s*<(array|dictionary)>\s*\{$/.exec(line);
     if (nestedStart) {
-      const key = nestedStart[1]!;
+      const key = nestedStart[1]!.trim();
       const kind = nestedStart[2]!;
       const atTopLevel = depth === rootDepth;
       depth += 1;
@@ -530,7 +550,10 @@ export function shouldBypassProxy(
     url.port || (url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "");
 
   const env = options?.env ?? process.env;
-  const noProxyRaw = env.NO_PROXY !== undefined ? env.NO_PROXY : env.no_proxy;
+  const noProxyRaw =
+    typeof env.NO_PROXY === "string" && env.NO_PROXY.trim().length > 0
+      ? env.NO_PROXY
+      : env.no_proxy;
   if (typeof noProxyRaw === "string" && noProxyRaw.trim().length > 0) {
     for (const part of noProxyRaw.split(",")) {
       if (matchesBypassPattern(normalizedHost, effectivePort, part)) {
@@ -579,18 +602,22 @@ function buildScutilProxyUrl(
     return validated;
   }
 
-  // Handle host already containing `:port` (non-IPv6) or bare IPv6 literal
-  const colonCount = (host.match(/:/g) ?? []).length;
-  let authority: string;
-  if (colonCount >= 2 && !host.startsWith("[")) {
-    authority = port !== undefined ? `[${host}]:${port}` : `[${host}]`;
-  } else if (BARE_HOST_PORT_RE.test(host)) {
-    authority = host;
-  } else {
-    authority = port !== undefined ? `${host}:${port}` : host;
+  // Bare scutil host without scheme: require an explicit valid port either inline (`host:port`) or via `*Port`.
+  const bareMatch = BARE_HOST_PORT_RE.exec(host);
+  if (bareMatch) {
+    if (parseValidPort(bareMatch[1]!) === undefined) {
+      return null;
+    }
+    return validateProxyUrl(`${defaultScheme}://${host}`);
   }
 
-  return validateProxyUrl(`${defaultScheme}://${authority}`);
+  if (port === undefined) {
+    return null;
+  }
+
+  const colonCount = (host.match(/:/g) ?? []).length;
+  const formattedHost = colonCount >= 2 && !host.startsWith("[") ? `[${host}]` : host;
+  return validateProxyUrl(`${defaultScheme}://${formattedHost}:${port}`);
 }
 
 /**
@@ -663,13 +690,15 @@ export function resolveProxyForUrl(
   if (targetProtocol === "https:") {
     if (scutil.httpsEnable && scutil.httpsProxy) {
       candidateUrl = buildScutilProxyUrl("http", scutil.httpsProxy, scutil.httpsPort);
-    } else if (scutil.socksEnable && scutil.socksProxy) {
+    }
+    if (!candidateUrl && scutil.socksEnable && scutil.socksProxy) {
       candidateUrl = buildScutilProxyUrl("socks5h", scutil.socksProxy, scutil.socksPort);
     }
   } else {
     if (scutil.httpEnable && scutil.httpProxy) {
       candidateUrl = buildScutilProxyUrl("http", scutil.httpProxy, scutil.httpPort);
-    } else if (scutil.socksEnable && scutil.socksProxy) {
+    }
+    if (!candidateUrl && scutil.socksEnable && scutil.socksProxy) {
       candidateUrl = buildScutilProxyUrl("socks5h", scutil.socksProxy, scutil.socksPort);
     }
   }
@@ -879,19 +908,20 @@ export function buildCurlArgv(params: {
     params.bodyFile,
   ];
 
+  const stdinConfigLines: string[] = [];
+
   if (params.proxyUrl) {
     const validatedProxy = validateProxyUrl(params.proxyUrl);
     if (!validatedProxy) {
       throw new UpdateSecurityError(`Refusing invalid proxy URL "${params.proxyUrl}".`);
     }
-    argv.push("--proxy", validatedProxy);
+    stdinConfigLines.push(`proxy = "${escapeCurlConfigString(validatedProxy)}"`);
   } else {
     argv.push("--noproxy", "*");
   }
 
-  const stdinConfigLines: string[] = [];
   for (const [name, value] of Object.entries(params.headers)) {
-    if (HEADER_NEWLINE_OR_NUL_RE.test(name) || HEADER_NEWLINE_OR_NUL_RE.test(value)) {
+    if (name.length === 0 || HEADER_NAME_INVALID_RE.test(name) || HEADER_VALUE_CTL_RE.test(value)) {
       throw new UpdateSecurityError(`Invalid HTTP header "${name}" contains control characters.`);
     }
     const lower = name.toLowerCase();
@@ -944,8 +974,12 @@ export function parseCurlHeaderDump(rawHeaders: string): {
     };
   }
 
-  if (!matchedBlock) {
-    throw new Error("curl did not return a valid HTTP response status line.");
+  if (!matchedBlock || matchedBlock.status < 200) {
+    throw new Error(
+      matchedBlock
+        ? `curl returned non-final HTTP status ${matchedBlock.status}.`
+        : "curl did not return a valid HTTP response status line.",
+    );
   }
 
   const headers = new Headers();
@@ -1061,10 +1095,23 @@ export async function fetchSingleHopWithCurl(req: CurlSingleHopRequest): Promise
 
 function stripAuthorizationHeaders(headers: Record<string, string>): void {
   for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === "authorization") {
+    const lower = key.toLowerCase();
+    if (lower === "authorization" || lower === "proxy-authorization") {
       delete headers[key];
     }
   }
+}
+
+export function hasAmbientProxyEnv(
+  procEnv: Record<string, string | undefined> = process.env,
+): boolean {
+  for (const key of AMBIENT_PROXY_ENV_KEYS) {
+    const value = procEnv[key];
+    if (typeof value === "string" && value.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function validateRedirectResponseUrl(
@@ -1204,7 +1251,11 @@ export async function resilientFetchWithRedirects(
       );
     }
 
-    const useCurlDirectly = curlAvailable && (preferCurl || proxyIsSocks);
+    const mustBypassAmbientProxyViaCurl =
+      isDefaultFetch && resolvedProxy === null && hasAmbientProxyEnv(options.ambientEnv);
+
+    const useCurlDirectly =
+      curlAvailable && (preferCurl || proxyIsSocks || mustBypassAmbientProxyViaCurl);
 
     let response: Response;
 
@@ -1236,13 +1287,13 @@ export async function resilientFetchWithRedirects(
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
         const attemptStartedAt = Date.now();
         try {
-          const init: RequestInit & { proxy?: string | false } = {
+          const init: RequestInit & { proxy?: string } = {
             headers: hopHeaders,
             redirect: "manual",
             signal: AbortSignal.timeout(options.timeoutMs),
           };
-          if (isDefaultFetch) {
-            init.proxy = resolvedProxy && !proxyIsSocks ? resolvedProxy.url : false;
+          if (isDefaultFetch && resolvedProxy && !proxyIsSocks) {
+            init.proxy = resolvedProxy.url;
           }
 
           const rawRes = await fetchFn(currentUrl.href, init);
