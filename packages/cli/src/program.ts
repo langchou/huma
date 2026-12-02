@@ -17,6 +17,7 @@ import {
   GLOBAL_PROJECT_FINGERPRINT,
   type HarnessType,
   HarnessTypeSchema,
+  reconcileBranches,
   resolveProjectIdentity,
   HumaRepository,
   TurnRoleSchema,
@@ -57,6 +58,7 @@ import {
   formatDiffOutput,
   formatHarnessDetections,
   formatLogOutput,
+  formatMergeOutput,
   formatRemotesOutput,
   formatSessionsOutput,
   formatStatusOutput,
@@ -841,6 +843,29 @@ export function createProgram(): Command {
       emitOutput({ branches }, formatBranchesOutput(branches), globals.json);
     });
 
+  // huma merge
+  program
+    .command("merge")
+    .argument(
+      "<ref>",
+      "Branch, remote tracking ref (e.g. origin/main), commit SHA, or checkpoint to merge",
+    )
+    .description(t("cmd.merge.desc"))
+    .option("-m, --message <message>", "Custom merge commit message")
+    .option("--dry-run", "Preview structural 3-way merge and conflicts without modifying the repo")
+    .action(async (ref, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const result = await reconcileBranches(repo, ref, {
+        commitMessage: options.message,
+        dryRun: Boolean(options.dryRun),
+      });
+      emitOutput(result, formatMergeOutput(result), globals.json);
+      if (result.skippedDirty) {
+        process.exitCode = 1;
+      }
+    });
+
   // huma log
   program
     .command("log")
@@ -1097,6 +1122,10 @@ export function createProgram(): Command {
     .argument("[branch]", "Branch name (defaults to current branch)")
     .description(t("cmd.pull.desc"))
     .option(
+      "--no-auto-merge",
+      "Disable automatic 3-way conflict merging (strict fast-forward only)",
+    )
+    .option(
       "--passphrase <secret>",
       "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
     )
@@ -1108,6 +1137,7 @@ export function createProgram(): Command {
       });
       const res = await transport.pull({
         branch,
+        autoMerge: options.autoMerge !== false,
         passphrase: options.passphrase,
       });
       emitOutput(res, formatSyncResultOutput("Pull", res), globals.json);
@@ -1121,6 +1151,10 @@ export function createProgram(): Command {
     .option("-b, --branch <branch>", "Branch name")
     .option("--no-commit", "Skip ingesting and committing live harness sessions before syncing")
     .option("--no-fork", "Fail instead of auto-forking on divergence")
+    .option(
+      "--no-auto-merge",
+      "Disable automatic 3-way conflict merging during pull (strict fast-forward only)",
+    )
     .option(
       "--passphrase <secret>",
       "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
@@ -1147,6 +1181,7 @@ export function createProgram(): Command {
         remoteName: remote,
         branch: options.branch,
         autoForkOnDiverge: options.fork !== false,
+        autoMerge: options.autoMerge !== false,
         passphrase: options.passphrase,
       });
 

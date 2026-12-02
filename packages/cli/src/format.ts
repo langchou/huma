@@ -5,6 +5,7 @@ import type {
   HumaLocale,
   HumaLogEntry,
   HumaStatusResult,
+  ReconcileBranchesResult,
   SemanticDiffResult,
   SessionSummary,
 } from "@huma/core";
@@ -399,8 +400,14 @@ export function formatSyncResultOutput(
   if (res.deviceBranchCreated) {
     lines.push(`${tr("sync.deviceBranch")}${pc.yellow(res.deviceBranchCreated)}`);
   }
+  if (res.merged && res.mergedRefs && res.mergedRefs.length > 0) {
+    lines.push(`${tr("sync.autoMerged")}${pc.cyan(res.mergedRefs.join(", "))}`);
+  }
   const extras: string[] = [];
   if (res.encrypted) extras.push(tr("sync.extra.encrypted"));
+  if (res.conflictsAutoResolved && res.conflictsAutoResolved > 0) {
+    extras.push(tr("sync.extra.conflictsResolved", { count: res.conflictsAutoResolved }));
+  }
   if (res.blobsUploaded && res.blobsUploaded > 0) {
     extras.push(tr("sync.extra.blobsUp", { count: res.blobsUploaded }));
   }
@@ -458,6 +465,100 @@ export function formatBidirectionalSyncOutput(
       ),
     );
   }
+  return lines.join("\n");
+}
+
+export function formatMergeOutput(
+  result: ReconcileBranchesResult,
+  locale?: HumaLocale,
+): string {
+  const tr = createTranslator(locale ?? getLocale());
+
+  if (result.status === "up_to_date") {
+    return pc.dim(
+      tr("merge.upToDate", {
+        ref: result.theirsRef,
+        sha: result.theirsCommit.slice(0, 7),
+      }),
+    );
+  }
+
+  if (result.status === "skipped_dirty") {
+    return pc.yellow(tr("merge.skippedDirty"));
+  }
+
+  if (result.status === "fast_forwarded") {
+    const lines = [
+      pc.green(
+        tr("merge.fastForwarded", {
+          branch: result.oursBranch,
+          ref: result.theirsRef,
+          sha: result.shortSha ?? result.theirsCommit.slice(0, 7),
+        }),
+      ),
+      result.sessionsTouched.length > 0
+        ? tr("merge.sessionsUpdated", {
+            count: result.sessionsTouched.length,
+            sessions: result.sessionsTouched.join(", "),
+          })
+        : tr("merge.sessionsUpdatedNone"),
+    ];
+    return lines.join("\n");
+  }
+
+  const header =
+    result.status === "dry_run"
+      ? pc.cyan(
+          pc.bold(
+            tr("merge.dryRun", {
+              ref: result.theirsRef,
+              branch: result.oursBranch,
+            }),
+          ),
+        )
+      : pc.green(
+          pc.bold(
+            tr("merge.merged", {
+              ref: result.theirsRef,
+              branch: result.oursBranch,
+              sha: result.shortSha ?? "",
+            }),
+          ),
+        );
+
+  const lines: string[] = [
+    header,
+    tr("merge.commits", {
+      ours: pc.yellow(result.oursCommit.slice(0, 7)),
+      theirs: pc.yellow(result.theirsCommit.slice(0, 7)),
+    }),
+  ];
+
+  if (result.baseCommit) {
+    lines.push(pc.dim(tr("merge.base", { sha: result.baseCommit.slice(0, 7) })));
+  }
+
+  lines.push(tr("merge.conflictsResolved", { count: result.conflictsResolved }));
+  for (const r of result.resolutions.slice(0, 12)) {
+    lines.push(`    ${pc.cyan("•")} ${r.path} ${pc.dim(`[${r.chosenSide}]`)} — ${r.detail}`);
+  }
+  if (result.resolutions.length > 12) {
+    lines.push(pc.dim(`    … +${result.resolutions.length - 12}`));
+  }
+
+  lines.push(
+    result.sessionsTouched.length > 0
+      ? tr("merge.sessionsUpdated", {
+          count: result.sessionsTouched.length,
+          sessions: result.sessionsTouched.join(", "),
+        })
+      : tr("merge.sessionsUpdatedNone"),
+  );
+
+  if (result.mergeRecordsWritten.length > 0) {
+    lines.push(pc.dim(tr("merge.recordsWritten", { count: result.mergeRecordsWritten.length })));
+  }
+
   return lines.join("\n");
 }
 

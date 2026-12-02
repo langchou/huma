@@ -222,7 +222,8 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     await repoB2.appendTurn("_global", sess.slug, { role: "user", content: "Divergent turn from B2" });
     await repoB2.commit({ all: true, message: "Mac B2 concurrent edit" });
 
-    const syncB2 = await syncWithRemote(repoB2, { remoteName: "origin" });
+    // Explicit --no-auto-merge divergence test -> safely auto-forks to device/mac-b2/main
+    const syncB2 = await syncWithRemote(repoB2, { remoteName: "origin", autoMerge: false });
     expect(syncB2.diverged).toBe(true);
     expect(syncB2.deviceBranchCreated).toBe("device/mac-b2/main");
 

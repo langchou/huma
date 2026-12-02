@@ -4,6 +4,7 @@ export * from "./diff/index.ts";
 export * from "./fingerprint/index.ts";
 export * from "./git/engine.ts";
 export * from "./handoff/index.ts";
+export * from "./merge/index.ts";
 export * from "./schema/index.ts";
 export * from "./store/repository.ts";
 export * from "./utils/hash.ts";

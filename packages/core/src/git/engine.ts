@@ -638,6 +638,107 @@ export class GitEngine {
     await this.exec(["merge", "--ff-only", targetRef]);
   }
 
+  async isMergeInProgress(): Promise<boolean> {
+    const res = await this.exec(["rev-parse", "-q", "--verify", "MERGE_HEAD"], {
+      allowFailure: true,
+    });
+    return res.exitCode === 0 && res.stdout.trim().length > 0;
+  }
+
+  async mergeNoCommit(
+    theirsRef: string,
+    options?: { allowUnrelatedHistories?: boolean },
+  ): Promise<{
+    ok: boolean;
+    conflicted: boolean;
+    exitCode: number;
+    stdout: string;
+    stderr: string;
+  }> {
+    const args = ["merge", "--no-commit", "--no-ff"];
+    if (options?.allowUnrelatedHistories) {
+      args.push("--allow-unrelated-histories");
+    }
+    args.push(theirsRef);
+
+    const res = await this.exec(args, { allowFailure: true });
+    if (res.exitCode === 0) {
+      return {
+        ok: true,
+        conflicted: false,
+        exitCode: 0,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      };
+    }
+
+    const conflictedFiles = await this.listConflictedFiles();
+    return {
+      ok: false,
+      conflicted: conflictedFiles.length > 0,
+      exitCode: res.exitCode,
+      stdout: res.stdout,
+      stderr: res.stderr,
+    };
+  }
+
+  async abortMerge(): Promise<void> {
+    if (!(await this.isMergeInProgress())) {
+      return;
+    }
+    const res = await this.exec(["merge", "--abort"], { allowFailure: true });
+    if (res.exitCode !== 0) {
+      await this.exec(["reset", "--merge"], { allowFailure: true });
+    }
+  }
+
+  async listConflictedFiles(): Promise<string[]> {
+    const res = await this.exec(["diff", "--name-only", "--diff-filter=U", "-z"], {
+      allowFailure: true,
+    });
+    if (res.exitCode !== 0 || res.stdout.length === 0) {
+      return [];
+    }
+    return res.stdout
+      .split("\0")
+      .filter((p) => p.length > 0)
+      .sort();
+  }
+
+  async readIndexStage(stage: 1 | 2 | 3, repoRelPath: string): Promise<Uint8Array | null> {
+    const res = await this.execBytes(["show", `:${stage}:${repoRelPath}`]);
+    if (res.exitCode !== 0) {
+      return null;
+    }
+    return res.stdout;
+  }
+
+  async readIndexStageText(stage: 1 | 2 | 3, repoRelPath: string): Promise<string | null> {
+    const bytes = await this.readIndexStage(stage, repoRelPath);
+    if (!bytes) {
+      return null;
+    }
+    return new TextDecoder("utf-8").decode(bytes);
+  }
+
+  async getCommitTimestamp(ref: string): Promise<number | null> {
+    const res = await this.exec(["show", "-s", "--format=%ct", ref], { allowFailure: true });
+    if (res.exitCode !== 0) {
+      return null;
+    }
+    const parsed = Number.parseInt(res.stdout.trim(), 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  async commitMerge(message: string): Promise<{ sha: string; shortSha: string }> {
+    await this.exec(["commit", "-m", message]);
+    const sha = await this.getHeadCommit();
+    if (!sha) {
+      throw new Error("Git merge commit succeeded but HEAD could not be resolved.");
+    }
+    return { sha, shortSha: sha.slice(0, 7) };
+  }
+
   async updateRef(refName: string, targetSha: string): Promise<void> {
     await this.exec(["update-ref", refName, targetSha]);
   }

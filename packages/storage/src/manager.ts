@@ -64,6 +64,9 @@ export interface BidirectionalSyncResult {
   push: StorageSyncResult;
   diverged: boolean;
   deviceBranchCreated?: string;
+  merged?: boolean;
+  mergedRefs?: string[];
+  conflictsAutoResolved?: number;
 }
 
 function validateRemoteName(name: string): string {
@@ -432,9 +435,11 @@ export async function syncWithRemote(
 
   const pull = await transport.pull({
     branch: options?.branch,
+    autoMerge: options?.autoMerge,
     passphrase: options?.passphrase,
     encryptionPassphrase: options?.encryptionPassphrase,
     encryptionKey: options?.encryptionKey,
+    concurrency: options?.concurrency,
   });
 
   const push = await transport.push({
@@ -444,6 +449,7 @@ export async function syncWithRemote(
     passphrase: options?.passphrase,
     encryptionPassphrase: options?.encryptionPassphrase,
     encryptionKey: options?.encryptionKey,
+    concurrency: options?.concurrency,
   });
 
   return {
@@ -454,6 +460,13 @@ export async function syncWithRemote(
     push,
     diverged: pull.diverged || push.diverged,
     deviceBranchCreated: push.deviceBranchCreated,
+    ...(pull.merged
+      ? {
+          merged: true,
+          mergedRefs: pull.mergedRefs,
+          conflictsAutoResolved: pull.conflictsAutoResolved,
+        }
+      : {}),
   };
 }
 
