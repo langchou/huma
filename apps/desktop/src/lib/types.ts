@@ -1,0 +1,744 @@
+export type HarnessType =
+  | "antigravity"
+  | "agy-cli"
+  | "claude-code"
+  | "codex"
+  | "gemini-cli"
+  | "kimi"
+  | "zcode"
+  | "pi"
+  | "pi-desktop"
+  | "workbuddy"
+  | "manual";
+
+export type Locale = "en" | "zh-CN";
+export type LanguagePreference = Locale | "auto";
+export type ThemePreference = "system" | "light" | "dark";
+export type NavView = "overview" | "sessions" | "history" | "remotes" | "settings";
+export type SettingsTab = "general" | "daemon" | "agents" | "updates";
+export type RemoteKind = "cf-r2" | "s3" | "webdav" | "git" | "rclone";
+export type RemoteProvider =
+  | "r2"
+  | "cf-r2"
+  | "s3"
+  | "webdav"
+  | "git-remote"
+  | "local-folder"
+  | "rclone";
+
+export interface IpcError {
+  code: string;
+  message: string;
+  detail?: string;
+}
+
+export interface AppBootstrap {
+  initialized: boolean;
+  humaHome: string;
+  repoDir: string;
+  appVersion: string;
+  cliVersion: string | null;
+  platform: "macos" | "windows" | "linux";
+  arch: string;
+  locale: Locale;
+  savedLanguage: Locale | null;
+}
+
+export interface HarnessConfigEntry {
+  detected: boolean;
+  enabled: boolean;
+  dataDir: string | null;
+  detectedAt?: string;
+}
+
+export interface RemoteConfigEntry {
+  url: string;
+  kind: RemoteKind;
+  endpoint?: string;
+  region?: string;
+  accountId?: string;
+  updatedAt: string;
+}
+
+export interface HumaUpdateConfig {
+  mirror?: string | null;
+  proxy?: string | null;
+  autoCheck?: boolean;
+  checkIntervalHours?: number;
+  autoDownload?: boolean;
+  snoozedUntil?: string | null;
+  skippedVersion?: string | null;
+  [key: string]: unknown;
+}
+
+export interface HumaConfig {
+  schemaVersion: number;
+  deviceId: string;
+  deviceName: string;
+  defaultBranch: string;
+  autoSync: boolean;
+  defaultRemote: string | null;
+  language?: Locale;
+  update?: HumaUpdateConfig;
+  harnesses: Partial<Record<HarnessType, HarnessConfigEntry>>;
+  remotes: Record<string, RemoteConfigEntry>;
+  createdAt: string;
+  updatedAt: string;
+  // Optional desktop-specific preferences preserved in config.json
+  closeToTray?: boolean;
+  idleSeconds?: number;
+  intervalSeconds?: number;
+  [key: string]: unknown;
+}
+
+export interface ConfigPatch {
+  deviceName?: string;
+  defaultBranch?: string;
+  autoSync?: boolean;
+  defaultRemote?: string | null;
+  update?: HumaUpdateConfig;
+  closeToTray?: boolean;
+  idleSeconds?: number;
+  intervalSeconds?: number;
+}
+
+export interface InitHumaResult {
+  alreadyInitialized: boolean;
+  config: HumaConfig;
+  headCommit: string | null;
+}
+
+export interface StatusReport {
+  humaHome: string;
+  deviceId: string;
+  branch: string | null;
+  headCommit: string | null;
+  headShortSha: string | null;
+  isClean: boolean;
+  totalProjects: number;
+  totalSessions: number;
+  pendingFilesCount: number;
+  detectedHarnesses: Record<string, HarnessConfigEntry>;
+  liveSessionsCount: number;
+}
+
+export interface DetectedHarnessInfo {
+  harness: HarnessType;
+  displayName: string;
+  detected: boolean;
+  enabled: boolean;
+  dataDir: string | null;
+}
+
+export interface DetectHarnessesResult {
+  harnesses: DetectedHarnessInfo[];
+}
+
+export interface SetupAntigravitySkillResult {
+  action: "installed" | "uninstalled" | "not_installed";
+  skillPath: string;
+}
+
+export interface InstallBundledCliResult {
+  installed: boolean;
+  path: string;
+  version?: string | null;
+  message?: string;
+}
+
+export type DaemonPhase =
+  | "idle"
+  | "watching"
+  | "snapshotting"
+  | "uploading"
+  | "paused"
+  | "error";
+
+export interface DaemonSyncSummary {
+  at: string;
+  ingestedCreated: number;
+  ingestedUpdated: number;
+  turnsAdded: number;
+  artifactsWritten: number;
+  committed: boolean;
+  commitSha: string | null;
+  remoteName: string | null;
+  pushed: boolean;
+  pulled: boolean;
+  diverged: boolean;
+  deviceBranchCreated?: string;
+  error?: string;
+}
+
+export interface DaemonState {
+  status: "running" | "stopped";
+  pid: number | null;
+  startedAt: string | null;
+  stoppedAt: string | null;
+  intervalMs: number;
+  remoteName: string | null;
+  autoPush: boolean;
+  totalTicks: number;
+  totalCommits: number;
+  totalSyncs: number;
+  lastTickAt: string | null;
+  lastSync: DaemonSyncSummary | null;
+  lastError: string | null;
+  phase: DaemonPhase;
+  paused: boolean;
+  idleSeconds: number;
+  pendingUpload: boolean;
+  pendingUploadCommits: number;
+  lastActivityAt: string | null;
+  lastUploadAt: string | null;
+  trackedSessionsCount: number;
+  lastSyncNowNonce: string | null;
+}
+
+export interface DaemonStatusReport {
+  running: boolean;
+  stalePidCleaned: boolean;
+  pid: number | null;
+  state: DaemonState | null;
+  logPath: string;
+}
+
+export interface DaemonStopResult {
+  stopped: boolean;
+  wasRunning: boolean;
+  pid: number | null;
+}
+
+export interface DaemonPauseResult {
+  running: boolean;
+  pid: number | null;
+  paused: boolean;
+  state: DaemonState | null;
+}
+
+export interface DaemonSyncNowResult {
+  mode: "daemon" | "direct";
+  triggered: boolean;
+  completed: boolean;
+  pid: number | null;
+  summary: DaemonSyncSummary | null;
+  state: DaemonState | null;
+}
+
+export interface DaemonLogsResult {
+  logPath: string;
+  lines: string[];
+}
+
+export interface AutostartStatus {
+  appAutostartEnabled: boolean;
+  daemonLaunchAgentSupported: boolean;
+  daemonLaunchAgentInstalled: boolean;
+  daemonLaunchAgentLoaded: boolean | null;
+}
+
+export interface ProjectMeta {
+  schemaVersion: number;
+  fingerprint: string;
+  name: string;
+  kind: "git" | "directory" | "global";
+  gitRootCommit: string | null;
+  gitRemoteUrl: string | null;
+  harnesses: HarnessType[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectSummary {
+  meta: ProjectMeta;
+  sessionCount: number;
+  localPaths: string[];
+}
+
+export interface SessionMeta {
+  schemaVersion: number;
+  id: string;
+  slug: string;
+  title: string;
+  sourceHarness: HarnessType;
+  sourceConversationId: string | null;
+  sourceDevice: string;
+  codeCommitSha: string | null;
+  codeBranch: string | null;
+  tags: string[];
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionSummary {
+  projectFingerprint: string;
+  projectName: string;
+  meta: SessionMeta;
+  turnCount: number;
+  artifactCount: number;
+  mergeCount: number;
+  lastTurnAt: string | null;
+}
+
+export type LiveSyncState = "synced" | "modified" | "untracked";
+
+export interface RawHarnessSessionSummary {
+  harness: HarnessType;
+  conversationId: string;
+  title: string;
+  projectPath: string | null;
+  workspacePaths: string[];
+  updatedAt: string;
+  stepCount?: number;
+  status?: string;
+  harnessProjectId?: string | null;
+  parentConversationId?: string | null;
+  hasTranscript: boolean;
+  hasNativeStore?: boolean;
+}
+
+export interface LiveSessionStatus {
+  summary: RawHarnessSessionSummary;
+  projectFingerprint: string;
+  projectName: string;
+  syncState: LiveSyncState;
+  trackedSlug: string | null;
+  trackedTurnCount: number;
+  trackedUpdatedAt: string | null;
+}
+
+export interface ListSessionsResult {
+  projects: ProjectSummary[];
+  sessions: SessionSummary[];
+  liveSessions: LiveSessionStatus[];
+  untrackedLiveSessions: LiveSessionStatus[];
+}
+
+export interface Turn {
+  schemaVersion?: number;
+  id: string;
+  sequence: number;
+  stepIndex?: number | null;
+  role: "user" | "assistant" | "system" | "tool";
+  type?: "message" | "tool_call" | "tool_result" | "checkpoint" | "system_event";
+  sourceHarness: HarnessType;
+  sourceDevice: string;
+  createdAt: string;
+  model?: string | null;
+  status?: "completed" | "error" | "cancelled" | "in_progress";
+  content: string;
+  thinking?: string | null;
+}
+
+export interface MergeConflictResolution {
+  topic: string;
+  resolution: string;
+  chosenSide?: "ours" | "theirs" | "synthesized";
+}
+
+export interface MergeRecord {
+  schemaVersion?: number;
+  id: string;
+  mergedAt: string;
+  baseCommit: string;
+  oursBranch: string;
+  oursCommit: string;
+  theirsBranch: string;
+  theirsCommit: string;
+  strategy: "structural" | "semantic-llm" | string;
+  llmProvider?: string | null;
+  conflictsResolved: MergeConflictResolution[];
+  summary: string;
+}
+
+export interface SessionArtifactEntry {
+  relativeName: string;
+  isBlobPointer: boolean;
+  sizeBytes: number;
+}
+
+export interface SessionCommitEntry {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  isMerge?: boolean;
+  authoredAt: string;
+  authorName: string;
+  device?: string;
+  fromBranch?: string;
+  subject: string;
+  turnsDelta?: string;
+  strategy?: string;
+  filesCount?: number;
+}
+
+export interface SessionDetail {
+  projectFingerprint: string;
+  meta: SessionMeta;
+  turns: Turn[];
+  artifacts: SessionArtifactEntry[];
+  context: string;
+  merges: MergeRecord[];
+  commits?: SessionCommitEntry[];
+}
+
+export interface SnapshotResult {
+  committed: boolean;
+  reason?: string;
+  sha: string | null;
+  shortSha: string | null;
+  branch: string | null;
+  message: string;
+  filesCommitted: number;
+  ingestion: {
+    created: number;
+    updated: number;
+    unchanged: number;
+    totalTurnsAdded: number;
+    totalArtifactsWritten: number;
+    artifactsSkipped: number;
+  } | null;
+}
+
+export interface BranchInfo {
+  name: string;
+  commitSha?: string;
+  isCurrent?: boolean;
+}
+
+export interface CheckoutResult {
+  kind: "session_restored" | "branch_switched";
+  restore?: {
+    harness: string;
+    mode: string;
+    launchCommand?: string;
+    instructions?: string;
+    handoffPath?: string;
+    restoredFiles?: string[];
+  };
+  branch?: BranchInfo;
+}
+
+export interface LocalBranchRef {
+  name: string;
+  isCurrent: boolean;
+  commitSha: string;
+  shortSha: string;
+  subject: string;
+  committedAt: string;
+  isDeviceBranch: boolean;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+}
+
+export interface RemoteBranchRef {
+  remote: string;
+  name: string;
+  fullName: string;
+  commitSha: string;
+  shortSha: string;
+  subject: string;
+  committedAt: string;
+  isDeviceBranch: boolean;
+}
+
+export interface CheckpointRef {
+  name: string;
+  tagName: string;
+  commitSha: string;
+  shortSha: string;
+  subject: string;
+  createdAt: string;
+}
+
+export interface GitRefsResult {
+  headBranch: string | null;
+  headCommit: string | null;
+  isClean: boolean;
+  localBranches: LocalBranchRef[];
+  remoteBranches: RemoteBranchRef[];
+  checkpoints: CheckpointRef[];
+}
+
+export interface GitLogEntry {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  refs: string[];
+  branches: string[];
+  checkpoints: string[];
+  authorName: string;
+  authorEmail: string;
+  authoredAt: string;
+  subject: string;
+  body: string;
+  trailers: Record<string, string>;
+  projectsTouched: string[];
+  sessionsTouched: string[];
+  filesCount: number;
+  insertions: number;
+  deletions: number;
+}
+
+export interface GitLogResult {
+  entries: GitLogEntry[];
+  hasMore: boolean;
+}
+
+export interface GitCommitFileChange {
+  status: "A" | "M" | "D" | "R" | "C" | "T" | "U";
+  path: string;
+  oldPath?: string;
+  insertions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export type ChangeKind = "added" | "modified" | "deleted";
+
+export interface TurnDiffEntry {
+  kind: ChangeKind;
+  projectFingerprint: string;
+  sessionSlug: string;
+  filename: string;
+  path: string;
+  before: Turn | null;
+  after: Turn | null;
+  contentPreview: string;
+}
+
+export interface ArtifactDiffEntry {
+  kind: ChangeKind;
+  projectFingerprint: string;
+  sessionSlug: string;
+  artifactName: string;
+  path: string;
+  isBlobPointer: boolean;
+  beforeSizeBytes: number | null;
+  afterSizeBytes: number | null;
+  rawDiff?: string;
+}
+
+export interface SessionMetaFieldChange {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+
+export interface SessionDiffEntry {
+  projectFingerprint: string;
+  sessionSlug: string;
+  kind: ChangeKind;
+  title: string;
+  metaBefore: SessionMeta | null;
+  metaAfter: SessionMeta | null;
+  metaChanges: SessionMetaFieldChange[];
+  turns: TurnDiffEntry[];
+  artifacts: ArtifactDiffEntry[];
+  contextChanged: boolean;
+  contextDiff: string | null;
+  mergesAdded: MergeRecord[];
+}
+
+export interface ProjectDiffEntry {
+  fingerprint: string;
+  kind: ChangeKind;
+  metaBefore: ProjectMeta | null;
+  metaAfter: ProjectMeta | null;
+  sessions: SessionDiffEntry[];
+}
+
+export interface SemanticDiffResult {
+  refA: string;
+  refB: string;
+  mergeBase: string | null;
+  hasChanges: boolean;
+  totalFilesChanged: number;
+  projects: ProjectDiffEntry[];
+  otherFiles: Array<{ status: string; path: string; oldPath?: string }>;
+  rawDiff: string;
+}
+
+export interface GitCommitDetail {
+  commit: GitLogEntry;
+  files: GitCommitFileChange[];
+  rawDiff: string;
+  semanticDiff: SemanticDiffResult | null;
+}
+
+export interface CheckpointResult {
+  name?: string;
+  tagName?: string;
+  commitSha?: string;
+  message?: string;
+}
+
+export interface ReconcileBranchesResult {
+  status: string;
+  merged: boolean;
+  skippedDirty?: boolean;
+  conflictsDetected?: number;
+  conflictsResolved?: number;
+  resolutions?: MergeConflictResolution[];
+  sessionsTouched?: string[];
+  mergeCommit?: string | null;
+  message?: string;
+}
+
+export interface StorageSyncResult {
+  remote?: string;
+  branch?: string;
+  updated?: boolean;
+  pushed?: boolean;
+  pulled?: boolean;
+  diverged?: boolean;
+  deviceBranchCreated?: string;
+  message?: string;
+}
+
+export interface BidirectionalSyncResult {
+  remote?: string;
+  branch?: string;
+  pulled?: boolean;
+  pushed?: boolean;
+  diverged?: boolean;
+  message?: string;
+  localSnapshot?: unknown;
+}
+
+export interface ConfiguredRemote {
+  name: string;
+  url: string;
+  kind: RemoteKind;
+  providerHint: RemoteProvider;
+  endpoint?: string;
+  region?: string;
+  accountId?: string;
+  hasStoredCredentials: boolean;
+  hasEncryptionPassphrase: boolean;
+  isDefault: boolean;
+  updatedAt: string;
+}
+
+export interface RemotesListResult {
+  defaultRemote: string | null;
+  remotes: ConfiguredRemote[];
+}
+
+export interface UpsertRemoteRequest {
+  name: string;
+  mode: "add" | "edit";
+  provider: RemoteProvider;
+  url: string;
+  setAsDefault?: boolean;
+  endpoint?: string;
+  region?: string;
+  accountId?: string;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  sessionToken?: string;
+  username?: string;
+  password?: string;
+  bearerToken?: string;
+  encryptionPassphrase?: string;
+  clearEncryption?: boolean;
+  initLocalBareRepo?: boolean;
+}
+
+export interface VerifyRemoteResult {
+  remote: string;
+  kind: string;
+  url: string;
+  ok: boolean;
+  message?: string;
+}
+
+export interface ClearRemoteCredentialsResult {
+  remote: string;
+  removedCredentials: boolean;
+  removedPassphrase: boolean;
+}
+
+export interface MountCloudflareResult {
+  bucket: string;
+  bucketCreated: boolean;
+  authenticatedViaBrowser: boolean;
+  remote: ConfiguredRemote;
+}
+
+export interface ToolAvailability {
+  git: boolean;
+  humaCli: boolean;
+  humaCliPath: string | null;
+  wrangler: boolean;
+  rclone: boolean;
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "upToDate"
+  | "available"
+  | "downloading"
+  | "reconnecting"
+  | "verifying"
+  | "unpacking"
+  | "readyToRestart"
+  | "error";
+
+export interface ChangelogBullet {
+  text: string;
+  version: string;
+}
+
+export interface AggregatedChangelogSection {
+  title: string;
+  items: ChangelogBullet[];
+}
+
+export interface RecentReleaseEntry {
+  version: string;
+  tag: string;
+  date?: string;
+  notes?: string;
+  notesByLocale?: Partial<Record<Locale, string>>;
+}
+
+export interface DesktopUpdateState {
+  phase: UpdatePhase;
+  currentVersion: string;
+  latestVersion?: string;
+  tagName?: string;
+  releaseUrl?: string;
+  publishedAt?: string;
+  localizedNotes?: string;
+  assetSizeBytes?: number;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  bytesPerSecond?: number;
+  lastCheckedAt?: string;
+  snoozedUntil?: string | null;
+  skippedVersion?: string | null;
+  canSelfUpdate: boolean;
+  stuckReason?: string;
+  error?: string;
+  // Multi-version aggregation fields provided by desktop-backend (#155)
+  stackedCount?: number;
+  firstNewVersion?: string;
+  aggregatedSections?: AggregatedChangelogSection[];
+  recentReleases?: RecentReleaseEntry[];
+}
+
+export interface GitOperationStatusEvent {
+  op: "snapshot" | "pull" | "push" | "sync" | "merge" | "checkout";
+  running: boolean;
+  message?: string;
+}
+
+export interface NavNavigateEvent {
+  view: NavView;
+  tab?: string;
+  openUpdateModal?: boolean;
+}

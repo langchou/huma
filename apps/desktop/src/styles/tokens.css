@@ -1,0 +1,151 @@
+:root {
+  color-scheme: light;
+
+  /* Magpie Light Surface Tokens */
+  --bg: #f4f4f6;
+  --card: #ffffff;
+  --card-2: #f9f9fb;
+  --pill: #f1f1f4;
+  --pill-hover: #e9e9ee;
+  --pop-bg: rgba(255, 255, 255, 0.94);
+
+  /* Segmented & Active */
+  --seg-track: #e6e6eb;
+  --seg-thumb: #ffffff;
+  --seg-edge: 0 1px 2px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --sel: #ecebfb;
+
+  /* Hairlines */
+  --line: #e3e3e8;
+  --line-2: #ececf0;
+
+  /* Ink */
+  --fg: #1c1c21;
+  --fg-2: #4b4b53;
+  --ctl-fg: #63636b;
+  --muted: #85858d;
+  --faint: #b9b9c2;
+  --mark: var(--fg);
+
+  /* Accent & Status */
+  --accent: #4f46e5;
+  --accent-soft: #eeedfd;
+  --accent-fg: #ffffff;
+  --green: #189a58;
+  --green-soft: #e4f6ec;
+  --red: #d64545;
+  --red-soft: #fbe9e9;
+  --amber: #b45309;
+  --amber-soft: #fbf0df;
+
+  /* Diff & DAG Graph Palette */
+  --c1: #4f46e5;
+  --c2: #0ea5e9;
+  --c3: #10b981;
+  --c4: #f59e0b;
+  --c5: #ec4899;
+  --c6: #8b5cf6;
+  --c7: #64748b;
+
+  /* Elevation */
+  --shadow: 0 16px 44px rgba(20, 22, 30, 0.16), 0 2px 8px rgba(20, 22, 30, 0.06),
+    0 0 0 0.5px rgba(20, 22, 30, 0.1);
+  --backdrop: rgba(15, 16, 22, 0.42);
+
+  /* Typography & Geometry */
+  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --ring-w: 2px;
+  --ring-off: 1px;
+  --side-w: 212px;
+  --top-h: 46px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Magpie Dark Surface Tokens */
+  --bg: #1a1a1e;
+  --card: #232327;
+  --card-2: #1f1f23;
+  --pill: #2d2d33;
+  --pill-hover: #36363d;
+  --pop-bg: rgba(38, 38, 43, 0.96);
+
+  /* Segmented & Active */
+  --seg-track: rgba(255, 255, 255, 0.035);
+  --seg-thumb: rgba(255, 255, 255, 0.15);
+  --seg-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --sel: #33345a;
+
+  /* Hairlines */
+  --line: #333339;
+  --line-2: #2c2c32;
+
+  /* Ink */
+  --fg: #ededf1;
+  --fg-2: #b9b9c1;
+  --ctl-fg: #a1a1aa;
+  --muted: #9c9ca6;
+  --faint: #90909a;
+  --mark: var(--fg);
+
+  /* Accent & Status */
+  --accent: #a5b4fc;
+  --accent-soft: #2b2c47;
+  --accent-fg: #14142a;
+  --green: #6fd99b;
+  --green-soft: #1e3a2b;
+  --red: #f28b82;
+  --red-soft: #45272a;
+  --amber: #f2b544;
+  --amber-soft: #3f3220;
+
+  /* Elevation */
+  --shadow: 0 16px 44px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3),
+    0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  --backdrop: rgba(0, 0, 0, 0.56);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"],
+  :root:not([data-theme="light"]):not([data-theme="dark"]) {
+    color-scheme: dark;
+
+    --bg: #1a1a1e;
+    --card: #232327;
+    --card-2: #1f1f23;
+    --pill: #2d2d33;
+    --pill-hover: #36363d;
+    --pop-bg: rgba(38, 38, 43, 0.96);
+
+    --seg-track: rgba(255, 255, 255, 0.035);
+    --seg-thumb: rgba(255, 255, 255, 0.15);
+    --seg-edge: inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.3);
+    --sel: #33345a;
+
+    --line: #333339;
+    --line-2: #2c2c32;
+
+    --fg: #ededf1;
+    --fg-2: #b9b9c1;
+    --ctl-fg: #a1a1aa;
+    --muted: #9c9ca6;
+    --faint: #90909a;
+    --mark: var(--fg);
+
+    --accent: #a5b4fc;
+    --accent-soft: #2b2c47;
+    --accent-fg: #14142a;
+    --green: #6fd99b;
+    --green-soft: #1e3a2b;
+    --red: #f28b82;
+    --red-soft: #45272a;
+    --amber: #f2b544;
+    --amber-soft: #3f3220;
+
+    --shadow: 0 16px 44px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3),
+      0 0 0 0.5px rgba(255, 255, 255, 0.1);
+    --backdrop: rgba(0, 0, 0, 0.56);
+  }
+}
