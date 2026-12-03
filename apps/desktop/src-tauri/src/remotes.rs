@@ -1,5 +1,6 @@
 use crate::cli::{
-    run_git_checked, run_huma_json, run_huma_json_allow_nonzero, strip_ansi_escapes,
+    run_git_checked, run_huma_json, run_huma_json_allow_nonzero, run_huma_json_with_env,
+    strip_ansi_escapes,
 };
 use crate::config::{
     clear_remote_credentials as clear_creds_file, has_remote_credentials, has_remote_encryption,
@@ -10,18 +11,25 @@ use crate::error::{IpcError, IpcResult};
 use crate::paths::{expand_tilde, validate_cli_value, validate_remote_name, HumaPaths};
 use crate::types::{
     ClearRemoteCredentialsResponse, ConfigPatch, ConfiguredRemote, ListRemotesResponse,
-    MountCloudflareOauthResponse, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy,
-    RemoteRotateResult, RemoveRemoteResponse, SetDefaultRemoteResponse, VerifyRemoteResponse,
-    CLOUDFLARE_R2_SAFE_CAP_BYTES,
+    MountCloudflareOauthResponse, MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse,
+    RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult,
+    RemoveRemoteResponse, SetDefaultRemoteResponse, UpsertRemoteInput, VerifyRemoteResponse,
+    CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_SAFE_CAP_BYTES,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 use url::Url;
+
+pub const GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS: u64 = 240;
+
+pub type UpsertRemoteParams = UpsertRemoteInput;
 
 pub fn infer_provider_hint(kind: &str, url: &str, account_id: Option<&str>) -> String {
     match kind {
         "cf-r2" => "cf-r2".to_string(),
+        "gdrive" => "gdrive".to_string(),
         "s3" => {
             if url.starts_with("r2://") || account_id.is_some_and(|s| !s.trim().is_empty()) {
                 "r2".to_string()
@@ -126,13 +134,16 @@ pub fn list_remotes_sync(paths: &HumaPaths) -> IpcResult<ListRemotesResponse> {
 
 /// Normalizes and sanitizes the remote URL for the chosen provider preset, stripping any inline credentials.
 pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcResult<String> {
+    if raw_url.contains('\0') || raw_url.contains('\n') || raw_url.contains('\r') {
+        return Err(IpcError::invalid_input(
+            "Remote URL cannot be empty or contain control characters.",
+        ));
+    }
     let trimmed = raw_url.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.contains('\n')
-        || trimmed.contains('\r')
-    {
-        return Err(IpcError::invalid_input("Remote URL cannot be empty or contain control characters."));
+    if trimmed.is_empty() {
+        return Err(IpcError::invalid_input(
+            "Remote URL cannot be empty or contain control characters.",
+        ));
     }
 
     match provider {
@@ -180,6 +191,7 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
                 Ok(format!("cf-r2://{}", trimmed.trim_start_matches('/')))
             }
         }
+        "gdrive" => normalize_gdrive_url(raw_url),
         "s3" => {
             if trimmed.starts_with("s3://") {
                 Ok(trimmed.to_string())
@@ -218,25 +230,107 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
     }
 }
 
-pub struct UpsertRemoteParams {
-    pub name: String,
-    pub mode: String,
-    pub provider: String,
-    pub url: String,
-    pub set_as_default: Option<bool>,
-    pub endpoint: Option<String>,
-    pub region: Option<String>,
-    pub account_id: Option<String>,
-    pub access_key_id: Option<String>,
-    pub secret_access_key: Option<String>,
-    pub session_token: Option<String>,
-    pub username: Option<String>,
-    pub password: Option<String>,
-    pub bearer_token: Option<String>,
-    pub encryption_passphrase: Option<String>,
-    pub clear_encryption: Option<bool>,
-    pub init_local_bare_repo: Option<bool>,
-    pub quota: Option<RemoteQuotaPolicy>,
+fn normalize_gdrive_url(raw: &str) -> IpcResult<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(IpcError::invalid_input(
+            "Google Drive URL cannot contain control characters.",
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::invalid_input(
+            "Google Drive URL must specify a folder name, appDataFolder, or folder/<id>.",
+        ));
+    }
+
+    let (had_scheme, rest) = if trimmed.len() >= "gdrive://".len()
+        && trimmed[.."gdrive://".len()].eq_ignore_ascii_case("gdrive://")
+    {
+        (true, &trimmed["gdrive://".len()..])
+    } else if trimmed.contains("://") {
+        return Err(IpcError::invalid_input(format!(
+            "Invalid Google Drive URL scheme: \"{trimmed}\". Expected gdrive:// or a folder name."
+        )));
+    } else {
+        (false, trimmed)
+    };
+
+    if !had_scheme && rest.starts_with('-') {
+        return Err(IpcError::invalid_input(
+            "Google Drive folder name cannot start with '-'.",
+        ));
+    }
+
+    if rest.contains('\\') {
+        return Err(IpcError::invalid_input(
+            "Google Drive path cannot contain backslashes.",
+        ));
+    }
+
+    let cleaned = rest.trim().trim_matches('/');
+    if cleaned.is_empty() {
+        return Err(IpcError::invalid_input(
+            "Google Drive URL must specify a folder name, appDataFolder, or folder/<id>.",
+        ));
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in cleaned.split('/') {
+        let seg_trimmed = seg.trim();
+        if seg_trimmed.is_empty() || seg_trimmed == "." || seg_trimmed == ".." {
+            return Err(IpcError::invalid_input(format!(
+                "Invalid Google Drive path segment in \"{trimmed}\"."
+            )));
+        }
+        segments.push(seg_trimmed);
+    }
+
+    if segments[0] == "folder" {
+        if segments.len() < 2 {
+            return Err(IpcError::invalid_input(
+                "Google Drive folder ID URL must be in the form gdrive://folder/<id>.",
+            ));
+        }
+        let folder_id = segments[1];
+        if folder_id.starts_with('-') || folder_id.chars().any(char::is_whitespace) {
+            return Err(IpcError::invalid_input(format!(
+                "Invalid Google Drive folder ID \"{folder_id}\"."
+            )));
+        }
+    }
+
+    Ok(format!("gdrive://{}", segments.join("/")))
+}
+
+fn provider_to_remote_kind(provider: &str) -> IpcResult<&'static str> {
+    match provider {
+        "cf-r2" => Ok("cf-r2"),
+        "gdrive" => Ok("gdrive"),
+        "r2" | "s3" => Ok("s3"),
+        "webdav" => Ok("webdav"),
+        "rclone" => Ok("rclone"),
+        "local-folder" | "git-remote" => Ok("git"),
+        other => Err(IpcError::invalid_input(format!(
+            "Unsupported remote provider preset: \"{other}\""
+        ))),
+    }
+}
+
+fn validate_secret_value(raw: &str, label: &str) -> IpcResult<String> {
+    if raw.contains('\0')
+        || raw.contains('\r')
+        || raw.contains('\n')
+        || raw.chars().any(char::is_control)
+    {
+        return Err(IpcError::invalid_input(format!(
+            "{label} cannot contain control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::invalid_input(format!("{label} cannot be empty.")));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn trim_opt(opt: Option<String>) -> Option<String> {
@@ -250,12 +344,35 @@ fn trim_opt(opt: Option<String>) -> Option<String> {
     })
 }
 
-pub async fn upsert_remote(
+fn trim_and_validate_secret_opt(opt: Option<String>, label: &str) -> IpcResult<Option<String>> {
+    match opt {
+        Some(raw) => {
+            if raw.contains('\0')
+                || raw.contains('\r')
+                || raw.contains('\n')
+                || raw.chars().any(char::is_control)
+            {
+                return Err(IpcError::invalid_input(format!(
+                    "{label} cannot contain control characters."
+                )));
+            }
+            if raw.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(validate_secret_value(&raw, label)?))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// Atomically adds or updates a remote in `config.json` and stores any transport secrets or
+/// encryption passphrases strictly in `0600` `credentials.json` (never in `config.json` or argv).
+pub fn upsert_remote_sync(
     paths: &HumaPaths,
-    resource_dir: Option<PathBuf>,
-    params: UpsertRemoteParams,
+    params: UpsertRemoteInput,
 ) -> IpcResult<ConfiguredRemote> {
-    if !paths.is_initialized() {
+    if !paths.config_path.is_file() {
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
     }
 
@@ -269,66 +386,14 @@ pub async fn upsert_remote(
     }
 
     let provider = params.provider.trim().to_ascii_lowercase();
+    let kind = provider_to_remote_kind(&provider)?;
     let sanitized_url = normalize_remote_url_for_provider(&provider, &params.url)?;
     let validated_quota = match params.quota {
         Some(ref policy) => Some(validate_and_normalize_quota_policy(policy)?),
         None => None,
     };
 
-    // For local-folder remotes: automatically bootstrap bare git repo on empty folders!
-    if provider == "local-folder" && params.init_local_bare_repo.unwrap_or(true) {
-        let local_path = PathBuf::from(&sanitized_url);
-        let dir_for_init = local_path.clone();
-        tokio::task::spawn_blocking(move || -> IpcResult<()> {
-            if !dir_for_init.exists() {
-                fs::create_dir_all(&dir_for_init).map_err(|e| {
-                    IpcError::io(
-                        format!(
-                            "Failed to create local remote directory {}",
-                            dir_for_init.display()
-                        ),
-                        e,
-                    )
-                })?;
-            }
-            if !dir_for_init.join("HEAD").exists() && !dir_for_init.join(".git").exists() {
-                let mut entries = fs::read_dir(&dir_for_init).map_err(|e| {
-                    IpcError::io(
-                        format!(
-                            "Failed to inspect local remote directory {}",
-                            dir_for_init.display()
-                        ),
-                        e,
-                    )
-                })?;
-                if entries.next().transpose().map_err(|e| {
-                    IpcError::io(
-                        format!(
-                            "Failed to inspect local remote directory {}",
-                            dir_for_init.display()
-                        ),
-                        e,
-                    )
-                })?.is_some() {
-                    return Err(IpcError::invalid_input(format!(
-                        "Refusing to initialize a bare Git repository in non-empty directory \"{}\". Choose an empty folder or an existing Git repository.",
-                        dir_for_init.display()
-                    )));
-                }
-                run_git_checked(&dir_for_init, &["init".to_string(), "--bare".to_string()])?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| IpcError::internal(format!("Local folder init task failed: {e}")))??;
-    }
-
-    // Snapshot pre-existing credentials before CLI runs (so edit mode can preserve unchanged secrets
-    // even if `set-url` clears mismatched transport entries)
-    let previous_creds = load_credentials(paths).unwrap_or_default();
-    let previous_remote_cred = previous_creds.remotes.get(&name).cloned();
-
-    // Build non-secret CLI arguments ONLY — NEVER pass secrets on CLI argv!
+    // Validate non-secret routing fields
     let endpoint = match trim_opt(params.endpoint) {
         Some(ep) => Some(validate_cli_value(&ep, "endpoint")?),
         None => None,
@@ -342,53 +407,189 @@ pub async fn upsert_remote(
         None => None,
     };
 
-    let subcmd = if mode == "add" { "add" } else { "set-url" };
-    let mut cli_args = vec![
-        "remote".to_string(),
-        subcmd.to_string(),
-        name.clone(),
-        sanitized_url.clone(),
-    ];
-    if let Some(ref ep) = endpoint {
-        cli_args.push("--endpoint".to_string());
-        cli_args.push(ep.clone());
-    }
-    if let Some(ref reg) = region {
-        cli_args.push("--region".to_string());
-        cli_args.push(reg.clone());
-    }
-    if let Some(ref aid) = account_id {
-        cli_args.push("--account-id".to_string());
-        cli_args.push(aid.clone());
+    // Validate secret inputs BEFORE mutating config.json or git remotes
+    let access_key_id = trim_and_validate_secret_opt(params.access_key_id, "accessKeyId")?;
+    let secret_access_key =
+        trim_and_validate_secret_opt(params.secret_access_key, "secretAccessKey")?;
+    let session_token = trim_and_validate_secret_opt(params.session_token, "sessionToken")?;
+    let username = trim_and_validate_secret_opt(params.username, "username")?;
+    let password = trim_and_validate_secret_opt(params.password, "password")?;
+    let bearer_token = trim_and_validate_secret_opt(params.bearer_token, "bearerToken")?;
+    let client_id = trim_and_validate_secret_opt(params.client_id, "clientId")?;
+    let client_secret = trim_and_validate_secret_opt(params.client_secret, "clientSecret")?;
+    let refresh_token = trim_and_validate_secret_opt(params.refresh_token, "refreshToken")?;
+    let access_token = trim_and_validate_secret_opt(params.access_token, "accessToken")?;
+    let account_email = trim_and_validate_secret_opt(params.account_email, "accountEmail")?;
+    let root_folder_id = trim_and_validate_secret_opt(params.root_folder_id, "rootFolderId")?;
+    let encryption_passphrase =
+        trim_and_validate_secret_opt(params.encryption_passphrase, "encryptionPassphrase")?;
+
+    // For local-folder remotes: automatically bootstrap bare git repo on empty folders!
+    if provider == "local-folder" && params.init_local_bare_repo.unwrap_or(true) {
+        let dir_for_init = PathBuf::from(&sanitized_url);
+        if !dir_for_init.exists() {
+            fs::create_dir_all(&dir_for_init).map_err(|e| {
+                IpcError::io(
+                    format!(
+                        "Failed to create local remote directory {}",
+                        dir_for_init.display()
+                    ),
+                    e,
+                )
+            })?;
+        }
+        if !dir_for_init.join("HEAD").exists() && !dir_for_init.join(".git").exists() {
+            let mut entries = fs::read_dir(&dir_for_init).map_err(|e| {
+                IpcError::io(
+                    format!(
+                        "Failed to inspect local remote directory {}",
+                        dir_for_init.display()
+                    ),
+                    e,
+                )
+            })?;
+            if entries
+                .next()
+                .transpose()
+                .map_err(|e| {
+                    IpcError::io(
+                        format!(
+                            "Failed to inspect local remote directory {}",
+                            dir_for_init.display()
+                        ),
+                        e,
+                    )
+                })?
+                .is_some()
+            {
+                return Err(IpcError::invalid_input(format!(
+                    "Refusing to initialize a bare Git repository in non-empty directory \"{}\". Choose an empty folder or an existing Git repository.",
+                    dir_for_init.display()
+                )));
+            }
+            run_git_checked(&dir_for_init, &["init".to_string(), "--bare".to_string()])?;
+        }
     }
 
-    let _ = run_huma_json(paths.clone(), resource_dir, cli_args).await?;
+    let mut root = read_json_object(&paths.config_path)?;
+    let prev_entry = root
+        .get("remotes")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get(&name))
+        .cloned();
 
-    // Atomically write secrets directly to 0600 ~/.huma/credentials.json AFTER CLI call
-    let access_key_id = trim_opt(params.access_key_id);
-    let secret_access_key = trim_opt(params.secret_access_key);
-    let session_token = trim_opt(params.session_token);
-    let username = trim_opt(params.username);
-    let password = trim_opt(params.password);
-    let bearer_token = trim_opt(params.bearer_token);
-    let encryption_passphrase = trim_opt(params.encryption_passphrase);
+    if mode == "add" && prev_entry.is_some() {
+        return Err(IpcError::invalid_input(format!(
+            "Remote \"{name}\" already exists. Edit the existing remote instead."
+        )));
+    }
 
+    let prev_kind = prev_entry
+        .as_ref()
+        .and_then(|e| e.get("kind"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let prev_quota = prev_entry.as_ref().and_then(|e| e.get("quota")).cloned();
+
+    // Sync underlying git remote in ~/.huma/repo when the repository is initialized
+    if paths.repo_dir.join(".git").exists() {
+        let existing_git_remotes = run_git_checked(&paths.repo_dir, &["remote".to_string()])?;
+        let has_git_remote = existing_git_remotes.lines().any(|line| line.trim() == name);
+        if kind == "git" {
+            let git_subcmd = if has_git_remote { "set-url" } else { "add" };
+            run_git_checked(
+                &paths.repo_dir,
+                &[
+                    "remote".to_string(),
+                    git_subcmd.to_string(),
+                    name.clone(),
+                    sanitized_url.clone(),
+                ],
+            )?;
+        } else if has_git_remote {
+            let _ = run_git_checked(
+                &paths.repo_dir,
+                &["remote".to_string(), "remove".to_string(), name.clone()],
+            );
+        }
+    }
+
+    // Build non-secret config.json remote entry ONLY — secrets NEVER touch config.json!
+    let now = now_iso_string();
+    let mut entry_obj = Map::new();
+    entry_obj.insert("url".to_string(), Value::String(sanitized_url));
+    entry_obj.insert("kind".to_string(), Value::String(kind.to_string()));
+    if kind == "s3" {
+        if let Some(ref ep) = endpoint {
+            entry_obj.insert("endpoint".to_string(), Value::String(ep.clone()));
+        }
+        if let Some(ref reg) = region {
+            entry_obj.insert("region".to_string(), Value::String(reg.clone()));
+        }
+        if let Some(ref aid) = account_id {
+            entry_obj.insert("accountId".to_string(), Value::String(aid.clone()));
+        }
+    }
+    if let Some(ref quota_policy) = validated_quota {
+        entry_obj.insert("quota".to_string(), serde_json::to_value(quota_policy)?);
+    } else if mode == "edit" {
+        if let Some(existing_quota) = prev_quota {
+            entry_obj.insert("quota".to_string(), existing_quota);
+        }
+    }
+    entry_obj.insert("updatedAt".to_string(), Value::String(now.clone()));
+
+    let mut remotes_map = root
+        .get("remotes")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    remotes_map.insert(name.clone(), Value::Object(entry_obj));
+    root.insert("remotes".to_string(), Value::Object(remotes_map));
+
+    let current_default_is_unset = root
+        .get("defaultRemote")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map_or(true, str::is_empty);
+    if params.set_as_default == Some(true) || (mode == "add" && current_default_is_unset) {
+        root.insert("defaultRemote".to_string(), Value::String(name.clone()));
+    }
+    root.insert("updatedAt".to_string(), Value::String(now));
+    write_json_atomic(&paths.config_path, &Value::Object(root), 0o644)?;
+
+    // Atomically merge & persist transport credentials + E2EE passphrase in 0600 credentials.json
     let mut creds = load_credentials(paths).unwrap_or_default();
     let mut creds_dirty = false;
 
-    if provider == "r2" || provider == "s3" {
-        let (prev_ak, prev_sk, prev_st) = match &previous_remote_cred {
+    let kind_changed = prev_kind.as_deref().is_some_and(|pk| pk != kind);
+    let previous_remote_cred = if kind_changed {
+        if creds.remotes.remove(&name).is_some() {
+            creds_dirty = true;
+        }
+        if creds.encryption.remove(&name).is_some() {
+            creds_dirty = true;
+        }
+        None
+    } else {
+        creds.remotes.get(&name).cloned()
+    };
+
+    if kind == "s3" {
+        let (prev_ak, prev_sk, prev_st, prev_enc) = match &previous_remote_cred {
             Some(StoredRemoteCredential::S3 {
                 access_key_id,
                 secret_access_key,
                 session_token,
+                encryption_passphrase,
                 ..
             }) => (
                 Some(access_key_id.clone()),
                 Some(secret_access_key.clone()),
                 session_token.clone(),
+                encryption_passphrase.clone(),
             ),
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
         let final_ak = access_key_id.or(prev_ak);
         let final_sk = secret_access_key.or(prev_sk);
@@ -404,33 +605,90 @@ pub async fn upsert_remote(
                     endpoint: endpoint.clone(),
                     region: region.clone(),
                     account_id: account_id.clone(),
-                    encryption_passphrase: None,
+                    encryption_passphrase: prev_enc,
                 },
             );
             creds_dirty = true;
         }
-    } else if provider == "webdav" {
-        let (prev_u, prev_p, prev_t) = match &previous_remote_cred {
+    } else if kind == "webdav" {
+        let (prev_u, prev_p, prev_t, prev_enc) = match &previous_remote_cred {
             Some(StoredRemoteCredential::Webdav {
                 username,
                 password,
                 bearer_token,
-                ..
-            }) => (username.clone(), password.clone(), bearer_token.clone()),
-            _ => (None, None, None),
+                encryption_passphrase,
+            }) => (
+                username.clone(),
+                password.clone(),
+                bearer_token.clone(),
+                encryption_passphrase.clone(),
+            ),
+            _ => (None, None, None, None),
         };
         let has_new_auth = username.is_some() || password.is_some() || bearer_token.is_some();
         if has_new_auth {
-            let final_u = username.or(prev_u);
-            let final_p = password.or(prev_p);
-            let final_t = bearer_token.or(prev_t);
             creds.remotes.insert(
                 name.clone(),
                 StoredRemoteCredential::Webdav {
-                    username: final_u,
-                    password: final_p,
-                    bearer_token: final_t,
-                    encryption_passphrase: None,
+                    username: username.or(prev_u),
+                    password: password.or(prev_p),
+                    bearer_token: bearer_token.or(prev_t),
+                    encryption_passphrase: prev_enc,
+                },
+            );
+            creds_dirty = true;
+        }
+    } else if kind == "gdrive" {
+        let has_new_gdrive = client_id.is_some()
+            || client_secret.is_some()
+            || refresh_token.is_some()
+            || access_token.is_some()
+            || account_email.is_some()
+            || root_folder_id.is_some();
+        if has_new_gdrive {
+            let (
+                prev_cid,
+                prev_csec,
+                prev_rt,
+                prev_at,
+                prev_at_exp,
+                prev_email,
+                prev_root_id,
+                prev_enc,
+            ) = match &previous_remote_cred {
+                Some(StoredRemoteCredential::Gdrive {
+                    client_id,
+                    client_secret,
+                    refresh_token,
+                    access_token,
+                    access_token_expires_at,
+                    account_email,
+                    root_folder_id,
+                    encryption_passphrase,
+                }) => (
+                    client_id.clone(),
+                    client_secret.clone(),
+                    refresh_token.clone(),
+                    access_token.clone(),
+                    access_token_expires_at.clone(),
+                    account_email.clone(),
+                    root_folder_id.clone(),
+                    encryption_passphrase.clone(),
+                ),
+                _ => (None, None, None, None, None, None, None, None),
+            };
+            let token_replaced = access_token.is_some() || refresh_token.is_some();
+            creds.remotes.insert(
+                name.clone(),
+                StoredRemoteCredential::Gdrive {
+                    client_id: client_id.or(prev_cid),
+                    client_secret: client_secret.or(prev_csec),
+                    refresh_token: refresh_token.or(prev_rt),
+                    access_token: access_token.or(prev_at),
+                    access_token_expires_at: if token_replaced { None } else { prev_at_exp },
+                    account_email: account_email.or(prev_email),
+                    root_folder_id: root_folder_id.or(prev_root_id),
+                    encryption_passphrase: prev_enc,
                 },
             );
             creds_dirty = true;
@@ -450,6 +708,10 @@ pub async fn upsert_remote(
                 | StoredRemoteCredential::S3 {
                     encryption_passphrase,
                     ..
+                }
+                | StoredRemoteCredential::Gdrive {
+                    encryption_passphrase,
+                    ..
                 } => {
                     if encryption_passphrase.take().is_some() {
                         creds_dirty = true;
@@ -466,24 +728,26 @@ pub async fn upsert_remote(
         save_credentials(paths, &creds)?;
     }
 
-    if params.set_as_default == Some(true) {
-        let patch = ConfigPatch {
-            default_remote: Some(Some(name.clone())),
-            ..Default::default()
-        };
-        let _ = update_config(paths, &patch)?;
-    }
-
-    if let Some(ref quota_policy) = validated_quota {
-        let _ = set_remote_quota_sync(paths, &name, quota_policy)?;
-    }
-
     let listed = list_remotes_sync(paths)?;
     listed
         .remotes
         .into_iter()
         .find(|r| r.name == name)
         .ok_or_else(|| IpcError::internal(format!("Remote \"{name}\" was not found after upsert")))
+}
+
+pub async fn upsert_remote(
+    paths: &HumaPaths,
+    _resource_dir: Option<PathBuf>,
+    params: UpsertRemoteParams,
+) -> IpcResult<ConfiguredRemote> {
+    if !paths.is_initialized() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+    let paths_owned = paths.clone();
+    tokio::task::spawn_blocking(move || upsert_remote_sync(&paths_owned, params))
+        .await
+        .map_err(|e| IpcError::internal(format!("upsert_remote task failed: {e}")))?
 }
 
 pub async fn remove_remote(
@@ -687,6 +951,290 @@ pub async fn mount_cloudflare_oauth(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountGoogleDriveCommandSpec {
+    pub remote_name: String,
+    pub folder: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Validates inputs and builds the safe CLI argv + secret env pairs for `huma remote mount-gdrive`.
+/// Secrets (`client_secret`, `passphrase`) are NEVER placed in `args` — ONLY in `env`.
+pub fn build_mount_google_drive_command(
+    input: &MountGoogleDriveOauthInput,
+) -> IpcResult<MountGoogleDriveCommandSpec> {
+    let remote_name = match input
+        .remote_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(r) => validate_remote_name(r)?,
+        None => "origin".to_string(),
+    };
+
+    let mut app_data = input.app_data.unwrap_or(false);
+    if let Some(raw) = input.folder.as_deref() {
+        if raw.chars().any(char::is_control) {
+            return Err(IpcError::invalid_input(
+                "Google Drive folder cannot contain control characters.",
+            ));
+        }
+    }
+    let raw_folder = input
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (folder_arg, display_folder) = if app_data {
+        match raw_folder {
+            None => (None, "appDataFolder".to_string()),
+            Some(raw) => {
+                let normalized = normalize_gdrive_url(raw)?;
+                let stripped = normalized.strip_prefix("gdrive://").unwrap_or(&normalized);
+                if stripped == "appDataFolder" {
+                    (None, "appDataFolder".to_string())
+                } else if let Some(subpath) = stripped.strip_prefix("appDataFolder/") {
+                    if subpath.starts_with('-') {
+                        return Err(IpcError::invalid_input(
+                            "Google Drive folder cannot start with '-'.",
+                        ));
+                    }
+                    (
+                        Some(subpath.to_string()),
+                        format!("appDataFolder/{subpath}"),
+                    )
+                } else {
+                    if stripped.starts_with('-') {
+                        return Err(IpcError::invalid_input(
+                            "Google Drive folder cannot start with '-'.",
+                        ));
+                    }
+                    (
+                        Some(stripped.to_string()),
+                        format!("appDataFolder/{stripped}"),
+                    )
+                }
+            }
+        }
+    } else {
+        let candidate = raw_folder.unwrap_or("HumaSync");
+        let normalized = normalize_gdrive_url(candidate)?;
+        let stripped = normalized.strip_prefix("gdrive://").unwrap_or(&normalized);
+        if stripped == "appDataFolder" {
+            app_data = true;
+            (None, "appDataFolder".to_string())
+        } else if let Some(subpath) = stripped.strip_prefix("appDataFolder/") {
+            if subpath.starts_with('-') {
+                return Err(IpcError::invalid_input(
+                    "Google Drive folder cannot start with '-'.",
+                ));
+            }
+            app_data = true;
+            (
+                Some(subpath.to_string()),
+                format!("appDataFolder/{subpath}"),
+            )
+        } else {
+            if stripped.starts_with('-') {
+                return Err(IpcError::invalid_input(
+                    "Google Drive folder cannot start with '-'.",
+                ));
+            }
+            (Some(stripped.to_string()), stripped.to_string())
+        }
+    };
+
+    let client_id = match input.client_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            if raw.chars().any(char::is_control) {
+                return Err(IpcError::invalid_input(
+                    "clientId cannot contain control characters.",
+                ));
+            }
+            Some(validate_cli_value(raw, "clientId")?)
+        }
+        Some(raw) if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') => {
+            return Err(IpcError::invalid_input(
+                "clientId cannot contain control characters.",
+            ));
+        }
+        _ => None,
+    };
+
+    let client_secret =
+        trim_and_validate_secret_opt(input.client_secret.clone(), "clientSecret")?;
+    let passphrase = trim_and_validate_secret_opt(input.passphrase.clone(), "passphrase")?;
+
+    let mut args = vec!["remote".to_string(), "mount-gdrive".to_string()];
+    if let Some(folder) = folder_arg {
+        args.push(folder);
+    }
+    args.push("--name".to_string());
+    args.push(remote_name.clone());
+
+    if let Some(cid) = client_id {
+        args.push("--client-id".to_string());
+        args.push(cid);
+    }
+    if app_data {
+        args.push("--app-data".to_string());
+    }
+    if input.relogin == Some(true) {
+        args.push("--relogin".to_string());
+    }
+    if input.apply_free_tier_cap == Some(true) {
+        args.push("--preset".to_string());
+        args.push("gdrive-free".to_string());
+    }
+
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(secret) = client_secret {
+        env.push(("HUMA_GDRIVE_CLIENT_SECRET".to_string(), secret));
+    }
+    if let Some(pass) = passphrase {
+        env.push(("HUMA_REMOTE_PASSPHRASE".to_string(), pass));
+    }
+
+    Ok(MountGoogleDriveCommandSpec {
+        remote_name,
+        folder: display_folder,
+        args,
+        env,
+    })
+}
+
+pub async fn mount_google_drive_oauth(
+    paths: &HumaPaths,
+    resource_dir: Option<PathBuf>,
+    input: MountGoogleDriveOauthInput,
+) -> IpcResult<MountGoogleDriveOauthResponse> {
+    let spec = build_mount_google_drive_command(&input)?;
+    let validated_passphrase =
+        trim_and_validate_secret_opt(input.passphrase.clone(), "passphrase")?;
+
+    let val = run_huma_json_with_env(
+        paths.clone(),
+        resource_dir,
+        spec.args,
+        spec.env,
+        Duration::from_secs(GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS),
+    )
+    .await?;
+
+    // Ensure E2EE passphrase is saved strictly to 0600 credentials.json even if CLI didn't write it
+    if let Some(pass) = validated_passphrase {
+        let mut creds = load_credentials(paths).unwrap_or_default();
+        if !has_remote_encryption(&creds, &spec.remote_name) {
+            creds.encryption.insert(spec.remote_name.clone(), pass);
+            save_credentials(paths, &creds)?;
+        }
+    }
+
+    // Ensure free-tier quota preference is aligned with the user's checkbox
+    if input.apply_free_tier_cap == Some(true) {
+        let current = list_remotes_sync(paths)?
+            .remotes
+            .into_iter()
+            .find(|r| r.name == spec.remote_name);
+        if current.as_ref().and_then(|r| r.quota.as_ref()).is_none() {
+            let _ = set_remote_quota_sync(
+                paths,
+                &spec.remote_name,
+                &RemoteQuotaPolicy {
+                    preset: Some("gdrive-free".to_string()),
+                    ..Default::default()
+                },
+            )?;
+        }
+    } else if input.apply_free_tier_cap == Some(false) {
+        let current = list_remotes_sync(paths)?
+            .remotes
+            .into_iter()
+            .find(|r| r.name == spec.remote_name);
+        if current
+            .as_ref()
+            .and_then(|r| r.quota.as_ref())
+            .and_then(|q| q.preset.as_deref())
+            == Some("gdrive-free")
+        {
+            let _ = set_remote_quota_sync(
+                paths,
+                &spec.remote_name,
+                &RemoteQuotaPolicy {
+                    preset: Some("unlimited".to_string()),
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+
+    let remote = list_remotes_sync(paths)?
+        .remotes
+        .into_iter()
+        .find(|r| r.name == spec.remote_name)
+        .ok_or_else(|| {
+            IpcError::internal(format!(
+                "Mounted Google Drive remote \"{}\" not found in config",
+                spec.remote_name
+            ))
+        })?;
+
+    let folder = val
+        .get("folder")
+        .and_then(Value::as_str)
+        .map(strip_ansi_escapes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| spec.folder.clone());
+
+    let account_email = val
+        .get("accountEmail")
+        .or_else(|| val.get("email"))
+        .and_then(Value::as_str)
+        .map(strip_ansi_escapes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            load_credentials(paths).ok().and_then(|creds| {
+                match creds.remotes.get(&spec.remote_name) {
+                    Some(StoredRemoteCredential::Gdrive { account_email, .. }) => account_email
+                        .as_deref()
+                        .map(strip_ansi_escapes)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                    _ => None,
+                }
+            })
+        });
+
+    let authenticated_via_browser = val
+        .get("authenticatedViaBrowser")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let message = val
+        .get("message")
+        .and_then(Value::as_str)
+        .map(strip_ansi_escapes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match account_email.as_deref() {
+            Some(email) => format!("Mounted Google Drive ({email}) at {}", remote.url),
+            None => format!("Mounted Google Drive at {}", remote.url),
+        });
+
+    Ok(MountGoogleDriveOauthResponse {
+        remote,
+        folder,
+        account_email,
+        authenticated_via_browser,
+        message,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Remote Quota Policy, Estimation & 3-Stage Rotation
 // ---------------------------------------------------------------------------
@@ -696,11 +1244,12 @@ pub fn validate_and_normalize_quota_policy(
 ) -> IpcResult<RemoteQuotaPolicy> {
     let preset = match policy.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some("r2-free") => Some("r2-free".to_string()),
+        Some("gdrive-free") => Some("gdrive-free".to_string()),
         Some("custom") => Some("custom".to_string()),
         Some("unlimited") => Some("unlimited".to_string()),
         Some(other) => {
             return Err(IpcError::invalid_input(format!(
-                "Invalid quota preset \"{other}\". Expected \"r2-free\", \"custom\", or \"unlimited\"."
+                "Invalid quota preset \"{other}\". Expected \"r2-free\", \"gdrive-free\", \"custom\", or \"unlimited\"."
             )));
         }
         None => None,
@@ -776,6 +1325,23 @@ pub fn validate_and_normalize_quota_policy(
         Some("r2-free") => {
             if normalized.max_bytes.is_none() {
                 normalized.max_bytes = Some(CLOUDFLARE_R2_SAFE_CAP_BYTES);
+            }
+            if normalized.warn_percent.is_none() {
+                normalized.warn_percent = Some(80);
+            }
+            if normalized.on_exceed.is_none() {
+                normalized.on_exceed = Some("rotate".to_string());
+            }
+            let rot = normalized.rotate.get_or_insert_with(RemoteRotatePolicy::default);
+            rot.compact_bundles.get_or_insert(true);
+            rot.keep_recent_bundles.get_or_insert(2);
+            rot.prune_orphan_blobs.get_or_insert(true);
+            rot.evict_oldest_blobs.get_or_insert(false);
+            rot.target_percent.get_or_insert(80);
+        }
+        Some("gdrive-free") => {
+            if normalized.max_bytes.is_none() {
+                normalized.max_bytes = Some(GOOGLE_DRIVE_SAFE_CAP_BYTES);
             }
             if normalized.warn_percent.is_none() {
                 normalized.warn_percent = Some(80);

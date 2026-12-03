@@ -1,6 +1,7 @@
 use crate::cli::{
     compute_child_proxy_env, install_bundled_cli_atomic, resolve_writable_cwd,
-    resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, DEFAULT_NO_PROXY,
+    resolve_writable_cwd_with_fallbacks, run_git_checked, run_huma_json_with_env,
+    strip_ansi_escapes, DEFAULT_NO_PROXY,
 };
 use crate::commands::{
     build_navigate_event, canonicalize_reveal_target, validate_external_http_url,
@@ -35,15 +36,17 @@ use crate::tray::{
 };
 use crate::{decide_window_close_action, WindowCloseAction};
 use crate::remotes::{
-    build_remote_quota_args, build_remote_rotate_args, infer_provider_hint, list_remotes_sync,
-    normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote,
+    build_mount_google_drive_command, build_remote_quota_args, build_remote_rotate_args,
+    infer_provider_hint, list_remotes_sync, mount_google_drive_oauth,
+    normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote, upsert_remote_sync,
     validate_and_normalize_quota_policy, UpsertRemoteParams,
 };
 use crate::sessions::{get_session_detail, list_projects_sync};
 use crate::types::{
-    ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
-    RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult, UpdatePhase,
-    CLOUDFLARE_R2_SAFE_CAP_BYTES,
+    ConfigPatch, DesktopPrefs, MountGoogleDriveOauthInput, NavigateEvent, PermissionGrantState,
+    PermissionPane, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult,
+    UpdatePhase, UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+    GOOGLE_DRIVE_SAFE_CAP_BYTES,
 };
 use crate::updater::{
     aggregate_multi_version_changelog, apply_mirror_prefix, build_linux_appimage_relaunch_script,
@@ -1304,20 +1307,8 @@ async fn local_folder_remote_refuses_bare_init_on_non_empty_dir() {
             mode: "add".to_string(),
             provider: "local-folder".to_string(),
             url: non_empty_dir.to_string_lossy().into_owned(),
-            set_as_default: None,
-            endpoint: None,
-            region: None,
-            account_id: None,
-            access_key_id: None,
-            secret_access_key: None,
-            session_token: None,
-            username: None,
-            password: None,
-            bearer_token: None,
-            encryption_passphrase: None,
-            clear_encryption: None,
             init_local_bare_repo: Some(true),
-            quota: None,
+            ..Default::default()
         },
     )
     .await
@@ -2981,4 +2972,622 @@ fn macos_bundle_icon_cache_refresh_touches_bundle_and_runs_lsregister() {
         !sym_log.exists(),
         "symlink app bundle must be refused by icon cache refresh"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Google Drive (gdrive://) Remotes, 0600 Credentials, Quota & OAuth Security
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gdrive_url_normalization_provider_hint_and_traversal_guards() {
+    assert_eq!(infer_provider_hint("gdrive", "gdrive://HumaSync", None), "gdrive");
+    assert_eq!(
+        infer_provider_hint("gdrive", "gdrive://appDataFolder", None),
+        "gdrive"
+    );
+
+    // Valid folder, nested folder, appDataFolder, and folder/<id> forms
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "HumaSync").unwrap(),
+        "gdrive://HumaSync"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "  gdrive://HumaSync/  ").unwrap(),
+        "gdrive://HumaSync"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "Backups/Huma/v2/").unwrap(),
+        "gdrive://Backups/Huma/v2"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "gdrive://My Backups/Huma").unwrap(),
+        "gdrive://My Backups/Huma"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "appDataFolder").unwrap(),
+        "gdrive://appDataFolder"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "gdrive://appDataFolder/").unwrap(),
+        "gdrive://appDataFolder"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "gdrive://appDataFolder/sub/").unwrap(),
+        "gdrive://appDataFolder/sub"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "folder/1AbCdEfGh_123-xyz").unwrap(),
+        "gdrive://folder/1AbCdEfGh_123-xyz"
+    );
+    assert_eq!(
+        normalize_remote_url_for_provider("gdrive", "gdrive://folder/1AbCdEfGh_123-xyz/huma/")
+            .unwrap(),
+        "gdrive://folder/1AbCdEfGh_123-xyz/huma"
+    );
+
+    // Rejection of empty, traversal (.. / .), missing folder ID, wrong schemes, backslashes, control chars
+    for bad in [
+        "",
+        "   ",
+        "gdrive://",
+        "gdrive:///",
+        "gdrive://folder",
+        "gdrive://folder/",
+        "gdrive://folder/-bad-id",
+        "gdrive://folder/bad id with space",
+        "../secret",
+        "gdrive://../secret",
+        "gdrive://HumaSync/../other",
+        "gdrive://HumaSync/..",
+        "gdrive://HumaSync/.",
+        "gdrive://HumaSync//nested",
+        "gdrive://HumaSync\\nested",
+        "https://drive.google.com/drive/folders/123",
+        "-evil-flag",
+        "HumaSync\n",
+        "HumaSync\r",
+        "HumaSync\0",
+        "HumaSync\x07bell",
+    ] {
+        let err = normalize_remote_url_for_provider("gdrive", bad)
+            .expect_err(&format!("expected invalid gdrive URL to fail: {bad:?}"));
+        assert_eq!(err.code, "INVALID_INPUT", "bad gdrive URL: {bad:?}");
+    }
+}
+
+#[test]
+fn gdrive_upsert_remote_sync_stores_0600_creds_without_leakage_and_preserves_refresh_token() {
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+
+    // 1. Add a Google Drive remote with OAuth tokens & E2EE passphrase
+    let added = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive-main".to_string(),
+            mode: "add".to_string(),
+            provider: "gdrive".to_string(),
+            url: "HumaSync/".to_string(),
+            set_as_default: Some(true),
+            client_id: Some("123456.apps.googleusercontent.com".to_string()),
+            client_secret: Some("GOCSPX-super-secret-value".to_string()),
+            refresh_token: Some("1//0g-REFRESH-TOKEN-SECRET".to_string()),
+            access_token: Some("ya29.ACCESS-TOKEN-SECRET".to_string()),
+            account_email: Some("alice@example.com".to_string()),
+            root_folder_id: Some("1RootFolderIdXYZ".to_string()),
+            encryption_passphrase: Some("e2ee-gdrive-passphrase".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("upsert_remote_sync add gdrive");
+
+    assert_eq!(added.name, "gdrive-main");
+    assert_eq!(added.kind, "gdrive");
+    assert_eq!(added.provider_hint, "gdrive");
+    assert_eq!(added.url, "gdrive://HumaSync");
+    assert!(added.has_stored_credentials);
+    assert!(added.has_encryption_passphrase);
+    assert!(added.is_default);
+
+    // 2. Verify strict 0600 permissions on credentials.json
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&paths.credentials_path)
+            .expect("stat credentials.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "credentials.json MUST have strict 0600 mode");
+    }
+
+    // 3. Verify ZERO secret leakage into config.json or list_remotes_sync
+    let config_raw = fs::read_to_string(&paths.config_path).expect("read config.json");
+    let listed = list_remotes_sync(&paths).expect("list remotes");
+    let listed_raw = serde_json::to_string(&listed).expect("serialize listed remotes");
+
+    for secret in [
+        "GOCSPX-super-secret-value",
+        "1//0g-REFRESH-TOKEN-SECRET",
+        "ya29.ACCESS-TOKEN-SECRET",
+        "e2ee-gdrive-passphrase",
+        "123456.apps.googleusercontent.com",
+    ] {
+        assert!(
+            !config_raw.contains(secret),
+            "config.json MUST NOT contain secret {secret}"
+        );
+        assert!(
+            !listed_raw.contains(secret),
+            "list_remotes_sync MUST NOT expose secret {secret}"
+        );
+    }
+
+    // Unknown top-level fields in config.json MUST be preserved
+    let cfg_val: Value = serde_json::from_str(&config_raw).unwrap();
+    assert_eq!(cfg_val["unknownTopLevelObject"]["nestedKey"], 42);
+    assert_eq!(cfg_val["remotes"]["gdrive-main"]["kind"], "gdrive");
+    assert_eq!(cfg_val["remotes"]["gdrive-main"]["url"], "gdrive://HumaSync");
+
+    // Seed accessTokenExpiresAt into credentials.json to verify preservation rules on edit
+    let mut seeded = load_credentials(&paths).expect("load creds");
+    if let Some(StoredRemoteCredential::Gdrive {
+        access_token_expires_at,
+        ..
+    }) = seeded.remotes.get_mut("gdrive-main")
+    {
+        *access_token_expires_at = Some("2026-12-03T18:00:00.000Z".to_string());
+    }
+    save_credentials(&paths, &seeded).expect("save seeded creds");
+
+    // Verify camelCase keys in credentials.json on disk
+    let creds_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.credentials_path).unwrap()).unwrap();
+    let gdrive_disk = &creds_disk["remotes"]["gdrive-main"];
+    assert_eq!(gdrive_disk["kind"], "gdrive");
+    assert_eq!(gdrive_disk["clientId"], "123456.apps.googleusercontent.com");
+    assert_eq!(gdrive_disk["clientSecret"], "GOCSPX-super-secret-value");
+    assert_eq!(gdrive_disk["refreshToken"], "1//0g-REFRESH-TOKEN-SECRET");
+    assert_eq!(gdrive_disk["accessToken"], "ya29.ACCESS-TOKEN-SECRET");
+    assert_eq!(
+        gdrive_disk["accessTokenExpiresAt"],
+        "2026-12-03T18:00:00.000Z"
+    );
+    assert_eq!(gdrive_disk["accountEmail"], "alice@example.com");
+    assert_eq!(gdrive_disk["rootFolderId"], "1RootFolderIdXYZ");
+
+    // 4. Edit URL & passphrase WITHOUT re-entering OAuth secrets -> existing refresh_token & client_secret MUST be preserved!
+    let edited_url_only = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive-main".to_string(),
+            mode: "edit".to_string(),
+            provider: "gdrive".to_string(),
+            url: "gdrive://Backups/Huma".to_string(),
+            encryption_passphrase: Some("updated-passphrase".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("edit gdrive URL only");
+    assert_eq!(edited_url_only.url, "gdrive://Backups/Huma");
+    assert!(edited_url_only.has_stored_credentials);
+    assert!(edited_url_only.has_encryption_passphrase);
+
+    let after_edit_creds = load_credentials(&paths).expect("reload creds after URL edit");
+    match after_edit_creds.remotes.get("gdrive-main") {
+        Some(StoredRemoteCredential::Gdrive {
+            client_id,
+            client_secret,
+            refresh_token,
+            access_token,
+            access_token_expires_at,
+            account_email,
+            root_folder_id,
+            ..
+        }) => {
+            assert_eq!(
+                client_id.as_deref(),
+                Some("123456.apps.googleusercontent.com")
+            );
+            assert_eq!(client_secret.as_deref(), Some("GOCSPX-super-secret-value"));
+            assert_eq!(refresh_token.as_deref(), Some("1//0g-REFRESH-TOKEN-SECRET"));
+            assert_eq!(access_token.as_deref(), Some("ya29.ACCESS-TOKEN-SECRET"));
+            assert_eq!(
+                access_token_expires_at.as_deref(),
+                Some("2026-12-03T18:00:00.000Z")
+            );
+            assert_eq!(account_email.as_deref(), Some("alice@example.com"));
+            assert_eq!(root_folder_id.as_deref(), Some("1RootFolderIdXYZ"));
+        }
+        other => panic!("expected preserved Gdrive credential, got {other:?}"),
+    }
+
+    // 5. Partial edit updating ONLY account_email merges cleanly and preserves refresh_token & expiry
+    let _ = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive-main".to_string(),
+            mode: "edit".to_string(),
+            provider: "gdrive".to_string(),
+            url: "gdrive://Backups/Huma".to_string(),
+            account_email: Some("bob@example.com".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("edit gdrive email");
+    let merged_creds = load_credentials(&paths).expect("reload merged creds");
+    match merged_creds.remotes.get("gdrive-main") {
+        Some(StoredRemoteCredential::Gdrive {
+            client_secret,
+            refresh_token,
+            access_token_expires_at,
+            account_email,
+            ..
+        }) => {
+            assert_eq!(client_secret.as_deref(), Some("GOCSPX-super-secret-value"));
+            assert_eq!(refresh_token.as_deref(), Some("1//0g-REFRESH-TOKEN-SECRET"));
+            assert_eq!(
+                access_token_expires_at.as_deref(),
+                Some("2026-12-03T18:00:00.000Z")
+            );
+            assert_eq!(account_email.as_deref(), Some("bob@example.com"));
+        }
+        other => panic!("expected merged Gdrive credential, got {other:?}"),
+    }
+
+    // 6. has_remote_credentials for gdrive requires non-empty refresh_token, access_token, or client_id (or encryption)
+    let mut meta_only_creds = CredentialsFile::default();
+    meta_only_creds.remotes.insert(
+        "meta-only".to_string(),
+        StoredRemoteCredential::Gdrive {
+            client_id: Some("   ".to_string()),
+            client_secret: None,
+            refresh_token: None,
+            access_token: None,
+            access_token_expires_at: None,
+            account_email: Some("only-email@example.com".to_string()),
+            root_folder_id: Some("folder123".to_string()),
+            encryption_passphrase: None,
+        },
+    );
+    assert!(
+        !has_remote_credentials(&meta_only_creds, "meta-only"),
+        "gdrive entry without refresh_token/access_token/client_id must report false"
+    );
+    meta_only_creds.remotes.insert(
+        "cid-only".to_string(),
+        StoredRemoteCredential::Gdrive {
+            client_id: Some("cid.apps.googleusercontent.com".to_string()),
+            client_secret: None,
+            refresh_token: None,
+            access_token: None,
+            access_token_expires_at: None,
+            account_email: None,
+            root_folder_id: None,
+            encryption_passphrase: None,
+        },
+    );
+    assert!(has_remote_credentials(&meta_only_creds, "cid-only"));
+}
+
+#[test]
+fn gdrive_free_quota_preset_and_report_deserialization_without_r2_class_ops() {
+    assert_eq!(GOOGLE_DRIVE_FREE_STORAGE_BYTES, 15_000_000_000);
+    assert_eq!(GOOGLE_DRIVE_SAFE_CAP_BYTES, 14_000_000_000);
+
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+
+    // Add a gdrive remote and apply "gdrive-free" preset via set_remote_quota_sync
+    let _ = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive".to_string(),
+            mode: "add".to_string(),
+            provider: "gdrive".to_string(),
+            url: "gdrive://HumaSync".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("add gdrive remote");
+
+    let policy = set_remote_quota_sync(
+        &paths,
+        "gdrive",
+        &RemoteQuotaPolicy {
+            preset: Some("gdrive-free".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("set gdrive-free quota");
+
+    assert_eq!(policy.preset.as_deref(), Some("gdrive-free"));
+    assert_eq!(policy.max_bytes, Some(GOOGLE_DRIVE_SAFE_CAP_BYTES));
+    assert_eq!(policy.warn_percent, Some(80));
+    assert_eq!(policy.on_exceed.as_deref(), Some("rotate"));
+    let rot = policy.rotate.as_ref().expect("gdrive-free rotate defaults");
+    assert_eq!(rot.compact_bundles, Some(true));
+    assert_eq!(rot.keep_recent_bundles, Some(2));
+    assert_eq!(rot.prune_orphan_blobs, Some(true));
+    assert_eq!(rot.evict_oldest_blobs, Some(false));
+    assert_eq!(rot.target_percent, Some(80));
+
+    // Verify persistence and round-trip in list_remotes_sync
+    let listed = list_remotes_sync(&paths).expect("list remotes");
+    let gdrive_remote = listed
+        .remotes
+        .iter()
+        .find(|r| r.name == "gdrive")
+        .expect("gdrive remote listed");
+    assert_eq!(gdrive_remote.quota.as_ref(), Some(&policy));
+
+    // Deserialize a Google Drive RemoteQuotaReport JSON WITHOUT classALimitMonthly / classBLimitMonthly!
+    let gdrive_report_json = json!({
+        "remoteName": "gdrive",
+        "remoteUrl": "gdrive://HumaSync",
+        "kind": "gdrive",
+        "supported": true,
+        "measuredAt": "2026-12-03T14:00:00.000Z",
+        "manifestGeneration": 3,
+        "totalUsedBytes": 750_000_000u64,
+        "bundlesBytes": 250_000_000u64,
+        "bundleCount": 2,
+        "activeBundlesBytes": 200_000_000u64,
+        "supersededBundlesBytes": 50_000_000u64,
+        "supersededBundleCount": 1,
+        "blobsBytes": 499_900_000u64,
+        "blobCount": 8,
+        "referencedBlobsBytes": 450_000_000u64,
+        "orphanBlobsBytes": 49_900_000u64,
+        "orphanBlobCount": 1,
+        "manifestBytes": 100_000u64,
+        "reclaimableBytes": 99_900_000u64,
+        "activeRefCount": 1,
+        "freeTier": {
+            "provider": "google-drive",
+            "storageLimitBytes": GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+            "safeRecommendedCapBytes": GOOGLE_DRIVE_SAFE_CAP_BYTES,
+            "usagePercent": 5.0
+        },
+        "policy": {
+            "preset": "gdrive-free",
+            "maxBytes": GOOGLE_DRIVE_SAFE_CAP_BYTES,
+            "warnPercent": 80,
+            "onExceed": "rotate"
+        },
+        "capUsagePercent": 5.36,
+        "overWarning": false,
+        "overCap": false,
+        "unfetchedRefs": []
+    });
+
+    let report: RemoteQuotaReport = serde_json::from_value(gdrive_report_json)
+        .expect("Google Drive RemoteQuotaReport without R2 Class A/B fields MUST deserialize");
+    assert_eq!(report.kind, "gdrive");
+    let free = report.free_tier.as_ref().expect("google-drive freeTier");
+    assert_eq!(free.provider, "google-drive");
+    assert_eq!(free.storage_limit_bytes, GOOGLE_DRIVE_FREE_STORAGE_BYTES);
+    assert_eq!(free.safe_recommended_cap_bytes, GOOGLE_DRIVE_SAFE_CAP_BYTES);
+    assert_eq!(free.class_a_limit_monthly, None);
+    assert_eq!(free.class_b_limit_monthly, None);
+
+    // Reserialized JSON omits absent classALimitMonthly / classBLimitMonthly
+    let reserialized = serde_json::to_value(&report).unwrap();
+    assert!(reserialized["freeTier"].get("classALimitMonthly").is_none());
+    assert!(reserialized["freeTier"].get("classBLimitMonthly").is_none());
+}
+
+#[test]
+fn gdrive_oauth_command_builder_enforces_env_only_secrets_and_validation() {
+    // 1. Default folder & remote name, secrets strictly in env (NEVER argv)
+    let spec = build_mount_google_drive_command(&MountGoogleDriveOauthInput {
+        remote_name: None,
+        folder: None,
+        app_data: Some(false),
+        client_id: Some("cid-123.apps.googleusercontent.com".to_string()),
+        client_secret: Some("GOCSPX-top-secret".to_string()),
+        relogin: Some(true),
+        passphrase: Some("my-e2ee-passphrase".to_string()),
+        apply_free_tier_cap: Some(true),
+    })
+    .expect("build default gdrive mount command");
+
+    assert_eq!(spec.remote_name, "origin");
+    assert_eq!(spec.folder, "HumaSync");
+    assert_eq!(
+        spec.args,
+        vec![
+            "remote",
+            "mount-gdrive",
+            "HumaSync",
+            "--name",
+            "origin",
+            "--client-id",
+            "cid-123.apps.googleusercontent.com",
+            "--relogin",
+            "--preset",
+            "gdrive-free",
+        ]
+    );
+    assert!(
+        !spec.args.iter().any(|a| a.contains("GOCSPX-top-secret")),
+        "client_secret MUST NEVER appear in CLI argv"
+    );
+    assert!(
+        !spec.args.iter().any(|a| a.contains("my-e2ee-passphrase")),
+        "passphrase MUST NEVER appear in CLI argv"
+    );
+    assert_eq!(
+        spec.env,
+        vec![
+            (
+                "HUMA_GDRIVE_CLIENT_SECRET".to_string(),
+                "GOCSPX-top-secret".to_string()
+            ),
+            (
+                "HUMA_REMOTE_PASSPHRASE".to_string(),
+                "my-e2ee-passphrase".to_string()
+            ),
+        ]
+    );
+
+    // 2. appDataFolder mode omits positional folder and passes --app-data
+    let app_data_spec = build_mount_google_drive_command(&MountGoogleDriveOauthInput {
+        remote_name: Some("backup".to_string()),
+        folder: None,
+        app_data: Some(true),
+        ..Default::default()
+    })
+    .expect("build appDataFolder command");
+    assert_eq!(app_data_spec.remote_name, "backup");
+    assert_eq!(app_data_spec.folder, "appDataFolder");
+    assert_eq!(
+        app_data_spec.args,
+        vec!["remote", "mount-gdrive", "--name", "backup", "--app-data"]
+    );
+    assert!(app_data_spec.env.is_empty());
+
+    // 3. Reject control chars / flag injection in remote_name, folder, client_id, client_secret, passphrase
+    for bad in [
+        MountGoogleDriveOauthInput {
+            remote_name: Some("--evil".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            folder: Some("HumaSync/../escape".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            folder: Some("HumaSync\n".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            client_id: Some("--flag".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            client_id: Some("cid\nnewline".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            client_secret: Some("sec\r\n".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            client_secret: Some("sec\0nul".to_string()),
+            ..Default::default()
+        },
+        MountGoogleDriveOauthInput {
+            passphrase: Some("pass\nword".to_string()),
+            ..Default::default()
+        },
+    ] {
+        let err = build_mount_google_drive_command(&bad)
+            .expect_err("invalid mount_google_drive_oauth input MUST be rejected");
+        assert_eq!(err.code, "INVALID_INPUT");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mount_google_drive_oauth_passes_secrets_via_env_strips_ansi_and_enforces_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+
+    // Pre-register the gdrive remote in config.json (simulating what `huma remote mount-gdrive` writes)
+    let _ = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive-oauth".to_string(),
+            mode: "add".to_string(),
+            provider: "gdrive".to_string(),
+            url: "gdrive://HumaSync".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect("seed gdrive remote");
+
+    // Create a fake bundled CLI under resource_dir/bin/huma (100% isolated, no env var mutation)
+    let res_dir = tmp.path().join("resources");
+    let bin_dir = res_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let argv_log = tmp.path().join("argv.log");
+    let env_log = tmp.path().join("env.log");
+    let fake_huma = bin_dir.join("huma");
+
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "{argv}"
+printf 'SECRET=%s\nPASS=%s\n' "$HUMA_GDRIVE_CLIENT_SECRET" "$HUMA_REMOTE_PASSPHRASE" > "{env}"
+printf '{{"folder":"HumaSync","accountEmail":"tester@gmail.com","authenticatedViaBrowser":true,"message":"\\u001b[32mMounted Google Drive\\u001b[0m"}}\n'
+"#,
+        argv = argv_log.display(),
+        env = env_log.display()
+    );
+    fs::write(&fake_huma, script).unwrap();
+    fs::set_permissions(&fake_huma, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let resp = mount_google_drive_oauth(
+        &paths,
+        Some(res_dir.clone()),
+        MountGoogleDriveOauthInput {
+            remote_name: Some("gdrive-oauth".to_string()),
+            folder: Some("HumaSync".to_string()),
+            app_data: Some(false),
+            client_id: Some("cid-test.apps.googleusercontent.com".to_string()),
+            client_secret: Some("GOCSPX-env-only-secret".to_string()),
+            relogin: Some(false),
+            passphrase: Some("env-only-passphrase".to_string()),
+            apply_free_tier_cap: Some(true),
+        },
+    )
+    .await
+    .expect("mount_google_drive_oauth succeeds");
+
+    assert_eq!(resp.remote.name, "gdrive-oauth");
+    assert_eq!(resp.remote.kind, "gdrive");
+    assert_eq!(resp.remote.provider_hint, "gdrive");
+    assert!(resp.remote.has_encryption_passphrase);
+    assert_eq!(
+        resp.remote.quota.as_ref().and_then(|q| q.preset.as_deref()),
+        Some("gdrive-free")
+    );
+    assert_eq!(resp.folder, "HumaSync");
+    assert_eq!(resp.account_email.as_deref(), Some("tester@gmail.com"));
+    assert!(resp.authenticated_via_browser);
+    assert_eq!(resp.message, "Mounted Google Drive");
+    assert!(!resp.message.contains('\x1b'));
+
+    // Verify argv NEVER contained either secret, while child env received BOTH!
+    let logged_argv = fs::read_to_string(&argv_log).expect("read argv log");
+    assert!(!logged_argv.contains("GOCSPX-env-only-secret"));
+    assert!(!logged_argv.contains("env-only-passphrase"));
+    assert!(logged_argv.contains("mount-gdrive"));
+    assert!(logged_argv.contains("--preset"));
+    assert!(logged_argv.contains("gdrive-free"));
+
+    let logged_env = fs::read_to_string(&env_log).expect("read env log");
+    assert!(logged_env.contains("SECRET=GOCSPX-env-only-secret"));
+    assert!(logged_env.contains("PASS=env-only-passphrase"));
+
+    // Verify run_huma_json_with_env enforces timeout cleanly without hanging
+    let slow_res = tmp.path().join("slow-resources");
+    let slow_bin_dir = slow_res.join("bin");
+    fs::create_dir_all(&slow_bin_dir).unwrap();
+    let slow_huma = slow_bin_dir.join("huma");
+    fs::write(&slow_huma, "#!/bin/sh\nsleep 10\n").unwrap();
+    fs::set_permissions(&slow_huma, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let timeout_err = run_huma_json_with_env(
+        paths.clone(),
+        Some(slow_res),
+        vec!["remote".to_string(), "mount-gdrive".to_string()],
+        vec![],
+        Duration::from_millis(150),
+    )
+    .await
+    .expect_err("slow CLI must time out");
+    assert_eq!(timeout_err.code, "CLI_TIMEOUT");
 }

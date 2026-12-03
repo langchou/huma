@@ -9,7 +9,9 @@ use crate::types::{InstallBundledCliResponse, ToolAvailabilityResponse};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
 
 pub const DEFAULT_NO_PROXY: &str = "127.0.0.1,localhost,::1,.local";
 
@@ -186,16 +188,17 @@ pub fn compute_child_proxy_env(
     injected
 }
 
-fn configure_cmd_env(
-    cmd: &mut Command,
+fn collect_cmd_env_pairs(
     extra_bin_dir: Option<&Path>,
     config_proxy: Option<&str>,
-) {
-    cmd.env("NO_COLOR", "1")
-        .env("FORCE_COLOR", "0")
-        .env("WRANGLER_SEND_METRICS", "false")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("PATH", build_enriched_path(extra_bin_dir));
+) -> Vec<(String, String)> {
+    let mut env_pairs = vec![
+        ("NO_COLOR".to_string(), "1".to_string()),
+        ("FORCE_COLOR".to_string(), "0".to_string()),
+        ("WRANGLER_SEND_METRICS".to_string(), "false".to_string()),
+        ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string()),
+        ("PATH".to_string(), build_enriched_path(extra_bin_dir)),
+    ];
 
     let current_env: Vec<(String, String)> = std::env::vars().collect();
     let valid_config_proxy = config_proxy.and_then(crate::updater::sanitize_proxy_url);
@@ -213,9 +216,20 @@ fn configure_cmd_env(
             None
         };
 
-    for (key, val) in
-        compute_child_proxy_env(&current_env, valid_config_proxy.as_deref(), system_proxy.as_deref())
-    {
+    env_pairs.extend(compute_child_proxy_env(
+        &current_env,
+        valid_config_proxy.as_deref(),
+        system_proxy.as_deref(),
+    ));
+    env_pairs
+}
+
+fn configure_cmd_env(
+    cmd: &mut Command,
+    extra_bin_dir: Option<&Path>,
+    config_proxy: Option<&str>,
+) {
+    for (key, val) in collect_cmd_env_pairs(extra_bin_dir, config_proxy) {
         cmd.env(key, val);
     }
 
@@ -341,6 +355,131 @@ pub async fn run_huma_json(
     })
     .await
     .map_err(|e| IpcError::internal(format!("Background CLI task failed: {e}")))?
+}
+
+/// Runs `huma --home <home> --json <args...>` with extra child-process environment variables
+/// (for passing secrets such as `HUMA_GDRIVE_CLIENT_SECRET` / `HUMA_REMOTE_PASSPHRASE` without
+/// ever exposing them in CLI argv) and enforces an upper-bound execution timeout.
+pub async fn run_huma_json_with_env(
+    paths: HumaPaths,
+    resource_dir: Option<PathBuf>,
+    args: Vec<String>,
+    extra_env: Vec<(String, String)>,
+    timeout: Duration,
+) -> IpcResult<Value> {
+    let paths_for_prep = paths.clone();
+    let res_for_prep = resource_dir.clone();
+    let (bin, cwd, base_env) = tokio::task::spawn_blocking(move || -> IpcResult<_> {
+        let bin = resolve_huma_cli(res_for_prep.as_deref()).ok_or_else(|| {
+            IpcError::new(
+                "CLI_NOT_FOUND",
+                "Could not locate the `huma` CLI binary (neither bundled nor on PATH).",
+            )
+        })?;
+        let cwd = resolve_writable_cwd(&paths_for_prep);
+        let config_proxy = read_configured_proxy(&paths_for_prep);
+        let base_env = collect_cmd_env_pairs(bin.parent(), config_proxy.as_deref());
+        Ok((bin, cwd, base_env))
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("CLI preparation task failed: {e}")))??;
+
+    let mut full_args: Vec<String> = Vec::with_capacity(args.len() + 3);
+    full_args.push("--home".to_string());
+    full_args.push(paths.home.to_string_lossy().into_owned());
+    full_args.push("--json".to_string());
+    full_args.extend(args.iter().cloned());
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(&full_args)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    for (key, val) in base_env {
+        cmd.env(key, val);
+    }
+    for (key, val) in extra_env {
+        cmd.env(key, val);
+    }
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        IpcError::with_detail(
+            "CLI_SPAWN_ERROR",
+            format!("Failed to execute {}", bin.display()),
+            e.to_string(),
+        )
+    })?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(wait_res) => wait_res.map_err(|e| {
+            IpcError::with_detail(
+                "CLI_SPAWN_ERROR",
+                format!("Failed waiting for {}", bin.display()),
+                e.to_string(),
+            )
+        })?,
+        Err(_) => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(IpcError::new(
+                "CLI_TIMEOUT",
+                format!(
+                    "Timed out after {}s waiting for huma {}",
+                    timeout.as_secs(),
+                    args.join(" ")
+                ),
+            ));
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let out = CliOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    };
+
+    if out.exit_code != 0 {
+        return Err(format_cli_error(&args, &out));
+    }
+
+    parse_json_stdout(&out.stdout).ok_or_else(|| {
+        let cleaned = strip_ansi_escapes(&out.stdout);
+        IpcError::with_detail(
+            "PARSE_ERROR",
+            format!("huma {} returned invalid JSON output", args.join(" ")),
+            cleaned.chars().take(400).collect::<String>(),
+        )
+    })
 }
 
 /// Runs `huma <args> --json` and parses JSON stdout even if the process returns a non-zero exit code

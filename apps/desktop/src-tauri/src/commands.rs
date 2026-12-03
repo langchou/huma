@@ -30,7 +30,8 @@ use crate::types::{
     DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, GitCommitDetailResponse,
     GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
     InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
-    MountCloudflareOauthResponse, NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
+    MountCloudflareOauthResponse, MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse,
+    NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
     PermissionPane, PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy,
     RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
     SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
@@ -814,6 +815,12 @@ pub async fn upsert_remote(
     username: Option<String>,
     password: Option<String>,
     bearer_token: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    refresh_token: Option<String>,
+    access_token: Option<String>,
+    account_email: Option<String>,
+    root_folder_id: Option<String>,
     encryption_passphrase: Option<String>,
     clear_encryption: Option<bool>,
     init_local_bare_repo: Option<bool>,
@@ -837,6 +844,12 @@ pub async fn upsert_remote(
             username,
             password,
             bearer_token,
+            client_id,
+            client_secret,
+            refresh_token,
+            access_token,
+            account_email,
+            root_folder_id,
             encryption_passphrase,
             clear_encryption,
             init_local_bare_repo,
@@ -908,6 +921,14 @@ pub async fn mount_cloudflare_oauth(
         quota,
     )
     .await
+}
+
+#[tauri::command]
+pub async fn mount_google_drive_oauth(
+    state: State<'_, AppState>,
+    input: MountGoogleDriveOauthInput,
+) -> IpcResult<MountGoogleDriveOauthResponse> {
+    remotes::mount_google_drive_oauth(&state.paths, state.resource_dir.clone(), input).await
 }
 
 #[tauri::command]

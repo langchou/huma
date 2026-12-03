@@ -558,6 +558,25 @@ pub enum StoredRemoteCredential {
         #[serde(skip_serializing_if = "Option::is_none")]
         encryption_passphrase: Option<String>,
     },
+    #[serde(rename = "gdrive", rename_all = "camelCase")]
+    Gdrive {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_token_expires_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_email: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_folder_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encryption_passphrase: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,8 +629,26 @@ pub fn save_credentials(paths: &HumaPaths, creds: &CredentialsFile) -> IpcResult
     write_json_atomic(&paths.credentials_path, &val, 0o600)
 }
 
+fn has_non_empty_str(opt: &Option<String>) -> bool {
+    opt.as_deref().is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn has_remote_credentials(creds: &CredentialsFile, remote_name: &str) -> bool {
-    creds.remotes.contains_key(remote_name) || has_remote_encryption(creds, remote_name)
+    let has_transport_creds = match creds.remotes.get(remote_name) {
+        Some(StoredRemoteCredential::Gdrive {
+            client_id,
+            refresh_token,
+            access_token,
+            ..
+        }) => {
+            has_non_empty_str(refresh_token)
+                || has_non_empty_str(access_token)
+                || has_non_empty_str(client_id)
+        }
+        Some(_) => true,
+        None => false,
+    };
+    has_transport_creds || has_remote_encryption(creds, remote_name)
 }
 
 pub fn has_remote_encryption(creds: &CredentialsFile, remote_name: &str) -> bool {
@@ -630,6 +667,10 @@ pub fn has_remote_encryption(creds: &CredentialsFile, remote_name: &str) -> bool
         | Some(StoredRemoteCredential::S3 {
             encryption_passphrase: Some(p),
             ..
+        })
+        | Some(StoredRemoteCredential::Gdrive {
+            encryption_passphrase: Some(p),
+            ..
         }) => !p.trim().is_empty(),
         _ => false,
     }
@@ -646,6 +687,10 @@ pub fn clear_remote_credentials(paths: &HumaPaths, remote_name: &str) -> IpcResu
             ..
         })
         | Some(StoredRemoteCredential::S3 {
+            encryption_passphrase: Some(p),
+            ..
+        })
+        | Some(StoredRemoteCredential::Gdrive {
             encryption_passphrase: Some(p),
             ..
         }) => !p.trim().is_empty(),
