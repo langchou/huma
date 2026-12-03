@@ -19,6 +19,7 @@ pub struct AppBootstrap {
     pub locale: String,
     pub saved_language: Option<String>,
     pub close_to_tray: bool,
+    pub onboarding_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +79,8 @@ pub struct DesktopPrefs {
     pub daemon_user_stopped: bool,
     #[serde(default)]
     pub language_fallback: Option<String>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 fn default_true() -> bool {
@@ -90,6 +93,7 @@ impl Default for DesktopPrefs {
             close_to_tray: true,
             daemon_user_stopped: false,
             language_fallback: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -543,4 +547,103 @@ pub struct NavigateEvent {
     pub tab: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_update_modal: Option<bool>,
+}
+
+// ---------------------------------------------------------------------------
+// 3.8 Permissions & First-Run Onboarding
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionGrantState {
+    Granted,
+    NotGranted,
+    NotApplicable,
+}
+
+impl PermissionGrantState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::NotGranted => "not_granted",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionPane {
+    FullDiskAccess,
+    LoginItems,
+    PrivacySecurity,
+}
+
+impl PermissionPane {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FullDiskAccess => "fullDiskAccess",
+            Self::LoginItems => "loginItems",
+            Self::PrivacySecurity => "privacySecurity",
+        }
+    }
+
+    pub fn macos_settings_url(self) -> &'static str {
+        match self {
+            Self::FullDiskAccess => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            }
+            Self::LoginItems => {
+                "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+            }
+            Self::PrivacySecurity => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectoryAccessEntry {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub status: String, // "readable" | "permission_denied" | "not_found"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsStatusReport {
+    pub platform: String, // "macos" | "windows" | "linux"
+    pub onboarding_completed: bool,
+    pub full_disk_access: String, // "granted" | "not_granted" | "not_applicable"
+    pub login_item_enabled: bool,
+    pub any_directory_denied: bool,
+    pub directories: Vec<DirectoryAccessEntry>,
+    pub requested_auxiliary_permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPermissionSettingsResponse {
+    pub opened: bool,
+    pub pane: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompleteOnboardingResponse {
+    pub onboarding_completed: bool,
+    pub initialized: bool,
+    pub daemon_started: bool,
+    pub autostart_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetOnboardingResponse {
+    pub onboarding_completed: bool,
 }

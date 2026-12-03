@@ -306,6 +306,28 @@ pub fn save_desktop_prefs(paths: &HumaPaths, prefs: &DesktopPrefs) -> IpcResult<
     write_json_atomic(&paths.desktop_prefs_path, &val, 0o644)
 }
 
+/// Persists onboarding completion and the user's explicit background-daemon opt-in choice
+/// atomically into `desktop-prefs.json`, preserving all other desktop preferences.
+pub fn persist_onboarding_completed(
+    paths: &HumaPaths,
+    start_daemon: bool,
+) -> IpcResult<DesktopPrefs> {
+    let mut prefs = load_desktop_prefs(paths);
+    prefs.onboarding_completed = true;
+    prefs.daemon_user_stopped = !start_daemon;
+    save_desktop_prefs(paths, &prefs)?;
+    Ok(prefs)
+}
+
+/// Resets `onboarding_completed` back to `false` so the user can re-open the onboarding
+/// guide from Settings without disturbing other saved desktop preferences.
+pub fn persist_onboarding_reset(paths: &HumaPaths) -> IpcResult<DesktopPrefs> {
+    let mut prefs = load_desktop_prefs(paths);
+    prefs.onboarding_completed = false;
+    save_desktop_prefs(paths, &prefs)?;
+    Ok(prefs)
+}
+
 // ---------------------------------------------------------------------------
 // Language / Locale
 // ---------------------------------------------------------------------------

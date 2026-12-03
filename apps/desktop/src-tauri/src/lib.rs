@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod error;
 pub mod git;
 pub mod paths;
+pub mod permissions;
 pub mod remotes;
 pub mod sessions;
 pub mod tray;
@@ -17,6 +18,7 @@ mod tests;
 use crate::config::load_desktop_prefs;
 use crate::daemon::{get_daemon_status_sync, start_daemon};
 use crate::paths::HumaPaths;
+use crate::permissions::should_auto_start_daemon;
 use crate::tray::{refresh_tray_menu, setup_tray, show_main_window};
 use crate::types::UpdatePhase;
 use crate::updater::{cleanup_retired_bundles_on_boot, UpdatePreferences, UpdaterManager};
@@ -148,13 +150,14 @@ pub fn run() {
                 eprintln!("warning: failed to initialize system tray: {err}");
             }
 
-            // 3. Auto-start daemon on app launch unless user explicitly stopped it
+            // 3. Auto-start daemon on app launch ONLY after onboarding is completed,
+            //    Huma is initialized, and the user has not explicitly stopped it.
             let app_for_daemon = app.handle().clone();
             let paths_for_daemon = paths.clone();
             let res_for_daemon = resource_dir.clone();
-            let user_stopped = prefs.daemon_user_stopped;
+            let prefs_for_daemon = prefs.clone();
             tauri::async_runtime::spawn(async move {
-                if paths_for_daemon.is_initialized() && !user_stopped {
+                if should_auto_start_daemon(&prefs_for_daemon, paths_for_daemon.is_initialized()) {
                     let current = get_daemon_status_sync(&paths_for_daemon);
                     if !current.running {
                         let _ = start_daemon(
@@ -258,6 +261,11 @@ pub fn run() {
             commands::pick_directory,
             commands::open_external_url,
             commands::reveal_in_file_manager,
+            // Permissions & Onboarding
+            commands::get_permissions_status,
+            commands::open_system_permission_settings,
+            commands::complete_onboarding,
+            commands::reset_onboarding,
         ]);
 
     let app = builder

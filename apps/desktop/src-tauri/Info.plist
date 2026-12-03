@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Huma only accesses files on your Desktop when you explicitly choose a Desktop folder as a local backup destination or export target.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Huma only accesses files in your Documents folder when you explicitly choose a Documents folder as a local backup destination or export target.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Huma only accesses files in your Downloads folder when you explicitly choose a Downloads folder as a local backup destination or export target.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Huma only accesses removable volumes when you explicitly choose an external drive folder as a local backup destination.</string>
+</dict>
+</plist>

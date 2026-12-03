@@ -2,7 +2,8 @@ use crate::cli::{install_bundled_cli_atomic, run_git_checked};
 use crate::commands::{canonicalize_reveal_target, validate_external_http_url};
 use crate::config::{
     clear_remote_credentials, detect_harnesses_in_home, has_remote_credentials,
-    has_remote_encryption, load_config, load_credentials, load_desktop_prefs, save_credentials,
+    has_remote_encryption, load_config, load_credentials, load_desktop_prefs,
+    persist_onboarding_completed, persist_onboarding_reset, save_credentials, save_desktop_prefs,
     set_harness_enabled, set_language, update_config, write_json_atomic, CredentialsFile,
     StoredRemoteCredential,
 };
@@ -16,12 +17,16 @@ use crate::paths::{
     validate_cli_value, validate_git_ref_arg, validate_remote_name, validate_safe_segment,
     HumaPaths,
 };
+use crate::permissions::{
+    audit_agent_directories_in_home, audit_directories_safe, build_permissions_status_report,
+    is_protected_macos_folder, macos_fda_probe_paths, probe_fda_paths, should_auto_start_daemon,
+};
 use crate::remotes::{
     infer_provider_hint, list_remotes_sync, normalize_remote_url_for_provider, upsert_remote,
     UpsertRemoteParams,
 };
 use crate::sessions::{get_session_detail, list_projects_sync};
-use crate::types::{ConfigPatch, UpdatePhase};
+use crate::types::{ConfigPatch, DesktopPrefs, PermissionGrantState, PermissionPane, UpdatePhase};
 use crate::updater::{
     aggregate_multi_version_changelog, apply_mirror_prefix, build_linux_appimage_relaunch_script,
     build_updater_http_client, compare_semver, extract_localized_markdown, is_version_newer,
@@ -1301,4 +1306,372 @@ async fn local_folder_remote_refuses_bare_init_on_non_empty_dir() {
 
     assert_eq!(err.code, "INVALID_INPUT");
     assert!(!non_empty_dir.join("HEAD").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 8. macOS/Cross-Platform Permissions, Onboarding Gate & Info.plist Compliance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn desktop_prefs_backward_compat_onboarding_defaults_false_and_gates_daemon() {
+    let (_tmp, paths) = setup_temp_huma_home();
+
+    // Missing desktop-prefs.json -> onboarding_completed defaults to false
+    let fresh = load_desktop_prefs(&paths);
+    assert!(!fresh.onboarding_completed);
+    assert!(fresh.close_to_tray);
+    assert!(!fresh.daemon_user_stopped);
+    assert!(!should_auto_start_daemon(&fresh, true));
+
+    // Legacy desktop-prefs.json without `onboardingCompleted` key -> defaults false
+    write_json_atomic(
+        &paths.desktop_prefs_path,
+        &json!({
+            "closeToTray": false,
+            "daemonUserStopped": false,
+            "languageFallback": "zh-CN"
+        }),
+        0o644,
+    )
+    .expect("write legacy prefs");
+
+    let legacy = load_desktop_prefs(&paths);
+    assert!(!legacy.onboarding_completed);
+    assert!(!legacy.close_to_tray);
+    assert!(!legacy.daemon_user_stopped);
+    assert_eq!(legacy.language_fallback.as_deref(), Some("zh-CN"));
+
+    // Daemon startup gate requires onboarding_completed && initialized && !daemon_user_stopped
+    assert!(!should_auto_start_daemon(&legacy, true));
+    assert!(!should_auto_start_daemon(
+        &DesktopPrefs {
+            onboarding_completed: true,
+            daemon_user_stopped: false,
+            ..Default::default()
+        },
+        false,
+    ));
+    assert!(!should_auto_start_daemon(
+        &DesktopPrefs {
+            onboarding_completed: true,
+            daemon_user_stopped: true,
+            ..Default::default()
+        },
+        true,
+    ));
+    assert!(should_auto_start_daemon(
+        &DesktopPrefs {
+            onboarding_completed: true,
+            daemon_user_stopped: false,
+            ..Default::default()
+        },
+        true,
+    ));
+}
+
+#[test]
+fn complete_and_reset_onboarding_persistence_respects_daemon_opt_out() {
+    let (_tmp, paths) = setup_temp_huma_home();
+
+    // Seed existing desktop prefs that must be preserved
+    save_desktop_prefs(
+        &paths,
+        &DesktopPrefs {
+            close_to_tray: false,
+            daemon_user_stopped: false,
+            language_fallback: Some("en".to_string()),
+            onboarding_completed: false,
+        },
+    )
+    .expect("seed prefs");
+
+    // User opts OUT of background daemon during onboarding
+    let opted_out = persist_onboarding_completed(&paths, false).expect("complete onboarding");
+    assert!(opted_out.onboarding_completed);
+    assert!(opted_out.daemon_user_stopped);
+    assert!(!opted_out.close_to_tray);
+    assert_eq!(opted_out.language_fallback.as_deref(), Some("en"));
+    assert!(!should_auto_start_daemon(&opted_out, true));
+
+    // Verify exact camelCase JSON keys on disk
+    let raw_disk: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.desktop_prefs_path).unwrap()).unwrap();
+    assert_eq!(raw_disk["onboardingCompleted"], true);
+    assert_eq!(raw_disk["daemonUserStopped"], true);
+    assert_eq!(raw_disk["closeToTray"], false);
+
+    // User re-completes onboarding opting IN to background daemon
+    let opted_in = persist_onboarding_completed(&paths, true).expect("complete with daemon");
+    assert!(opted_in.onboarding_completed);
+    assert!(!opted_in.daemon_user_stopped);
+    assert!(should_auto_start_daemon(&opted_in, true));
+
+    // Resetting onboarding flips only onboarding_completed back to false
+    let reset = persist_onboarding_reset(&paths).expect("reset onboarding");
+    assert!(!reset.onboarding_completed);
+    assert!(!reset.daemon_user_stopped);
+    assert!(!reset.close_to_tray);
+    assert_eq!(reset.language_fallback.as_deref(), Some("en"));
+    assert!(!should_auto_start_daemon(&reset, true));
+}
+
+#[test]
+fn permission_pane_strict_allowlist_and_url_mapping() {
+    assert_eq!(
+        serde_json::from_str::<PermissionPane>("\"fullDiskAccess\"").unwrap(),
+        PermissionPane::FullDiskAccess
+    );
+    assert_eq!(
+        serde_json::from_str::<PermissionPane>("\"loginItems\"").unwrap(),
+        PermissionPane::LoginItems
+    );
+    assert_eq!(
+        serde_json::from_str::<PermissionPane>("\"privacySecurity\"").unwrap(),
+        PermissionPane::PrivacySecurity
+    );
+
+    assert_eq!(
+        PermissionPane::FullDiskAccess.macos_settings_url(),
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+    );
+    assert_eq!(
+        PermissionPane::LoginItems.macos_settings_url(),
+        "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    );
+    assert_eq!(
+        PermissionPane::PrivacySecurity.macos_settings_url(),
+        "x-apple.systempreferences:com.apple.preference.security?Privacy"
+    );
+
+    assert_eq!(PermissionPane::FullDiskAccess.as_str(), "fullDiskAccess");
+    assert_eq!(PermissionPane::LoginItems.as_str(), "loginItems");
+    assert_eq!(PermissionPane::PrivacySecurity.as_str(), "privacySecurity");
+
+    // Arbitrary URLs or unknown pane identifiers MUST be rejected at deserialization
+    assert!(serde_json::from_str::<PermissionPane>("\"https://evil.example.com\"").is_err());
+    assert!(serde_json::from_str::<PermissionPane>(
+        "\"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility\""
+    )
+    .is_err());
+    assert!(serde_json::from_str::<PermissionPane>("\"accessibility\"").is_err());
+    assert!(serde_json::from_str::<PermissionPane>("\"\"").is_err());
+}
+
+#[test]
+fn silent_fda_probe_handles_granted_not_found_fallback_and_denied() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+
+    // Verify canonical macOS probe paths never touch TCC-prompting user folders
+    let macos_probes = macos_fda_probe_paths(&fake_home);
+    assert_eq!(
+        macos_probes[0],
+        std::path::PathBuf::from("/Library/Application Support/com.apple.TCC/TCC.db")
+    );
+    for probe in &macos_probes {
+        assert!(
+            !is_protected_macos_folder(probe, &fake_home),
+            "FDA probe path {} must never touch TCC-popup folders",
+            probe.display()
+        );
+    }
+
+    // All missing -> NotGranted safely
+    let missing1 = tmp.path().join("missing1.db");
+    let missing2 = tmp.path().join("missing2.db");
+    assert_eq!(
+        probe_fda_paths(&[missing1.clone(), missing2.clone()]),
+        PermissionGrantState::NotGranted
+    );
+
+    // Missing first candidate falls back to readable second candidate -> Granted
+    let readable = tmp.path().join("readable.db");
+    fs::write(&readable, b"sqlite-placeholder").unwrap();
+    assert_eq!(
+        probe_fda_paths(&[missing1.clone(), readable.clone()]),
+        PermissionGrantState::Granted
+    );
+
+    // PermissionDenied on first candidate -> NotGranted immediately (non-root Unix)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid()` is always safe to call.
+        if unsafe { libc::geteuid() } != 0 {
+            let denied = tmp.path().join("denied.db");
+            fs::write(&denied, b"locked").unwrap();
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+            let state = probe_fda_paths(&[denied.clone(), readable.clone()]);
+            let _ = fs::set_permissions(&denied, fs::Permissions::from_mode(0o600));
+            assert_eq!(state, PermissionGrantState::NotGranted);
+        }
+    }
+}
+
+#[test]
+fn safe_directory_audit_classifies_statuses_and_skips_protected_macos_folders() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(fake_home.join(".huma")).unwrap();
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::create_dir_all(fake_home.join("Desktop")).unwrap();
+    fs::create_dir_all(fake_home.join("Documents/secret")).unwrap();
+    fs::create_dir_all(fake_home.join("Downloads")).unwrap();
+    fs::create_dir_all(fake_home.join("Library/Mobile Documents/com~apple~CloudDocs")).unwrap();
+
+    // Protected folder lexical detector catches direct, nested, case-insensitive, and traversal paths
+    assert!(is_protected_macos_folder(&fake_home.join("Desktop"), &fake_home));
+    assert!(is_protected_macos_folder(&fake_home.join("DESKTOP/sub"), &fake_home));
+    assert!(is_protected_macos_folder(&fake_home.join("Documents/secret"), &fake_home));
+    assert!(is_protected_macos_folder(&fake_home.join("Downloads/archive"), &fake_home));
+    assert!(is_protected_macos_folder(
+        &fake_home.join("Library/Mobile Documents/com~apple~CloudDocs"),
+        &fake_home
+    ));
+    assert!(is_protected_macos_folder(
+        &fake_home.join("Documents/../.huma"),
+        &fake_home
+    ));
+    assert!(is_protected_macos_folder(
+        &fake_home.join(".huma/../Desktop"),
+        &fake_home
+    ));
+    assert!(!is_protected_macos_folder(&fake_home.join(".huma"), &fake_home));
+    assert!(!is_protected_macos_folder(&fake_home.join(".claude"), &fake_home));
+
+    // Explicit protected candidates passed into audit_directories_safe MUST be strictly skipped
+    let mixed = vec![
+        ("huma", "Huma Home", fake_home.join(".huma")),
+        ("desktop", "Desktop", fake_home.join("Desktop")),
+        ("docs", "Documents", fake_home.join("Documents/secret")),
+        ("downloads", "Downloads", fake_home.join("Downloads")),
+        (
+            "icloud",
+            "iCloud",
+            fake_home.join("Library/Mobile Documents/com~apple~CloudDocs"),
+        ),
+        ("claude", "Claude Code", fake_home.join(".claude")),
+        ("codex", "Codex CLI", fake_home.join(".codex")),
+    ];
+    let audited = audit_directories_safe(&mixed, &fake_home);
+    let ids: Vec<&str> = audited.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["huma", "claude", "codex"]);
+    assert_eq!(audited[0].status, "readable");
+    assert_eq!(audited[1].status, "readable");
+    assert_eq!(audited[2].status, "not_found");
+
+    // If HUMA_HOME itself points under Documents (or via symlink to Documents), it MUST be skipped
+    let docs_huma = HumaPaths::from_home(fake_home.join("Documents/huma-in-docs"));
+    let agent_entries = audit_agent_directories_in_home(&docs_huma, &fake_home, &fake_home);
+    assert!(
+        !agent_entries.iter().any(|e| e.id == "huma"),
+        "huma home inside ~/Documents must be skipped"
+    );
+    assert_eq!(
+        agent_entries
+            .iter()
+            .find(|e| e.id == "claude")
+            .map(|e| e.status.as_str()),
+        Some("readable")
+    );
+    assert_eq!(
+        agent_entries
+            .iter()
+            .find(|e| e.id == "codex")
+            .map(|e| e.status.as_str()),
+        Some("not_found")
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Symlink inside $HOME pointing to ~/Documents/secret MUST be skipped without following it
+        let symlink_dot = fake_home.join(".kimi");
+        std::os::unix::fs::symlink(fake_home.join("Documents/secret"), &symlink_dot).unwrap();
+        let sym_audit = audit_directories_safe(
+            &[("kimi", "Kimi CLI", symlink_dot.clone())],
+            &fake_home,
+        );
+        assert!(sym_audit.is_empty(), "symlink targeting ~/Documents must be skipped");
+
+        // Unreadable dot-directory reports "permission_denied" (non-root Unix)
+        // SAFETY: `geteuid()` is always safe to call.
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = fake_home.join(".pi");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let locked_audit =
+                audit_directories_safe(&[("pi", "Pi Coding Agent", locked.clone())], &fake_home);
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+            assert_eq!(locked_audit.len(), 1);
+            assert_eq!(locked_audit[0].status, "permission_denied");
+        }
+    }
+
+    // Verify PermissionsStatusReport camelCase serialization & zero auxiliary permissions
+    let huma_paths = HumaPaths::from_home(fake_home.join(".huma"));
+    let report = build_permissions_status_report(&huma_paths, "macos", false);
+    assert!(report.requested_auxiliary_permissions.is_empty());
+    let serialized = serde_json::to_value(&report).unwrap();
+    assert_eq!(serialized["platform"], "macos");
+    assert_eq!(serialized["onboardingCompleted"], false);
+    assert_eq!(serialized["loginItemEnabled"], false);
+    assert_eq!(serialized["requestedAuxiliaryPermissions"], json!([]));
+}
+
+#[test]
+fn macos_info_plist_contains_only_least_privilege_folder_usage_descriptions() {
+    let plist_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
+    assert!(
+        plist_path.is_file(),
+        "apps/desktop/src-tauri/Info.plist must exist"
+    );
+
+    let parsed = plist::Value::from_file(&plist_path).expect("Info.plist must be valid XML plist");
+    let dict = parsed
+        .as_dictionary()
+        .expect("Info.plist root must be a <dict>");
+
+    let required_keys = [
+        "NSDesktopFolderUsageDescription",
+        "NSDocumentsFolderUsageDescription",
+        "NSDownloadsFolderUsageDescription",
+        "NSRemovableVolumesUsageDescription",
+    ];
+    for key in required_keys {
+        let desc = dict
+            .get(key)
+            .and_then(plist::Value::as_string)
+            .unwrap_or_else(|| panic!("Info.plist missing string key {key}"));
+        assert!(
+            !desc.trim().is_empty(),
+            "Info.plist key {key} must have a non-empty usage description"
+        );
+    }
+
+    // Must NOT include high-privilege / unrelated privacy usage keys
+    let forbidden_keys = [
+        "NSAppleEventsUsageDescription",
+        "NSCameraUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSScreenCaptureUsageDescription",
+        "NSContactsUsageDescription",
+        "NSCalendarsUsageDescription",
+        "NSLocationUsageDescription",
+        "NSBluetoothAlwaysUsageDescription",
+        "NSLocalNetworkUsageDescription",
+    ];
+    for key in forbidden_keys {
+        assert!(
+            !dict.contains_key(key),
+            "Info.plist MUST NOT contain forbidden privacy key {key}"
+        );
+    }
+
+    assert_eq!(
+        dict.len(),
+        required_keys.len(),
+        "Info.plist should declare ONLY the 4 least-privilege folder usage descriptions"
+    );
 }

@@ -4,8 +4,9 @@ use crate::cli::{
 };
 use crate::config::{
     detect_harnesses as detect_harnesses_sync, load_config, load_desktop_prefs,
-    resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
-    set_language as set_language_sync, update_config as update_config_sync,
+    persist_onboarding_completed, persist_onboarding_reset, resolve_effective_locale,
+    set_harness_enabled as set_harness_enabled_sync, set_language as set_language_sync,
+    update_config as update_config_sync,
 };
 use crate::daemon::{
     check_macos_daemon_launch_agent, get_daemon_status_sync, pause_daemon, read_daemon_logs_sync,
@@ -16,19 +17,22 @@ use crate::git;
 use crate::paths::{
     expand_tilde, resolve_huma_cli, validate_cli_value, validate_git_ref_arg,
 };
+use crate::permissions;
 use crate::remotes::{self, UpsertRemoteParams};
 use crate::sessions;
 use crate::tray::refresh_tray_menu;
 use crate::types::{
-    AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse, ConfigPatch,
-    ConfiguredRemote, DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport,
-    DaemonStopResponse, DaemonSyncNowResponse, DeleteBranchResponse, DesktopUpdateState,
-    DetectHarnessesResponse, GitCommitDetailResponse, GitLogResponse, GitOperationStatusEvent,
-    GitRefsResponse, InitHumaResponse, InstallBundledCliResponse, ListRemotesResponse,
-    ListSessionsResponse, MountCloudflareOauthResponse, OkResponse, PickDirectoryResponse,
-    RemoveRemoteResponse, SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse,
-    SetLanguageResponse, SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse,
-    UpdateLaunchResponse, VerifyRemoteResponse,
+    AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
+    CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
+    DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse,
+    DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, GitCommitDetailResponse,
+    GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
+    InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
+    MountCloudflareOauthResponse, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
+    PermissionsStatusReport, PickDirectoryResponse, RemoveRemoteResponse, ResetOnboardingResponse,
+    SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
+    SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse,
+    VerifyRemoteResponse,
 };
 use crate::AppState;
 use serde_json::{json, Value};
@@ -102,6 +106,7 @@ pub async fn get_app_bootstrap(state: State<'_, AppState>) -> IpcResult<AppBoots
             locale,
             saved_language,
             close_to_tray: prefs.close_to_tray,
+            onboarding_completed: prefs.onboarding_completed,
         })
     })
     .await
@@ -1141,4 +1146,134 @@ pub async fn reveal_in_file_manager(path: String) -> IpcResult<OkResponse> {
     })
     .await
     .map_err(|e| IpcError::internal(format!("reveal_in_file_manager failed: {e}")))?
+}
+
+// ---------------------------------------------------------------------------
+// 3.8 Permissions & First-Run Onboarding
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_permissions_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> IpcResult<PermissionsStatusReport> {
+    let login_item_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+    let paths = state.paths.clone();
+    let platform = current_platform_name();
+    tokio::task::spawn_blocking(move || {
+        Ok(permissions::build_permissions_status_report(
+            &paths,
+            platform,
+            login_item_enabled,
+        ))
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("get_permissions_status task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn open_system_permission_settings(
+    pane: PermissionPane,
+) -> IpcResult<OpenPermissionSettingsResponse> {
+    tokio::task::spawn_blocking(move || Ok(permissions::open_permission_settings(pane)))
+        .await
+        .map_err(|e| {
+            IpcError::internal(format!("open_system_permission_settings task failed: {e}"))
+        })?
+}
+
+#[tauri::command]
+pub async fn complete_onboarding(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    start_daemon: Option<bool>,
+    enable_autostart: Option<bool>,
+    init_if_needed: Option<bool>,
+) -> IpcResult<CompleteOnboardingResponse> {
+    let want_daemon_pref = start_daemon.unwrap_or(true);
+    let paths_for_prefs = state.paths.clone();
+    let saved_prefs = tokio::task::spawn_blocking(move || {
+        persist_onboarding_completed(&paths_for_prefs, want_daemon_pref)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("Onboarding persistence task failed: {e}")))??;
+
+    let was_initialized = state.paths.is_initialized();
+    if init_if_needed == Some(true) && !was_initialized {
+        match run_huma_json(
+            state.paths.clone(),
+            state.resource_dir.clone(),
+            vec!["init".to_string()],
+        )
+        .await
+        {
+            Ok(_) => {
+                // Preserve any language chosen during onboarding Step 1 into the newly created config.json
+                if let Some(lang) = saved_prefs.language_fallback.clone() {
+                    let paths_for_lang = state.paths.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = set_language_sync(&paths_for_lang, &lang);
+                    })
+                    .await;
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: onboarding init_huma failed: {err}");
+            }
+        }
+    }
+
+    if enable_autostart == Some(true) {
+        let _ = app.autolaunch().enable();
+    }
+    let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+
+    let initialized = state.paths.is_initialized();
+    let mut daemon_started = false;
+    if start_daemon == Some(true) && initialized {
+        let current = get_daemon_status_sync(&state.paths);
+        if current.running {
+            daemon_started = true;
+            let _ = app.emit("daemon:state-changed", &current);
+            refresh_tray_menu(&app);
+        } else {
+            match crate::daemon::start_daemon(
+                &state.paths,
+                state.resource_dir.clone(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(report) => {
+                    daemon_started = report.running;
+                    let _ = app.emit("daemon:state-changed", &report);
+                    refresh_tray_menu(&app);
+                }
+                Err(err) => {
+                    eprintln!("warning: onboarding start_daemon failed: {err}");
+                }
+            }
+        }
+    }
+
+    Ok(CompleteOnboardingResponse {
+        onboarding_completed: true,
+        initialized,
+        daemon_started,
+        autostart_enabled,
+    })
+}
+
+#[tauri::command]
+pub async fn reset_onboarding(state: State<'_, AppState>) -> IpcResult<ResetOnboardingResponse> {
+    let paths = state.paths.clone();
+    let prefs = tokio::task::spawn_blocking(move || persist_onboarding_reset(&paths))
+        .await
+        .map_err(|e| IpcError::internal(format!("Reset onboarding task failed: {e}")))??;
+    Ok(ResetOnboardingResponse {
+        onboarding_completed: prefs.onboarding_completed,
+    })
 }
