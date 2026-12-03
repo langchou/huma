@@ -26,6 +26,18 @@ pub const GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS: u64 = 240;
 
 pub type UpsertRemoteParams = UpsertRemoteInput;
 
+fn is_rclone_gdrive_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() < "rclone://".len()
+        || !trimmed[.."rclone://".len()].eq_ignore_ascii_case("rclone://")
+    {
+        return false;
+    }
+    let rest = &trimmed["rclone://".len()..];
+    let remote_name = rest.split(['/', ':']).next().unwrap_or("").trim();
+    remote_name.eq_ignore_ascii_case("huma-gdrive")
+}
+
 pub fn infer_provider_hint(kind: &str, url: &str, account_id: Option<&str>) -> String {
     match kind {
         "cf-r2" => "cf-r2".to_string(),
@@ -38,7 +50,13 @@ pub fn infer_provider_hint(kind: &str, url: &str, account_id: Option<&str>) -> S
             }
         }
         "webdav" => "webdav".to_string(),
-        "rclone" => "rclone".to_string(),
+        "rclone" => {
+            if is_rclone_gdrive_url(url) {
+                "gdrive".to_string()
+            } else {
+                "rclone".to_string()
+            }
+        }
         "git" => {
             if url.starts_with("file://")
                 || url.starts_with('/')
@@ -87,7 +105,15 @@ fn build_configured_remote(
         .get("quota")
         .and_then(|v| serde_json::from_value::<RemoteQuotaPolicy>(v.clone()).ok());
 
-    let provider_hint = infer_provider_hint(&kind, &url, account_id.as_deref());
+    let mut provider_hint = infer_provider_hint(&kind, &url, account_id.as_deref());
+    if kind == "rclone"
+        && quota
+            .as_ref()
+            .and_then(|q| q.preset.as_deref())
+            == Some("gdrive-free")
+    {
+        provider_hint = "gdrive".to_string();
+    }
 
     Some(ConfiguredRemote {
         name: name.to_string(),
@@ -1076,20 +1102,23 @@ pub fn build_mount_google_drive_command(
     };
 
     let client_id = match input.client_id.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            if raw.chars().any(char::is_control) {
+        Some(raw) => {
+            if raw.contains('\0')
+                || raw.contains('\r')
+                || raw.contains('\n')
+                || raw.chars().any(|c| c.is_control() && !c.is_whitespace())
+            {
                 return Err(IpcError::invalid_input(
                     "clientId cannot contain control characters.",
                 ));
             }
-            Some(validate_cli_value(raw, "clientId")?)
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(validate_cli_value(raw, "clientId")?)
+            }
         }
-        Some(raw) if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') => {
-            return Err(IpcError::invalid_input(
-                "clientId cannot contain control characters.",
-            ));
-        }
-        _ => None,
+        None => None,
     };
 
     let client_secret =

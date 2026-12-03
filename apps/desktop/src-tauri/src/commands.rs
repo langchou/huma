@@ -5,12 +5,13 @@ use crate::cli::{
 use crate::config::{
     apply_harness_overrides, detect_harnesses as detect_harnesses_sync, load_config,
     load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
-    resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
+    read_resource_profile, resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
     set_language as set_language_sync, update_config as update_config_sync,
 };
 use crate::daemon::{
-    check_macos_daemon_launch_agent, get_daemon_status_sync, pause_daemon, read_daemon_logs_sync,
-    resume_daemon, start_daemon, stop_daemon, sync_now_daemon,
+    apply_daemon_qos_for_pid, check_macos_daemon_launch_agent, get_daemon_status_sync,
+    pause_daemon, read_daemon_logs_sync, resume_daemon, start_daemon, stop_daemon,
+    sync_now_daemon,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::git;
@@ -165,22 +166,7 @@ pub async fn init_huma(
     })
 }
 
-#[tauri::command]
-pub async fn get_status(
-    state: State<'_, AppState>,
-    include_live: Option<bool>,
-) -> IpcResult<StatusResponse> {
-    if !state.paths.is_initialized() {
-        return Err(IpcError::not_initialized(
-            &state.paths.home.to_string_lossy(),
-        ));
-    }
-    let mut args = vec!["status".to_string(), "--all".to_string()];
-    if include_live == Some(false) {
-        args.push("--no-live".to_string());
-    }
-
-    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
+pub fn status_response_from_value(paths: &crate::paths::HumaPaths, val: &Value) -> StatusResponse {
     let pending_files_count = val
         .get("pending")
         .and_then(|p| p.get("totalFiles"))
@@ -192,12 +178,12 @@ pub async fn get_status(
         .map(|a| a.len() as u64)
         .unwrap_or(0);
 
-    Ok(StatusResponse {
+    StatusResponse {
         huma_home: val
             .get("humaHome")
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .unwrap_or_else(|| state.paths.home.to_string_lossy().into_owned()),
+            .unwrap_or_else(|| paths.home.to_string_lossy().into_owned()),
         device_id: val
             .get("deviceId")
             .and_then(Value::as_str)
@@ -221,19 +207,45 @@ pub async fn get_status(
             .unwrap_or(true),
         total_projects: val
             .get("totalProjects")
+            .or_else(|| val.get("projectsCount"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         total_sessions: val
             .get("totalSessions")
+            .or_else(|| val.get("sessionsCount"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         pending_files_count,
         detected_harnesses: val
             .get("detectedHarnesses")
+            .or_else(|| val.get("harnesses"))
             .cloned()
             .unwrap_or_else(|| json!({})),
         live_sessions_count,
-    })
+    }
+}
+
+#[tauri::command]
+pub async fn get_status(
+    state: State<'_, AppState>,
+    include_live: Option<bool>,
+) -> IpcResult<StatusResponse> {
+    if !state.paths.is_initialized() {
+        return Err(IpcError::not_initialized(
+            &state.paths.home.to_string_lossy(),
+        ));
+    }
+    if include_live == Some(false) {
+        let paths = state.paths.clone();
+        let val = tokio::task::spawn_blocking(move || sessions::get_status_repo_fast_sync(&paths))
+            .await
+            .map_err(|e| IpcError::internal(format!("Fast get_status task failed: {e}")))??;
+        return Ok(status_response_from_value(&state.paths, &val));
+    }
+
+    let args = vec!["status".to_string(), "--all".to_string()];
+    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
+    Ok(status_response_from_value(&state.paths, &val))
 }
 
 #[tauri::command]
@@ -252,10 +264,23 @@ pub async fn update_config(
     if let Some(close_to_tray) = patch.close_to_tray {
         state.close_to_tray.store(close_to_tray, Ordering::SeqCst);
     }
+    let updated_profile = patch.resource_profile.is_some();
     let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || update_config_sync(&paths, &patch))
-        .await
-        .map_err(|e| IpcError::internal(format!("Config update task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let result = update_config_sync(&paths, &patch)?;
+        if updated_profile {
+            let status = get_daemon_status_sync(&paths);
+            if status.running {
+                if let Some(pid) = status.pid {
+                    let profile = read_resource_profile(&paths);
+                    apply_daemon_qos_for_pid(pid, profile, true);
+                }
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("Config update task failed: {e}")))?
 }
 
 #[tauri::command]

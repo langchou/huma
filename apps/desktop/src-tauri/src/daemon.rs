@@ -1,5 +1,10 @@
-use crate::cli::{resolve_writable_cwd, run_huma_json, strip_ansi_escapes};
-use crate::config::{load_desktop_prefs, now_iso_string, save_desktop_prefs, write_json_atomic};
+use crate::cli::{
+    resolve_writable_cwd, run_huma_json, run_huma_json_with_qos, strip_ansi_escapes,
+};
+use crate::config::{
+    load_desktop_prefs, now_iso_string, read_resource_profile, save_desktop_prefs,
+    write_json_atomic,
+};
 use crate::error::IpcResult;
 use crate::paths::HumaPaths;
 use crate::types::{
@@ -9,6 +14,90 @@ use crate::types::{
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
+
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const WINDOWS_BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+/// Returns Windows `creation_flags` for launching the background daemon under `resource_profile`.
+/// Adds `BELOW_NORMAL_PRIORITY_CLASS` (`0x00004000`) whenever `resource_profile != "fast"`.
+pub fn windows_daemon_creation_flags(resource_profile: &str) -> u32 {
+    if resource_profile.trim().eq_ignore_ascii_case("fast") {
+        WINDOWS_CREATE_NO_WINDOW
+    } else {
+        WINDOWS_CREATE_NO_WINDOW | WINDOWS_BELOW_NORMAL_PRIORITY_CLASS
+    }
+}
+
+/// Returns `/usr/sbin/taskpolicy` launch prefix flags (inherited by child processes including the
+/// detached `huma daemon _run` worker) for Apple Silicon Efficiency-Core QoS + disk I/O throttling.
+/// Returns `None` for `"fast"` so full throughput is preserved.
+pub fn macos_taskpolicy_launch_prefix(resource_profile: &str) -> Option<&'static [&'static str]> {
+    match resource_profile.trim().to_ascii_lowercase().as_str() {
+        "fast" => None,
+        "eco" => Some(&["-c", "background", "-d", "throttle"]),
+        _ => Some(&["-c", "utility", "-d", "throttle"]),
+    }
+}
+
+/// Returns `/usr/sbin/taskpolicy ... -p <pid>` flags valid for updating an already-running PID on macOS.
+/// Note: macOS `taskpolicy` only accepts `[-b|-B] [-t tier] [-l tier]` with `-p <pid>` (`-c`/`-d`
+/// are rejected with exit code 64 when paired with `-p`).
+pub fn macos_taskpolicy_pid_args(
+    pid: u32,
+    resource_profile: &str,
+    restore_normal: bool,
+) -> Option<Vec<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let pid_str = pid.to_string();
+    match resource_profile.trim().to_ascii_lowercase().as_str() {
+        "fast" => {
+            if restore_normal {
+                Some(vec![
+                    "-B".to_string(),
+                    "-t".to_string(),
+                    "0".to_string(),
+                    "-l".to_string(),
+                    "0".to_string(),
+                    "-p".to_string(),
+                    pid_str,
+                ])
+            } else {
+                None
+            }
+        }
+        "eco" => Some(vec!["-b".to_string(), "-p".to_string(), pid_str]),
+        _ => Some(vec![
+            "-B".to_string(),
+            "-t".to_string(),
+            "3".to_string(),
+            "-l".to_string(),
+            "3".to_string(),
+            "-p".to_string(),
+            pid_str,
+        ]),
+    }
+}
+
+/// Best-effort, non-fatal OS QoS adjustment for an already-running daemon PID.
+pub fn apply_daemon_qos_for_pid(pid: u32, resource_profile: &str, restore_normal: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(args) = macos_taskpolicy_pid_args(pid, resource_profile, restore_normal) {
+            let _ = std::process::Command::new("/usr/sbin/taskpolicy")
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pid, resource_profile, restore_normal);
+    }
+}
 
 /// Parses `tasklist /FI "PID eq <pid>" /FO CSV /NH` output and matches the exact 2nd CSV column (PID).
 /// Prevents substring false positives (e.g. PID `123` matching PID `1234` or memory `"123,456 K"`).
@@ -212,8 +301,23 @@ pub async fn start_daemon(
         args.push("--no-push".to_string());
     }
 
-    let val = run_huma_json(paths.clone(), resource_dir, args).await?;
-    serde_json::from_value(val).or_else(|_| Ok(get_daemon_status_sync(paths)))
+    let resource_profile = read_resource_profile(paths);
+    let val = run_huma_json_with_qos(paths.clone(), resource_dir, args, Some(resource_profile))
+        .await?;
+    let report: DaemonStatusReport =
+        serde_json::from_value(val).unwrap_or_else(|_| get_daemon_status_sync(paths));
+
+    if report.running {
+        if let Some(pid) = report.pid {
+            let profile_owned = resource_profile.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                apply_daemon_qos_for_pid(pid, &profile_owned, false);
+            })
+            .await;
+        }
+    }
+
+    Ok(report)
 }
 
 pub async fn stop_daemon(

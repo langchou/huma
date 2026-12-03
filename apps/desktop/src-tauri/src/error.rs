@@ -110,16 +110,16 @@ impl IpcError {
         message: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
-        let cleaned_msg = strip_ansi_escapes(&message.into());
-        let cleaned_detail = strip_ansi_escapes(&detail.into());
+        let cleaned_msg = strip_ansi_escapes(&message.into()).trim().to_string();
+        let cleaned_detail = strip_ansi_escapes(&detail.into()).trim().to_string();
         Self {
             code: code.into(),
-            message: cleaned_msg,
-            detail: if cleaned_detail.trim().is_empty() {
+            detail: if cleaned_detail.is_empty() || cleaned_detail == cleaned_msg {
                 None
             } else {
                 Some(cleaned_detail)
             },
+            message: cleaned_msg,
         }
     }
 

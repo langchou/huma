@@ -68,6 +68,8 @@ pub struct ConfigPatch {
     pub daemon_user_stopped: Option<bool>,
     pub idle_seconds: Option<u64>,
     pub interval_seconds: Option<u64>,
+    #[serde(rename = "resourceProfile")]
+    pub resource_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -706,6 +708,7 @@ pub struct ToolAvailabilityResponse {
     pub huma_cli_path: Option<String>,
     pub wrangler: bool,
     pub rclone: bool,
+    pub gdrive_oauth_ready: bool,
 }
 
 // ---------------------------------------------------------------------------

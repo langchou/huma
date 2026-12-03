@@ -265,30 +265,60 @@ fn parse_json_stdout(stdout: &str) -> Option<Value> {
     None
 }
 
-fn format_cli_error(subcmd: &[String], output: &CliOutput) -> IpcError {
+pub fn format_cli_error(subcmd: &[String], output: &CliOutput) -> IpcError {
     let clean_stderr = strip_ansi_escapes(&output.stderr);
     let clean_stdout = strip_ansi_escapes(&output.stdout);
     let stderr = clean_stderr.trim();
     let stdout = clean_stdout.trim();
-    let detail = if !stderr.is_empty() {
+    let raw_detail = if !stderr.is_empty() {
         stderr.to_string()
     } else if !stdout.is_empty() {
         stdout.to_string()
     } else {
         format!("exit code {}", output.exit_code)
     };
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("not initialized") || lower.contains("run \"huma init\"") {
-        return IpcError::with_detail("NOT_INITIALIZED", detail.clone(), detail);
-    }
-    let summary = format!("huma {} failed", subcmd.join(" "));
-    let first_line = detail
+
+    let non_empty_lines: Vec<&str> = raw_detail
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or(&summary)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let summary = format!("huma {} failed", subcmd.join(" "));
+    let first_line = non_empty_lines
+        .first()
+        .copied()
+        .unwrap_or(summary.as_str())
         .to_string();
-    IpcError::cli(first_line, detail)
+
+    // Deduplicate lines equal to `first_line` or consecutive identical lines so the GUI never
+    // renders repeated messages like `错误: ... (错误: ...)`.
+    let mut extra_lines: Vec<&str> = Vec::new();
+    for &line in non_empty_lines.iter().skip(1) {
+        if line == first_line {
+            continue;
+        }
+        if extra_lines.last().copied() == Some(line) {
+            continue;
+        }
+        extra_lines.push(line);
+    }
+    let extra_detail = extra_lines.join("\n");
+
+    let lower = raw_detail.to_ascii_lowercase();
+    if lower.contains("not initialized") || lower.contains("run \"huma init\"") {
+        return if extra_detail.is_empty() {
+            IpcError::new("NOT_INITIALIZED", first_line)
+        } else {
+            IpcError::with_detail("NOT_INITIALIZED", first_line, extra_detail)
+        };
+    }
+
+    if extra_detail.is_empty() {
+        IpcError::new("CLI_ERROR", first_line)
+    } else {
+        IpcError::cli(first_line, extra_detail)
+    }
 }
 
 pub fn run_huma_raw(
@@ -296,6 +326,16 @@ pub fn run_huma_raw(
     resource_dir: Option<&Path>,
     args: &[String],
     with_json_flag: bool,
+) -> IpcResult<CliOutput> {
+    run_huma_raw_with_qos(paths, resource_dir, args, with_json_flag, None)
+}
+
+pub fn run_huma_raw_with_qos(
+    paths: &HumaPaths,
+    resource_dir: Option<&Path>,
+    args: &[String],
+    with_json_flag: bool,
+    resource_profile: Option<&str>,
 ) -> IpcResult<CliOutput> {
     let bin = resolve_huma_cli(resource_dir).ok_or_else(|| {
         IpcError::new(
@@ -315,9 +355,42 @@ pub fn run_huma_raw(
     let cwd = resolve_writable_cwd(paths);
     let config_proxy = read_configured_proxy(paths);
 
-    let mut cmd = Command::new(&bin);
-    cmd.args(&full_args).current_dir(&cwd);
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let taskpolicy = Path::new("/usr/sbin/taskpolicy");
+        if let Some(prefix) = resource_profile
+            .and_then(crate::daemon::macos_taskpolicy_launch_prefix)
+            .filter(|_| is_executable_file(taskpolicy))
+        {
+            let mut c = Command::new(taskpolicy);
+            c.args(prefix).arg(&bin).args(&full_args).current_dir(&cwd);
+            c
+        } else {
+            let mut c = Command::new(&bin);
+            c.args(&full_args).current_dir(&cwd);
+            c
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = {
+        let mut c = Command::new(&bin);
+        c.args(&full_args).current_dir(&cwd);
+        c
+    };
+
     configure_cmd_env(&mut cmd, bin.parent(), config_proxy.as_deref());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(profile) = resource_profile {
+            cmd.creation_flags(crate::daemon::windows_daemon_creation_flags(profile));
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = resource_profile;
 
     let output: Output = cmd.output().map_err(|e| {
         IpcError::with_detail(
@@ -339,8 +412,24 @@ pub async fn run_huma_json(
     resource_dir: Option<PathBuf>,
     args: Vec<String>,
 ) -> IpcResult<Value> {
+    run_huma_json_with_qos(paths, resource_dir, args, None).await
+}
+
+pub async fn run_huma_json_with_qos(
+    paths: HumaPaths,
+    resource_dir: Option<PathBuf>,
+    args: Vec<String>,
+    resource_profile: Option<&str>,
+) -> IpcResult<Value> {
+    let profile_owned = resource_profile.map(ToString::to_string);
     tokio::task::spawn_blocking(move || {
-        let out = run_huma_raw(&paths, resource_dir.as_deref(), &args, true)?;
+        let out = run_huma_raw_with_qos(
+            &paths,
+            resource_dir.as_deref(),
+            &args,
+            true,
+            profile_owned.as_deref(),
+        )?;
         if out.exit_code != 0 {
             return Err(format_cli_error(&args, &out));
         }
@@ -645,6 +734,16 @@ pub fn install_bundled_cli_from_app(
     install_bundled_cli_atomic(&source, &target)
 }
 
+pub fn compute_gdrive_oauth_ready(
+    rclone_available: bool,
+    gdrive_client_id: Option<&str>,
+    default_gdrive_client_id: Option<&str>,
+) -> bool {
+    rclone_available
+        || gdrive_client_id.is_some_and(|s| !s.trim().is_empty())
+        || default_gdrive_client_id.is_some_and(|s| !s.trim().is_empty())
+}
+
 pub fn check_tool_availability(resource_dir: Option<&Path>) -> ToolAvailabilityResponse {
     let git = find_binary_in_path("git", None).is_some();
     let huma_path = resolve_huma_cli(resource_dir);
@@ -652,6 +751,13 @@ pub fn check_tool_availability(resource_dir: Option<&Path>) -> ToolAvailabilityR
         || find_binary_in_path("bunx", None).is_some()
         || find_binary_in_path("npx", None).is_some();
     let rclone = find_binary_in_path("rclone", None).is_some();
+    let env_client_id = std::env::var("HUMA_GDRIVE_CLIENT_ID").ok();
+    let env_default_client_id = std::env::var("HUMA_DEFAULT_GDRIVE_CLIENT_ID").ok();
+    let gdrive_oauth_ready = compute_gdrive_oauth_ready(
+        rclone,
+        env_client_id.as_deref(),
+        env_default_client_id.as_deref(),
+    );
 
     ToolAvailabilityResponse {
         git,
@@ -659,5 +765,6 @@ pub fn check_tool_availability(resource_dir: Option<&Path>) -> ToolAvailabilityR
         huma_cli_path: huma_path.map(|p| p.to_string_lossy().into_owned()),
         wrangler,
         rclone,
+        gdrive_oauth_ready,
     }
 }
