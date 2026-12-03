@@ -1098,16 +1098,9 @@ impl RollingSpeedTracker {
 // Proxy Resolution (config.update.proxy > ENV > macOS scutil --proxy)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "macos")]
-fn discover_macos_system_proxy() -> Option<String> {
-    let out = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+/// Parses `scutil --proxy` stdout and returns the highest-priority enabled proxy URL
+/// (`HTTPSProxy` -> `HTTPProxy` -> `SOCKSProxy`).
+pub fn parse_macos_scutil_proxy(text: &str) -> Option<String> {
     let mut kv: HashMap<String, String> = HashMap::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once(':') {
@@ -1132,6 +1125,46 @@ fn discover_macos_system_proxy() -> Option<String> {
     build("http", "HTTPSEnable", "HTTPSProxy", "HTTPSPort")
         .or_else(|| build("http", "HTTPEnable", "HTTPProxy", "HTTPPort"))
         .or_else(|| build("socks5h", "SOCKSEnable", "SOCKSProxy", "SOCKSPort"))
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_PROXY_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "macos")]
+struct CachedMacosProxy {
+    fetched_at: Instant,
+    proxy: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_SCUTIL_PROXY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedMacosProxy>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "macos")]
+pub fn discover_macos_system_proxy() -> Option<String> {
+    let cache = MACOS_SCUTIL_PROXY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(ref entry) = *guard {
+            if entry.fetched_at.elapsed() < MACOS_PROXY_CACHE_TTL {
+                return entry.proxy.clone();
+            }
+        }
+    }
+
+    let discovered = std::process::Command::new("/usr/sbin/scutil")
+        .arg("--proxy")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout)));
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedMacosProxy {
+            fetched_at: Instant::now(),
+            proxy: discovered.clone(),
+        });
+    }
+    discovered
 }
 
 pub fn resolve_effective_proxy(config_proxy: Option<&str>) -> Option<String> {

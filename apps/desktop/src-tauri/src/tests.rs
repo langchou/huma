@@ -1,13 +1,18 @@
-use crate::cli::{install_bundled_cli_atomic, run_git_checked};
+use crate::cli::{
+    compute_child_proxy_env, install_bundled_cli_atomic, resolve_writable_cwd,
+    resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, DEFAULT_NO_PROXY,
+};
 use crate::commands::{canonicalize_reveal_target, validate_external_http_url};
 use crate::config::{
     apply_harness_overrides, clear_remote_credentials, detect_harnesses_in_home,
-    has_remote_credentials, has_remote_encryption, load_config, load_credentials,
-    load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset, save_credentials,
-    save_desktop_prefs, set_harness_enabled, set_language, update_config, write_json_atomic,
-    CredentialsFile, StoredRemoteCredential,
+    detect_harnesses_with_context, has_remote_credentials, has_remote_encryption, load_config,
+    load_credentials, load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
+    save_credentials, save_desktop_prefs, set_harness_enabled, set_language, update_config,
+    write_json_atomic, CredentialsFile, HarnessProbeContext, StoredRemoteCredential,
+    HARNESS_DETECTORS, VALID_HARNESSES,
 };
 use crate::daemon::{get_daemon_status_sync, parse_windows_tasklist_csv_contains_pid};
+use crate::error::IpcError;
 use crate::git::{
     build_git_pull_args, build_git_push_args, git_list_refs_sync, git_log_sync,
     parse_ahead_behind, parse_for_each_ref_checkpoints, parse_for_each_ref_local,
@@ -37,9 +42,9 @@ use crate::types::{
 use crate::updater::{
     aggregate_multi_version_changelog, apply_mirror_prefix, build_linux_appimage_relaunch_script,
     build_updater_http_client, compare_semver, extract_localized_markdown, is_version_newer,
-    parse_content_range, parse_latest_manifest_json, parse_semver, parse_sha256_sums,
-    send_safe_get, validate_manifest_asset_url, validate_updater_url, RecentReleaseEntry,
-    RollingSpeedTracker, UpdaterManager,
+    parse_content_range, parse_latest_manifest_json, parse_macos_scutil_proxy, parse_semver,
+    parse_sha256_sums, send_safe_get, validate_manifest_asset_url, validate_updater_url,
+    RecentReleaseEntry, RollingSpeedTracker, UpdaterManager,
 };
 use std::sync::LazyLock;
 use tokio::sync::Mutex as AsyncMutex;
@@ -1578,16 +1583,13 @@ fn safe_directory_audit_classifies_statuses_and_skips_protected_macos_folders() 
     assert_eq!(
         agent_entries
             .iter()
-            .find(|e| e.id == "claude")
+            .find(|e| e.id == "claude-code")
             .map(|e| e.status.as_str()),
         Some("readable")
     );
-    assert_eq!(
-        agent_entries
-            .iter()
-            .find(|e| e.id == "codex")
-            .map(|e| e.status.as_str()),
-        Some("not_found")
+    assert!(
+        agent_entries.iter().find(|e| e.id == "codex").is_none(),
+        "non-existent agent directories should be omitted to keep 33-agent audit clean"
     );
 
     #[cfg(unix)]
@@ -2126,4 +2128,445 @@ fn onboarding_harness_overrides_and_tray_sync_gating() {
     };
     assert!(!is_tray_sync_enabled(&completed, false));
     assert!(is_tray_sync_enabled(&completed, true));
+}
+
+// ---------------------------------------------------------------------------
+// 10. Child Process CWD, Proxy Propagation, ANSI Stripping & 33-Agent Magpie Parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strip_ansi_escapes_removes_csi_osc_and_sanitizes_ipc_errors() {
+    let wrangler_err = "\x1b[31m✗ \x1b[41;31m[ERROR]\x1b[0m Missing file or directory: /.wrangler/cache\n\x1b[38;5;245mDetails:\x1b[0m \x1b]8;;https://developers.cloudflare.com\x07Docs\x1b]8;;\x07";
+    assert_eq!(
+        strip_ansi_escapes(wrangler_err),
+        "✗ [ERROR] Missing file or directory: /.wrangler/cache\nDetails: Docs"
+    );
+
+    // Private-mode CSI, 8-bit CSI, ST-terminated OSC, and CJK UTF-8 preservation
+    let mixed = "\x1b[?25l\x1b[2K\x1b]0;Huma\x1b\\\u{009b}1;33m警告：网络不可达\x1b[0m\x1b[?25h";
+    assert_eq!(strip_ansi_escapes(mixed), "警告：网络不可达");
+
+    // Plain ASCII / UTF-8 passes through unchanged
+    let plain = "All 33 agents synced cleanly (0 errors).";
+    assert_eq!(strip_ansi_escapes(plain), plain);
+
+    // IpcError constructors automatically sanitize both message and detail
+    let err = IpcError::cli(
+        "\x1b[31mwrangler failed\x1b[0m",
+        "\x1b[31m✗ \x1b[41;31m[ERROR]\x1b[0m /.wrangler/cache",
+    );
+    assert_eq!(err.message, "wrangler failed");
+    assert_eq!(err.detail.as_deref(), Some("✗ [ERROR] /.wrangler/cache"));
+    assert!(!err.message.contains('\x1b'));
+    assert!(!err.detail.as_deref().unwrap_or("").contains("[31m"));
+}
+
+#[test]
+fn resolve_writable_cwd_creates_huma_home_and_never_returns_root() {
+    let tmp = TempDir::new().unwrap();
+    let new_huma_home = tmp.path().join("fresh-huma-home");
+    assert!(!new_huma_home.exists());
+
+    // Normal writable huma_home: created on demand and selected
+    let paths = HumaPaths::from_home(new_huma_home.clone());
+    let resolved = resolve_writable_cwd(&paths);
+    assert_eq!(resolved, new_huma_home);
+    assert!(new_huma_home.is_dir());
+    assert_ne!(resolved, std::path::Path::new("/"));
+
+    // Root "/" huma_home MUST fall back to user_home, NEVER "/"
+    let fake_home = tmp.path().join("user-home");
+    let fake_tmp = tmp.path().join("tmp-dir");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&fake_tmp).unwrap();
+
+    let from_root = resolve_writable_cwd_with_fallbacks(
+        std::path::Path::new("/"),
+        Some(&fake_home),
+        &fake_tmp,
+    );
+    assert_eq!(from_root, fake_home);
+    assert_ne!(from_root, std::path::Path::new("/"));
+
+    // When both huma_home and user_home are "/" or invalid, fall back to temp_dir, NEVER "/"
+    let from_double_root = resolve_writable_cwd_with_fallbacks(
+        std::path::Path::new("/"),
+        Some(std::path::Path::new("/")),
+        &fake_tmp,
+    );
+    assert_eq!(from_double_root, fake_tmp);
+    assert_ne!(from_double_root, std::path::Path::new("/"));
+
+    // Even public resolve_writable_cwd with "/" NEVER returns "/"
+    let root_paths = HumaPaths::from_home(std::path::PathBuf::from("/"));
+    let safe_cwd = resolve_writable_cwd(&root_paths);
+    assert_ne!(safe_cwd, std::path::Path::new("/"));
+    assert!(safe_cwd.is_dir());
+
+    // Non-root Unix: read-only huma_home falls back to user_home
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: `geteuid()` is always safe to call.
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_dir = tmp.path().join("readonly-home");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_resolved =
+                resolve_writable_cwd_with_fallbacks(&ro_dir, Some(&fake_home), &fake_tmp);
+            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+            assert_eq!(ro_resolved, fake_home);
+        }
+    }
+}
+
+#[test]
+fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
+    // 1. macOS `scutil --proxy` parser: HTTPS > HTTP > SOCKS5
+    let scutil_clash = r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.0.0.1
+    1 : localhost
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7892
+  SOCKSProxy : 127.0.0.1
+}"#;
+    assert_eq!(
+        parse_macos_scutil_proxy(scutil_clash).as_deref(),
+        Some("http://127.0.0.1:7891")
+    );
+
+    let scutil_socks_only = r#"<dictionary> {
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : 127.0.0.1
+}"#;
+    assert_eq!(
+        parse_macos_scutil_proxy(scutil_socks_only).as_deref(),
+        Some("socks5h://127.0.0.1:1080")
+    );
+
+    let scutil_disabled = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}";
+    assert_eq!(parse_macos_scutil_proxy(scutil_disabled), None);
+
+    // 2. No existing proxy env -> config.update.proxy wins over system proxy
+    let injected_cfg = compute_child_proxy_env(
+        &[],
+        Some("http://127.0.0.1:8888"),
+        Some("http://127.0.0.1:7890"),
+    );
+    let map_cfg: HashMap<String, String> = injected_cfg.into_iter().collect();
+    assert_eq!(map_cfg.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:8888"));
+    assert_eq!(map_cfg.get("HTTPS_PROXY").map(String::as_str), Some("http://127.0.0.1:8888"));
+    assert_eq!(map_cfg.get("http_proxy").map(String::as_str), Some("http://127.0.0.1:8888"));
+    assert_eq!(map_cfg.get("https_proxy").map(String::as_str), Some("http://127.0.0.1:8888"));
+    assert_eq!(map_cfg.get("NO_PROXY").map(String::as_str), Some(DEFAULT_NO_PROXY));
+    assert_eq!(map_cfg.get("no_proxy").map(String::as_str), Some(DEFAULT_NO_PROXY));
+
+    // 3. No config proxy -> falls back to macOS system proxy (and sets ALL_PROXY for socks)
+    let injected_socks = compute_child_proxy_env(&[], None, Some("socks5h://127.0.0.1:1080"));
+    let map_socks: HashMap<String, String> = injected_socks.into_iter().collect();
+    assert_eq!(
+        map_socks.get("HTTPS_PROXY").map(String::as_str),
+        Some("socks5h://127.0.0.1:1080")
+    );
+    assert_eq!(
+        map_socks.get("ALL_PROXY").map(String::as_str),
+        Some("socks5h://127.0.0.1:1080")
+    );
+
+    // 4. Existing NO_PROXY is preserved (not overwritten)
+    let existing_no_proxy = vec![("NO_PROXY".to_string(), "corp.internal".to_string())];
+    let injected_preserve_np =
+        compute_child_proxy_env(&existing_no_proxy, None, Some("http://127.0.0.1:7890"));
+    let map_np: HashMap<String, String> = injected_preserve_np.into_iter().collect();
+    assert_eq!(map_np.get("HTTPS_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+    assert!(!map_np.contains_key("NO_PROXY"));
+    assert!(!map_np.contains_key("no_proxy"));
+
+    // 5. Existing process proxy env MUST NOT be overwritten
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        let existing = vec![(key.to_string(), "http://10.0.0.1:3128".to_string())];
+        let result = compute_child_proxy_env(
+            &existing,
+            Some("http://127.0.0.1:8888"),
+            Some("http://127.0.0.1:7890"),
+        );
+        assert!(
+            result.is_empty(),
+            "existing {key} must suppress automatic proxy injection"
+        );
+    }
+}
+
+#[test]
+fn gemini_cli_non_false_positive_detection_and_accurate_triggers() {
+    let (tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+    let fake_home = tmp.path().join("home");
+
+    // Antigravity + ~/.gemini/settings.json + empty ~/.gemini/tmp MUST NOT trigger gemini-cli!
+    fs::create_dir_all(fake_home.join(".gemini/antigravity/brain")).unwrap();
+    fs::create_dir_all(fake_home.join(".gemini/tmp/some-project-without-chats")).unwrap();
+    fs::write(fake_home.join(".gemini/settings.json"), "{}").unwrap();
+
+    let detected_antigravity_only = detect_harnesses_in_home(&paths, &fake_home);
+    let ag = detected_antigravity_only
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "antigravity")
+        .unwrap();
+    let gemini = detected_antigravity_only
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "gemini-cli")
+        .unwrap();
+    assert!(ag.detected, "antigravity should be detected");
+    assert!(
+        !gemini.detected,
+        "gemini-cli MUST NOT false-positive from ~/.gemini/settings.json or empty ~/.gemini/tmp"
+    );
+
+    // Permissions audit must also NOT report gemini-cli when no chats/ dir exists
+    let audited_before = audit_agent_directories_in_home(&paths, &fake_home, &fake_home);
+    assert!(audited_before.iter().any(|e| e.id == "antigravity"));
+    assert!(!audited_before.iter().any(|e| e.id == "gemini-cli"));
+
+    // Case A: Adding ~/.gemini/tmp/<proj>/chats/ triggers gemini-cli cleanly
+    fs::create_dir_all(fake_home.join(".gemini/tmp/project-abc/chats")).unwrap();
+    let detected_with_chats = detect_harnesses_in_home(&paths, &fake_home);
+    let gemini_chats = detected_with_chats
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "gemini-cli")
+        .unwrap();
+    assert!(gemini_chats.detected);
+    assert!(gemini_chats
+        .data_dir
+        .as_deref()
+        .unwrap_or("")
+        .ends_with(".gemini/tmp"));
+
+    let audited_after = audit_agent_directories_in_home(&paths, &fake_home, &fake_home);
+    assert_eq!(
+        audited_after
+            .iter()
+            .find(|e| e.id == "gemini-cli")
+            .map(|e| e.status.as_str()),
+        Some("readable")
+    );
+
+    // Case B: Empty home + executable `gemini` binary on PATH triggers gemini-cli
+    let empty_home = tmp.path().join("empty-home");
+    let custom_bin = tmp.path().join("custom-bin");
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::create_dir_all(&custom_bin).unwrap();
+    let gemini_bin = custom_bin.join("gemini");
+    fs::write(&gemini_bin, "#!/bin/sh\necho gemini\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gemini_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let ctx = HarnessProbeContext {
+        base_home: &empty_home,
+        probe_system_path: false,
+        extra_path_dirs: std::slice::from_ref(&custom_bin),
+        app_dirs: &[],
+        read_env: false,
+    };
+    let detected_via_bin = detect_harnesses_with_context(&paths, &ctx);
+    let gemini_bin_item = detected_via_bin
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "gemini-cli")
+        .unwrap();
+    assert!(
+        gemini_bin_item.detected,
+        "gemini-cli should be detected when executable `gemini` binary is on PATH"
+    );
+}
+
+#[test]
+fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
+    let expected_33: &[&str] = &[
+        "antigravity",
+        "agy-cli",
+        "claude-code",
+        "claude-desktop",
+        "codex",
+        "gemini-cli",
+        "kimi",
+        "zcode",
+        "pi",
+        "pi-desktop",
+        "omp",
+        "stepcode",
+        "raft",
+        "cindy",
+        "workbuddy",
+        "workbuddy-ai",
+        "codebuddy",
+        "opencode",
+        "cursor",
+        "cline",
+        "droid",
+        "grok",
+        "qoder",
+        "qoder-cn",
+        "dsh",
+        "hermes",
+        "devin",
+        "minimax-code",
+        "dim",
+        "liveagent",
+        "alma",
+        "openmausbot",
+        "catpaw",
+    ];
+
+    assert_eq!(HARNESS_DETECTORS.len(), 33);
+    assert_eq!(VALID_HARNESSES.len(), 34);
+    assert!(VALID_HARNESSES.contains(&"manual"));
+
+    // Verify exact 1:1 coverage with zero duplicates
+    let mut seen = std::collections::HashSet::new();
+    for spec in HARNESS_DETECTORS {
+        assert!(seen.insert(spec.id), "duplicate detector id: {}", spec.id);
+        assert!(
+            VALID_HARNESSES.contains(&spec.id),
+            "detector {} missing from VALID_HARNESSES",
+            spec.id
+        );
+    }
+    for slug in expected_33 {
+        assert!(
+            seen.contains(slug),
+            "expected Magpie session-backed agent `{slug}` missing from HARNESS_DETECTORS"
+        );
+    }
+
+    let (tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+    let fake_home = tmp.path().join("home");
+    let fake_bins = fake_home.join(".local/bin");
+    let fake_apps = fake_home.join("Applications");
+    fs::create_dir_all(&fake_bins).unwrap();
+    fs::create_dir_all(&fake_apps).unwrap();
+
+    // Anti-false-positive checks:
+    // 1. Shared / sign-in-only directories MUST NOT trigger detection
+    fs::create_dir_all(fake_home.join(".cursor")).unwrap(); // bare ~/.cursor without projects/chats/cli-config
+    fs::create_dir_all(fake_home.join(".qoder")).unwrap(); // bare ~/.qoder
+    fs::create_dir_all(fake_home.join(".qoder-cn")).unwrap(); // bare ~/.qoder-cn
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::write(fake_home.join(".claude/.credentials.json"), "{}").unwrap(); // sign-in only
+    fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    fs::write(fake_home.join(".codex/auth.json"), "{}").unwrap(); // sign-in only
+    // Smallstep `step` binary MUST NOT trigger `stepcode`
+    let step_bin = fake_bins.join("step");
+    fs::write(&step_bin, "#!/bin/sh\necho smallstep\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&step_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let clean_check = detect_harnesses_in_home(&paths, &fake_home);
+    assert_eq!(clean_check.harnesses.len(), 33);
+    for id in [
+        "cursor",
+        "qoder",
+        "qoder-cn",
+        "claude-code",
+        "codex",
+        "stepcode",
+        "workbuddy",
+        "workbuddy-ai",
+    ] {
+        let item = clean_check.harnesses.iter().find(|h| h.harness == id).unwrap();
+        assert!(
+            !item.detected,
+            "agent `{id}` must NOT false-positive on shared/leftover files"
+        );
+    }
+
+    // Now test accurate detection across dedicated dirs, .app bundles, and CLI binaries
+    fs::create_dir_all(fake_home.join(".workbuddy-ai/projects")).unwrap();
+    fs::create_dir_all(fake_home.join(".local/share/opencode")).unwrap();
+    fs::write(fake_home.join(".local/share/opencode/opencode.db"), b"").unwrap();
+    fs::create_dir_all(fake_apps.join("Cursor.app")).unwrap();
+    fs::create_dir_all(fake_home.join(".qoder/projects")).unwrap();
+    fs::create_dir_all(fake_home.join(".stepcode/agent/sessions")).unwrap();
+    fs::create_dir_all(fake_home.join(".slock/agents")).unwrap();
+    fs::create_dir_all(fake_home.join(".hermes")).unwrap();
+    fs::create_dir_all(fake_home.join(".sankuai/CatPawAI")).unwrap();
+    fs::create_dir_all(fake_home.join("Library/Application Support/Claude")).unwrap();
+    fs::create_dir_all(fake_home.join("Library/Application Support/alma")).unwrap();
+
+    let detected = detect_harnesses_in_home(&paths, &fake_home);
+    let is_detected = |id: &str| {
+        detected
+            .harnesses
+            .iter()
+            .find(|h| h.harness == id)
+            .unwrap()
+            .detected
+    };
+    assert!(is_detected("workbuddy-ai"));
+    assert!(
+        !is_detected("workbuddy"),
+        "workbuddy-ai dir must not trigger workbuddy"
+    );
+    assert!(is_detected("opencode"));
+    assert!(is_detected("cursor")); // via Cursor.app!
+    assert!(is_detected("qoder"));
+    assert!(!is_detected("qoder-cn"));
+    assert!(is_detected("stepcode"));
+    assert!(is_detected("raft"));
+    assert!(is_detected("hermes"));
+    assert!(is_detected("catpaw"));
+    assert!(is_detected("claude-desktop"));
+    assert!(is_detected("alma"));
+
+    // Verify set_harness_enabled works for new Magpie agents
+    let toggled = set_harness_enabled(&paths, "opencode", false).expect("toggle opencode");
+    assert_eq!(toggled["harnesses"]["opencode"]["enabled"], false);
+    let toggled_catpaw = set_harness_enabled(&paths, "catpaw", true).expect("toggle catpaw");
+    assert_eq!(toggled_catpaw["harnesses"]["catpaw"]["enabled"], true);
+
+    // Verify permissions audit includes huma + existing Magpie agents cleanly (omitting non-existent ones)
+    let audit = audit_agent_directories_in_home(&paths, &fake_home, &fake_home);
+    let audit_ids: Vec<&str> = audit.iter().map(|e| e.id.as_str()).collect();
+    assert!(audit_ids.contains(&"huma"));
+    assert!(audit_ids.contains(&"opencode"));
+    assert!(audit_ids.contains(&"workbuddy-ai"));
+    assert!(audit_ids.contains(&"qoder"));
+    assert!(audit_ids.contains(&"stepcode"));
+    assert!(audit_ids.contains(&"raft"));
+    assert!(audit_ids.contains(&"hermes"));
+    assert!(audit_ids.contains(&"catpaw"));
+    assert!(audit_ids.contains(&"claude-desktop"));
+    assert!(audit_ids.contains(&"alma"));
+    assert!(!audit_ids.contains(&"kimi"));
+    assert!(!audit_ids.contains(&"workbuddy"));
+    assert!(!audit_ids.contains(&"claude-code")); // sign-in-only .credentials.json skipped!
+    assert!(!audit_ids.contains(&"codex")); // sign-in-only auth.json skipped!
 }
