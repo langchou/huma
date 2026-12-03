@@ -645,6 +645,42 @@ export function splitCatalogAgents(
 }
 
 /**
+ * Splits connected agents for the Overview card into:
+ * - `visibleAgents`: active agents (`sessions > 0`) sorted descending up to `maxVisible`
+ *   (default 6, matching the 6-row Recent Activity list). When ALL connected agents have
+ *   0 sessions, displays up to `Math.min(maxVisible, 4)` rows.
+ * - `collapsedAgents`: all remaining less-used / 0-session connected agents behind the toggle.
+ */
+export function splitOverviewAgents(
+  agents: ReadonlyArray<DetectedHarnessInfo>,
+  sessionCounts: Readonly<Record<string, number>> = {},
+  maxVisible = 6,
+): {
+  visibleAgents: DetectedHarnessInfo[];
+  collapsedAgents: DetectedHarnessInfo[];
+} {
+  const limit = Math.max(0, Math.floor(maxVisible));
+  const sorted = [...agents].sort(
+    (a, b) => (sessionCounts[b.harness] ?? 0) - (sessionCounts[a.harness] ?? 0),
+  );
+
+  const activeAgents = sorted.filter((agent) => (sessionCounts[agent.harness] ?? 0) > 0);
+  if (activeAgents.length === 0) {
+    const zeroLimit = Math.min(limit, 4);
+    return {
+      visibleAgents: sorted.slice(0, zeroLimit),
+      collapsedAgents: sorted.slice(zeroLimit),
+    };
+  }
+
+  const zeroAgents = sorted.filter((agent) => (sessionCounts[agent.harness] ?? 0) <= 0);
+  return {
+    visibleAgents: activeAgents.slice(0, limit),
+    collapsedAgents: [...activeAgents.slice(limit), ...zeroAgents],
+  };
+}
+
+/**
  * Maps a `DirectoryAccessEntry.id` (from Rust `permissions.rs`) to its visual identity
  * so Settings › Permissions renders crisp brand icons beside every agent directory.
  */

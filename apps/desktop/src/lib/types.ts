@@ -37,6 +37,7 @@ export type HarnessType =
 export type Locale = "en" | "zh-CN";
 export type LanguagePreference = Locale | "auto";
 export type ThemePreference = "system" | "light" | "dark";
+export type ResourceProfile = "eco" | "balanced" | "fast";
 export type NavView = "overview" | "agents" | "sessions" | "history" | "remotes" | "settings";
 export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "updates";
 export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
@@ -113,6 +114,33 @@ export interface CompleteOnboardingResponse {
 
 export interface ResetOnboardingResponse {
   onboardingCompleted: boolean;
+}
+
+export type UninstallPlanItemKind = "daemon" | "autostart" | "app" | "cache" | "cli" | "data";
+
+export interface UninstallOptions {
+  removeCli: boolean;
+  purgeData: boolean;
+}
+
+export interface UninstallPlanItem {
+  kind: UninstallPlanItemKind;
+  label: string;
+  path: string;
+  exists: boolean;
+}
+
+export interface UninstallPreviewResponse {
+  items: UninstallPlanItem[];
+  appBundlePath: string | null;
+  humaHome: string;
+  dataSizeBytes: number;
+}
+
+export interface UninstallExecuteResponse {
+  started: boolean;
+  removedImmediately: string[];
+  scheduledForExit: string[];
 }
 
 export interface HarnessConfigEntry {
@@ -243,6 +271,7 @@ export interface HumaConfig {
   closeToTray?: boolean;
   idleSeconds?: number;
   intervalSeconds?: number;
+  resourceProfile?: ResourceProfile;
   [key: string]: unknown;
 }
 
@@ -255,6 +284,7 @@ export interface ConfigPatch {
   closeToTray?: boolean;
   idleSeconds?: number;
   intervalSeconds?: number;
+  resourceProfile?: ResourceProfile;
 }
 
 export interface InitHumaResult {
@@ -878,6 +908,7 @@ export interface ToolAvailability {
   humaCliPath: string | null;
   wrangler: boolean;
   rclone: boolean;
+  gdriveOauthReady?: boolean;
 }
 
 export type UpdatePhase =

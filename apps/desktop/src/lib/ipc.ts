@@ -68,6 +68,10 @@ import type {
   StatusReport,
   StorageSyncResult,
   ToolAvailability,
+  UninstallExecuteResponse,
+  UninstallOptions,
+  UninstallPlanItem,
+  UninstallPreviewResponse,
   UpsertRemoteRequest,
   VerifyRemoteResult,
 } from "./types.ts";
@@ -98,20 +102,49 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "");
 }
 
+function normalizeErrorForDedup(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function deduplicateInlineParenthetical(text: string): string {
+  const match = text.match(/^(.+?)\s*\((.+)\)$/s);
+  if (!match) return text;
+  const head = match[1].trim();
+  const tail = match[2].trim();
+  const normHead = normalizeErrorForDedup(head);
+  const normTail = normalizeErrorForDedup(tail);
+  if (!normHead || !normTail) return text;
+  if (normHead === normTail || normHead.includes(normTail)) return head;
+  if (normTail.includes(normHead)) return tail;
+  return text;
+}
+
 export function formatIpcError(err: unknown): string {
   if (!err) return "Unknown error";
-  if (typeof err === "string") return stripAnsi(err).trim() || "Unknown error";
+  if (typeof err === "string") {
+    const clean = stripAnsi(err).trim();
+    return clean ? deduplicateInlineParenthetical(clean) : "Unknown error";
+  }
   if (typeof err === "object") {
     const e = err as Partial<IpcError> & { message?: string };
-    if (e.message) {
-      const cleanMessage = stripAnsi(e.message).trim();
-      const cleanDetail = e.detail ? stripAnsi(e.detail).trim() : "";
-      if (cleanMessage && cleanDetail) return `${cleanMessage} (${cleanDetail})`;
-      if (cleanMessage) return cleanMessage;
-      if (cleanDetail) return cleanDetail;
+    const cleanMessage = typeof e.message === "string" ? stripAnsi(e.message).trim() : "";
+    const cleanDetail = typeof e.detail === "string" ? stripAnsi(e.detail).trim() : "";
+    if (cleanMessage && cleanDetail) {
+      const normMsg = normalizeErrorForDedup(cleanMessage);
+      const normDet = normalizeErrorForDedup(cleanDetail);
+      if (normMsg === normDet || normMsg.includes(normDet)) {
+        return deduplicateInlineParenthetical(cleanMessage);
+      }
+      if (normDet.includes(normMsg)) {
+        return deduplicateInlineParenthetical(cleanDetail);
+      }
+      return `${cleanMessage} (${cleanDetail})`;
     }
+    if (cleanMessage) return deduplicateInlineParenthetical(cleanMessage);
+    if (cleanDetail) return deduplicateInlineParenthetical(cleanDetail);
   }
-  return stripAnsi(String(err)).trim() || "Unknown error";
+  const fallback = stripAnsi(String(err)).trim();
+  return fallback ? deduplicateInlineParenthetical(fallback) : "Unknown error";
 }
 
 // =============================================================================
@@ -215,6 +248,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       if (patch.intervalSeconds !== undefined) {
         s.config.intervalSeconds = patch.intervalSeconds;
         if (s.daemon.state) s.daemon.state.intervalMs = patch.intervalSeconds * 1000;
+      }
+      if (patch.resourceProfile !== undefined) {
+        s.config.resourceProfile = patch.resourceProfile;
       }
       if (patch.update) {
         s.config.update = { ...(s.config.update ?? {}), ...patch.update };
@@ -963,6 +999,13 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
 
     case "upsert_remote": {
       const req = args as unknown as UpsertRemoteRequest;
+      if (req.provider === "git-remote") {
+        throw {
+          code: "INVALID_INPUT",
+          message:
+            "Git repositories are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, WebDAV, rclone, or a Local Folder instead.",
+        };
+      }
       const nowIso = new Date().toISOString();
       const existingIdx = s.remotes.findIndex((r) => r.name === req.name);
       const prev = existingIdx >= 0 ? s.remotes[existingIdx] : null;
@@ -997,7 +1040,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         accountId: req.accountId || undefined,
         quota: req.quota ?? prev?.quota,
         hasStoredCredentials: hasNewCreds || Boolean(prev?.hasStoredCredentials),
-        hasEncryptionPassphrase: req.provider === "git-remote" ? false : hasEncryption,
+        hasEncryptionPassphrase: hasEncryption,
         isDefault,
         updatedAt: nowIso,
       };
@@ -1580,6 +1623,114 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     case "quit_app":
       return undefined as T;
 
+    case "preview_uninstall": {
+      const options = (args.options ?? {}) as Partial<UninstallOptions>;
+      const removeCli = options.removeCli !== false;
+      const purgeData = Boolean(options.purgeData);
+      const home = "/Users/dev";
+      const humaHome = `${home}/.huma`;
+      const items: UninstallPlanItem[] = [
+        {
+          kind: "daemon",
+          label: "Huma Sync Daemon",
+          path: `${humaHome}/daemon.pid`,
+          exists: s.daemon.running,
+        },
+        {
+          kind: "autostart",
+          label: "Login Item & LaunchAgent",
+          path: `${home}/Library/LaunchAgents/dev.huma.daemon.plist`,
+          exists: s.autostart.daemonLaunchAgentInstalled,
+        },
+        {
+          kind: "app",
+          label: "Huma Desktop App",
+          path: "/Applications/Huma.app",
+          exists: true,
+        },
+        {
+          kind: "cache",
+          label: "Desktop Cache & Preferences",
+          path: `${home}/Library/Caches/dev.huma.menubar`,
+          exists: true,
+        },
+      ];
+      if (removeCli) {
+        items.push(
+          {
+            kind: "cli",
+            label: "Bundled CLI (~/.local/bin/huma)",
+            path: `${home}/.local/bin/huma`,
+            exists: Boolean(s.tools.humaCli),
+          },
+          {
+            kind: "cli",
+            label: "Huma CLI (~/.huma/bin/huma)",
+            path: `${humaHome}/bin/huma`,
+            exists: false,
+          },
+        );
+      }
+      if (purgeData) {
+        items.push({
+          kind: "data",
+          label: "Local Session Repository & Credentials",
+          path: humaHome,
+          exists: s.bootstrap.initialized,
+        });
+      }
+      return clone({
+        items,
+        appBundlePath: "/Applications/Huma.app",
+        humaHome,
+        dataSizeBytes: s.bootstrap.initialized ? 184_500_000 : 0,
+      } satisfies UninstallPreviewResponse) as T;
+    }
+
+    case "execute_uninstall": {
+      const options = (args.options ?? {}) as Partial<UninstallOptions>;
+      const removeCli = options.removeCli !== false;
+      const purgeData = Boolean(options.purgeData);
+      const home = "/Users/dev";
+      const humaHome = `${home}/.huma`;
+
+      s.daemon.running = false;
+      s.daemon.pid = null;
+      if (s.daemon.state) {
+        s.daemon.state.status = "stopped";
+        s.daemon.state.paused = false;
+        s.daemon.state.phase = "idle";
+      }
+      s.autostart.appAutostartEnabled = false;
+      s.autostart.daemonLaunchAgentInstalled = false;
+      s.autostart.daemonLaunchAgentLoaded = false;
+
+      const removedImmediately: string[] = [
+        `${home}/Library/LaunchAgents/dev.huma.daemon.plist`,
+      ];
+      if (removeCli && s.tools.humaCli) {
+        s.tools.humaCli = false;
+        s.tools.humaCliPath = null;
+        s.bootstrap.cliVersion = null;
+        removedImmediately.push(`${home}/.local/bin/huma`);
+      }
+
+      const scheduledForExit: string[] = [
+        "/Applications/Huma.app",
+        `${home}/Library/Caches/dev.huma.menubar`,
+      ];
+      if (purgeData) {
+        scheduledForExit.push(humaHome);
+      }
+
+      emitDemoEvent("daemon:state-changed", s.daemon);
+      return clone({
+        started: true,
+        removedImmediately,
+        scheduledForExit,
+      } satisfies UninstallExecuteResponse) as T;
+    }
+
     default:
       throw { code: "UNKNOWN_COMMAND", message: `Unsupported demo command: ${cmd}` };
   }
@@ -1837,6 +1988,10 @@ export const humaApi = {
     }),
   resetOnboarding: () =>
     invokeCommand<ResetOnboardingResponse>("reset_onboarding"),
+  previewUninstall: (options: UninstallOptions) =>
+    invokeCommand<UninstallPreviewResponse>("preview_uninstall", { options }),
+  executeUninstall: (options: UninstallOptions) =>
+    invokeCommand<UninstallExecuteResponse>("execute_uninstall", { options }),
 
   // 3.8 Menu Bar Popover & Window Handoff
   openMainWindow: (

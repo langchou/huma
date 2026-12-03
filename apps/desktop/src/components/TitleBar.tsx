@@ -102,7 +102,7 @@ export function TitleBar({
             <span className="huma-inline-mark" aria-hidden="true">
               <HumaBirdMark size={18} />
             </span>
-            <span className="topbar-crumb-sep">/</span>
+            <span className="topbar-crumb-divider" aria-hidden="true" />
           </div>
         )}
 

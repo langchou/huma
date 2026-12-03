@@ -158,13 +158,13 @@ export function createDemoStore(): DemoStore {
     { harness: "claude-code", displayName: "Claude Code", detected: true, enabled: true, dataDir: "~/.claude/projects" },
     { harness: "codex", displayName: "Codex", detected: true, enabled: true, dataDir: "~/.codex/sessions" },
     { harness: "pi", displayName: "Pi", detected: true, enabled: true, dataDir: "~/.pi/agent/sessions" },
-    { harness: "agy-cli", displayName: "Antigravity CLI", detected: true, enabled: false, dataDir: "~/.gemini/antigravity-cli" },
-    { harness: "claude-desktop", displayName: "Claude Desktop", detected: true, enabled: false, dataDir: "~/Library/Application Support/Claude" },
-    { harness: "opencode", displayName: "OpenCode", detected: true, enabled: false, dataDir: "~/.local/share/opencode" },
-    { harness: "kimi", displayName: "Kimi Code", detected: true, enabled: false, dataDir: "~/.kimi-code/sessions" },
-    { harness: "zcode", displayName: "ZCode", detected: true, enabled: false, dataDir: "~/.zcode/cli/db" },
-    { harness: "cursor", displayName: "Cursor", detected: false, enabled: false, dataDir: "~/.cursor/chats" },
-    { harness: "workbuddy", displayName: "WorkBuddy", detected: false, enabled: false, dataDir: "~/.workbuddy/projects" },
+    { harness: "agy-cli", displayName: "Antigravity CLI", detected: true, enabled: true, dataDir: "~/.gemini/antigravity-cli" },
+    { harness: "kimi", displayName: "Kimi Code", detected: true, enabled: true, dataDir: "~/.kimi-code/sessions" },
+    { harness: "opencode", displayName: "OpenCode", detected: true, enabled: true, dataDir: "~/.local/share/opencode" },
+    { harness: "zcode", displayName: "ZCode", detected: true, enabled: true, dataDir: "~/.zcode/cli/db" },
+    { harness: "claude-desktop", displayName: "Claude Desktop", detected: true, enabled: true, dataDir: "~/Library/Application Support/Claude" },
+    { harness: "workbuddy", displayName: "WorkBuddy", detected: true, enabled: true, dataDir: "~/.workbuddy/projects" },
+    { harness: "cursor", displayName: "Cursor", detected: true, enabled: false, dataDir: "~/.cursor/chats" },
   ];
 
   const remotes: ConfiguredRemote[] = [
@@ -192,16 +192,6 @@ export function createDemoStore(): DemoStore {
       hasEncryptionPassphrase: true,
       isDefault: true,
       updatedAt: minsAgo(2),
-    },
-    {
-      name: "github-private",
-      url: "git@github.com:langchou/huma-sessions.git",
-      kind: "git",
-      providerHint: "git-remote",
-      hasStoredCredentials: false,
-      hasEncryptionPassphrase: false,
-      isDefault: false,
-      updatedAt: hoursAgo(14),
     },
     {
       name: "icloud-backup",
@@ -1293,6 +1283,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       closeToTray: true,
       idleSeconds: 45,
       intervalSeconds: 10,
+      resourceProfile: "balanced",
       update: {
         autoCheck: true,
         checkIntervalHours: 6,
@@ -1562,6 +1553,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       humaCliPath: "~/.local/bin/huma",
       wrangler: true,
       rclone: true,
+      gdriveOauthReady: true,
     },
     updateState: {
       phase: "upToDate",

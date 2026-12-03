@@ -80,6 +80,7 @@ function sanitizeSegments(raw: string): string[] {
   const cleaned = raw
     .trim()
     .replace(/^gdrive:\/\//i, "")
+    .replace(/^rclone:\/\/huma-gdrive(?:[:/]+|$)/i, "")
     .replace(/\\/g, "/")
     // eslint-disable-next-line no-control-regex
     .replace(/[\x00-\x1f\x7f]/g, "");

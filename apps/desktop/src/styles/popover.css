@@ -27,9 +27,9 @@ html.popover-mode #root {
   max-width: calc(100vw - 18px);
   max-height: calc(100vh - 18px);
   border-radius: 22px;
-  background: var(--pop-bg);
-  backdrop-filter: blur(22px) saturate(1.12);
-  -webkit-backdrop-filter: blur(22px) saturate(1.12);
+  background: color-mix(in srgb, var(--pop-bg) 45%, var(--bg));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--pop-border);
   box-shadow: var(--pop-shadow);
   padding: 13px 14px 14px;
