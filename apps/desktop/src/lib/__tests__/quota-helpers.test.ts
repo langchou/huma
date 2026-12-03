@@ -20,6 +20,7 @@ function makeReport(overrides: Partial<RemoteQuotaReport> = {}): RemoteQuotaRepo
     kind: "s3",
     supported: true,
     measuredAt: "2026-12-03T02:00:00Z",
+    manifestGeneration: 7,
     totalUsedBytes: 142_600_000,
     bundlesBytes: 48_200_000,
     bundleCount: 7,
@@ -48,6 +49,7 @@ function makeReport(overrides: Partial<RemoteQuotaReport> = {}): RemoteQuotaRepo
     capUsagePercent: 1.5,
     overWarning: false,
     overCap: false,
+    unfetchedRefs: [],
     ...overrides,
   };
 }
@@ -74,7 +76,7 @@ describe("remote provider capability detection", () => {
     expect(isQuotaSupportedRemote({ kind: "webdav", providerHint: "webdav" })).toBe(true);
     expect(isQuotaSupportedRemote({ kind: "git", providerHint: "git-remote" })).toBe(false);
     expect(isQuotaSupportedRemote({ kind: "git", providerHint: "local-folder" })).toBe(false);
-    expect(isQuotaSupportedRemote({ kind: "rclone", providerHint: "rclone" })).toBe(false);
+    expect(isQuotaSupportedRemote({ kind: "rclone", providerHint: "rclone" })).toBe(true);
   });
 
   test("identifies Cloudflare R2 remotes by provider, kind, or URL scheme", () => {
@@ -192,6 +194,19 @@ describe("quota & rotate browser-preview IPC mocks", () => {
     expect(dry.dryRun).toBe(true);
     expect(dry.freedBytes).toBeGreaterThan(0);
     expect(dry.afterBytes).toBeLessThan(dry.beforeBytes);
+
+    // P0 #2: Explicit false flags suppress compaction, orphan pruning, and eviction in dry-run
+    const dryDisabled = await humaApi.rotateRemote({
+      remoteName: "origin",
+      dryRun: true,
+      compactBundles: false,
+      pruneOrphanBlobs: false,
+      evictOldestBlobs: false,
+    });
+    expect(dryDisabled.bundlesRemoved).toBe(0);
+    expect(dryDisabled.orphanBlobsRemoved).toBe(0);
+    expect(dryDisabled.evictedBlobsRemoved).toBe(0);
+    expect(dryDisabled.freedBytes).toBe(0);
 
     // Dry-run must not mutate stored usage
     const afterDry = await humaApi.getRemoteQuota("origin");

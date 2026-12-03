@@ -4,6 +4,8 @@ use crate::types::{
     DesktopPrefs, DirectoryAccessEntry, OpenPermissionSettingsResponse, PermissionGrantState,
     PermissionPane, PermissionsStatusReport,
 };
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -146,30 +148,165 @@ pub fn is_protected_macos_folder(path: &Path, user_home: &Path) -> bool {
     false
 }
 
-/// Returns `true` if `path` is lexically inside a protected macOS TCC folder OR is a symlink
-/// whose target resolves lexically into one (inspected via `symlink_metadata` + `read_link`,
-/// never touching the symlink target).
-fn is_protected_or_symlink_to_protected(path: &Path, user_home: &Path) -> bool {
+const MAX_SYMLINK_HOPS: usize = 16;
+
+#[derive(Debug, Clone)]
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn owned_components(path: &Path) -> Vec<OwnedComponent> {
+    path.components()
+        .map(|c| match c {
+            Component::Prefix(p) => OwnedComponent::Prefix(p.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(s) => OwnedComponent::Normal(s.to_os_string()),
+        })
+        .collect()
+}
+
+fn join_remaining(base: &Path, remaining: &VecDeque<OwnedComponent>) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for comp in remaining {
+        match comp {
+            OwnedComponent::Prefix(p) => out.push(p),
+            OwnedComponent::RootDir => out.push(Component::RootDir.as_os_str()),
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => out.push(".."),
+            OwnedComponent::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn is_protected_against_homes(path: &Path, user_home: &Path, canonical_home: Option<&Path>) -> bool {
     if is_protected_macos_folder(path, user_home) {
         return true;
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            if let Ok(target) = fs::read_link(path) {
-                let resolved = if target.is_absolute() {
-                    target
-                } else {
-                    path.parent()
-                        .map(|parent| parent.join(&target))
-                        .unwrap_or(target)
-                };
-                if is_protected_macos_folder(&resolved, user_home) {
-                    return true;
-                }
-            }
+    if let Some(canon) = canonical_home {
+        if is_protected_macos_folder(path, canon) {
+            return true;
         }
     }
     false
+}
+
+/// Returns `true` if `path` is lexically inside a protected macOS TCC folder OR traverses any
+/// ancestor or multi-hop symlink chain resolving into one (inspected incrementally via
+/// `symlink_metadata` + `read_link` with a strict hop bound, NEVER opening protected targets).
+/// Fails closed (`true`) on symlink loops, hop-limit overflow, or `read_link` errors.
+pub fn is_protected_or_symlink_to_protected(path: &Path, user_home: &Path) -> bool {
+    let canonical_home = fs::canonicalize(user_home).ok();
+    if is_protected_against_homes(path, user_home, canonical_home.as_deref()) {
+        return true;
+    }
+
+    let mut current = PathBuf::new();
+    let mut remaining: VecDeque<OwnedComponent> = owned_components(path).into();
+    let mut hops: usize = 0;
+
+    while let Some(comp) = remaining.pop_front() {
+        match comp {
+            OwnedComponent::Prefix(p) => {
+                current.push(p);
+                continue;
+            }
+            OwnedComponent::RootDir => {
+                current.push(Component::RootDir.as_os_str());
+                continue;
+            }
+            OwnedComponent::CurDir => continue,
+            OwnedComponent::ParentDir => {
+                current.push("..");
+                if is_protected_against_homes(&current, user_home, canonical_home.as_deref()) {
+                    return true;
+                }
+                current = normalize_lexical(&current);
+                if is_protected_against_homes(&current, user_home, canonical_home.as_deref()) {
+                    return true;
+                }
+                continue;
+            }
+            OwnedComponent::Normal(seg) => {
+                current.push(&seg);
+            }
+        }
+
+        if is_protected_against_homes(&current, user_home, canonical_home.as_deref()) {
+            return true;
+        }
+
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return true;
+                }
+                let Ok(target) = fs::read_link(&current) else {
+                    return true;
+                };
+
+                let resolved_target = if target.is_absolute() {
+                    target.clone()
+                } else {
+                    current
+                        .parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or_else(|| target.clone())
+                };
+                if is_protected_against_homes(
+                    &resolved_target,
+                    user_home,
+                    canonical_home.as_deref(),
+                ) {
+                    return true;
+                }
+                let full_next = join_remaining(&resolved_target, &remaining);
+                if is_protected_against_homes(&full_next, user_home, canonical_home.as_deref()) {
+                    return true;
+                }
+
+                if target.is_absolute() {
+                    current.clear();
+                } else {
+                    current.pop();
+                }
+
+                let target_comps = owned_components(&target);
+                for tc in target_comps.into_iter().rev() {
+                    remaining.push_front(tc);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let tail = join_remaining(&current, &remaining);
+                return is_protected_against_homes(&tail, user_home, canonical_home.as_deref());
+            }
+            Err(err) => {
+                #[cfg(unix)]
+                if matches!(err.raw_os_error(), Some(libc::ENOTDIR)) {
+                    let tail = join_remaining(&current, &remaining);
+                    return is_protected_against_homes(
+                        &tail,
+                        user_home,
+                        canonical_home.as_deref(),
+                    );
+                }
+                #[cfg(not(unix))]
+                let _ = err;
+                // Fail-closed on permission denied / ELOOP / unexpected metadata errors
+                return true;
+            }
+        }
+    }
+
+    is_protected_against_homes(&current, user_home, canonical_home.as_deref())
 }
 
 fn probe_directory_readability(path: &Path) -> &'static str {

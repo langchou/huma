@@ -1466,7 +1466,7 @@ export function createProgram(): Command {
 
       const warnPercent =
         options.warnPercent !== undefined
-          ? parseBoundedNumber(options.warnPercent, "--warn-percent", 10, 99)
+          ? parseBoundedNumber(options.warnPercent, "--warn-percent", 10, 99, true)
           : undefined;
 
       let onExceed: "rotate" | "block" | "warn" | undefined;
@@ -1495,7 +1495,7 @@ export function createProgram(): Command {
 
       const targetPercent =
         options.targetPercent !== undefined
-          ? parseBoundedNumber(options.targetPercent, "--target-percent", 20, 95)
+          ? parseBoundedNumber(options.targetPercent, "--target-percent", 20, 95, true)
           : undefined;
 
       const rotatePatch: {
@@ -1552,6 +1552,7 @@ export function createProgram(): Command {
     .option("--prune-orphans", "Prune unreferenced orphan blobs")
     .option("--no-prune-orphans", "Skip orphan blob pruning")
     .option("--evict-oldest-blobs", "Opt-in FIFO eviction of oldest blobs down to target cap")
+    .option("--no-evict-oldest-blobs", "Disable FIFO oldest-blob eviction (zero active data loss)")
     .option("--max-age-days <n>", "Age cutoff in days for orphan pruning / FIFO eviction (1-3650)")
     .option("--keep-bundles <n>", "Maximum bundle count before compaction triggers (1-50)")
     .option("--target-percent <n>", "Target cap usage percentage after rotation (20-95)")
@@ -1573,7 +1574,7 @@ export function createProgram(): Command {
           : undefined;
       const targetPercent =
         options.targetPercent !== undefined
-          ? parseBoundedNumber(options.targetPercent, "--target-percent", 20, 95)
+          ? parseBoundedNumber(options.targetPercent, "--target-percent", 20, 95, true)
           : undefined;
 
       const result = await rotateRemote(repo, remote, {
@@ -1584,7 +1585,9 @@ export function createProgram(): Command {
         ...(typeof options.pruneOrphans === "boolean"
           ? { pruneOrphanBlobs: options.pruneOrphans }
           : {}),
-        ...(options.evictOldestBlobs === true ? { evictOldestBlobs: true } : {}),
+        ...(typeof options.evictOldestBlobs === "boolean"
+          ? { evictOldestBlobs: options.evictOldestBlobs }
+          : {}),
         ...(keepRecentBundles !== undefined ? { keepRecentBundles } : {}),
         ...(maxAgeDays !== undefined ? { maxAgeDays } : {}),
         ...(targetPercent !== undefined ? { targetPercent } : {}),

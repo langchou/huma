@@ -90,11 +90,14 @@ Verifies canonical `SHA256SUMS` (and `codesign --verify --deep --strict` on macO
 
 **What's included in Huma Desktop:**
 
-- **Overview & System Tray**: Live repository telemetry, idle-aware background daemon controls (`Start` / `Pause` / `Resume` / `Sync Now`), tray quick actions, and Close-to-Tray.
+- **Compliant 3-Step Onboarding & Permissions Center**: Guided first-run setup (Welcome & Language -> Permissions & Preferences -> Agent Detection) that never triggers surprise macOS permission popups on launch and gates startup scans, background sync, and tray `Sync Now` until you confirm. Includes silent Full Disk Access detection, allowlisted System Settings deep links, per-agent directory audits, and a dedicated **Settings › Permissions & Privacy** tab.
+- **Overview & System Tray**: Live repository telemetry, compact remote capacity pill, idle-aware background daemon controls (`Start` / `Pause` / `Resume` / `Sync Now`), tray quick actions, and Close-to-Tray.
 - **Sessions by Agent**: Filter tracked and live sessions across all supported AI harnesses, inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
 - **Git Commit History & Dual Diff**: Multi-lane SVG commit DAG graph, branch and checkpoint management, one-click structural 3-way merge, and Semantic Diff / Raw Git Diff inspection with direct session jump links.
-- **7 Visual Upload Destinations**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials and optional client-side AES-256-GCM encryption.
-- **4-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
+- **7 Visual Upload Destinations with Live Quota & Rotation**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, live Cloudflare R2 10 GB free-tier usage meters, and an inline Quota & Rotation drawer (dry-run preview + one-click rotate).
+- **5-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents, Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
+
+> **macOS Gatekeeper & Signing Note**: Official builds sign `Huma.app` inside-out and automatically upgrade to Apple Developer ID signing + notarization whenever `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY`, and Apple notarization secrets (`APPLE_NOTARY_PROFILE`, or `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`) are configured in Release CI. For ad-hoc signed community builds, use the one-line `install-desktop.sh` installer above so `SHA256SUMS` and `codesign` are verified and quarantine flags are cleared cleanly without Gatekeeper warnings.
 
 <details>
 <summary>Alternative: Bun / npm or build from source</summary>
@@ -105,7 +108,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.0 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.1 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build CLI from source (requires Bun >= 1.3)
@@ -177,6 +180,7 @@ Every backend speaks huma's Git-native bundle + content-addressed blob protocol 
 
 - **Parallel lossless compression and smart triage**: Git bundles and large blobs (`>1 MiB`, such as `.db` / `.pb` mirrors or long transcripts) are compressed across worker threads (`HUMACMP1` gzip level 4, with automatic raw `0x00` bypass for already-compressed media/archives), indexed in `manifest.blobs` to eliminate redundant remote checks, and transferred in parallel (`HUMA_SYNC_CONCURRENCY`, default `6`). Built-in content triage keeps essential mirrors while skipping cache/junk directories, large archives/videos, non-essential artifacts over `10 MiB` (`HUMA_MAX_ARTIFACT_BYTES`), and bloated `transcript_full.jsonl` files over `512 KiB` (`HUMA_SYNC_FULL_TRANSCRIPT=1` to include).
 - **Optional client-side E2E encryption (`AES-256-GCM`)**: Pass `--passphrase <secret>` (on `mount`, `clone`, `remote add/set-url`, or one-off `push`/`pull`/`sync`) or set `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY` to encrypt bundles and blobs (`HUMAENC1` with `scrypt` key derivation + authenticated GCM headers) before anything leaves your machine.
+- **Cloudflare R2 10 GB free-tier quota caps & crash-safe 3-stage rotation**: Measure billed remote storage in a single manifest read (`huma remote quota`), enforce hard caps before uploading (`huma remote quota set origin --preset r2-free` pins a safe `9.5 GB` cap with `onExceed: "rotate"`, or choose `--on-exceed block|warn`), and reclaim space atomically with `huma remote rotate` (commit-before-delete bundle compaction, conservative unfetched-branch-safe orphan blob pruning, and opt-in FIFO oldest-blob eviction preserving every Git ref and text turn). Also manageable visually inside Huma Desktop's **Upload Destinations** capacity bar and rotation drawer.
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
@@ -200,6 +204,12 @@ huma remote add origin git@github.com:you/my-ai-sessions.git
 
 # Verify & hot-switch anytime
 huma remote verify origin
+
+# Inspect Cloudflare R2 10 GB free-tier usage, enforce a 9.5 GB cap, and preview/run crash-safe rotation
+huma remote quota origin
+huma remote quota set origin --preset r2-free   # 9.5 GB cap, 80% warning, auto-rotate on exceed
+huma remote rotate origin --dry-run             # Preview reclaimable bundles & orphan blobs
+huma remote rotate origin                       # Compact bundles & prune orphan blobs (commit-before-delete)
 ```
 
 ---
@@ -312,7 +322,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against SHA256SUMS + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.3.0   # Inspect or install a specific release tag
+huma update --version v0.3.1   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -345,6 +355,8 @@ huma lang auto                 # Reset to system locale auto-detection
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | Restore a session (`.db`/`.pb` mirror, native harness, or handoff) or switch branches |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
+| `huma remote quota [show \| set] [remote]` | Inspect remote storage usage and R2 10 GB free-tier headroom, or configure capacity caps (`--preset r2-free`, `--max-gb`, `--on-exceed`) |
+| `huma remote rotate [remote] [--dry-run] [--evict-oldest-blobs]` | Crash-safe commit-before-delete 3-stage rotation: compact delta bundles, prune orphan blobs, and optionally FIFO-evict oldest blobs |
 | `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | Push, pull, or bidirectionally sync commits, tags, and blobs in parallel with automatic 3-way conflict merge & `device/*` branch auto-folding |
 | `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | Manage idle-aware incremental background daemon, live controls, and macOS LaunchAgent autostart |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | Self-update `huma` (alias `upgrade`) with SHA-256 checksum verification and localized What's New notes |

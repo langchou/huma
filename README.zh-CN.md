@@ -90,11 +90,14 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-des
 
 **核心功能模块：**
 
-- **概览与系统托盘**：实时仓库状态、空闲感知后台守护进程控制（启动 / 暂停 / 恢复 / 立即同步）、托盘快捷操作与关闭窗口最小化至托盘。
+- **合规 macOS 三步首次引导与「设置 › 权限与隐私」中心**：首次启动通过「欢迎与语言 → 权限与偏好 → AI 工具探测」三步完成初始化，在用户确认前绝不冷扫描受保护目录、不弹意外系统权限框，并严格门控后台守护进程自启与系统托盘「立即同步」；内置静默完全磁盘访问权限检测、白名单系统设置深链与各 Agent 目录可读性审计。
+- **概览与系统托盘**：实时仓库状态、远端容量紧凑胶囊、空闲感知后台守护进程控制（启动 / 暂停 / 恢复 / 立即同步）、托盘快捷操作与关闭窗口最小化至托盘。
 - **按 Agent 分类的会话管理**：浏览全部已追踪与实时 AI 会话，查看对话轮次、产物与 `context.md`，展示跨设备快照与合并时间线，并支持本机原生还原与跨工具接力。
 - **Git 提交历史与双视图 Diff**：多泳道 SVG 提交 DAG 图谱、分支与里程碑管理、一键结构化三方合并，以及 **语义 Diff** / **原始 Git Diff** 双视图与会话直达跳转。
-- **7 种可视化云端存储目标**：向导式配置、连通性校验与热切换 **Cloudflare R2（浏览器 OAuth）**、**Cloudflare R2（S3 密钥）**、**S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件。
-- **四标签设置中心与多版本聚合自更新**：包含通用、同步与守护进程、AI 工具管理、更新与版本四个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
+- **7 种可视化云端存储目标与实时配额轮转**：向导式配置、连通性校验与热切换 **Cloudflare R2（浏览器 OAuth）**、**Cloudflare R2（S3 密钥）**、**S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件，内置 Cloudflare R2 10 GB 免费额度实时进度条与可展开「配额与轮转」演练/清理抽屉。
+- **五标签设置中心与多版本聚合自更新**：包含通用、同步与守护进程、AI 工具管理、权限与隐私、更新与版本五个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
+
+> **macOS Gatekeeper 与签名说明**：发布流水线采用由内向外（inside-out）签名流程；在仓库 Secrets 中配置 `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGN_IDENTITY` 以及 Apple 公证凭据（`APPLE_NOTARY_PROFILE`，或 `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`）后，会自动启用 Apple Developer ID 正式签名与公证（含 `.dmg` 签名与装订）。对于未公证的临时签名社区构建，推荐使用上方一键 `install-desktop.sh` 脚本安装，自动完成 `SHA256SUMS` 与 `codesign` 校验并清理隔离属性。
 
 <details>
 <summary>其他安装方式（Bun / npm / 源码编译）</summary>
@@ -105,7 +108,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.0 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.1 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译 CLI（需 Bun >= 1.3）
@@ -182,6 +185,7 @@ huma daemon start
 
 - **多核并行无损压缩与智能内容分拣**：上传前对 Git Bundle 与大文件 Blob（`>1 MiB`，如 `.db` / `.pb` 状态镜像或长 JSON 日志）使用多核异步 gzip（`HUMACMP1` level 4，对 PNG/JPEG/ZIP/MP4 等已压缩二进制按魔数直通 `0x00` 零膨胀），通过 `manifest.blobs` 索引消除重复远端探测，默认 6 路并行传输（`HUMA_SYNC_CONCURRENCY`）；内置内容分拣保留核心状态镜像，自动跳过缓存/构建垃圾目录、大体积音视频与压缩包、超过 `10 MiB` 的非核心产物（`HUMA_MAX_ARTIFACT_BYTES`）及超过 `512 KiB` 的冗余 `transcript_full.jsonl`（可通过 `HUMA_SYNC_FULL_TRANSCRIPT=1` 开启保留）。
 - **可选客户端端到端加密（`AES-256-GCM`）**：在 `mount`、`clone`、`remote add/set-url` 或单次 `push`/`pull`/`sync` 时传入 `--passphrase <secret>`（或设置环境变量 `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY`），即可在本机完成 `scrypt` 密钥派生与 `HUMAENC1` 认证加密后再上传云端。
+- **Cloudflare R2 10 GB 免费额度配额上限与崩溃安全三阶段轮转**：仅需单次清单读取即可估算远端账单占用（`huma remote quota`）；支持上传前硬上限拦截与自动轮转（`huma remote quota set origin --preset r2-free` 默认设 `9.5 GB` 安全上限与超额自动轮转，亦可配置 `--on-exceed block|warn`）；`huma remote rotate` 采用先提交后删除的崩溃安全流程，依次执行增量包合并、跨设备未拉取分支安全的孤立大文件清理，以及可选的 FIFO 最旧大文件淘汰（完整保留所有 Git 引用与文本轮次），同时在桌面端 **云端存储目标** 中提供可视化容量进度条与轮转抽屉。
 
 | 后端 | URL 格式 | 外部依赖 | 特性与并发控制 |
 | :--- | :--- | :--- | :--- |
@@ -205,6 +209,12 @@ huma remote add origin git@github.com:you/my-ai-sessions.git
 
 # 验证连通性
 huma remote verify origin
+
+# 查看 Cloudflare R2 10 GB 免费额度用量、配置 9.5 GB 安全上限并演练/执行崩溃安全轮转
+huma remote quota origin
+huma remote quota set origin --preset r2-free   # 9.5 GB 上限、80% 预警、超额自动轮转
+huma remote rotate origin --dry-run             # 演练预览可释放的历史增量包与孤立大文件
+huma remote rotate origin                       # 合并增量包并清理孤立大文件（先提交后删除）
 ```
 
 ---
@@ -317,7 +327,7 @@ huma update --check
 # 一键原地升级（强制校验 SHA256SUMS 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.3.0   # 查看或安装指定发布版本
+huma update --version v0.3.1   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -350,6 +360,8 @@ huma lang auto                 # 恢复跟随系统区域自动检测
 | `huma setup antigravity` | 安装内置 Antigravity Skill（`~/.gemini/config/skills/huma/`），在 Antigravity 内一句话直接把会话恢复到左侧栏 |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | 还原会话（`.db`/`.pb` 镜像、原生 Harness 写回或便携交接）或切换分支 |
 | `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Git / WebDAV / S3 / R2 / rclone 后端（支持 `--passphrase`） |
+| `huma remote quota [show \| set] [remote]` | 估算远端存储用量与 R2 10 GB 免费额度水位，或配置容量上限策略（`--preset r2-free`、`--max-gb`、`--on-exceed`） |
+| `huma remote rotate [remote] [--dry-run] [--evict-oldest-blobs]` | 先提交后删除的崩溃安全三阶段轮转：合并历史增量包、清理孤立大文件与可选 FIFO 淘汰最旧大文件 |
 | `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | 并行推送、拉取或双向同步（内置多核压缩、可选端到端加密、自动三方合并与 `device/*` 分支自动合拢） |
 | `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | 管理空闲感知增量后台守护进程、热控制与 macOS LaunchAgent 开机自启 |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | 自更新 `huma`（别名 `upgrade`），强制 SHA-256 校验并展示双语更新说明 |

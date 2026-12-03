@@ -141,15 +141,28 @@ function isRemoteNotFoundError(err: unknown): boolean {
 }
 
 async function safeDeleteRemoteObject(store: RemoteObjectStore, key: string): Promise<boolean> {
-  try {
-    await store.delete(key);
-    return true;
-  } catch (err) {
-    if (isRemoteNotFoundError(err)) {
+  return safeDeleteRemoteObjectWithRetry(store, key, 1);
+}
+
+async function safeDeleteRemoteObjectWithRetry(
+  store: RemoteObjectStore,
+  key: string,
+  maxAttempts = 3,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await store.delete(key);
       return true;
+    } catch (err) {
+      if (isRemoteNotFoundError(err)) {
+        return true;
+      }
+      if (attempt < maxAttempts) {
+        await Bun.sleep(40 * attempt);
+      }
     }
-    return false;
   }
+  return false;
 }
 
 export class ObjectBlobStore implements BlobStore {
@@ -513,40 +526,54 @@ export class ObjectBundleTransport implements StorageTransport {
       encryptionKey: options?.encryptionKey,
     });
 
-    const executeRotation = async (): Promise<RemoteRotateResult> => {
-      const readRes = await this.readManifestWithEtag();
-      if (!readRes) {
-        const emptyQuota = await computeRemoteQuotaFromManifest({
-          repo: this.repo,
-          remoteName: this.remoteName,
-          transportKind: this.kind,
-          url: this.url,
-          manifest: null,
-          manifestBytes: 0,
-          policy: effectivePolicy,
-          concurrency,
-        });
-        return {
-          remoteName: this.remoteName,
-          remoteUrl: this.url,
-          kind: this.kind,
-          supported: true,
-          dryRun,
-          beforeBytes: 0,
-          afterBytes: 0,
-          freedBytes: 0,
-          bundlesRemoved: 0,
-          bundlesFreedBytes: 0,
-          orphanBlobsRemoved: 0,
-          orphanBlobsFreedBytes: 0,
-          evictedBlobsRemoved: 0,
-          evictedBlobsFreedBytes: 0,
-          skippedUnfetchedRefs: [],
-          quotaAfter: emptyQuota,
-        };
-      }
+    const buildEmptyResult = async (): Promise<RemoteRotateResult> => {
+      const emptyQuota = await computeRemoteQuotaFromManifest({
+        repo: this.repo,
+        remoteName: this.remoteName,
+        transportKind: this.kind,
+        url: this.url,
+        manifest: null,
+        manifestBytes: 0,
+        policy: effectivePolicy,
+        concurrency,
+      });
+      return {
+        remoteName: this.remoteName,
+        remoteUrl: this.url,
+        kind: this.kind,
+        supported: true,
+        dryRun,
+        beforeBytes: 0,
+        afterBytes: 0,
+        freedBytes: 0,
+        bundlesRemoved: 0,
+        bundlesFreedBytes: 0,
+        orphanBlobsRemoved: 0,
+        orphanBlobsFreedBytes: 0,
+        evictedBlobsRemoved: 0,
+        evictedBlobsFreedBytes: 0,
+        skippedUnfetchedRefs: [],
+        quotaAfter: emptyQuota,
+      };
+    };
 
-      const { manifest, etag, rawBytes: manifestRawBytes } = readRes;
+    interface RotationPlan {
+      anyChanged: boolean;
+      compactedBundleKey?: string;
+      wireCompactedBytes: Uint8Array | null;
+      nextManifest: BundleManifest | null;
+      nextManifestBytes: Uint8Array | null;
+      bundleKeysToDelete: string[];
+      blobKeysToDelete: string[];
+      result: RemoteRotateResult;
+    }
+
+    const planRotation = async (readRes: {
+      manifest: BundleManifest;
+      etag?: string;
+      rawBytes: number;
+    }): Promise<RotationPlan> => {
+      const { manifest, rawBytes: manifestRawBytes } = readRes;
       if (!dryRun) {
         this.validateManifestEncryption(manifest, secret);
       } else if (manifest.encrypted && secret !== null) {
@@ -574,10 +601,16 @@ export class ObjectBundleTransport implements StorageTransport {
       let nextBundles: BundleManifestEntry[] = [...manifest.bundles];
       const nextBlobs: Record<string, BundleManifestBlob> = { ...manifest.blobs };
 
+      const bundleKeysToDelete: string[] = [];
+      const blobKeysToDelete: string[] = [];
+
       // ------------------------------------------------------------------
       // Stage 1: Compact & prune superseded bundles (zero data loss)
+      // Strictly commit-before-delete: plan changes & prepare compacted
+      // bundle bytes first; never delete live bundles until manifest commits.
       // ------------------------------------------------------------------
       let compactedBundleKey: string | undefined;
+      let wireCompactedBytes: Uint8Array | null = null;
       let bundlesRemoved = 0;
       let bundlesFreedBytes = 0;
       let stage1Changed = false;
@@ -586,14 +619,11 @@ export class ObjectBundleTransport implements StorageTransport {
       const compactableBundles = nextBundles.filter(
         (b) => !inspection.pinnedBundleKeys.has(b.key),
       );
-      const supersededCompactableBundles = compactableBundles.filter(
-        (b) => !directActiveKeys.has(b.key),
-      );
 
       if (
         compactBundles &&
         inspection.resolvableRefs.length > 0 &&
-        (compactableBundles.length > keepRecentBundles || supersededCompactableBundles.length > 0)
+        compactableBundles.length > keepRecentBundles
       ) {
         const defaultBranchRef = `refs/heads/${manifest.defaultBranch}`;
         const compactedHeadSha =
@@ -602,7 +632,6 @@ export class ObjectBundleTransport implements StorageTransport {
         const compactId = `compact-${compactedHeadSha.slice(0, 12)}-${shortHash(`${now}:${manifest.generation}:${Math.random()}`, 6)}`;
         const candidateBundleKey = `bundles/${compactId}.bundle`;
 
-        let wireCompactedBytes: Uint8Array | null = null;
         let wireCompactedSize: number;
 
         if (!dryRun || !manifest.encrypted || secret !== null) {
@@ -618,12 +647,6 @@ export class ObjectBundleTransport implements StorageTransport {
             .filter((b) => directActiveKeys.has(b.key))
             .reduce((acc, b) => acc + b.sizeBytes, 0);
           wireCompactedSize = activeCompactableBytes;
-        }
-
-        if (!dryRun && wireCompactedBytes) {
-          await this.store.write(candidateBundleKey, wireCompactedBytes, {
-            contentType: "application/octet-stream",
-          });
         }
 
         for (const [refName, entry] of inspection.resolvableRefs) {
@@ -644,58 +667,37 @@ export class ObjectBundleTransport implements StorageTransport {
           sizeBytes: wireCompactedSize,
         };
 
-        const keptOldBundles: BundleManifestEntry[] = [];
-        let deletedOldBundleBytes = 0;
-
+        let removedOldBundleBytes = 0;
         for (const oldBundle of compactableBundles) {
-          if (dryRun) {
-            bundlesRemoved += 1;
-            deletedOldBundleBytes += oldBundle.sizeBytes;
-          } else {
-            const deleted = await safeDeleteRemoteObject(this.store, oldBundle.key);
-            if (deleted) {
-              bundlesRemoved += 1;
-              deletedOldBundleBytes += oldBundle.sizeBytes;
-            } else {
-              keptOldBundles.push(oldBundle);
-            }
-          }
+          bundleKeysToDelete.push(oldBundle.key);
+          bundlesRemoved += 1;
+          removedOldBundleBytes += oldBundle.sizeBytes;
         }
 
         nextBundles = [
           ...nextBundles.filter((b) => inspection.pinnedBundleKeys.has(b.key)),
-          ...keptOldBundles,
           compactedEntry,
         ];
         compactedBundleKey = candidateBundleKey;
-        bundlesFreedBytes = Math.max(0, deletedOldBundleBytes - wireCompactedSize);
+        bundlesFreedBytes = Math.max(0, removedOldBundleBytes - wireCompactedSize);
         stage1Changed = true;
       } else {
-        // Without compaction, only prune truly unreferenced bundles not needed by ANY active ref chain
+        // At/below keepRecentBundles threshold (or compaction disabled): prune ONLY truly
+        // unreferenced dead bundles not needed by ANY active incremental ref chain.
         const allRequiredKeys = collectRequiredBundleKeys(manifest, Object.keys(nextRefs));
         const deadBundles = nextBundles.filter(
           (b) => !allRequiredKeys.has(b.key) && !inspection.pinnedBundleKeys.has(b.key),
         );
         if (deadBundles.length > 0) {
-          const deletedKeys = new Set<string>();
+          const deadKeySet = new Set<string>();
           for (const dead of deadBundles) {
-            if (dryRun) {
-              deletedKeys.add(dead.key);
-              bundlesRemoved += 1;
-              bundlesFreedBytes += dead.sizeBytes;
-            } else {
-              const deleted = await safeDeleteRemoteObject(this.store, dead.key);
-              if (deleted) {
-                deletedKeys.add(dead.key);
-                bundlesRemoved += 1;
-                bundlesFreedBytes += dead.sizeBytes;
-              }
-            }
+            deadKeySet.add(dead.key);
+            bundleKeysToDelete.push(dead.key);
+            bundlesRemoved += 1;
+            bundlesFreedBytes += dead.sizeBytes;
           }
-          if (deletedKeys.size > 0) {
-            nextBundles = nextBundles.filter((b) => !deletedKeys.has(b.key));
-            stage1Changed = true;
-          }
+          nextBundles = nextBundles.filter((b) => !deadKeySet.has(b.key));
+          stage1Changed = true;
         }
       }
 
@@ -735,30 +737,12 @@ export class ObjectBundleTransport implements StorageTransport {
           orphanCandidates.push([sha, blob]);
         }
 
-        if (orphanCandidates.length > 0) {
-          if (dryRun) {
-            for (const [sha, blob] of orphanCandidates) {
-              delete nextBlobs[sha];
-              orphanBlobsRemoved += 1;
-              orphanBlobsFreedBytes += getManifestBlobStoredBytes(blob);
-              stage2Changed = true;
-            }
-          } else {
-            const deletionFlags = await runWithConcurrency(
-              orphanCandidates,
-              concurrency,
-              async ([sha]) => safeDeleteRemoteObject(this.store, this.blobStore.getBlobKey(sha)),
-            );
-            for (let i = 0; i < orphanCandidates.length; i += 1) {
-              if (!deletionFlags[i]) continue;
-              const [sha, blob] = orphanCandidates[i]!;
-              delete nextBlobs[sha];
-              this.blobStore.forgetKnownPresent(sha);
-              orphanBlobsRemoved += 1;
-              orphanBlobsFreedBytes += getManifestBlobStoredBytes(blob);
-              stage2Changed = true;
-            }
-          }
+        for (const [sha, blob] of orphanCandidates) {
+          delete nextBlobs[sha];
+          blobKeysToDelete.push(this.blobStore.getBlobKey(sha));
+          orphanBlobsRemoved += 1;
+          orphanBlobsFreedBytes += getManifestBlobStoredBytes(blob);
+          stage2Changed = true;
         }
       }
 
@@ -827,34 +811,22 @@ export class ObjectBundleTransport implements StorageTransport {
           }
 
           const storedSize = getManifestBlobStoredBytes(blob);
-          if (dryRun) {
-            delete nextBlobs[sha];
-            evictedBlobsRemoved += 1;
-            evictedBlobsFreedBytes += storedSize;
-            stage3Changed = true;
-            currentTotalBytes = computeCurrentTotalBytes();
-          } else {
-            const deleted = await safeDeleteRemoteObject(
-              this.store,
-              this.blobStore.getBlobKey(sha),
-            );
-            if (deleted) {
-              delete nextBlobs[sha];
-              this.blobStore.forgetKnownPresent(sha);
-              evictedBlobsRemoved += 1;
-              evictedBlobsFreedBytes += storedSize;
-              stage3Changed = true;
-              currentTotalBytes = computeCurrentTotalBytes();
-            }
-          }
+          delete nextBlobs[sha];
+          blobKeysToDelete.push(this.blobStore.getBlobKey(sha));
+          evictedBlobsRemoved += 1;
+          evictedBlobsFreedBytes += storedSize;
+          stage3Changed = true;
+          currentTotalBytes = computeCurrentTotalBytes();
         }
       }
 
       const anyChanged = stage1Changed || stage2Changed || stage3Changed;
       let quotaAfter = quotaBefore;
+      let nextManifest: BundleManifest | null = null;
+      let nextManifestBytes: Uint8Array | null = null;
 
       if (anyChanged) {
-        const nextManifest = BundleManifestSchema.parse({
+        nextManifest = BundleManifestSchema.parse({
           ...manifest,
           generation: manifest.generation + 1,
           updatedAt: now,
@@ -863,18 +835,7 @@ export class ObjectBundleTransport implements StorageTransport {
           bundles: nextBundles,
           blobs: nextBlobs,
         });
-        const nextManifestBytes = new TextEncoder().encode(
-          `${JSON.stringify(nextManifest, null, 2)}\n`,
-        );
-
-        if (!dryRun) {
-          await this.store.write(MANIFEST_KEY, nextManifestBytes, {
-            contentType: "application/json",
-            ...(this.store.supportsConditionalWrite && etag ? { ifMatch: etag } : {}),
-          });
-          this.blobStore.clearKnownPresent();
-          this.blobStore.seedKnownPresent(Object.keys(nextManifest.blobs));
-        }
+        nextManifestBytes = new TextEncoder().encode(`${JSON.stringify(nextManifest, null, 2)}\n`);
 
         quotaAfter = await computeRemoteQuotaFromManifest({
           repo: this.repo,
@@ -892,36 +853,199 @@ export class ObjectBundleTransport implements StorageTransport {
       const freedBytes = Math.max(0, beforeBytes - afterBytes);
 
       return {
-        remoteName: this.remoteName,
-        remoteUrl: this.url,
-        kind: this.kind,
-        supported: true,
-        dryRun,
-        beforeBytes,
-        afterBytes,
-        freedBytes,
-        ...(compactedBundleKey ? { compactedBundleKey } : {}),
-        bundlesRemoved,
-        bundlesFreedBytes,
-        orphanBlobsRemoved,
-        orphanBlobsFreedBytes,
-        evictedBlobsRemoved,
-        evictedBlobsFreedBytes,
-        skippedUnfetchedRefs,
-        quotaAfter,
+        anyChanged,
+        compactedBundleKey,
+        wireCompactedBytes,
+        nextManifest,
+        nextManifestBytes,
+        bundleKeysToDelete,
+        blobKeysToDelete,
+        result: {
+          remoteName: this.remoteName,
+          remoteUrl: this.url,
+          kind: this.kind,
+          supported: true,
+          dryRun,
+          beforeBytes,
+          afterBytes,
+          freedBytes,
+          ...(compactedBundleKey ? { compactedBundleKey } : {}),
+          bundlesRemoved,
+          bundlesFreedBytes,
+          orphanBlobsRemoved,
+          orphanBlobsFreedBytes,
+          evictedBlobsRemoved,
+          evictedBlobsFreedBytes,
+          skippedUnfetchedRefs,
+          quotaAfter,
+        },
       };
     };
 
     if (dryRun) {
-      return executeRotation();
+      const readRes = await this.readManifestWithEtag();
+      if (!readRes) {
+        return buildEmptyResult();
+      }
+      return (await planRotation(readRes)).result;
     }
 
-    const lock = await this.acquireAdvisoryLock(config.deviceId);
-    try {
-      return await executeRotation();
-    } finally {
-      await this.releaseAdvisoryLock(lock);
+    const deleteSupersededObjects = async (keys: string[]): Promise<void> => {
+      if (keys.length === 0) return;
+      await runWithConcurrency(keys, concurrency, async (key) => {
+        await safeDeleteRemoteObjectWithRetry(this.store, key, 3);
+      });
+    };
+
+    // Crash-safe Commit-Before-Delete rotation loop:
+    // Upload compacted bundle -> verify ETag / manifest.generation CAS -> commit manifest.json
+    // -> release lock (if acquired) -> delete superseded bundles & removed blobs (with retries).
+    for (let attempt = 0; attempt <= this.maxLockRetries; attempt += 1) {
+      // Path A: Native HTTP ETag / If-Match atomic conditional write (no lock-file overhead)
+      if (this.store.supportsConditionalWrite) {
+        const readRes = await this.readManifestWithEtag();
+        if (!readRes) {
+          return buildEmptyResult();
+        }
+
+        if (readRes.etag) {
+          const plan = await planRotation(readRes);
+          if (!plan.anyChanged || !plan.nextManifest || !plan.nextManifestBytes) {
+            return plan.result;
+          }
+
+          let uploadedCompactedKey: string | undefined;
+          if (plan.compactedBundleKey && plan.wireCompactedBytes) {
+            await this.store.write(plan.compactedBundleKey, plan.wireCompactedBytes, {
+              contentType: "application/octet-stream",
+            });
+            uploadedCompactedKey = plan.compactedBundleKey;
+          }
+
+          try {
+            await this.store.write(MANIFEST_KEY, plan.nextManifestBytes, {
+              contentType: "application/json",
+              ifMatch: readRes.etag,
+            });
+          } catch (err) {
+            if (uploadedCompactedKey) {
+              await safeDeleteRemoteObject(this.store, uploadedCompactedKey);
+            }
+            if (err instanceof PreconditionFailedError) {
+              if (attempt === this.maxLockRetries) {
+                throw new OptimisticLockConflictError(
+                  `Concurrent ETag conflict on "${this.remoteName}" during rotation after ${this.maxLockRetries + 1} attempts.`,
+                  readRes.manifest.generation,
+                  readRes.manifest.generation + 1,
+                );
+              }
+              continue;
+            }
+            throw err;
+          }
+
+          this.blobStore.clearKnownPresent();
+          this.blobStore.seedKnownPresent(Object.keys(plan.nextManifest.blobs));
+
+          await deleteSupersededObjects([...plan.bundleKeysToDelete, ...plan.blobKeysToDelete]);
+          return plan.result;
+        }
+      }
+
+      // Path B: Advisory lease lock + manifest.generation CAS
+      // Lock is released strictly BEFORE post-commit deletions so slow DELETE batches
+      // never expire the lease or block concurrent writers.
+      let postCommitDeleteKeys: string[] | null = null;
+      let committedResult: RemoteRotateResult | null = null;
+      let retryConflict = false;
+
+      const lock = await this.acquireAdvisoryLock(config.deviceId);
+      try {
+        const readRes = await this.readManifestWithEtag();
+        if (!readRes) {
+          return buildEmptyResult();
+        }
+
+        const plan = await planRotation(readRes);
+        if (!plan.anyChanged || !plan.nextManifest || !plan.nextManifestBytes) {
+          return plan.result;
+        }
+
+        let uploadedCompactedKey: string | undefined;
+        if (plan.compactedBundleKey && plan.wireCompactedBytes) {
+          await this.store.write(plan.compactedBundleKey, plan.wireCompactedBytes, {
+            contentType: "application/octet-stream",
+          });
+          uploadedCompactedKey = plan.compactedBundleKey;
+        }
+
+        // Re-verify manifest.generation before committing to prevent lock-expiry clobber
+        const latestManifest = await this.readManifest();
+        const latestGeneration = latestManifest?.generation ?? 0;
+        if (latestGeneration !== readRes.manifest.generation) {
+          if (uploadedCompactedKey) {
+            await safeDeleteRemoteObject(this.store, uploadedCompactedKey);
+          }
+          if (attempt === this.maxLockRetries) {
+            throw new OptimisticLockConflictError(
+              `Concurrent update detected on "${this.remoteName}" during rotation (expected generation ${readRes.manifest.generation}, found ${latestGeneration}).`,
+              readRes.manifest.generation,
+              latestGeneration,
+            );
+          }
+          retryConflict = true;
+        } else {
+          try {
+            await this.store.write(MANIFEST_KEY, plan.nextManifestBytes, {
+              contentType: "application/json",
+              ...(this.store.supportsConditionalWrite && readRes.etag
+                ? { ifMatch: readRes.etag }
+                : {}),
+            });
+          } catch (err) {
+            if (uploadedCompactedKey) {
+              await safeDeleteRemoteObject(this.store, uploadedCompactedKey);
+            }
+            if (err instanceof PreconditionFailedError) {
+              if (attempt === this.maxLockRetries) {
+                throw new OptimisticLockConflictError(
+                  `Concurrent ETag conflict on "${this.remoteName}" during rotation after ${this.maxLockRetries + 1} attempts.`,
+                  readRes.manifest.generation,
+                  readRes.manifest.generation + 1,
+                );
+              }
+              retryConflict = true;
+            } else {
+              throw err;
+            }
+          }
+
+          if (!retryConflict) {
+            this.blobStore.clearKnownPresent();
+            this.blobStore.seedKnownPresent(Object.keys(plan.nextManifest.blobs));
+            postCommitDeleteKeys = [...plan.bundleKeysToDelete, ...plan.blobKeysToDelete];
+            committedResult = plan.result;
+          }
+        }
+      } finally {
+        await this.releaseAdvisoryLock(lock);
+      }
+
+      if (retryConflict) {
+        continue;
+      }
+
+      if (postCommitDeleteKeys) {
+        await deleteSupersededObjects(postCommitDeleteKeys);
+      }
+      return committedResult!;
     }
+
+    throw new OptimisticLockConflictError(
+      `Rotation on "${this.remoteName}" failed after ${this.maxLockRetries + 1} optimistic lock retries.`,
+      -1,
+      -1,
+    );
   }
 
   async lsRemote(): Promise<Record<string, string>> {
@@ -1372,6 +1496,96 @@ export class ObjectBundleTransport implements StorageTransport {
             await uploadPendingBlobsOnce();
           }
 
+          // P1 #2: Whenever pending blobs were re-uploaded on an up-to-date branch (e.g. after
+          // Stage 3 FIFO eviction), commit an updated manifest.json recording them in manifest.blobs
+          // so billed storage & quotaStatus stay accurate.
+          if (uploadedBlobs.length > 0 && manifest) {
+            const buildBlobIndexManifest = (base: BundleManifest): BundleManifest => {
+              this.validateManifestEncryption(base, secret);
+              const now = new Date().toISOString();
+              const nextBlobs: Record<string, BundleManifestBlob> = {
+                ...base.blobs,
+              };
+              for (const uploadedBlob of uploadedBlobs) {
+                nextBlobs[uploadedBlob.sha256] = {
+                  sizeBytes: uploadedBlob.sizeBytes,
+                  wireBytes: uploadedBlob.wireBytes,
+                  uploadedAt: uploadedBlob.uploadedAt,
+                };
+              }
+              return BundleManifestSchema.parse({
+                ...base,
+                generation: base.generation + 1,
+                updatedAt: now,
+                updatedBy: config.deviceId,
+                blobs: nextBlobs,
+              });
+            };
+
+            const useConditionalBlobCommit =
+              Boolean(this.store.supportsConditionalWrite) && Boolean(expectedEtag);
+            if (useConditionalBlobCommit) {
+              const nextManifest = buildBlobIndexManifest(manifest);
+              const manifestBytes = new TextEncoder().encode(
+                `${JSON.stringify(nextManifest, null, 2)}\n`,
+              );
+              try {
+                await this.store.write(MANIFEST_KEY, manifestBytes, {
+                  contentType: "application/json",
+                  ifMatch: expectedEtag,
+                });
+              } catch (err) {
+                if (err instanceof PreconditionFailedError) {
+                  if (attempt === this.maxLockRetries) {
+                    throw new OptimisticLockConflictError(
+                      `Concurrent ETag conflict on "${this.remoteName}" after ${this.maxLockRetries + 1} attempts.`,
+                      expectedGeneration,
+                      expectedGeneration + 1,
+                    );
+                  }
+                  continue;
+                }
+                throw err;
+              }
+              manifest = nextManifest;
+              manifestRawBytes = manifestBytes.byteLength;
+              expectedGeneration = nextManifest.generation;
+            } else {
+              const lock = await this.acquireAdvisoryLock(config.deviceId);
+              let retryConflict = false;
+              try {
+                const latestManifest = await this.readManifest();
+                const latestGeneration = latestManifest?.generation ?? 0;
+                if (!latestManifest || latestGeneration !== expectedGeneration) {
+                  if (attempt === this.maxLockRetries) {
+                    throw new OptimisticLockConflictError(
+                      `Concurrent update detected on "${this.remoteName}" (expected generation ${expectedGeneration}, found ${latestGeneration}).`,
+                      expectedGeneration,
+                      latestGeneration,
+                    );
+                  }
+                  retryConflict = true;
+                } else {
+                  const nextManifest = buildBlobIndexManifest(latestManifest);
+                  const manifestBytes = new TextEncoder().encode(
+                    `${JSON.stringify(nextManifest, null, 2)}\n`,
+                  );
+                  await this.store.write(MANIFEST_KEY, manifestBytes, {
+                    contentType: "application/json",
+                  });
+                  manifest = nextManifest;
+                  manifestRawBytes = manifestBytes.byteLength;
+                  expectedGeneration = nextManifest.generation;
+                }
+              } finally {
+                await this.releaseAdvisoryLock(lock);
+              }
+              if (retryConflict) {
+                continue;
+              }
+            }
+          }
+
           return {
             remoteName: this.remoteName,
             transportKind: this.kind,
@@ -1387,7 +1601,10 @@ export class ObjectBundleTransport implements StorageTransport {
             quotaStatus: this.buildQuotaStatusFromManifest(manifest, manifestRawBytes, policy),
             ...(quotaWarning ? { quotaWarning } : {}),
             ...(rotationSummary ? { rotation: rotationSummary } : {}),
-            message: "Already up to date.",
+            message:
+              blobsUploaded > 0
+                ? `Uploaded ${blobsUploaded} missing blob(s) and updated manifest (gen ${expectedGeneration}).`
+                : "Already up to date.",
           };
         }
 

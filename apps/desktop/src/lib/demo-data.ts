@@ -1390,6 +1390,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
         kind: "s3",
         supported: true,
         measuredAt: minsAgo(1),
+        manifestGeneration: 14,
         totalUsedBytes: 142_600_000,
         bundlesBytes: 48_200_000,
         bundleCount: 7,
@@ -1430,6 +1431,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
         capUsagePercent: 1.5,
         overWarning: false,
         overCap: false,
+        unfetchedRefs: [],
       },
     },
     tools: {

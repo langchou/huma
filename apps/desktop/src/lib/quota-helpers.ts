@@ -66,9 +66,11 @@ export function isQuotaSupportedRemote(
     remote.providerHint === "cf-r2" ||
     remote.providerHint === "s3" ||
     remote.providerHint === "webdav" ||
+    remote.providerHint === "rclone" ||
     remote.kind === "cf-r2" ||
     remote.kind === "s3" ||
-    remote.kind === "webdav"
+    remote.kind === "webdav" ||
+    remote.kind === "rclone"
   );
 }
 

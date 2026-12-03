@@ -189,9 +189,9 @@ describe("CLI remote quota & remote rotate commands (en & zh-CN)", () => {
     await repo.commit({ all: true, message: "Commit 2" });
     expect((await runCli(["push", "origin"], { ...cliOpts, lang: "en" })).exitCode).toBe(0);
 
-    // Push 3: extra turn -> 3 bundles on remote
+    // Push 3: checkpoint -> creates a full bundle (baseSha: null), superseding the 2 earlier bundles!
     await repo.appendTurn("_global", sess.slug, { role: "user", content: "Turn 3" });
-    await repo.commit({ all: true, message: "Commit 3" });
+    await repo.checkpoint({ name: "cli-milestone", message: "Commit 3 checkpoint" });
     expect((await runCli(["push", "origin"], { ...cliOpts, lang: "en" })).exitCode).toBe(0);
 
     // 1. huma remote quota set --preset r2-free --json
@@ -375,6 +375,54 @@ describe("CLI remote quota & remote rotate commands (en & zh-CN)", () => {
     expect(partialSet.resolvedPolicy.rotate.compactBundles).toBe(false);
     expect(partialSet.resolvedPolicy.rotate.evictOldestBlobs).toBe(true);
 
+    // P0 #2: Explicit --no-evict-oldest-blobs MUST override saved evictOldestBlobs: true policy!
+    const tinyCapSetRes = await runCli(
+      [
+        "remote",
+        "quota",
+        "set",
+        "origin",
+        "--max-mb",
+        "0.001",
+        "--evict-oldest-blobs",
+        "--target-percent",
+        "20",
+        "--json",
+      ],
+      { ...cliOpts, lang: "en" },
+    );
+    expect(tinyCapSetRes.exitCode).toBe(0);
+
+    const optOutRotateRes = await runCli(
+      [
+        "remote",
+        "rotate",
+        "origin",
+        "--no-evict-oldest-blobs",
+        "--no-compact-bundles",
+        "--no-prune-orphans",
+        "--json",
+      ],
+      { ...cliOpts, lang: "en" },
+    );
+    expect(optOutRotateRes.exitCode).toBe(0);
+    const optOutRotate = JSON.parse(optOutRotateRes.stdout);
+    expect(optOutRotate.evictedBlobsRemoved).toBe(0);
+    expect(optOutRotate.quotaAfter.blobCount).toBe(1);
+
+    // P1 #1: Fractional --warn-percent and --target-percent MUST be rejected cleanly!
+    const floatWarnRes = await runCli(
+      ["remote", "quota", "set", "origin", "--warn-percent", "85.5"],
+      { ...cliOpts, lang: "en" },
+    );
+    expect(floatWarnRes.exitCode).not.toBe(0);
+
+    const floatTargetRes = await runCli(
+      ["remote", "rotate", "origin", "--dry-run", "--target-percent", "75.5"],
+      { ...cliOpts, lang: "en" },
+    );
+    expect(floatTargetRes.exitCode).not.toBe(0);
+
     // Conflicting --max-gb and --max-mb fails cleanly
     const conflictRes = await runCli(
       ["remote", "quota", "set", "origin", "--max-gb", "5", "--max-mb", "500"],
@@ -398,5 +446,5 @@ describe("CLI remote quota & remote rotate commands (en & zh-CN)", () => {
     const gitQuota = JSON.parse(gitQuotaRes.stdout);
     expect(gitQuota.supported).toBe(false);
     expect(gitQuota.kind).toBe("git");
-  });
+  }, 30_000);
 });

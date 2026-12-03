@@ -858,9 +858,12 @@ pub async fn get_remote_quota(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_remote_rotate_args(
     remote_name: Option<&str>,
     dry_run: Option<bool>,
+    compact_bundles: Option<bool>,
+    prune_orphans: Option<bool>,
     evict_oldest_blobs: Option<bool>,
     max_age_days: Option<u64>,
     keep_bundles: Option<u64>,
@@ -873,8 +876,20 @@ pub fn build_remote_rotate_args(
     if dry_run == Some(true) {
         args.push("--dry-run".to_string());
     }
-    if evict_oldest_blobs == Some(true) {
-        args.push("--evict-oldest-blobs".to_string());
+    match compact_bundles {
+        Some(true) => args.push("--compact-bundles".to_string()),
+        Some(false) => args.push("--no-compact-bundles".to_string()),
+        None => {}
+    }
+    match prune_orphans {
+        Some(true) => args.push("--prune-orphans".to_string()),
+        Some(false) => args.push("--no-prune-orphans".to_string()),
+        None => {}
+    }
+    match evict_oldest_blobs {
+        Some(true) => args.push("--evict-oldest-blobs".to_string()),
+        Some(false) => args.push("--no-evict-oldest-blobs".to_string()),
+        None => {}
     }
     if let Some(days) = max_age_days {
         if !(1..=3650).contains(&days) {
@@ -912,6 +927,8 @@ pub async fn rotate_remote(
     resource_dir: Option<PathBuf>,
     remote_name: Option<String>,
     dry_run: Option<bool>,
+    compact_bundles: Option<bool>,
+    prune_orphans: Option<bool>,
     evict_oldest_blobs: Option<bool>,
     max_age_days: Option<u64>,
     keep_bundles: Option<u64>,
@@ -923,6 +940,8 @@ pub async fn rotate_remote(
     let args = build_remote_rotate_args(
         remote_name.as_deref(),
         dry_run,
+        compact_bundles,
+        prune_orphans,
         evict_oldest_blobs,
         max_age_days,
         keep_bundles,

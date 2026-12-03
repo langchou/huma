@@ -76,6 +76,7 @@ export interface CompleteOnboardingRequest {
   startDaemon?: boolean;
   enableAutostart?: boolean;
   initIfNeeded?: boolean;
+  harnessOverrides?: Partial<Record<HarnessType, boolean>>;
 }
 
 export interface CompleteOnboardingResponse {
@@ -132,6 +133,7 @@ export interface RemoteQuotaReport {
   supported: boolean;
   reason?: string;
   measuredAt: string;
+  manifestGeneration: number;
   totalUsedBytes: number;
   bundlesBytes: number;
   bundleCount: number;
@@ -153,6 +155,7 @@ export interface RemoteQuotaReport {
   capUsagePercent: number | null;
   overWarning: boolean;
   overCap: boolean;
+  unfetchedRefs: string[];
 }
 
 export interface RemoteRotateResult {

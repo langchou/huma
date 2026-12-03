@@ -2,6 +2,46 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.3.1] - 2026-12-03
+
+<!-- lang:en -->
+### Features
+
+- **Cloudflare R2 free-tier storage quota estimation & hard capacity caps**: Added zero-overhead manifest-based storage accounting (`huma remote quota`, `huma remote quota set`) tracking exact bundles, blobs, manifest size, and Cloudflare R2 10 GB/month free-tier headroom (`--preset r2-free` defaults to a safe `9.5 GB` cap with `80%` warning threshold and automatic rotation; supports `--preset custom` / `--max-gb` / `--max-mb`, `--preset unlimited`, and `--on-exceed rotate|block|warn`). Pre-upload enforcement evaluates exact compressed and encrypted wire sizes before writing any object, ensuring `--on-exceed block` never writes over-cap objects.
+- **Crash-safe 3-stage remote storage rotation (`huma remote rotate`)**: Added `huma remote rotate [--dry-run] [--compact-bundles|--no-compact-bundles] [--prune-orphans|--no-prune-orphans] [--evict-oldest-blobs|--no-evict-oldest-blobs] [--keep-bundles <n>] [--max-age-days <n>] [--target-percent <n>]` implementing (1) zero-loss delta bundle chain compaction honoring `keepRecentBundles`, (2) conservative orphan blob pruning that automatically skips and pins unfetched remote branches, and (3) opt-in FIFO oldest-blob eviction down to `targetPercent` while preserving every Git ref and text conversation turn.
+- **Desktop quota meter, rotation drawer & Overview capacity pill**: Added live storage usage bars, Cloudflare R2 10 GB free-tier badges, expandable policy editor and dry-run/rotate drawer in **Upload Destinations** (supporting Cloudflare R2, S3, WebDAV, and rclone), plus a compact Overview header capacity pill and unfetched-branch conservation notices.
+- **Compliant macOS 3-step onboarding & `Settings › Permissions & Privacy` center**: Added a guided first-run onboarding flow (Welcome & Language -> Permissions & Preferences -> Agent Detection & Selection) that gates startup scans, background daemon auto-start, and tray `Sync Now` until onboarding completes; added silent, zero-popup Full Disk Access detection, strict allowlisted System Settings deep links (`fullDiskAccess`, `loginItems`, `privacySecurity`), per-agent directory access audits, and a dedicated **Permissions & Privacy** settings tab.
+
+### Improvements
+
+- **Least-privilege macOS `Info.plist` & inside-out code signing**: Bundled `apps/desktop/src-tauri/Info.plist` declaring only the four least-privilege folder usage descriptions (`NSDesktopFolderUsageDescription`, `NSDocumentsFolderUsageDescription`, `NSDownloadsFolderUsageDescription`, `NSRemovableVolumesUsageDescription`) with zero camera, microphone, screen recording, or AppleEvents permissions; removed deprecated `--deep` from ad-hoc signing in `scripts/build-desktop.ts` in favor of inside-out signing, and added Developer ID DMG signing before Apple `notarytool` submission.
+- **Accurate incremental bundle accounting & manifest blob indexing**: Updated `computeRemoteQuotaFromManifest` to classify required base bundles in active delta chains via `collectRequiredBundleKeys` (eliminating inflated reclaimable estimates), recorded re-uploaded blobs in `manifest.blobs` on up-to-date `push()` paths, and aligned integer percentage schemas across Zod, CLI, and Rust (with backward-compatible rounded deserialization for legacy floats).
+
+### Security
+
+- **Commit-before-delete rotation & multi-hop TCC symlink hardening**: Inverted `rotateStorage()` strictly to **Upload compacted bundle -> verify ETag / `manifest.generation` CAS -> Commit `manifest.json` -> Release advisory lock -> Delete superseded objects (with retries)** so crashes or concurrent pushes never brick live manifests or clobber updates; applied onboarding harness `enabled: false` overrides atomically before spawning the daemon; and hardened `audit_agent_directories` with a bounded (16-hop) component-by-component symlink walker that checks every ancestor and intermediate target and fails closed on loops or errors.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 新功能
+
+- **Cloudflare R2 免费额度估算与容量硬上限控制**：新增基于 `manifest.json` 单次读取的远端存储计量与策略管理（`huma remote quota`、`huma remote quota set`），精确统计增量包、大文件 Blob、清单开销与 Cloudflare R2 每月 10 GB 免费额度水位（`--preset r2-free` 默认设置 `9.5 GB` 安全上限、`80%` 预警水位与超额自动轮转，亦支持 `--preset custom` / `--max-gb` / `--max-mb`、`--preset unlimited` 及 `--on-exceed rotate|block|warn`）。上传前基于实际压缩与加密后的线缆字节数执行准入判定，`--on-exceed block` 在超额时零写入阻断。
+- **崩溃安全的三阶段远端存储轮转（`huma remote rotate`）**：新增 `huma remote rotate [--dry-run] [--compact-bundles|--no-compact-bundles] [--prune-orphans|--no-prune-orphans] [--evict-oldest-blobs|--no-evict-oldest-blobs] [--keep-bundles <n>] [--max-age-days <n>] [--target-percent <n>]`，依次支持（1）严格遵循 `keepRecentBundles` 阈值的零损增量包链合并、（2）自动保护本地未拉取远端分支的保守孤立大文件清理，以及（3）可选的 FIFO 最旧大文件淘汰至 `targetPercent`（完整保留所有 Git 引用与文本对话轮次）。
+- **桌面端容量进度条、轮转配置抽屉与概览容量胶囊**：在 **云端存储目标（Remotes）** 新增实时存储用量条、Cloudflare R2 10 GB 免费额度标识、可展开配额策略编辑器与 Dry-run 演练/一键轮转面板（完整覆盖 Cloudflare R2、S3、WebDAV 与 rclone），并在概览页顶栏展示紧凑容量胶囊及未拉取分支保守提示。
+- **合规 macOS 三步首次引导与「设置 › 权限与隐私」中心**：新增首次启动三步引导（欢迎与语言 → 权限与偏好 → AI 工具探测与选择），在完成引导前严格拦截启动冷扫描、后台守护进程自启与系统托盘「立即同步」；提供静默零弹窗完全磁盘访问权限检测、严格白名单 System Settings 深度跳转（`fullDiskAccess`、`loginItems`、`privacySecurity`）、各 Agent 目录可读性审计，以及独立的 **权限与隐私** 设置标签页。
+
+### 改进与优化
+
+- **最小权限 macOS `Info.plist` 与由内向外代码签名**：新增 `apps/desktop/src-tauri/Info.plist`，仅声明四项最小化目录访问说明（桌面、文稿、下载、可移动卷），零相机、麦克风、录屏与 AppleEvents 权限；移除 `scripts/build-desktop.ts` 临时签名中已废弃的 `--deep` 参数改为由内向外签名，并在配置 Developer ID 时于 `notarytool` 公证提交前对 `.dmg` 执行签名校验。
+- **精确增量包链统计与 `manifest.blobs` 索引同步**：升级 `computeRemoteQuotaFromManifest` 通过 `collectRequiredBundleKeys` 准确识别活跃增量链必需的基础包（避免虚高估算可释放空间）；修复分支已同步时补传 Blob 未同步更新 `manifest.blobs` 的问题；统一 Zod、CLI 与 Rust 侧百分比整数字段契约，并在 Rust 侧兼容旧版配置浮点数的四舍五入反序列化。
+
+### 安全增强
+
+- **先提交后删除原子轮转与多跳符号链接 TCC 防护**：将 `rotateStorage()` 严格重构为 **上传合并包 → 校验 ETag / `manifest.generation` CAS → 提交 `manifest.json` → 释放租约锁 → 带重试删除过期对象**，确保中途崩溃或并发推送绝不破坏现役清单或覆盖他人提交；在首次引导完成时先原子写入用户取消勾选的 Agent `enabled: false` 再启动后台守护进程，消除隐私竞态；加固 `audit_agent_directories` 为最多 16 跳的逐级组件符号链接追踪器，覆盖祖先目录与多跳链接并在环路或异常时 fail-closed。
+<!-- /lang:zh-CN -->
+
 ## [v0.3.0] - 2026-12-02
 
 <!-- lang:en -->

@@ -1163,9 +1163,27 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       const initIfNeeded = Boolean(args.initIfNeeded);
       const startDaemon = args.startDaemon !== false;
       const enableAutostart = Boolean(args.enableAutostart);
+      const harnessOverrides = (args.harnessOverrides ?? {}) as Partial<Record<HarnessType, boolean>>;
 
       if (initIfNeeded && !s.bootstrap.initialized) {
         s.bootstrap.initialized = true;
+      }
+      for (const [harness, enabled] of Object.entries(harnessOverrides) as Array<
+        [HarnessType, boolean | undefined]
+      >) {
+        if (typeof enabled === "boolean") {
+          const existing = s.config.harnesses[harness];
+          s.config.harnesses[harness] = {
+            detected: existing?.detected ?? false,
+            dataDir: existing?.dataDir ?? null,
+            enabled,
+            ...(existing?.detectedAt ? { detectedAt: existing.detectedAt } : {}),
+          };
+          const item = s.harnesses.find((h) => h.harness === harness);
+          if (item) {
+            item.enabled = enabled;
+          }
+        }
       }
       s.bootstrap.onboardingCompleted = true;
       s.permissions.onboardingCompleted = true;
@@ -1258,6 +1276,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           supported: false,
           reason: "Plain Git remotes do not expose an object-store manifest.",
           measuredAt: new Date().toISOString(),
+          manifestGeneration: 0,
           totalUsedBytes: 0,
           bundlesBytes: 0,
           bundleCount: 0,
@@ -1277,6 +1296,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           capUsagePercent: null,
           overWarning: false,
           overCap: false,
+          unfetchedRefs: [],
         } satisfies RemoteQuotaReport) as T;
       }
 
@@ -1286,6 +1306,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         kind: remote.kind,
         supported: true,
         measuredAt: new Date().toISOString(),
+        manifestGeneration: 4,
         totalUsedBytes: 24_800_000,
         bundlesBytes: 9_600_000,
         bundleCount: 3,
@@ -1307,6 +1328,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         capUsagePercent: null,
         overWarning: false,
         overCap: false,
+        unfetchedRefs: [],
       };
       const updated = recompute(existing);
       s.remoteQuotas[remote.name] = updated;
@@ -1351,8 +1373,16 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       });
 
       const policyRotate = before.policy.rotate ?? {};
-      const compactBundles = policyRotate.compactBundles ?? true;
-      const pruneOrphanBlobs = policyRotate.pruneOrphanBlobs ?? true;
+      const compactBundles =
+        args.compactBundles !== undefined
+          ? Boolean(args.compactBundles)
+          : policyRotate.compactBundles ?? true;
+      const pruneOrphanBlobs =
+        args.pruneOrphans !== undefined
+          ? Boolean(args.pruneOrphans)
+          : args.pruneOrphanBlobs !== undefined
+            ? Boolean(args.pruneOrphanBlobs)
+            : policyRotate.pruneOrphanBlobs ?? true;
       const evictOldestBlobs =
         args.evictOldestBlobs !== undefined
           ? Boolean(args.evictOldestBlobs)
@@ -1621,6 +1651,8 @@ export const humaApi = {
   rotateRemote: (args?: {
     remoteName?: string;
     dryRun?: boolean;
+    compactBundles?: boolean;
+    pruneOrphanBlobs?: boolean;
     evictOldestBlobs?: boolean;
     maxAgeDays?: number;
     keepBundles?: number;
@@ -1629,6 +1661,8 @@ export const humaApi = {
     invokeCommand<RemoteRotateResult>("rotate_remote", {
       remoteName: args?.remoteName,
       dryRun: args?.dryRun,
+      compactBundles: args?.compactBundles,
+      pruneOrphans: args?.pruneOrphanBlobs,
       evictOldestBlobs: args?.evictOldestBlobs,
       maxAgeDays: args?.maxAgeDays,
       keepBundles: args?.keepBundles,
@@ -1665,6 +1699,7 @@ export const humaApi = {
       startDaemon: args?.startDaemon,
       enableAutostart: args?.enableAutostart,
       initIfNeeded: args?.initIfNeeded,
+      harnessOverrides: args?.harnessOverrides,
     }),
   resetOnboarding: () =>
     invokeCommand<ResetOnboardingResponse>("reset_onboarding"),

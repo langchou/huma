@@ -414,6 +414,8 @@ export const TRANSLATIONS = {
       previewEvicted: (count: number, freed: string) => `FIFO 淘汰 ${count} 个最旧大文件 (${freed})`,
       skippedRefsNote: (count: number) =>
         `已保守跳过 ${count} 个本地尚未拉取的远端分支关联对象，避免跨设备误删。`,
+      unfetchedRefsNote: (count: number) =>
+        `尚有 ${count} 个远端分支未拉取到本地，已保守暂停孤立大文件识别与清理，拉取后即可精确统计。`,
       savedToast: (name: string) => `已保存 ${name} 的配额与轮转策略`,
       rotatedToast: (name: string, freed: string) => `已完成 ${name} 轮转清理，释放 ${freed}`,
       overviewPillTitle: "点击前往上游挂载查看存储配额与 Rotate 轮转",
@@ -920,6 +922,8 @@ export const TRANSLATIONS = {
         `FIFO evict ${count} oldest ${count === 1 ? "blob" : "blobs"} (${freed})`,
       skippedRefsNote: (count: number) =>
         `Conservatively preserved objects for ${count} unfetched remote ${count === 1 ? "branch" : "branches"}.`,
+      unfetchedRefsNote: (count: number) =>
+        `${count} remote ${count === 1 ? "branch is" : "branches are"} not fetched locally yet; orphan blob pruning stays conservatively paused until you pull.`,
       savedToast: (name: string) => `Saved quota & rotation policy for ${name}`,
       rotatedToast: (name: string, freed: string) => `Rotated ${name} and freed ${freed}`,
       overviewPillTitle: "Open Upload Destinations to manage storage quota and rotation",

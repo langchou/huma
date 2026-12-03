@@ -165,7 +165,7 @@ export const RemoteRotatePolicySchema = z
     pruneOrphanBlobs: z.boolean().default(true),
     evictOldestBlobs: z.boolean().default(false),
     maxAgeDays: z.number().int().min(1).max(3650).nullable().optional(),
-    targetPercent: z.number().min(20).max(95).default(80),
+    targetPercent: z.number().int().min(20).max(95).default(80),
   })
   .passthrough();
 export type RemoteRotatePolicy = z.infer<typeof RemoteRotatePolicySchema>;
@@ -181,7 +181,7 @@ export const RemoteQuotaPolicySchema = z
   .object({
     preset: RemoteQuotaPresetSchema.optional(),
     maxBytes: z.number().int().positive().nullable().optional(),
-    warnPercent: z.number().min(10).max(99).default(80),
+    warnPercent: z.number().int().min(10).max(99).default(80),
     onExceed: RemoteQuotaOnExceedSchema.default("rotate"),
     rotate: RemoteRotatePolicySchema.optional(),
   })

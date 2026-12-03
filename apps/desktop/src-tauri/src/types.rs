@@ -362,6 +362,66 @@ pub struct DeleteBranchResponse {
 pub const CLOUDFLARE_R2_FREE_STORAGE_BYTES: u64 = 10_000_000_000;
 pub const CLOUDFLARE_R2_SAFE_CAP_BYTES: u64 = 9_500_000_000;
 
+/// Accepts `null`, non-negative integer, or finite non-negative float (rounded to `u64`)
+/// so any pre-existing fractional percentage written to `config.json` remains backward-compatible.
+fn deserialize_opt_u64_rounded<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptU64RoundedVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptU64RoundedVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("null, a non-negative integer, or a finite non-negative number")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom(format!("expected non-negative number, got {v}")));
+            }
+            Ok(Some(v as u64))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if !v.is_finite() || v < 0.0 || v > (u64::MAX as f64) {
+                return Err(E::custom(format!(
+                    "expected finite non-negative number, got {v}"
+                )));
+            }
+            Ok(Some(v.round() as u64))
+        }
+    }
+
+    deserializer.deserialize_option(OptU64RoundedVisitor)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteRotatePolicy {
@@ -375,7 +435,11 @@ pub struct RemoteRotatePolicy {
     pub evict_oldest_blobs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age_days: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_u64_rounded"
+    )]
     pub target_percent: Option<u64>,
 }
 
@@ -386,7 +450,11 @@ pub struct RemoteQuotaPolicy {
     pub preset: Option<String>, // "r2-free" | "custom" | "unlimited"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_u64_rounded"
+    )]
     pub warn_percent: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_exceed: Option<String>, // "rotate" | "block" | "warn"
@@ -415,6 +483,8 @@ pub struct RemoteQuotaReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub measured_at: String,
+    #[serde(default)]
+    pub manifest_generation: u64,
     #[serde(default)]
     pub total_used_bytes: u64,
     #[serde(default)]
@@ -457,6 +527,8 @@ pub struct RemoteQuotaReport {
     pub over_warning: bool,
     #[serde(default)]
     pub over_cap: bool,
+    #[serde(default)]
+    pub unfetched_refs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -45,11 +45,17 @@ afterEach(() => {
 interface InMemoryBucketOptions {
   transportKind?: RemoteObjectStore["transportKind"];
   supportsConditionalWrite?: boolean;
+  writeHook?: (
+    key: string,
+    bytes: Uint8Array,
+    writeOpts?: { contentType?: string; ifMatch?: string; ifNoneMatch?: string },
+  ) => Promise<void> | void;
   deleteHook?: (key: string) => Promise<"proceed" | "skip"> | "proceed" | "skip";
 }
 
 function createInMemoryBucket(options?: InMemoryBucketOptions) {
   const objects = new Map<string, { bytes: Uint8Array; etag: string }>();
+  const events: Array<{ op: "write" | "delete"; key: string }> = [];
   let etagSeq = 0;
   let readCalls = 0;
   let writeCalls = 0;
@@ -72,6 +78,10 @@ function createInMemoryBucket(options?: InMemoryBucketOptions) {
     async write(key, bytes, writeOpts) {
       writeCalls += 1;
       const clean = key.replace(/^\/+/, "");
+      events.push({ op: "write", key: clean });
+      if (options?.writeHook) {
+        await options.writeHook(clean, bytes, writeOpts);
+      }
       const existing = objects.get(clean);
       if (writeOpts?.ifNoneMatch === "*" && existing) {
         throw new PreconditionFailedError(`Object "${clean}" already exists.`);
@@ -91,6 +101,7 @@ function createInMemoryBucket(options?: InMemoryBucketOptions) {
     async delete(key) {
       deleteCalls += 1;
       const clean = key.replace(/^\/+/, "");
+      events.push({ op: "delete", key: clean });
       if (options?.deleteHook) {
         const verdict = await options.deleteHook(clean);
         if (verdict === "skip") {
@@ -104,6 +115,7 @@ function createInMemoryBucket(options?: InMemoryBucketOptions) {
   return {
     store,
     objects,
+    events,
     totalStoredBytes(): number {
       let sum = 0;
       for (const [key, entry] of objects.entries()) {
@@ -124,6 +136,7 @@ function createInMemoryBucket(options?: InMemoryBucketOptions) {
       writeCalls = 0;
       deleteCalls = 0;
       existsCalls = 0;
+      events.length = 0;
     },
     counts() {
       return { readCalls, writeCalls, deleteCalls, existsCalls };
@@ -169,6 +182,10 @@ describe("Remote Storage Quota, Pre-Upload Enforcement & 3-Stage Rotation", () =
       evictOldestBlobs: false,
       targetPercent: 80,
     });
+
+    // P1 #1: Integer enforcement on warnPercent & targetPercent
+    expect(() => RemoteQuotaPolicySchema.parse({ warnPercent: 85.5 })).toThrow();
+    expect(() => RemoteQuotaPolicySchema.parse({ rotate: { targetPercent: 75.5 } })).toThrow();
   });
 
   test("1. accurate byte breakdown & Cloudflare R2 10 GB free-tier calculation (single Class B manifest read)", async () => {
@@ -235,20 +252,35 @@ describe("Remote Storage Quota, Pre-Upload Enforcement & 3-Stage Rotation", () =
     );
     expect(report.totalUsedBytes).toBe(bucket.totalStoredBytes());
 
+    // P2 #3: Active incremental delta chain requires all 3 bundles — NOT falsely counted as dead!
     expect(report.bundleCount).toBe(3);
-    expect(report.supersededBundleCount).toBe(2);
-    expect(report.activeBundlesBytes + report.supersededBundlesBytes).toBe(report.bundlesBytes);
-    expect(report.supersededBundlesBytes).toBeGreaterThan(0);
+    expect(report.supersededBundleCount).toBe(0);
+    expect(report.supersededBundlesBytes).toBe(0);
+    expect(report.activeBundlesBytes).toBe(report.bundlesBytes);
 
     expect(report.blobCount).toBe(2);
     expect(report.orphanBlobCount).toBe(1);
     expect(report.referencedBlobsBytes + report.orphanBlobsBytes).toBe(report.blobsBytes);
     expect(report.orphanBlobsBytes).toBeGreaterThanOrEqual(8 * 1024);
     expect(report.referencedBlobsBytes).toBeGreaterThanOrEqual(6 * 1024);
-    expect(report.reclaimableBytes).toBe(report.supersededBundlesBytes + report.orphanBlobsBytes);
+    expect(report.reclaimableBytes).toBe(report.orphanBlobsBytes);
     expect(report.activeRefCount).toBe(1);
     expect(report.oldestBlobAt).not.toBeNull();
     expect(report.newestBundleAt).not.toBeNull();
+
+    // After pushing a full bundle (checkpoint tag), all 3 prior bundles become genuinely superseded!
+    await repo.checkpoint({ name: "full-snap", message: "Full checkpoint bundle" });
+    await transport.push();
+    const afterFullReport = await transport.measureQuota(repo);
+    expect(afterFullReport.bundleCount).toBe(4);
+    expect(afterFullReport.supersededBundleCount).toBe(3);
+    expect(afterFullReport.supersededBundlesBytes).toBeGreaterThan(0);
+    expect(afterFullReport.activeBundlesBytes + afterFullReport.supersededBundlesBytes).toBe(
+      afterFullReport.bundlesBytes,
+    );
+    expect(afterFullReport.reclaimableBytes).toBe(
+      afterFullReport.supersededBundlesBytes + afterFullReport.orphanBlobsBytes,
+    );
 
     // Cloudflare R2 10 GB free-tier tracking
     expect(report.freeTier).not.toBeNull();
@@ -763,15 +795,189 @@ describe("Remote Storage Quota, Pre-Upload Enforcement & 3-Stage Rotation", () =
     expect((await transport.readManifest())!.generation).toBe(manifestBefore.generation + 1);
   });
 
-  test("delete failure retains manifest entry (no silent orphans) while 404 is treated as deleted", async () => {
-    let failingSha = "";
+  test("7. P0 #1 commit-before-delete order, lock-release-before-delete, crash safety, and conflict retry", async () => {
+    // Part A: Verify strict Upload -> Commit Manifest -> Release Lock -> Delete Old ordering on !supportsConditionalWrite store
+    const bucket = createInMemoryBucket({
+      transportKind: "cf-r2",
+      supportsConditionalWrite: false,
+    });
+    const home = createTempDir("huma-cbd-order-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+
+    const sess = await repo.createSession({
+      projectFingerprint: "_global",
+      title: "CBD Order Session",
+      slug: "cbd-order",
+      sourceHarness: "antigravity",
+    });
+
+    const artOrphan = await repo.writeArtifact(
+      "_global",
+      sess.slug,
+      "orphan.bin",
+      new Uint8Array(randomBytes(6 * 1024)),
+    );
+    await repo.commit({ all: true, message: "Commit 1" });
+    const transport = new ObjectBundleTransport(repo, "origin", "cf-r2://cbd-vault", bucket.store);
+    await transport.push();
+
+    rmSync(join(repo.paths.repoDir, artOrphan.repoRelPath), { force: true });
+    await repo.writeArtifact("_global", sess.slug, "live.bin", new Uint8Array(randomBytes(4 * 1024)));
+    await repo.commit({ all: true, message: "Commit 2" });
+    await transport.push();
+
+    await repo.appendTurn("_global", sess.slug, { role: "user", content: "Commit 3" });
+    await repo.commit({ all: true, message: "Commit 3" });
+    await transport.push();
+
+    bucket.resetCounts();
+    const rot = await transport.rotateStorage({ dryRun: false });
+    expect(rot.bundlesRemoved).toBe(3);
+    expect(rot.orphanBlobsRemoved).toBe(1);
+
+    const compactWriteIdx = bucket.events.findIndex(
+      (e) => e.op === "write" && e.key.startsWith("bundles/compact-"),
+    );
+    const manifestWriteIdx = bucket.events.findIndex(
+      (e) => e.op === "write" && e.key === "manifest.json",
+    );
+    const lockReleaseIdx = bucket.events.findIndex(
+      (e) => e.op === "delete" && e.key === "locks/sync.lock.json",
+    );
+    const objectDeleteIndices = bucket.events
+      .map((e, idx) => ({ e, idx }))
+      .filter(({ e }) => e.op === "delete" && !e.key.startsWith("locks/"))
+      .map(({ idx }) => idx);
+
+    expect(compactWriteIdx).toBeGreaterThanOrEqual(0);
+    expect(manifestWriteIdx).toBeGreaterThan(compactWriteIdx);
+    expect(lockReleaseIdx).toBeGreaterThan(manifestWriteIdx);
+    expect(objectDeleteIndices.length).toBe(4); // 3 old bundles + 1 orphan blob
+    for (const delIdx of objectDeleteIndices) {
+      expect(delIdx).toBeGreaterThan(lockReleaseIdx);
+    }
+
+    // Part B: Crash safety — if writing manifest.json fails, ZERO live bundles/blobs are deleted
+    // and the newly uploaded unused compacted bundle is cleaned up!
+    let failNextManifestWrite = false;
+    const crashBucket = createInMemoryBucket({
+      transportKind: "webdav",
+      supportsConditionalWrite: true,
+      writeHook(key) {
+        if (failNextManifestWrite && key === "manifest.json") {
+          throw new Error("Simulated network crash during manifest commit");
+        }
+      },
+    });
+    const crashHomeA = createTempDir("huma-cbd-crash-a-");
+    const crashHomeB = createTempDir("huma-cbd-crash-b-");
+    const crashRepoA = new HumaRepository({ humaHome: crashHomeA });
+    const crashRepoB = new HumaRepository({ humaHome: crashHomeB });
+    await crashRepoA.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+    await crashRepoB.init({ deviceId: "mac-b", blobThresholdBytes: 128 });
+
+    const crashSess = await crashRepoA.createSession({
+      projectFingerprint: "_global",
+      title: "Crash Safety Session",
+      slug: "crash-safety",
+      sourceHarness: "antigravity",
+    });
+    const art1 = await crashRepoA.writeArtifact(
+      "_global",
+      crashSess.slug,
+      "drop.bin",
+      new Uint8Array(randomBytes(5 * 1024)),
+    );
+    await crashRepoA.commit({ all: true, message: "C1" });
+    const crashTransportA = new ObjectBundleTransport(
+      crashRepoA,
+      "origin",
+      "webdavs://dav.example.com/huma",
+      crashBucket.store,
+    );
+    await crashTransportA.push();
+
+    rmSync(join(crashRepoA.paths.repoDir, art1.repoRelPath), { force: true });
+    const livePayload = new Uint8Array(randomBytes(4 * 1024));
+    await crashRepoA.writeArtifact("_global", crashSess.slug, "keep.bin", livePayload);
+    await crashRepoA.commit({ all: true, message: "C2" });
+    await crashTransportA.push();
+
+    await crashRepoA.appendTurn("_global", crashSess.slug, { role: "user", content: "C3" });
+    await crashRepoA.commit({ all: true, message: "C3" });
+    await crashTransportA.push();
+
+    const snapBeforeCrash = crashBucket.snapshot();
+    failNextManifestWrite = true;
+    await expect(crashTransportA.rotateStorage({ dryRun: false })).rejects.toThrow(
+      /Simulated network crash/,
+    );
+    failNextManifestWrite = false;
+
+    // Every single live bundle, blob, and old manifest MUST remain 100% intact, and unused compact bundle cleaned up!
+    expect(crashBucket.snapshot()).toEqual(snapBeforeCrash);
+
+    // Fresh Device B pulls cleanly from untouched bucket!
+    const crashTransportB = new ObjectBundleTransport(
+      crashRepoB,
+      "origin",
+      "webdavs://dav.example.com/huma",
+      crashBucket.store,
+    );
+    const pullAfterCrash = await crashTransportB.pull();
+    expect(pullAfterCrash.updated).toBe(true);
+    expect(pullAfterCrash.missingRemoteBlobs).toBeUndefined();
+    const restored = crashRepoB.readArtifact("_global", crashSess.slug, "keep.bin");
+    expect(restored).not.toBeNull();
+    expect(Buffer.compare(Buffer.from(restored!.content), Buffer.from(livePayload))).toBe(0);
+
+    // Part C: Concurrent ETag PreconditionFailedError retries cleanly without bricking bundles
+    let injectSingleConflict = true;
+    const conflictBucket = createInMemoryBucket({
+      transportKind: "webdav",
+      supportsConditionalWrite: true,
+      writeHook(key, _bytes, opts) {
+        if (injectSingleConflict && key === "manifest.json" && opts?.ifMatch) {
+          injectSingleConflict = false;
+          throw new PreconditionFailedError("Simulated concurrent push ETag mismatch");
+        }
+      },
+    });
+    // Seed conflictBucket with identical objects from crashBucket
+    for (const [k, v] of crashBucket.objects.entries()) {
+      conflictBucket.objects.set(k, { bytes: new Uint8Array(v.bytes), etag: v.etag });
+    }
+    const conflictTransport = new ObjectBundleTransport(
+      crashRepoA,
+      "origin",
+      "webdavs://dav.example.com/huma",
+      conflictBucket.store,
+    );
+    const retryRot = await conflictTransport.rotateStorage({ dryRun: false });
+    expect(retryRot.bundlesRemoved).toBe(3);
+    expect(retryRot.orphanBlobsRemoved).toBe(1);
+    // Only the committed compacted bundle should exist under bundles/ (unused conflict bundle cleaned up!)
+    const remainingBundles = Array.from(conflictBucket.objects.keys()).filter((k) =>
+      k.startsWith("bundles/"),
+    );
+    expect(remainingBundles).toEqual([retryRot.compactedBundleKey!]);
+  });
+
+  test("8. post-commit delete retries transient 500s and handles 404 cleanly", async () => {
+    let transientSha = "";
+    let transientAttempts = 0;
     let alreadyMissingSha = "";
 
     const bucket = createInMemoryBucket({
       transportKind: "cf-r2",
       deleteHook(key) {
-        if (failingSha && key.endsWith(failingSha)) {
-          throw new Error("HTTP 500 transient storage error");
+        if (transientSha && key.endsWith(transientSha)) {
+          transientAttempts += 1;
+          if (transientAttempts === 1) {
+            throw new Error("HTTP 500 transient storage error");
+          }
+          return "proceed";
         }
         if (alreadyMissingSha && key.endsWith(alreadyMissingSha)) {
           throw new Error("HTTP 404 NoSuchKey");
@@ -780,21 +986,21 @@ describe("Remote Storage Quota, Pre-Upload Enforcement & 3-Stage Rotation", () =
       },
     });
 
-    const home = createTempDir("huma-del-resilience-");
+    const home = createTempDir("huma-del-retry-");
     const repo = new HumaRepository({ humaHome: home });
     await repo.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
 
     const sess = await repo.createSession({
       projectFingerprint: "_global",
-      title: "Delete Resilience Session",
-      slug: "del-resilience",
+      title: "Delete Retry Session",
+      slug: "del-retry",
       sourceHarness: "antigravity",
     });
 
-    const artFail = await repo.writeArtifact(
+    const artTransient = await repo.writeArtifact(
       "_global",
       sess.slug,
-      "fail.bin",
+      "transient.bin",
       new Uint8Array(randomBytes(4 * 1024)),
     );
     const art404 = await repo.writeArtifact(
@@ -803,25 +1009,132 @@ describe("Remote Storage Quota, Pre-Upload Enforcement & 3-Stage Rotation", () =
       "gone.bin",
       new Uint8Array(randomBytes(4 * 1024)),
     );
-    failingSha = artFail.pointer!.sha256;
+    transientSha = artTransient.pointer!.sha256;
     alreadyMissingSha = art404.pointer!.sha256;
 
     await repo.commit({ all: true, message: "Add two blobs" });
     const transport = new ObjectBundleTransport(repo, "origin", "cf-r2://resilience-vault", bucket.store);
     await transport.push();
 
-    // Remove both artifacts so both become orphans
-    rmSync(join(repo.paths.repoDir, artFail.repoRelPath), { force: true });
+    rmSync(join(repo.paths.repoDir, artTransient.repoRelPath), { force: true });
     rmSync(join(repo.paths.repoDir, art404.repoRelPath), { force: true });
     await repo.commit({ all: true, message: "Orphan both blobs" });
     await transport.push();
 
     const rot = await transport.rotateStorage({ dryRun: false, compactBundles: false });
-    // 404 blob counted as removed; 500-error blob retained in manifest!
-    expect(rot.orphanBlobsRemoved).toBe(1);
+    expect(rot.orphanBlobsRemoved).toBe(2);
+    expect(transientAttempts).toBe(2);
+    const transientKey = `blobs/sha256/${transientSha.slice(0, 2)}/${transientSha}`;
+    expect(bucket.objects.has(transientKey)).toBe(false);
     const afterManifest = BundleManifestSchema.parse(await transport.readManifest());
     expect(afterManifest.blobs[alreadyMissingSha]).toBeUndefined();
-    expect(afterManifest.blobs[failingSha]).toBeDefined();
+    expect(afterManifest.blobs[transientSha]).toBeUndefined();
+  });
+
+  test("9. P1 #2 up-to-date push records re-uploaded blobs in manifest.blobs and updates quotaStatus", async () => {
+    const bucket = createInMemoryBucket({ transportKind: "cf-r2" });
+    const home = createTempDir("huma-reupload-blob-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+
+    const sess = await repo.createSession({
+      projectFingerprint: "_global",
+      title: "Re-upload Blob Session",
+      slug: "reupload-blob",
+      sourceHarness: "codex",
+    });
+    const art = await repo.writeArtifact(
+      "_global",
+      sess.slug,
+      "evictable.bin",
+      new Uint8Array(randomBytes(8 * 1024)),
+    );
+    await repo.commit({ all: true, message: "Commit with blob" });
+
+    const transport = new ObjectBundleTransport(repo, "origin", "cf-r2://reupload-vault", bucket.store);
+    await transport.push();
+    const sha = art.pointer!.sha256;
+    expect((await transport.readManifest())!.blobs[sha]).toBeDefined();
+
+    // Evict the blob via Stage 3 FIFO rotation
+    const rot = await transport.rotateStorage({
+      dryRun: false,
+      evictOldestBlobs: true,
+      maxBytes: 1024,
+      targetPercent: 20,
+    });
+    expect(rot.evictedBlobsRemoved).toBe(1);
+    const manifestAfterEvict = (await transport.readManifest())!;
+    expect(manifestAfterEvict.blobs[sha]).toBeUndefined();
+    const genAfterEvict = manifestAfterEvict.generation;
+
+    // Now push again on the SAME up-to-date commit (remoteCommit === localCommit)!
+    // Must re-upload the locally cached blob AND commit an updated manifest.json recording it!
+    const freshTransport = new ObjectBundleTransport(
+      repo,
+      "origin",
+      "cf-r2://reupload-vault",
+      bucket.store,
+    );
+    const pushAgain = await freshTransport.push();
+    expect(pushAgain.updated).toBe(true);
+    expect(pushAgain.blobsUploaded).toBe(1);
+    expect(pushAgain.manifestGeneration).toBe(genAfterEvict + 1);
+    expect(pushAgain.quotaStatus!.usedBytes).toBeGreaterThanOrEqual(8 * 1024);
+
+    const manifestAfterReupload = (await freshTransport.readManifest())!;
+    expect(manifestAfterReupload.blobs[sha]).toBeDefined();
+    expect(manifestAfterReupload.blobs[sha]!.wireBytes).toBeGreaterThan(0);
+
+    const quotaAfterReupload = await freshTransport.measureQuota(repo);
+    expect(quotaAfterReupload.blobCount).toBe(1);
+    expect(quotaAfterReupload.totalUsedBytes).toBe(bucket.totalStoredBytes());
+  });
+
+  test("10. P1 #3 keepRecentBundles threshold prevents premature compaction on active delta chains", async () => {
+    const bucket = createInMemoryBucket({ transportKind: "cf-r2" });
+    const home = createTempDir("huma-keep-bundles-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-a", blobThresholdBytes: 128 });
+
+    const sess = await repo.createSession({
+      projectFingerprint: "_global",
+      title: "Keep Bundles Session",
+      slug: "keep-bundles",
+      sourceHarness: "antigravity",
+    });
+    await repo.appendTurn("_global", sess.slug, { role: "user", content: "Turn 1" });
+    await repo.commit({ all: true, message: "Commit 1" });
+    const transport = new ObjectBundleTransport(repo, "origin", "cf-r2://keep-vault", bucket.store);
+    await transport.push();
+
+    await repo.appendTurn("_global", sess.slug, { role: "assistant", content: "Turn 2" });
+    await repo.commit({ all: true, message: "Commit 2" });
+    await transport.push();
+
+    // 2 incremental bundles (base + delta) with keepRecentBundles = 2 -> MUST NOT compact or delete base!
+    const rotAtThreshold = await transport.rotateStorage({
+      dryRun: false,
+      compactBundles: true,
+      keepRecentBundles: 2,
+    });
+    expect(rotAtThreshold.bundlesRemoved).toBe(0);
+    expect(rotAtThreshold.compactedBundleKey).toBeUndefined();
+    expect((await transport.readManifest())!.bundles.length).toBe(2);
+
+    // Push a 3rd incremental commit -> now 3 bundles > keepRecentBundles (2) -> MUST compact!
+    await repo.appendTurn("_global", sess.slug, { role: "user", content: "Turn 3" });
+    await repo.commit({ all: true, message: "Commit 3" });
+    await transport.push();
+
+    const rotOverThreshold = await transport.rotateStorage({
+      dryRun: false,
+      compactBundles: true,
+      keepRecentBundles: 2,
+    });
+    expect(rotOverThreshold.bundlesRemoved).toBe(3);
+    expect(rotOverThreshold.compactedBundleKey).toBeTruthy();
+    expect((await transport.readManifest())!.bundles.length).toBe(1);
   });
 
   test("setRemoteQuota persists per-remote policy in config.json and integrates with StorageManager", async () => {

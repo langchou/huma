@@ -3,10 +3,10 @@ use crate::cli::{
     run_huma_json,
 };
 use crate::config::{
-    detect_harnesses as detect_harnesses_sync, load_config, load_desktop_prefs,
-    persist_onboarding_completed, persist_onboarding_reset, resolve_effective_locale,
-    set_harness_enabled as set_harness_enabled_sync, set_language as set_language_sync,
-    update_config as update_config_sync,
+    apply_harness_overrides, detect_harnesses as detect_harnesses_sync, load_config,
+    load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
+    resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
+    set_language as set_language_sync, update_config as update_config_sync,
 };
 use crate::daemon::{
     check_macos_daemon_launch_agent, get_daemon_status_sync, pause_daemon, read_daemon_logs_sync,
@@ -36,6 +36,7 @@ use crate::types::{
 };
 use crate::AppState;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, Emitter, State};
@@ -928,6 +929,8 @@ pub async fn rotate_remote(
     state: State<'_, AppState>,
     remote_name: Option<String>,
     dry_run: Option<bool>,
+    compact_bundles: Option<bool>,
+    prune_orphans: Option<bool>,
     evict_oldest_blobs: Option<bool>,
     max_age_days: Option<u64>,
     keep_bundles: Option<u64>,
@@ -938,6 +941,8 @@ pub async fn rotate_remote(
         state.resource_dir.clone(),
         remote_name,
         dry_run,
+        compact_bundles,
+        prune_orphans,
         evict_oldest_blobs,
         max_age_days,
         keep_bundles,
@@ -1237,11 +1242,13 @@ pub async fn complete_onboarding(
     start_daemon: Option<bool>,
     enable_autostart: Option<bool>,
     init_if_needed: Option<bool>,
+    harness_overrides: Option<HashMap<String, bool>>,
 ) -> IpcResult<CompleteOnboardingResponse> {
-    let want_daemon_pref = start_daemon.unwrap_or(true);
+    // P2 #5: Keep `start_daemon: None` symmetric across desktop-prefs persistence and spawning.
+    let want_daemon = start_daemon.unwrap_or(true);
     let paths_for_prefs = state.paths.clone();
     let saved_prefs = tokio::task::spawn_blocking(move || {
-        persist_onboarding_completed(&paths_for_prefs, want_daemon_pref)
+        persist_onboarding_completed(&paths_for_prefs, want_daemon)
     })
     .await
     .map_err(|e| IpcError::internal(format!("Onboarding persistence task failed: {e}")))??;
@@ -1271,19 +1278,32 @@ pub async fn complete_onboarding(
         }
     }
 
+    let initialized = state.paths.is_initialized();
+
+    // P1 #4: Persist any unchecked/overridden harness enabled flags into config.json AFTER init
+    // and STRICTLY BEFORE starting the background daemon so opted-out agents are never scanned.
+    if initialized {
+        if let Some(overrides) = harness_overrides.filter(|m| !m.is_empty()) {
+            let paths_for_harnesses = state.paths.clone();
+            tokio::task::spawn_blocking(move || {
+                apply_harness_overrides(&paths_for_harnesses, &overrides)
+            })
+            .await
+            .map_err(|e| IpcError::internal(format!("Harness overrides task failed: {e}")))??;
+        }
+    }
+
     if enable_autostart == Some(true) {
         let _ = app.autolaunch().enable();
     }
     let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
 
-    let initialized = state.paths.is_initialized();
     let mut daemon_started = false;
-    if start_daemon == Some(true) && initialized {
+    if want_daemon && initialized {
         let current = get_daemon_status_sync(&state.paths);
         if current.running {
             daemon_started = true;
             let _ = app.emit("daemon:state-changed", &current);
-            refresh_tray_menu(&app);
         } else {
             match crate::daemon::start_daemon(
                 &state.paths,
@@ -1298,7 +1318,6 @@ pub async fn complete_onboarding(
                 Ok(report) => {
                     daemon_started = report.running;
                     let _ = app.emit("daemon:state-changed", &report);
-                    refresh_tray_menu(&app);
                 }
                 Err(err) => {
                     eprintln!("warning: onboarding start_daemon failed: {err}");
@@ -1306,6 +1325,8 @@ pub async fn complete_onboarding(
             }
         }
     }
+
+    refresh_tray_menu(&app);
 
     Ok(CompleteOnboardingResponse {
         onboarding_completed: true,
@@ -1316,11 +1337,15 @@ pub async fn complete_onboarding(
 }
 
 #[tauri::command]
-pub async fn reset_onboarding(state: State<'_, AppState>) -> IpcResult<ResetOnboardingResponse> {
+pub async fn reset_onboarding(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> IpcResult<ResetOnboardingResponse> {
     let paths = state.paths.clone();
     let prefs = tokio::task::spawn_blocking(move || persist_onboarding_reset(&paths))
         .await
         .map_err(|e| IpcError::internal(format!("Reset onboarding task failed: {e}")))??;
+    refresh_tray_menu(&app);
     Ok(ResetOnboardingResponse {
         onboarding_completed: prefs.onboarding_completed,
     })

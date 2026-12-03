@@ -290,6 +290,58 @@ pub fn set_harness_enabled(paths: &HumaPaths, harness: &str, enabled: bool) -> I
     Ok(Value::Object(root))
 }
 
+/// Atomically applies multiple harness `enabled` overrides into `config.json`.
+/// Used during onboarding strictly BEFORE spawning the background daemon so unchecked
+/// harnesses are never scanned or ingested on the first tick.
+pub fn apply_harness_overrides(
+    paths: &HumaPaths,
+    overrides: &HashMap<String, bool>,
+) -> IpcResult<Value> {
+    if !paths.config_path.is_file() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+    if overrides.is_empty() {
+        return load_config(paths);
+    }
+
+    let mut root = read_json_object(&paths.config_path)?;
+    let mut harnesses = root
+        .get("harnesses")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    for (harness, enabled) in overrides {
+        if !VALID_HARNESSES.contains(&harness.as_str()) {
+            return Err(IpcError::invalid_input(format!(
+                "Unsupported harness \"{harness}\""
+            )));
+        }
+        let mut entry = harnesses
+            .get(harness)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut m = Map::new();
+                m.insert("detected".to_string(), Value::Bool(false));
+                m.insert("dataDir".to_string(), Value::Null);
+                m
+            });
+        entry.insert("enabled".to_string(), Value::Bool(*enabled));
+        harnesses.insert(harness.clone(), Value::Object(entry));
+    }
+
+    root.insert("harnesses".to_string(), Value::Object(harnesses));
+    root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
+
+    let disk_value = Value::Object(root.clone());
+    write_json_atomic(&paths.config_path, &disk_value, 0o644)?;
+
+    let prefs = load_desktop_prefs(paths);
+    root.insert("closeToTray".to_string(), Value::Bool(prefs.close_to_tray));
+    Ok(Value::Object(root))
+}
+
 // ---------------------------------------------------------------------------
 // Desktop Preferences (~/.huma/desktop-prefs.json)
 // ---------------------------------------------------------------------------

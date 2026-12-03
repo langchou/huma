@@ -1,11 +1,11 @@
 use crate::cli::{install_bundled_cli_atomic, run_git_checked};
 use crate::commands::{canonicalize_reveal_target, validate_external_http_url};
 use crate::config::{
-    clear_remote_credentials, detect_harnesses_in_home, has_remote_credentials,
-    has_remote_encryption, load_config, load_credentials, load_desktop_prefs,
-    persist_onboarding_completed, persist_onboarding_reset, save_credentials, save_desktop_prefs,
-    set_harness_enabled, set_language, update_config, write_json_atomic, CredentialsFile,
-    StoredRemoteCredential,
+    apply_harness_overrides, clear_remote_credentials, detect_harnesses_in_home,
+    has_remote_credentials, has_remote_encryption, load_config, load_credentials,
+    load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset, save_credentials,
+    save_desktop_prefs, set_harness_enabled, set_language, update_config, write_json_atomic,
+    CredentialsFile, StoredRemoteCredential,
 };
 use crate::daemon::{get_daemon_status_sync, parse_windows_tasklist_csv_contains_pid};
 use crate::git::{
@@ -19,8 +19,10 @@ use crate::paths::{
 };
 use crate::permissions::{
     audit_agent_directories_in_home, audit_directories_safe, build_permissions_status_report,
-    is_protected_macos_folder, macos_fda_probe_paths, probe_fda_paths, should_auto_start_daemon,
+    is_protected_macos_folder, is_protected_or_symlink_to_protected, macos_fda_probe_paths,
+    probe_fda_paths, should_auto_start_daemon,
 };
+use crate::tray::is_tray_sync_enabled;
 use crate::remotes::{
     build_remote_quota_args, build_remote_rotate_args, infer_provider_hint, list_remotes_sync,
     normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote,
@@ -1601,6 +1603,68 @@ fn safe_directory_audit_classifies_statuses_and_skips_protected_macos_folders() 
         );
         assert!(sym_audit.is_empty(), "symlink targeting ~/Documents must be skipped");
 
+        // P1 #5: 2-hop symlink chain (.hop_entry -> .hop_mid -> Documents/secret) MUST be blocked!
+        let hop_mid = fake_home.join(".hop_mid");
+        let hop_entry = fake_home.join(".hop_entry");
+        std::os::unix::fs::symlink(fake_home.join("Documents/secret"), &hop_mid).unwrap();
+        std::os::unix::fs::symlink(&hop_mid, &hop_entry).unwrap();
+        assert!(
+            is_protected_or_symlink_to_protected(&hop_entry, &fake_home),
+            "2-hop symlink chain targeting ~/Documents must be rejected"
+        );
+        let two_hop_audit = audit_directories_safe(
+            &[("twohop", "Two Hop", hop_entry.clone())],
+            &fake_home,
+        );
+        assert!(two_hop_audit.is_empty(), "2-hop symlink chain must be skipped");
+
+        // P1 #5: Relative 2-hop symlink chain MUST also be blocked!
+        let rel_mid = fake_home.join(".rel_mid");
+        let rel_entry = fake_home.join(".rel_entry");
+        std::os::unix::fs::symlink("Documents/secret", &rel_mid).unwrap();
+        std::os::unix::fs::symlink(".rel_mid", &rel_entry).unwrap();
+        assert!(
+            is_protected_or_symlink_to_protected(&rel_entry, &fake_home),
+            "relative 2-hop symlink chain targeting ~/Documents must be rejected"
+        );
+
+        // P1 #5: Ancestor symlink (~/link_dir/sub where ~/link_dir -> ~/Documents) MUST be blocked!
+        let ancestor_link = fake_home.join("link_dir");
+        std::os::unix::fs::symlink(fake_home.join("Documents"), &ancestor_link).unwrap();
+        let ancestor_child = ancestor_link.join("secret");
+        assert!(
+            is_protected_or_symlink_to_protected(&ancestor_child, &fake_home),
+            "ancestor symlink targeting ~/Documents must be rejected"
+        );
+        let ancestor_audit = audit_directories_safe(
+            &[("anc", "Ancestor Link", ancestor_child)],
+            &fake_home,
+        );
+        assert!(ancestor_audit.is_empty(), "ancestor symlink path must be skipped");
+
+        // P1 #5: Symlink loop MUST fail-closed (return true / skipped)!
+        let loop_a = fake_home.join(".loop_a");
+        let loop_b = fake_home.join(".loop_b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            is_protected_or_symlink_to_protected(&loop_a, &fake_home),
+            "symlink loop must fail closed"
+        );
+
+        // Safe symlink pointing to a non-protected directory MUST still be audited normally
+        let safe_target = fake_home.join("custom_safe_agent");
+        let safe_link = fake_home.join(".zcode");
+        fs::create_dir_all(&safe_target).unwrap();
+        std::os::unix::fs::symlink(&safe_target, &safe_link).unwrap();
+        assert!(!is_protected_or_symlink_to_protected(&safe_link, &fake_home));
+        let safe_audit = audit_directories_safe(
+            &[("zcode", "ZCode", safe_link)],
+            &fake_home,
+        );
+        assert_eq!(safe_audit.len(), 1);
+        assert_eq!(safe_audit[0].status, "readable");
+
         // Unreadable dot-directory reports "permission_denied" (non-root Unix)
         // SAFETY: `geteuid()` is always safe to call.
         if unsafe { libc::geteuid() } != 0 {
@@ -1867,13 +1931,24 @@ fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
     assert!(build_remote_quota_args(Some("--upload-pack=id")).is_err());
 
     assert_eq!(
-        build_remote_rotate_args(Some("origin"), Some(true), Some(true), Some(30), Some(3), Some(75))
-            .unwrap(),
+        build_remote_rotate_args(
+            Some("origin"),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(30),
+            Some(3),
+            Some(75),
+        )
+        .unwrap(),
         vec![
             "remote",
             "rotate",
             "origin",
             "--dry-run",
+            "--compact-bundles",
+            "--prune-orphans",
             "--evict-oldest-blobs",
             "--max-age-days",
             "30",
@@ -1883,10 +1958,51 @@ fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
             "75",
         ]
     );
-    assert!(build_remote_rotate_args(Some("-origin"), None, None, None, None, None).is_err());
-    assert!(build_remote_rotate_args(None, None, None, Some(0), None, None).is_err());
-    assert!(build_remote_rotate_args(None, None, None, None, Some(51), None).is_err());
-    assert!(build_remote_rotate_args(None, None, None, None, None, Some(10)).is_err());
+    // P0 #2: Explicit Some(false) MUST emit --no-* flags; None MUST omit flags!
+    assert_eq!(
+        build_remote_rotate_args(
+            Some("origin"),
+            Some(false),
+            Some(false),
+            Some(false),
+            Some(false),
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+        vec![
+            "remote",
+            "rotate",
+            "origin",
+            "--no-compact-bundles",
+            "--no-prune-orphans",
+            "--no-evict-oldest-blobs",
+        ]
+    );
+    assert_eq!(
+        build_remote_rotate_args(None, None, None, None, None, None, None, None).unwrap(),
+        vec!["remote", "rotate"]
+    );
+    assert!(build_remote_rotate_args(Some("-origin"), None, None, None, None, None, None, None).is_err());
+    assert!(build_remote_rotate_args(None, None, None, None, None, Some(0), None, None).is_err());
+    assert!(build_remote_rotate_args(None, None, None, None, None, None, Some(51), None).is_err());
+    assert!(build_remote_rotate_args(None, None, None, None, None, None, None, Some(10)).is_err());
+
+    // P1 #1: Backward-compatible float -> rounded u64 deserialization on warnPercent / targetPercent
+    let float_policy: RemoteQuotaPolicy = serde_json::from_value(json!({
+        "preset": "custom",
+        "maxBytes": 5_000_000_000u64,
+        "warnPercent": 85.6,
+        "onExceed": "rotate",
+        "rotate": {
+            "targetPercent": 74.4
+        }
+    }))
+    .expect("float warnPercent & targetPercent deserialize cleanly");
+    assert_eq!(float_policy.warn_percent, Some(86));
+    assert_eq!(float_policy.rotate.as_ref().unwrap().target_percent, Some(74));
+    assert!(serde_json::from_value::<RemoteQuotaPolicy>(json!({ "warnPercent": -5.0 })).is_err());
 
     // Exact shared JSON contract round-trip for RemoteQuotaReport & RemoteRotateResult
     let report_json = json!({
@@ -1895,6 +2011,7 @@ fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
         "kind": "s3",
         "supported": true,
         "measuredAt": "2026-12-03T10:00:00.000Z",
+        "manifestGeneration": 7,
         "totalUsedBytes": 142_600_000u64,
         "bundlesBytes": 42_000_000u64,
         "bundleCount": 4,
@@ -1927,11 +2044,19 @@ fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
         },
         "capUsagePercent": 1.501,
         "overWarning": false,
-        "overCap": false
+        "overCap": false,
+        "unfetchedRefs": ["refs/heads/device/linux/main"]
     });
     let report: RemoteQuotaReport =
         serde_json::from_value(report_json.clone()).expect("parse RemoteQuotaReport");
+    assert_eq!(report.manifest_generation, 7);
+    assert_eq!(report.unfetched_refs, vec!["refs/heads/device/linux/main"]);
     let reserialized_report = serde_json::to_value(&report).unwrap();
+    assert_eq!(reserialized_report["manifestGeneration"], 7);
+    assert_eq!(
+        reserialized_report["unfetchedRefs"],
+        json!(["refs/heads/device/linux/main"])
+    );
     assert_eq!(reserialized_report["freeTier"]["classALimitMonthly"], 1_000_000);
     assert_eq!(reserialized_report["freeTier"]["classBLimitMonthly"], 10_000_000);
     assert_eq!(reserialized_report["reclaimableBytes"], 22_500_000);
@@ -1962,4 +2087,43 @@ fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
         json!(["refs/heads/device/linux/main"])
     );
     assert_eq!(reserialized_rotate["quotaAfter"]["remoteName"], "origin");
+}
+
+#[test]
+fn onboarding_harness_overrides_and_tray_sync_gating() {
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+
+    // P1 #4: apply_harness_overrides atomically persists disabled flags in config.json
+    let mut overrides = HashMap::new();
+    overrides.insert("codex".to_string(), false);
+    overrides.insert("claude-code".to_string(), true);
+    let updated = apply_harness_overrides(&paths, &overrides).expect("apply overrides");
+    assert_eq!(updated["harnesses"]["codex"]["enabled"], false);
+    assert_eq!(updated["harnesses"]["claude-code"]["enabled"], true);
+
+    let disk_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+    assert_eq!(disk_cfg["harnesses"]["codex"]["enabled"], false);
+    assert_eq!(disk_cfg["harnesses"]["claude-code"]["enabled"], true);
+    assert_eq!(disk_cfg["unknownTopLevelObject"]["nestedKey"], 42);
+
+    // Unknown harness must be rejected
+    let mut bad = HashMap::new();
+    bad.insert("not-a-harness".to_string(), false);
+    assert_eq!(
+        apply_harness_overrides(&paths, &bad).unwrap_err().code,
+        "INVALID_INPUT"
+    );
+
+    // P2 #1: System tray Sync Now is gated strictly on onboarding_completed && initialized
+    let default_prefs = DesktopPrefs::default();
+    assert!(!is_tray_sync_enabled(&default_prefs, false));
+    assert!(!is_tray_sync_enabled(&default_prefs, true));
+    let completed = DesktopPrefs {
+        onboarding_completed: true,
+        ..DesktopPrefs::default()
+    };
+    assert!(!is_tray_sync_enabled(&completed, false));
+    assert!(is_tray_sync_enabled(&completed, true));
 }

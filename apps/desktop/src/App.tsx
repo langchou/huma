@@ -708,24 +708,21 @@ export function App() {
 
   const handleCompleteOnboarding = async (options: OnboardingFinishOptions) => {
     try {
+      const harnessOverrides: Partial<Record<HarnessType, boolean>> = {};
+      for (const [harness, enabled] of Object.entries(options.pendingHarnessOverrides) as Array<
+        [HarnessType, boolean | undefined]
+      >) {
+        if (typeof enabled === "boolean") {
+          harnessOverrides[harness] = enabled;
+        }
+      }
+
       await humaApi.completeOnboarding({
         startDaemon: options.startDaemon,
         enableAutostart: options.enableAutostart,
         initIfNeeded: !bootstrap?.initialized,
+        ...(Object.keys(harnessOverrides).length > 0 ? { harnessOverrides } : {}),
       });
-
-      const overrides = Object.entries(options.pendingHarnessOverrides) as Array<
-        [HarnessType, boolean | undefined]
-      >;
-      for (const [harness, enabled] of overrides) {
-        if (typeof enabled === "boolean") {
-          try {
-            await humaApi.setHarnessEnabled(harness, enabled);
-          } catch {
-            // best-effort; user can adjust in Settings › Agents
-          }
-        }
-      }
 
       setOnboardingOpen(false);
       setNav(options.destination);

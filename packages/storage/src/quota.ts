@@ -325,7 +325,7 @@ export async function computeRemoteQuotaFromManifest(input: {
   }
 
   const inspection = await inspectManifestRefs(input.repo, manifest);
-  const directActiveKeys = new Set(Object.values(manifest.refs).map((r) => r.bundleKey));
+  const requiredBundleKeys = collectRequiredBundleKeys(manifest, Object.keys(manifest.refs));
 
   let bundlesBytes = 0;
   let activeBundlesBytes = 0;
@@ -342,7 +342,7 @@ export async function computeRemoteQuotaFromManifest(input: {
       newestBundleAt = bundle.createdAt;
     }
 
-    if (directActiveKeys.has(bundle.key) || inspection.pinnedBundleKeys.has(bundle.key)) {
+    if (requiredBundleKeys.has(bundle.key) || inspection.pinnedBundleKeys.has(bundle.key)) {
       activeBundlesBytes += bundle.sizeBytes;
     } else {
       supersededBundlesBytes += bundle.sizeBytes;

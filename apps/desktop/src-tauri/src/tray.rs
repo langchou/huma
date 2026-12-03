@@ -1,6 +1,8 @@
-use crate::config::resolve_effective_locale;
+use crate::config::{load_desktop_prefs, resolve_effective_locale};
 use crate::daemon::{get_daemon_status_sync, pause_daemon, resume_daemon, sync_now_daemon};
-use crate::types::{DaemonStatusReport, GitOperationStatusEvent, NavigateEvent, UpdatePhase};
+use crate::types::{
+    DaemonStatusReport, DesktopPrefs, GitOperationStatusEvent, NavigateEvent, UpdatePhase,
+};
 use crate::AppState;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
@@ -89,12 +91,19 @@ fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> Strin
     }
 }
 
+/// System tray `Sync Now` is enabled ONLY after onboarding has completed AND Huma is initialized,
+/// preventing accidental pre-onboarding scans or syncs from the menu bar.
+pub fn is_tray_sync_enabled(prefs: &DesktopPrefs, initialized: bool) -> bool {
+    prefs.onboarding_completed && initialized
+}
+
 fn build_tray_menu_inner(
     app: &AppHandle,
     daemon_report: &DaemonStatusReport,
     update_phase: UpdatePhase,
     latest_version: Option<&str>,
     is_zh: bool,
+    sync_enabled: bool,
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let status_label = format_daemon_status_label(daemon_report, is_zh);
     let is_paused = daemon_report
@@ -139,7 +148,7 @@ fn build_tray_menu_inner(
 
     let status_item = MenuItem::with_id(app, ID_STATUS, &status_label, false, None::<&str>)?;
     let open_item = MenuItem::with_id(app, ID_OPEN, open_label, true, None::<&str>)?;
-    let sync_item = MenuItem::with_id(app, ID_SYNC, sync_label, true, None::<&str>)?;
+    let sync_item = MenuItem::with_id(app, ID_SYNC, sync_label, sync_enabled, None::<&str>)?;
     let pause_item = MenuItem::with_id(app, ID_TOGGLE_PAUSE, pause_label, true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let update_item = MenuItem::with_id(app, ID_UPDATE, &update_label, true, None::<&str>)?;
@@ -169,6 +178,8 @@ pub fn refresh_tray_menu(app: &AppHandle) {
         let is_zh = locale.eq_ignore_ascii_case("zh-cn");
         let daemon_report = get_daemon_status_sync(&state.paths);
         let update_state = state.updater.get_state().await;
+        let prefs = load_desktop_prefs(&state.paths);
+        let sync_enabled = is_tray_sync_enabled(&prefs, state.paths.is_initialized());
 
         if let Some(tray) = app_clone.tray_by_id(TRAY_ID) {
             if let Ok(menu) = build_tray_menu_inner(
@@ -177,6 +188,7 @@ pub fn refresh_tray_menu(app: &AppHandle) {
                 update_state.phase,
                 update_state.latest_version.as_deref(),
                 is_zh,
+                sync_enabled,
             ) {
                 let _ = tray.set_menu(Some(menu));
             }
@@ -189,7 +201,16 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let (locale, _) = resolve_effective_locale(&state.paths);
     let is_zh = locale.eq_ignore_ascii_case("zh-cn");
     let daemon_report = get_daemon_status_sync(&state.paths);
-    let menu = build_tray_menu_inner(app, &daemon_report, UpdatePhase::Idle, None, is_zh)?;
+    let prefs = load_desktop_prefs(&state.paths);
+    let sync_enabled = is_tray_sync_enabled(&prefs, state.paths.is_initialized());
+    let menu = build_tray_menu_inner(
+        app,
+        &daemon_report,
+        UpdatePhase::Idle,
+        None,
+        is_zh,
+        sync_enabled,
+    )?;
 
     let icon = Image::from_bytes(TRAY_ICON_BYTES)?;
 
@@ -228,6 +249,12 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ID_SYNC => {
                     tauri::async_runtime::spawn(async move {
                         let state = app_handle.state::<AppState>();
+                        let prefs = load_desktop_prefs(&state.paths);
+                        if !is_tray_sync_enabled(&prefs, state.paths.is_initialized()) {
+                            show_main_window(&app_handle);
+                            refresh_tray_menu(&app_handle);
+                            return;
+                        }
                         let _ = app_handle.emit(
                             "git:operation-status",
                             GitOperationStatusEvent {

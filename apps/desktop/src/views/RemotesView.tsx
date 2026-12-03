@@ -312,6 +312,8 @@ export function RemotesView({
       const result = await humaApi.rotateRemote({
         remoteName: remote.name,
         dryRun,
+        compactBundles: draft.compactBundles,
+        pruneOrphanBlobs: draft.pruneOrphanBlobs,
         evictOldestBlobs: draft.evictOldestBlobs,
         maxAgeDays,
         keepBundles: draft.keepRecentBundles,
@@ -438,7 +440,8 @@ export function RemotesView({
         form.provider === "r2" ||
         form.provider === "cf-r2" ||
         form.provider === "s3" ||
-        form.provider === "webdav"
+        form.provider === "webdav" ||
+        form.provider === "rclone"
       ) {
         requestedQuotasRef.current.add(remoteName);
         void loadQuota(remoteName);
@@ -1220,6 +1223,11 @@ export function RemotesView({
                               </>
                             )}
                           </div>
+                          {report.unfetchedRefs && report.unfetchedRefs.length > 0 && (
+                            <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+                              {tr.quota.unfetchedRefsNote(report.unfetchedRefs.length)}
+                            </div>
+                          )}
                         </>
                       )}
                     </div>

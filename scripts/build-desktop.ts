@@ -584,12 +584,9 @@ function packageMacOsArtifacts(params: {
       "codesign Huma.app (Developer ID)",
     );
   } else {
-    console.log("[4/5] Ad-hoc signing and verifying Huma.app...");
+    console.log("[4/5] Ad-hoc signing and verifying Huma.app (inside-out)...");
     runChecked([codesign, "--force", "--sign", "-", bundledCliPath], "codesign bundled huma CLI");
-    runChecked(
-      [codesign, "--force", "--deep", "--sign", "-", appBundlePath],
-      "codesign Huma.app",
-    );
+    runChecked([codesign, "--force", "--sign", "-", appBundlePath], "codesign Huma.app");
   }
   runChecked(
     [codesign, "--verify", "--deep", "--strict", appBundlePath],
@@ -654,6 +651,17 @@ function packageMacOsArtifacts(params: {
       }
     }
     runChecked([hdiutil, "verify", dmgPath], "hdiutil verify DMG");
+    if (signingConfig?.signIdentity) {
+      console.log(`      Signing ${dmgPath} with Developer ID...`);
+      runChecked(
+        [codesign, "--force", "--timestamp", "--sign", signingConfig.signIdentity, dmgPath],
+        "codesign DMG (Developer ID)",
+      );
+      runChecked(
+        [codesign, "--verify", "--verbose=2", dmgPath],
+        "codesign --verify DMG",
+      );
+    }
   }
 
   // Optional Apple notarization & stapling
