@@ -1,5 +1,10 @@
 import { humaApi, isTauriRuntime } from "./ipc.ts";
-import type { NavView, ThemePreference } from "./types.ts";
+import type {
+  MountGoogleDriveOauthInput,
+  MountGoogleDriveOauthResponse,
+  NavView,
+  ThemePreference,
+} from "./types.ts";
 
 export { isTauriRuntime };
 
@@ -71,4 +76,10 @@ export async function hidePopover(): Promise<void> {
 
 export async function quitApp(): Promise<void> {
   await humaApi.quitApp();
+}
+
+export async function mountGoogleDriveOauth(
+  input: MountGoogleDriveOauthInput,
+): Promise<MountGoogleDriveOauthResponse> {
+  return humaApi.mountGoogleDriveOauth(input);
 }

@@ -1,10 +1,15 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { createDemoStore, type DemoStore } from "./demo-data.ts";
+import { buildGdriveRemoteUrl } from "./gdrive.ts";
 import {
   CLOUDFLARE_R2_FREE_CLASS_A_OPS,
   CLOUDFLARE_R2_FREE_CLASS_B_OPS,
   CLOUDFLARE_R2_FREE_STORAGE_BYTES,
   CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
+  GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+  GOOGLE_DRIVE_SAFE_CAP_BYTES,
+  isGdriveRemote,
   isQuotaSupportedRemote,
   isR2Remote,
 } from "./quota-helpers.ts";
@@ -41,11 +46,14 @@ import type {
   ListSessionsResult,
   Locale,
   MountCloudflareResult,
+  MountGoogleDriveOauthInput,
+  MountGoogleDriveOauthResponse,
   NavNavigateEvent,
   OpenPermissionSettingsResponse,
   PermissionPane,
   PermissionsStatusReport,
   ReconcileBranchesResult,
+  RemoteFreeTierInfo,
   RemoteKind,
   RemoteProvider,
   RemoteQuotaPolicy,
@@ -154,6 +162,7 @@ function clone<T>(val: T): T {
 
 function providerToKind(provider: RemoteProvider): RemoteKind {
   if (provider === "cf-r2") return "cf-r2";
+  if (provider === "gdrive") return "gdrive";
   if (provider === "r2" || provider === "s3") return "s3";
   if (provider === "webdav") return "webdav";
   if (provider === "rclone") return "rclone";
@@ -958,7 +967,15 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       const existingIdx = s.remotes.findIndex((r) => r.name === req.name);
       const prev = existingIdx >= 0 ? s.remotes[existingIdx] : null;
       const hasNewCreds = Boolean(
-        req.accessKeyId || req.secretAccessKey || req.username || req.password || req.bearerToken,
+        req.accessKeyId ||
+          req.secretAccessKey ||
+          req.username ||
+          req.password ||
+          req.bearerToken ||
+          req.clientId ||
+          req.clientSecret ||
+          req.refreshToken ||
+          req.accessToken,
       );
       const hasEncryption = req.clearEncryption
         ? false
@@ -1061,6 +1078,40 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         authenticatedViaBrowser: true,
         remote,
       } satisfies MountCloudflareResult as T;
+    }
+
+    case "mount_google_drive_oauth": {
+      const input = ((args.input ?? args) || {}) as MountGoogleDriveOauthInput;
+      const appData = Boolean(input.appData);
+      const rawFolder =
+        typeof input.folder === "string" ? input.folder.trim() : appData ? "" : "HumaSync";
+      const remoteUrl = buildGdriveRemoteUrl(rawFolder, appData);
+      const resolvedFolder = remoteUrl.replace(/^gdrive:\/\//i, "");
+      const remoteName =
+        typeof input.remoteName === "string" && input.remoteName.trim()
+          ? input.remoteName.trim()
+          : "origin";
+      const accountEmail = "demo@gmail.com";
+      const remote = await runDemoCommand<ConfiguredRemote>("upsert_remote", {
+        name: remoteName,
+        mode: "add",
+        provider: "gdrive",
+        url: remoteUrl,
+        setAsDefault: true,
+        clientId: input.clientId,
+        clientSecret: input.clientSecret,
+        refreshToken: "demo-gdrive-refresh-token",
+        accountEmail,
+        encryptionPassphrase: input.passphrase,
+        quota: input.applyFreeTierCap === false ? undefined : DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
+      });
+      return {
+        remote,
+        folder: resolvedFolder,
+        accountEmail,
+        authenticatedViaBrowser: true,
+        message: `Mounted Google Drive (${remoteUrl}) as ${accountEmail}`,
+      } satisfies MountGoogleDriveOauthResponse as T;
     }
 
     case "check_tool_availability":
@@ -1265,7 +1316,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           maxBytes !== null
             ? Math.round((report.totalUsedBytes / maxBytes) * 1000) / 10
             : null;
-        const freeTier = isR2Remote(remote)
+        const freeTier: RemoteFreeTierInfo | null = isR2Remote(remote)
           ? {
               provider: "cloudflare-r2",
               storageLimitBytes: CLOUDFLARE_R2_FREE_STORAGE_BYTES,
@@ -1276,7 +1327,17 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
                 Math.round((report.totalUsedBytes / CLOUDFLARE_R2_FREE_STORAGE_BYTES) * 10000) /
                 100,
             }
-          : null;
+          : isGdriveRemote(remote)
+            ? {
+                provider: "google-drive",
+                storageLimitBytes: GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+                safeRecommendedCapBytes: GOOGLE_DRIVE_SAFE_CAP_BYTES,
+                usagePercent:
+                  Math.round(
+                    (report.totalUsedBytes / GOOGLE_DRIVE_FREE_STORAGE_BYTES) * 10000,
+                  ) / 100,
+              }
+            : null;
 
         return {
           ...report,
@@ -1372,9 +1433,11 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         maxBytes:
           rawPolicy.preset === "r2-free"
             ? rawPolicy.maxBytes ?? CLOUDFLARE_R2_SAFE_CAP_BYTES
-            : rawPolicy.preset === "unlimited"
-              ? null
-              : rawPolicy.maxBytes ?? null,
+            : rawPolicy.preset === "gdrive-free"
+              ? rawPolicy.maxBytes ?? GOOGLE_DRIVE_SAFE_CAP_BYTES
+              : rawPolicy.preset === "unlimited"
+                ? null
+                : rawPolicy.maxBytes ?? null,
       };
       remote.quota = resolved;
       if (s.config.remotes[targetName]) {
@@ -1465,7 +1528,11 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           ? {
               ...before.freeTier,
               usagePercent:
-                Math.round((afterBytes / CLOUDFLARE_R2_FREE_STORAGE_BYTES) * 10000) / 100,
+                Math.round(
+                  (afterBytes /
+                    (before.freeTier.storageLimitBytes || CLOUDFLARE_R2_FREE_STORAGE_BYTES)) *
+                    10000,
+                ) / 100,
             }
           : null,
       };
@@ -1706,6 +1773,8 @@ export const humaApi = {
     pullAfter?: boolean;
     quota?: RemoteQuotaPolicy;
   }) => invokeCommand<MountCloudflareResult>("mount_cloudflare_oauth", args),
+  mountGoogleDriveOauth: (input: MountGoogleDriveOauthInput) =>
+    invokeCommand<MountGoogleDriveOauthResponse>("mount_google_drive_oauth", { input }),
   getRemoteQuota: (remoteName?: string) =>
     invokeCommand<RemoteQuotaReport>(
       "get_remote_quota",

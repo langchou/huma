@@ -442,16 +442,60 @@ export const TRANSLATIONS = {
       oauthAction: "打开浏览器授权并挂载",
       rcloneMissing: "未检测到 rclone 命令，请先安装并配置 rclone。",
       localInitHint: "若所选目录尚无 Git 仓库，Huma 将自动执行 git init --bare 初始化。",
-      gitE2eeNote: "标准 Git 协议推送不启用对象包加密；如需端到端加密，推荐使用 Cloudflare R2、S3、WebDAV 或本地目录。",
+      gitE2eeNote: "标准 Git 协议推送不启用对象包加密；如需端到端加密，推荐使用 Cloudflare R2、Google Drive、S3、WebDAV 或本地目录。",
       emptyTitle: "尚未挂载任何上传目的地",
-      emptyDesc: "点击右上角「挂载新上游」，选择 Cloudflare R2、S3、WebDAV、Git 仓库或本地网盘目录即可开启跨设备同步。",
+      emptyDesc: "点击右上角「挂载新上游」，选择 Cloudflare R2、Google Drive、S3、WebDAV、Git 仓库或本地网盘目录即可开启跨设备同步。",
       keepSecretPlaceholder: "留空保持现有凭据不变",
       wizardR2FreeCapCheck: "限制在 R2 免费额度内 (9.5 GB) 并启用自动 Rotate",
       wizardR2FreeCapHint:
         "Cloudflare R2 每月提供 10 GB 免费存储，默认预留 5% 缓冲并在超额前自动压缩增量包与清理孤立文件。",
+      wizardGdriveFreeCapCheck: "限制在 Google Drive 15 GB 免费额度内 (14 GB 安全上限，自动 Rotate)",
+      wizardGdriveFreeCapHint:
+        "Google 账号包含 15 GB 免费云空间，默认预留 1 GB 缓冲并在超额前自动压缩增量包与清理孤立文件。",
+      providerBadgeR2Free: "10 GB 免费",
+      providerBadgeGdriveFree: "15 GB 免费",
+      gdriveModeOauth: "浏览器 OAuth 登录",
+      gdriveModeManual: "手动 Token",
+      gdriveStorageModeLabel: "存储位置",
+      gdriveStorageMyDrive: "我的云端硬盘目录",
+      gdriveStorageAppData: "隐藏应用数据区 (AppData)",
+      gdriveFolderLabel: "Drive 目录名",
+      gdriveAppDataSubpathLabel: "AppData 子路径（可选）",
+      gdriveAppDataSubpathPlaceholder: "留空使用 appDataFolder 根目录",
+      gdriveRemoteUrlPreview: "目标地址",
+      gdriveScopeMyDriveHint:
+        "最小权限 drive.file：仅访问 Huma 自己创建的目录与加密包，不读取云端硬盘中的其他文件。",
+      gdriveScopeAppDataHint:
+        "应用隔离 drive.appdata：完全隐藏在云端硬盘列表之外，仅 Huma 可读写。",
+      gdrivePasteJsonToggle: "粘贴 Google Desktop OAuth JSON",
+      gdrivePasteJsonPlaceholder:
+        "粘贴从 Google Cloud Console 下载的 Desktop OAuth JSON（{ \"installed\": { \"client_id\": ... } }）",
+      gdrivePasteJsonHint: "粘贴后立即自动填充下方 Client ID 与 Client Secret，原始 JSON 不会保存。",
+      gdrivePasteJsonParsed: (hasSecret: boolean) =>
+        hasSecret
+          ? "已从 JSON 自动填充 Client ID 与 Client Secret"
+          : "已从 JSON 自动填充 Client ID",
+      gdrivePasteJsonInvalid:
+        "无法解析 OAuth JSON，请确认包含 installed.client_id、web.client_id 或 client_id 字段。",
+      gdriveClientId: "Google OAuth Client ID",
+      gdriveClientIdPlaceholder: "例如 1234567890-abc.apps.googleusercontent.com",
+      gdriveClientSecret: "Client Secret（可选）",
+      gdriveClientSecretPlaceholder: "桌面端 OAuth 密钥（可留空，支持 PKCE）",
+      gdriveRefreshToken: "Refresh Token",
+      gdriveRefreshTokenPlaceholder: "推荐填写，用于自动静默续期 Access Token",
+      gdriveAccessToken: "Access Token（可选）",
+      gdriveAccessTokenPlaceholder: "短期访问令牌，未提供 Refresh Token 时使用",
+      gdriveReloginCheck: "重新打开浏览器完成授权（刷新 OAuth 令牌）",
+      gdriveOauthAction: "使用 Google 登录并挂载",
+      gdriveOauthWaiting: "正在等待浏览器中完成 Google 登录…",
+      gdriveOauthWaitingHint:
+        "已在系统浏览器打开 Google 授权页。完成授权后 Huma 将自动接收本机回调并安全写入 0600 凭据文件。",
+      gdriveManualHint:
+        "Google Drive Token 仅原子写入本地 0600 权限的 credentials.json，绝不写入 config.json 或命令行参数。",
       providers: {
         r2: "Cloudflare R2 (API Key)",
         "cf-r2": "Cloudflare R2 (OAuth)",
+        gdrive: "Google Drive",
         s3: "S3 / MinIO / OSS",
         webdav: "WebDAV / NAS",
         "git-remote": "Git 仓库",
@@ -464,6 +508,8 @@ export const TRANSLATIONS = {
       usageLabel: "存储用量",
       r2FreeBadge: "R2 免费 10 GB",
       r2FreeContext: (usedPct: number) => `R2 免费额度已用 ${usedPct.toFixed(1)}% (10 GB / 月)`,
+      gdriveFreeBadge: "Google Drive 15 GB",
+      gdriveFreeContext: (usedPct: number) => `Google Drive 免费额度已用 ${usedPct.toFixed(1)}% (15 GB)`,
       warnBadge: "接近上限",
       overCapBadge: "已超上限",
       unlimitedLabel: "不限制上限",
@@ -476,6 +522,7 @@ export const TRANSLATIONS = {
       drawerHeading: "配额与自动轮转策略",
       presetLabel: "容量上限预设",
       presetR2Free: "R2 免费安全上限 (9.5 GB)",
+      presetGdriveFree: "Google Drive 15 GB 免费 (14 GB 上限)",
       presetCustom: "自定义上限 (GB)",
       presetUnlimited: "不限制",
       customGbLabel: "上限容量 (GB)",
@@ -1040,17 +1087,61 @@ export const TRANSLATIONS = {
       rcloneMissing: "rclone binary was not detected in PATH.",
       localInitHint: "Automatically initializes a bare Git repo if the chosen directory is empty.",
       gitE2eeNote:
-        "Standard Git remotes use native Git transport without object-bundle E2EE. Use R2, S3, WebDAV, or Local Folder for E2EE.",
+        "Standard Git remotes use native Git transport without object-bundle E2EE. Use R2, Google Drive, S3, WebDAV, or Local Folder for E2EE.",
       emptyTitle: "No upload destinations configured",
       emptyDesc:
-        "Click Mount Destination to configure Cloudflare R2, S3, WebDAV, Git Remote, Local Folder, or rclone.",
+        "Click Mount Destination to configure Cloudflare R2, Google Drive, S3, WebDAV, Git Remote, Local Folder, or rclone.",
       keepSecretPlaceholder: "Leave empty to keep stored credentials",
       wizardR2FreeCapCheck: "Stay within R2 Free Tier (9.5 GB) with auto-Rotate",
       wizardR2FreeCapHint:
         "Cloudflare R2 includes 10 GB/month free storage. Keeps 5% headroom and auto-compacts superseded bundles & orphan blobs before hitting the cap.",
+      wizardGdriveFreeCapCheck: "Cap within Google Drive 15 GB free tier (14 GB safe cap, auto-rotate)",
+      wizardGdriveFreeCapHint:
+        "Google accounts include 15 GB free storage. Leaves 1 GB headroom and auto-compacts superseded bundles & orphan blobs before hitting the cap.",
+      providerBadgeR2Free: "10 GB Free",
+      providerBadgeGdriveFree: "15 GB Free",
+      gdriveModeOauth: "Browser OAuth Sign-In",
+      gdriveModeManual: "Manual Token",
+      gdriveStorageModeLabel: "Storage Mode",
+      gdriveStorageMyDrive: "My Drive Folder",
+      gdriveStorageAppData: "Hidden AppData",
+      gdriveFolderLabel: "Drive Folder",
+      gdriveAppDataSubpathLabel: "AppData Subpath (optional)",
+      gdriveAppDataSubpathPlaceholder: "Leave blank for appDataFolder root",
+      gdriveRemoteUrlPreview: "Remote URL",
+      gdriveScopeMyDriveHint:
+        "Least-privilege drive.file scope: accesses only files Huma creates, never your other Drive files.",
+      gdriveScopeAppDataHint:
+        "Isolated drive.appdata scope: completely hidden from your My Drive list and accessible only to Huma.",
+      gdrivePasteJsonToggle: "Paste Google Desktop OAuth JSON",
+      gdrivePasteJsonPlaceholder:
+        "Paste downloaded Google Cloud Console Desktop OAuth JSON ({ \"installed\": { \"client_id\": ... } })",
+      gdrivePasteJsonHint: "Auto-populates Client ID & Client Secret immediately; raw JSON is not stored.",
+      gdrivePasteJsonParsed: (hasSecret: boolean) =>
+        hasSecret
+          ? "Populated Client ID & Client Secret from JSON"
+          : "Populated Client ID from JSON",
+      gdrivePasteJsonInvalid:
+        "Invalid OAuth JSON — expected installed.client_id, web.client_id, or client_id.",
+      gdriveClientId: "Google OAuth Client ID",
+      gdriveClientIdPlaceholder: "e.g. 1234567890-abc.apps.googleusercontent.com",
+      gdriveClientSecret: "Client Secret (optional)",
+      gdriveClientSecretPlaceholder: "Desktop OAuth client secret (optional with PKCE)",
+      gdriveRefreshToken: "Refresh Token",
+      gdriveRefreshTokenPlaceholder: "Recommended — enables automatic silent token refresh",
+      gdriveAccessToken: "Access Token (optional)",
+      gdriveAccessTokenPlaceholder: "Short-lived token fallback when Refresh Token is omitted",
+      gdriveReloginCheck: "Force fresh browser sign-in (replace stored OAuth tokens)",
+      gdriveOauthAction: "Sign in with Google & Mount",
+      gdriveOauthWaiting: "Waiting for Google sign-in in your browser…",
+      gdriveOauthWaitingHint:
+        "Google sign-in opened in your default browser. Once approved, Huma captures the loopback callback and writes tokens to 0600 credentials.json.",
+      gdriveManualHint:
+        "Google Drive tokens are saved atomically to 0600 credentials.json and never written to config.json or passed in CLI arguments.",
       providers: {
         r2: "Cloudflare R2 (API Key)",
         "cf-r2": "Cloudflare R2 (OAuth)",
+        gdrive: "Google Drive",
         s3: "S3 / MinIO / OSS",
         webdav: "WebDAV / NAS",
         "git-remote": "Git Remote",
@@ -1063,6 +1154,8 @@ export const TRANSLATIONS = {
       usageLabel: "Storage Usage",
       r2FreeBadge: "R2 Free 10 GB",
       r2FreeContext: (usedPct: number) => `R2 free tier ${usedPct.toFixed(1)}% of 10 GB/mo`,
+      gdriveFreeBadge: "Google Drive 15 GB",
+      gdriveFreeContext: (usedPct: number) => `Google Drive free tier ${usedPct.toFixed(1)}% of 15 GB`,
       warnBadge: "Near cap",
       overCapBadge: "Over cap",
       unlimitedLabel: "Unlimited",
@@ -1075,6 +1168,7 @@ export const TRANSLATIONS = {
       drawerHeading: "Quota & Rotation Policy",
       presetLabel: "Capacity Cap Preset",
       presetR2Free: "R2 Free Safe Cap (9.5 GB)",
+      presetGdriveFree: "Google Drive 15 GB Free (14 GB cap)",
       presetCustom: "Custom Cap (GB)",
       presetUnlimited: "Unlimited",
       customGbLabel: "Cap Size (GB)",

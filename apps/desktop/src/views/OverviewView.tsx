@@ -9,6 +9,7 @@ import {
   IconArrowUpRight,
   IconCamera,
   IconChevronRight,
+  IconGoogleDrive,
   IconLock,
   IconSync,
 } from "../components/Icons.tsx";
@@ -23,6 +24,7 @@ import { stripAnsi } from "../lib/ipc.ts";
 import {
   formatQuotaBytes,
   getQuotaMeterSummary,
+  isGdriveRemote,
   isQuotaSupportedRemote,
 } from "../lib/quota-helpers.ts";
 import type {
@@ -130,6 +132,23 @@ export function OverviewView({
     defaultRemoteQuota.remoteName === defaultRemote.name
       ? getQuotaMeterSummary(defaultRemoteQuota)
       : null;
+
+  const activeFreeTier =
+    activeQuotaSummary && defaultRemoteQuota?.freeTier ? defaultRemoteQuota.freeTier : null;
+  const isGdriveFreeTier = activeFreeTier?.provider === "google-drive";
+  const isGdriveDefault = Boolean(defaultRemote && isGdriveRemote(defaultRemote));
+  const freeTierBadgeLabel = activeFreeTier
+    ? isGdriveFreeTier
+      ? tr.quota.gdriveFreeBadge
+      : tr.quota.r2FreeBadge
+    : isGdriveDefault
+      ? tr.quota.gdriveFreeBadge
+      : null;
+  const freeTierContextTitle = activeFreeTier
+    ? isGdriveFreeTier
+      ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
+      : tr.quota.r2FreeContext(activeFreeTier.usagePercent)
+    : tr.quota.overviewPillTitle;
 
   const quotaHeadline = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
@@ -287,7 +306,7 @@ export function OverviewView({
               type="button"
               className="bento-kpi-card chrome"
               onClick={onNavigateRemotes}
-              title={tr.quota.overviewPillTitle}
+              title={freeTierContextTitle}
             >
               <div className="bento-kpi-head">
                 <span className="bento-kpi-label">{tr.popover.quotaTitle}</span>
@@ -304,6 +323,12 @@ export function OverviewView({
                   {quotaSubtitle}
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  {freeTierBadgeLabel && (
+                    <span className="pill tabular" title={freeTierContextTitle}>
+                      {(isGdriveFreeTier || isGdriveDefault) && <IconGoogleDrive size={11} />}
+                      <span>{freeTierBadgeLabel}</span>
+                    </span>
+                  )}
                   {defaultRemote?.hasEncryptionPassphrase && (
                     <span className="pill pill-green">
                       <IconLock size={10} />

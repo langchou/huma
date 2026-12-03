@@ -10,6 +10,7 @@ import {
   IconAlert,
   IconArrowUp,
   IconCheck,
+  IconGoogleDrive,
   IconMoreHorizontal,
   IconPause,
   IconPlay,
@@ -28,6 +29,7 @@ import { formatIpcError, humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.t
 import {
   formatQuotaBytes,
   getQuotaMeterSummary,
+  isGdriveRemote,
   isQuotaSupportedRemote,
 } from "../lib/quota-helpers.ts";
 import {
@@ -369,6 +371,19 @@ export function TrayPopoverApp() {
     quotaReport.remoteName === defaultRemote.name
       ? getQuotaMeterSummary(quotaReport)
       : null;
+
+  const isGdriveDefault = Boolean(defaultRemote && isGdriveRemote(defaultRemote));
+  const activeFreeTier = quotaSummary && quotaReport?.freeTier ? quotaReport.freeTier : null;
+  const isGdriveFreeTier = activeFreeTier?.provider === "google-drive";
+  const quotaCardLabel =
+    isGdriveFreeTier || isGdriveDefault ? "Drive 15 GB" : tr.popover.quotaTitle;
+  const quotaCardTitle = activeFreeTier
+    ? isGdriveFreeTier
+      ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
+      : tr.quota.r2FreeContext(activeFreeTier.usagePercent)
+    : isGdriveDefault
+      ? tr.quota.gdriveFreeBadge
+      : undefined;
 
   const quotaDisplayValue = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
@@ -723,10 +738,22 @@ export function TrayPopoverApp() {
               <button
                 type="button"
                 className="pop-mini-card"
+                title={quotaCardTitle}
                 onClick={() => void openMainWindow("remotes")}
               >
                 <div className="pop-mini-head">
-                  <span className="pop-card-label">{tr.popover.quotaTitle}</span>
+                  <span
+                    className="pop-card-label"
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                      minWidth: 0,
+                    }}
+                  >
+                    {(isGdriveFreeTier || isGdriveDefault) && <IconGoogleDrive size={12} />}
+                    <span className="truncate">{quotaCardLabel}</span>
+                  </span>
                   <QuotaDonutRing
                     percent={quotaSummary?.displayPercent ?? null}
                     tone={quotaSummary?.tone}
