@@ -24,6 +24,7 @@ use crate::sessions;
 use crate::tray::{
     emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
 };
+use crate::uninstall;
 use crate::types::{
     AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
     CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
@@ -32,12 +33,12 @@ use crate::types::{
     GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
     InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
     MountCloudflareOauthResponse, MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse,
-    NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
-    PermissionPane, PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy,
-    RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
-    SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
-    SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse,
-    VerifyRemoteResponse,
+    NavigateEvent, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
+    PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport,
+    RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse, SessionDetailResponse,
+    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
+    StatusResponse, ToolAvailabilityResponse, UninstallExecuteResponse, UninstallOptions,
+    UninstallPreviewResponse, UpdateLaunchResponse, VerifyRemoteResponse,
 };
 use crate::AppState;
 use serde_json::{json, Value};
@@ -1464,4 +1465,67 @@ pub async fn reset_onboarding(
     Ok(ResetOnboardingResponse {
         onboarding_completed: prefs.onboarding_completed,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 3.9 Desktop Self-Uninstall
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn preview_uninstall(
+    state: State<'_, AppState>,
+    options: Option<UninstallOptions>,
+) -> IpcResult<UninstallPreviewResponse> {
+    let paths = state.paths.clone();
+    let opts = options.unwrap_or_default();
+    tokio::task::spawn_blocking(move || uninstall::preview_uninstall_sync(&paths, &opts))
+        .await
+        .map_err(|e| IpcError::internal(format!("preview_uninstall task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn execute_uninstall(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    options: Option<UninstallOptions>,
+) -> IpcResult<UninstallExecuteResponse> {
+    let opts = options.unwrap_or_default();
+    let user_home = crate::paths::user_home_dir();
+
+    // Validate purge_data safety BEFORE stopping daemon or modifying autostart
+    if opts.purge_data {
+        uninstall::validate_huma_home_purge_target(&state.paths.home, &user_home)?;
+    }
+
+    let daemon_was_running = stop_daemon(&state.paths, state.resource_dir.clone(), true)
+        .await
+        .map(|r| r.was_running)
+        .unwrap_or(false);
+
+    let _ = app.autolaunch().disable();
+
+    let paths = state.paths.clone();
+    let current_exe = std::env::current_exe().ok();
+    let res = tokio::task::spawn_blocking(move || {
+        uninstall::execute_uninstall_files_sync(
+            &paths,
+            &user_home,
+            current_exe.as_deref(),
+            true,
+            &opts,
+            daemon_was_running,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("execute_uninstall task failed: {e}")))??;
+
+    state.explicit_quit.store(true, Ordering::SeqCst);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        app_clone.exit(0);
+    });
+
+    Ok(res)
 }

@@ -924,3 +924,40 @@ pub struct CompleteOnboardingResponse {
 pub struct ResetOnboardingResponse {
     pub onboarding_completed: bool,
 }
+
+// ---------------------------------------------------------------------------
+// 3.9 Desktop Self-Uninstall
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UninstallOptions {
+    pub remove_cli: bool,
+    pub purge_data: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallPlanItem {
+    pub kind: String,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallPreviewResponse {
+    pub items: Vec<UninstallPlanItem>,
+    pub app_bundle_path: Option<String>,
+    pub huma_home: String,
+    pub data_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallExecuteResponse {
+    pub started: bool,
+    pub removed_immediately: Vec<String>,
+    pub scheduled_for_exit: Vec<String>,
+}

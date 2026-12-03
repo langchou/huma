@@ -57,8 +57,16 @@ use crate::sessions::{
 use crate::types::{
     ConfigPatch, DesktopPrefs, MountGoogleDriveOauthInput, NavigateEvent, PermissionGrantState,
     PermissionPane, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult,
-    UpdatePhase, UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+    UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse, UpdatePhase,
+    UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
     GOOGLE_DRIVE_SAFE_CAP_BYTES,
+};
+use crate::uninstall::{
+    build_unix_uninstall_helper_argv, build_windows_uninstall_helper_args, dir_size_bytes_safe,
+    execute_uninstall_files_sync, is_forbidden_uninstall_path, preview_uninstall_with_context,
+    unix_uninstall_helper_script, validate_app_uninstall_target,
+    validate_cache_or_autostart_target, validate_cli_uninstall_target,
+    validate_huma_home_purge_target, windows_uninstall_helper_script,
 };
 use crate::updater::{
     aggregate_multi_version_changelog, apply_mirror_prefix, build_linux_appimage_relaunch_script,
@@ -1181,14 +1189,75 @@ fn option_injection_and_reveal_canonicalization_guards() {
 
     assert!(normalize_remote_url_for_provider("git-remote", "--upload-pack=id").is_err());
     assert!(normalize_remote_url_for_provider("local-folder", "-evil-dir").is_err());
+    let git_remote_err =
+        normalize_remote_url_for_provider("git-remote", "https://github.com/org/repo.git")
+            .expect_err("git-remote must be rejected as cloud upload remote");
+    assert_eq!(git_remote_err.code, "INVALID_INPUT");
     assert!(
-        normalize_remote_url_for_provider("git-remote", "https://github.com/org/repo.git").is_ok()
+        git_remote_err.message.contains("Git repositories are not supported"),
+        "unexpected error: {}",
+        git_remote_err.message
     );
+    assert!(
+        normalize_remote_url_for_provider("local-folder", "https://github.com/org/repo.git")
+            .is_err()
+    );
+    assert!(normalize_remote_url_for_provider("local-folder", "git@github.com:org/repo.git").is_err());
+    assert!(normalize_remote_url_for_provider("local-folder", "ssh://git@example.com/repo.git").is_err());
+    assert!(normalize_remote_url_for_provider("unknown", "https://github.com/org/repo.git").is_err());
 
-    let (tmp, _paths) = setup_temp_huma_home();
+    let (tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
     let canonical = canonicalize_reveal_target(&tmp.path().to_string_lossy()).expect("canonical");
     assert!(canonical.is_absolute());
     assert!(!canonical.to_string_lossy().starts_with('-'));
+
+    // upsert_remote_sync rejects new `git-remote`, allows `local-folder`, and `list_remotes_sync`
+    // still gracefully lists any legacy `git` remote already present in config.json.
+    let upsert_git_err = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gh-backup".to_string(),
+            mode: "add".to_string(),
+            provider: "git-remote".to_string(),
+            url: "git@github.com:org/huma.git".to_string(),
+            ..Default::default()
+        },
+    )
+    .expect_err("upsert git-remote must be rejected");
+    assert_eq!(upsert_git_err.code, "INVALID_INPUT");
+
+    let local_dir = tmp.path().join("local-sync-folder");
+    let local_remote = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "local-drive".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: local_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("local-folder remote must still succeed");
+    assert_eq!(local_remote.kind, "git");
+    assert_eq!(local_remote.provider_hint, "local-folder");
+
+    // Seed a legacy git remote directly in config.json and verify list_remotes_sync handles it gracefully
+    let mut cfg = load_config(&paths).unwrap();
+    cfg["remotes"]["legacy-git"] = json!({
+        "url": "git@github.com:org/legacy.git",
+        "kind": "git",
+        "updatedAt": "2026-12-01T00:00:00Z"
+    });
+    write_json_atomic(&paths.config_path, &cfg, 0o644).unwrap();
+    let listed = list_remotes_sync(&paths).expect("list remotes with legacy git");
+    let legacy = listed
+        .remotes
+        .iter()
+        .find(|r| r.name == "legacy-git")
+        .expect("legacy git remote still listed for removal");
+    assert_eq!(legacy.kind, "git");
+    assert_eq!(legacy.provider_hint, "git-remote");
 }
 
 #[test]
@@ -4231,4 +4300,453 @@ printf '{{"folder":"HumaSync","authMethod":"rclone-oauth","authenticatedViaBrows
     let logged_argv = fs::read_to_string(&argv_log).unwrap();
     assert!(!logged_argv.contains("--client-id"));
     assert!(logged_argv.contains("mount-gdrive"));
+}
+
+// ---------------------------------------------------------------------------
+// 12. Desktop Self-Uninstall IPC, Path Safety Guards & Detached Helper
+// ---------------------------------------------------------------------------
+
+#[test]
+fn uninstall_preview_lists_allowlisted_targets_computes_data_size_and_respects_options() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    let huma_home = fake_home.join(".huma");
+    let paths = HumaPaths::from_home(huma_home.clone());
+    fs::create_dir_all(&paths.repo_dir).unwrap();
+    fs::write(&paths.config_path, b"{\"deviceId\":\"d1\"}").unwrap(); // 17 bytes
+    fs::write(paths.repo_dir.join("sample.txt"), b"0123456789").unwrap(); // 10 bytes
+
+    // Seed allowlisted CLI binaries
+    #[cfg(windows)]
+    let bin_name = "huma.exe";
+    #[cfg(not(windows))]
+    let bin_name = "huma";
+    fs::create_dir_all(huma_home.join("bin")).unwrap();
+    fs::write(huma_home.join("bin").join(bin_name), b"bin1").unwrap(); // 4 bytes
+    fs::create_dir_all(fake_home.join(".local").join("bin")).unwrap();
+    fs::write(fake_home.join(".local").join("bin").join(bin_name), b"bin2").unwrap();
+
+    // Seed fake app bundle & cache on macOS
+    let fake_app = fake_home.join("Applications").join("Huma.app");
+    let fake_exe = fake_app.join("Contents").join("MacOS").join("Huma");
+    fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+    fs::write(&fake_exe, b"exe").unwrap();
+
+    #[cfg(target_os = "macos")]
+    {
+        let agents = fake_home.join("Library").join("LaunchAgents");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("dev.huma.daemon.plist"), b"<plist/>").unwrap();
+        let caches = fake_home
+            .join("Library")
+            .join("Caches")
+            .join("dev.huma.menubar");
+        fs::create_dir_all(&caches).unwrap();
+    }
+
+    // Default options: remove_cli = false, purge_data = false
+    let preview_default = preview_uninstall_with_context(
+        &paths,
+        &fake_home,
+        Some(&fake_exe),
+        false,
+        &UninstallOptions {
+            remove_cli: false,
+            purge_data: false,
+        },
+    )
+    .expect("preview default uninstall");
+
+    assert_eq!(preview_default.huma_home, huma_home.to_string_lossy());
+    assert_eq!(preview_default.data_size_bytes, 17 + 10 + 4);
+    assert_eq!(dir_size_bytes_safe(&huma_home), 31);
+    assert!(preview_default.items.iter().any(|i| i.kind == "daemon"));
+    assert!(!preview_default.items.iter().any(|i| i.kind == "cli"));
+    assert!(!preview_default.items.iter().any(|i| i.kind == "data"));
+    // Zero TCC paths ever appear in uninstall preview
+    for item in &preview_default.items {
+        let lower = item.path.to_ascii_lowercase();
+        assert!(!lower.contains("/documents"));
+        assert!(!lower.contains("/desktop"));
+        assert!(!lower.contains("/downloads"));
+        assert!(!lower.contains("mobile documents"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            preview_default.app_bundle_path.as_deref(),
+            Some(fake_app.to_string_lossy().as_ref())
+        );
+        assert!(preview_default
+            .items
+            .iter()
+            .any(|i| i.kind == "app" && i.exists));
+        assert!(preview_default
+            .items
+            .iter()
+            .any(|i| i.kind == "autostart" && i.exists));
+        assert!(preview_default
+            .items
+            .iter()
+            .any(|i| i.kind == "cache" && i.exists));
+    }
+
+    // With remove_cli = true & purge_data = true
+    let preview_full = preview_uninstall_with_context(
+        &paths,
+        &fake_home,
+        Some(&fake_exe),
+        false,
+        &UninstallOptions {
+            remove_cli: true,
+            purge_data: true,
+        },
+    )
+    .expect("preview full uninstall");
+    assert_eq!(
+        preview_full
+            .items
+            .iter()
+            .filter(|i| i.kind == "cli" && i.exists)
+            .count(),
+        2
+    );
+    assert_eq!(
+        preview_full
+            .items
+            .iter()
+            .filter(|i| i.kind == "data" && i.exists)
+            .count(),
+        1
+    );
+
+    // Verify exact camelCase JSON contract shared with frontend
+    let json_val = serde_json::to_value(&preview_full).unwrap();
+    assert!(json_val.get("items").is_some());
+    assert!(json_val.get("appBundlePath").is_some());
+    assert!(json_val.get("humaHome").is_some());
+    assert_eq!(json_val["dataSizeBytes"], 31);
+
+    let opts: UninstallOptions =
+        serde_json::from_value(json!({ "removeCli": true, "purgeData": false })).unwrap();
+    assert!(opts.remove_cli);
+    assert!(!opts.purge_data);
+
+    let exec_val = serde_json::to_value(UninstallExecuteResponse {
+        started: true,
+        removed_immediately: vec!["/a".to_string()],
+        scheduled_for_exit: vec!["/b".to_string()],
+    })
+    .unwrap();
+    assert_eq!(exec_val["started"], true);
+    assert_eq!(exec_val["removedImmediately"], json!(["/a"]));
+    assert_eq!(exec_val["scheduledForExit"], json!(["/b"]));
+
+    let roundtrip: UninstallPreviewResponse = serde_json::from_value(json_val).unwrap();
+    assert_eq!(roundtrip.data_size_bytes, 31);
+}
+
+#[test]
+fn uninstall_path_safety_guards_reject_roots_home_applications_tcc_and_non_huma_paths() {
+    let tmp = TempDir::new().unwrap();
+    let user_home = tmp.path().join("home-user");
+    let huma_home = user_home.join(".huma");
+    fs::create_dir_all(&huma_home).unwrap();
+
+    // Forbidden roots, $HOME, ancestors, system dirs, containers, and TCC folders
+    for bad in [
+        std::path::PathBuf::from("/"),
+        user_home.clone(),
+        user_home.parent().unwrap().to_path_buf(),
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/Users"),
+        std::path::PathBuf::from("/usr/local/bin"),
+        user_home.join("Library"),
+        user_home.join("Library").join("Caches"),
+        user_home.join("Documents").join(".huma"),
+        user_home.join("Desktop").join("Huma.app"),
+        user_home.join("Downloads").join("huma"),
+        user_home
+            .join("Library")
+            .join("Mobile Documents")
+            .join(".huma"),
+        user_home.join(".huma").join(".."),
+        std::path::PathBuf::from("relative/path/.huma"),
+        std::path::PathBuf::from("/tmp/bad\npath/.huma"),
+    ] {
+        assert!(
+            is_forbidden_uninstall_path(&bad, &user_home),
+            "expected forbidden path: {}",
+            bad.display()
+        );
+    }
+
+    // App bundle validation
+    assert!(
+        validate_app_uninstall_target(std::path::Path::new("/Applications/Huma.app"), &user_home)
+            .is_ok()
+    );
+    assert!(validate_app_uninstall_target(
+        &user_home.join("Applications").join("Huma.app"),
+        &user_home
+    )
+    .is_ok());
+    for bad_app in [
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/Applications/Safari.app"),
+        std::path::PathBuf::from("/Volumes/Huma/Huma.app"),
+        std::path::PathBuf::from("/private/var/folders/x/AppTranslocation/abc/d/Huma.app"),
+        user_home.clone(),
+        user_home.join("Documents").join("Huma.app"),
+    ] {
+        assert!(
+            validate_app_uninstall_target(&bad_app, &user_home).is_err(),
+            "expected app target rejection: {}",
+            bad_app.display()
+        );
+    }
+
+    // CLI binary validation: strictly `huma` / `huma.exe` inside allowlisted bin dirs
+    assert!(validate_cli_uninstall_target(
+        &huma_home.join("bin").join("huma"),
+        &huma_home,
+        &user_home
+    )
+    .is_ok());
+    assert!(validate_cli_uninstall_target(
+        &user_home.join(".local").join("bin").join("huma"),
+        &huma_home,
+        &user_home
+    )
+    .is_ok());
+    assert!(validate_cli_uninstall_target(
+        std::path::Path::new("/usr/local/bin/huma"),
+        &huma_home,
+        &user_home
+    )
+    .is_ok());
+    for bad_cli in [
+        user_home.join(".local").join("bin").join("bun"),
+        user_home.join(".local").join("bin").join("node"),
+        std::path::PathBuf::from("/usr/bin/huma"),
+        user_home.join("random").join("huma"),
+        std::path::PathBuf::from("/usr/local/bin"),
+    ] {
+        assert!(
+            validate_cli_uninstall_target(&bad_cli, &huma_home, &user_home).is_err(),
+            "expected CLI target rejection: {}",
+            bad_cli.display()
+        );
+    }
+
+    // Cache/autostart validation
+    assert!(validate_cache_or_autostart_target(
+        &user_home
+            .join("Library")
+            .join("Caches")
+            .join("dev.huma.menubar"),
+        &user_home
+    )
+    .is_ok());
+    assert!(validate_cache_or_autostart_target(
+        &user_home
+            .join("Library")
+            .join("Caches")
+            .join("com.apple.Safari"),
+        &user_home
+    )
+    .is_err());
+
+    // HUMA_HOME purge validation
+    assert!(validate_huma_home_purge_target(&huma_home, &user_home).is_ok());
+    for bad_purge in [
+        std::path::PathBuf::from("/"),
+        user_home.clone(),
+        std::path::PathBuf::from("/.huma"),
+        user_home.join("projects"),
+        user_home.join("Documents").join(".huma"),
+    ] {
+        assert!(
+            validate_huma_home_purge_target(&bad_purge, &user_home).is_err(),
+            "expected purge target rejection: {}",
+            bad_purge.display()
+        );
+    }
+
+    // Symlinked HUMA_HOME and symlinked Huma.app MUST be rejected
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_target = tmp.path().join("real-folder");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_home = user_home.join(".huma-link");
+        symlink(&real_target, &sym_home).unwrap();
+        assert!(validate_huma_home_purge_target(&sym_home, &user_home).is_err());
+
+        let sym_app = user_home.join("Applications").join("Huma.app");
+        fs::create_dir_all(sym_app.parent().unwrap()).unwrap();
+        symlink(&real_target, &sym_app).unwrap();
+        assert!(validate_app_uninstall_target(&sym_app, &user_home).is_err());
+    }
+}
+
+#[test]
+fn uninstall_execute_files_and_detached_helper_generation_are_safe_and_injection_free() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    let huma_home = fake_home.join(".huma");
+    let paths = HumaPaths::from_home(huma_home.clone());
+    fs::create_dir_all(&paths.repo_dir).unwrap();
+    fs::write(&paths.config_path, b"{}").unwrap();
+
+    #[cfg(windows)]
+    let bin_name = "huma.exe";
+    #[cfg(not(windows))]
+    let bin_name = "huma";
+    let cli1 = huma_home.join("bin").join(bin_name);
+    let cli2 = fake_home.join(".local").join("bin").join(bin_name);
+    fs::create_dir_all(cli1.parent().unwrap()).unwrap();
+    fs::create_dir_all(cli2.parent().unwrap()).unwrap();
+    fs::write(&cli1, b"cli1").unwrap();
+    fs::write(&cli2, b"cli2").unwrap();
+
+    let fake_app = fake_home.join("Applications").join("Huma.app");
+    let fake_exe = fake_app.join("Contents").join("MacOS").join("Huma");
+    fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+    fs::write(&fake_exe, b"exe").unwrap();
+
+    #[cfg(target_os = "macos")]
+    let plist_path = {
+        let agents = fake_home.join("Library").join("LaunchAgents");
+        fs::create_dir_all(&agents).unwrap();
+        let p = agents.join("dev.huma.daemon.plist");
+        fs::write(&p, b"<plist/>").unwrap();
+        let caches = fake_home
+            .join("Library")
+            .join("Caches")
+            .join("dev.huma.menubar");
+        fs::create_dir_all(&caches).unwrap();
+        p
+    };
+
+    // 1. Execute with remove_cli = true, purge_data = false (spawn_helper = false in unit test)
+    let res_keep_data = execute_uninstall_files_sync(
+        &paths,
+        &fake_home,
+        Some(&fake_exe),
+        false,
+        &UninstallOptions {
+            remove_cli: true,
+            purge_data: false,
+        },
+        true,
+        false,
+    )
+    .expect("execute uninstall keep data");
+
+    assert!(res_keep_data.started);
+    assert!(!cli1.exists(), "~/.huma/bin/huma removed immediately");
+    assert!(!cli2.exists(), "~/.local/bin/huma removed immediately");
+    assert!(
+        huma_home.exists(),
+        "~/.huma MUST be preserved when purge_data == false"
+    );
+    assert!(
+        !res_keep_data
+            .scheduled_for_exit
+            .iter()
+            .any(|p| p == &huma_home.to_string_lossy()),
+        "~/.huma must NOT be scheduled when purge_data == false"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert!(!plist_path.exists());
+        assert!(res_keep_data
+            .scheduled_for_exit
+            .iter()
+            .any(|p| p == &fake_app.to_string_lossy()));
+    }
+
+    // 2. With purge_data = true, huma_home IS scheduled for post-exit removal
+    let res_purge = execute_uninstall_files_sync(
+        &paths,
+        &fake_home,
+        Some(&fake_exe),
+        false,
+        &UninstallOptions {
+            remove_cli: false,
+            purge_data: true,
+        },
+        false,
+        false,
+    )
+    .expect("execute uninstall purge data");
+    assert!(res_purge
+        .scheduled_for_exit
+        .iter()
+        .any(|p| p == &huma_home.to_string_lossy()));
+
+    // 3. Helper scripts & positional argv builders (ZERO shell interpolation!)
+    let unix_script = unix_uninstall_helper_script();
+    assert!(unix_script.contains("for TARGET in \"$@\""));
+    assert!(unix_script.contains("lsregister"));
+    assert!(unix_script.contains("rm -f -- \"$SELF_SCRIPT\""));
+
+    let win_script = windows_uninstall_helper_script();
+    assert!(win_script.contains("ValueFromRemainingArguments=$true"));
+    assert!(win_script.contains("Remove-Item -LiteralPath"));
+
+    let script_path = tmp.path().join("helper.sh");
+    let targets = vec![
+        std::path::PathBuf::from("/Applications/Huma.app"),
+        std::path::PathBuf::from("/Users/a b/Library/Caches/dev.huma.menubar"),
+    ];
+    let unix_argv = build_unix_uninstall_helper_argv(1234, &script_path, &targets);
+    assert_eq!(unix_argv[0], "/bin/sh");
+    assert_eq!(unix_argv[1], script_path.to_string_lossy());
+    assert_eq!(unix_argv[2], "1234");
+    assert_eq!(unix_argv[3], script_path.to_string_lossy());
+    assert_eq!(unix_argv[4], "/Applications/Huma.app");
+    assert_eq!(unix_argv[5], "/Users/a b/Library/Caches/dev.huma.menubar");
+
+    let win_args = build_windows_uninstall_helper_args(1234, &script_path, &targets);
+    assert!(win_args.contains(&"-File".to_string()));
+    assert_eq!(win_args[win_args.len() - 2], "/Applications/Huma.app");
+    assert_eq!(
+        win_args[win_args.len() - 1],
+        "/Users/a b/Library/Caches/dev.huma.menubar"
+    );
+
+    // 4. End-to-end POSIX /bin/sh syntax & shell-injection immunity test in isolated temp dir
+    #[cfg(unix)]
+    {
+        fs::write(&script_path, unix_script).unwrap();
+        let syntax = std::process::Command::new("/bin/sh")
+            .arg("-n")
+            .arg(&script_path)
+            .status()
+            .expect("run sh -n");
+        assert!(syntax.success(), "uninstall helper must pass `sh -n`");
+
+        let pwned_marker = tmp.path().join("pwned");
+        let tricky_dir = tmp
+            .path()
+            .join(format!("dir with spaces $(touch {})", pwned_marker.display()));
+        fs::create_dir_all(&tricky_dir).unwrap();
+        fs::write(tricky_dir.join("file.txt"), b"x").unwrap();
+
+        let argv = build_unix_uninstall_helper_argv(0, &script_path, std::slice::from_ref(&tricky_dir));
+        let status = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .status()
+            .expect("run uninstall helper");
+        assert!(status.success());
+        assert!(!tricky_dir.exists(), "target with spaces & $(...) removed cleanly");
+        assert!(!script_path.exists(), "helper temp script cleaned itself up");
+        assert!(
+            !pwned_marker.exists(),
+            "shell metacharacters in path MUST NEVER be evaluated"
+        );
+    }
 }

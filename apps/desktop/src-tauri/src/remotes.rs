@@ -158,6 +158,18 @@ pub fn list_remotes_sync(paths: &HumaPaths) -> IpcResult<ListRemotesResponse> {
     })
 }
 
+const GIT_REMOTE_UNSUPPORTED_MSG: &str =
+    "Git repositories are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, WebDAV, rclone, or a local synced folder instead.";
+
+fn looks_like_remote_git_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+        || lower.starts_with("git@")
+}
+
 /// Normalizes and sanitizes the remote URL for the chosen provider preset, stripping any inline credentials.
 pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcResult<String> {
     if raw_url.contains('\0') || raw_url.contains('\n') || raw_url.contains('\r') {
@@ -233,6 +245,9 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
             }
         }
         "local-folder" => {
+            if looks_like_remote_git_url(trimmed) {
+                return Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG));
+            }
             let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
             if stripped.starts_with('-') {
                 return Err(IpcError::invalid_input(
@@ -242,17 +257,15 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
             let expanded = expand_tilde(stripped);
             Ok(expanded.to_string_lossy().into_owned())
         }
-        "git-remote" => {
-            if trimmed.starts_with('-') {
-                return Err(IpcError::invalid_input(
-                    "Git remote URL cannot start with '-'.",
-                ));
+        "git-remote" | "git" => Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG)),
+        other => {
+            if looks_like_remote_git_url(trimmed) {
+                return Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG));
             }
-            Ok(trimmed.to_string())
+            Err(IpcError::invalid_input(format!(
+                "Unsupported remote provider preset: \"{other}\""
+            )))
         }
-        other => Err(IpcError::invalid_input(format!(
-            "Unsupported remote provider preset: \"{other}\""
-        ))),
     }
 }
 
@@ -340,7 +353,8 @@ fn provider_to_remote_kind(provider: &str) -> IpcResult<&'static str> {
         "r2" | "s3" => Ok("s3"),
         "webdav" => Ok("webdav"),
         "rclone" => Ok("rclone"),
-        "local-folder" | "git-remote" => Ok("git"),
+        "local-folder" => Ok("git"),
+        "git-remote" | "git" => Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG)),
         other => Err(IpcError::invalid_input(format!(
             "Unsupported remote provider preset: \"{other}\""
         ))),
