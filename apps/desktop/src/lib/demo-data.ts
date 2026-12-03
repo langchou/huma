@@ -13,6 +13,7 @@ import type {
   Locale,
   PermissionsStatusReport,
   RecentReleaseEntry,
+  RemoteQuotaReport,
   SessionDetail,
   StatusReport,
   ToolAvailability,
@@ -110,6 +111,7 @@ export interface DemoStore {
   commits: GitLogEntry[];
   commitDetails: Record<string, GitCommitDetail>;
   remotes: ConfiguredRemote[];
+  remoteQuotas: Record<string, RemoteQuotaReport>;
   tools: ToolAvailability;
   updateState: DesktopUpdateState;
   skillInstalled: boolean;
@@ -146,6 +148,19 @@ export function createDemoStore(): DemoStore {
       providerHint: "r2",
       endpoint: "https://8a4f...e1c2.r2.cloudflarestorage.com",
       accountId: "8a4f9d0e1c2b3a4f5e6d7c8b9a0f1e2d",
+      quota: {
+        preset: "r2-free",
+        maxBytes: 9_500_000_000,
+        warnPercent: 80,
+        onExceed: "rotate",
+        rotate: {
+          compactBundles: true,
+          keepRecentBundles: 2,
+          pruneOrphanBlobs: true,
+          evictOldestBlobs: false,
+          targetPercent: 80,
+        },
+      },
       hasStoredCredentials: true,
       hasEncryptionPassphrase: true,
       isDefault: true,
@@ -1368,6 +1383,55 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
     commits,
     commitDetails,
     remotes,
+    remoteQuotas: {
+      origin: {
+        remoteName: "origin",
+        remoteUrl: "r2://huma-storage/main",
+        kind: "s3",
+        supported: true,
+        measuredAt: minsAgo(1),
+        totalUsedBytes: 142_600_000,
+        bundlesBytes: 48_200_000,
+        bundleCount: 7,
+        activeBundlesBytes: 19_400_000,
+        supersededBundlesBytes: 28_800_000,
+        supersededBundleCount: 5,
+        blobsBytes: 94_382_000,
+        blobCount: 18,
+        referencedBlobsBytes: 79_182_000,
+        orphanBlobsBytes: 15_200_000,
+        orphanBlobCount: 3,
+        manifestBytes: 18_000,
+        reclaimableBytes: 44_000_000,
+        activeRefCount: 2,
+        oldestBlobAt: hoursAgo(96),
+        newestBundleAt: minsAgo(2),
+        freeTier: {
+          provider: "cloudflare-r2",
+          storageLimitBytes: 10_000_000_000,
+          safeRecommendedCapBytes: 9_500_000_000,
+          classALimitMonthly: 1_000_000,
+          classBLimitMonthly: 10_000_000,
+          usagePercent: 1.43,
+        },
+        policy: {
+          preset: "r2-free",
+          maxBytes: 9_500_000_000,
+          warnPercent: 80,
+          onExceed: "rotate",
+          rotate: {
+            compactBundles: true,
+            keepRecentBundles: 2,
+            pruneOrphanBlobs: true,
+            evictOldestBlobs: false,
+            targetPercent: 80,
+          },
+        },
+        capUsagePercent: 1.5,
+        overWarning: false,
+        overCap: false,
+      },
+    },
     tools: {
       git: true,
       humaCli: true,

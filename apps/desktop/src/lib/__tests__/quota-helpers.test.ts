@@ -1,0 +1,221 @@
+import { describe, expect, test } from "bun:test";
+import { humaApi } from "../ipc.ts";
+import {
+  CLOUDFLARE_R2_FREE_STORAGE_BYTES,
+  CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  DEFAULT_R2_FREE_QUOTA_POLICY,
+  draftToQuotaPolicy,
+  formatQuotaBytes,
+  getQuotaMeterSummary,
+  isQuotaSupportedRemote,
+  isR2Remote,
+  quotaPolicyToDraft,
+} from "../quota-helpers.ts";
+import type { RemoteQuotaReport } from "../types.ts";
+
+function makeReport(overrides: Partial<RemoteQuotaReport> = {}): RemoteQuotaReport {
+  return {
+    remoteName: "origin",
+    remoteUrl: "r2://huma-storage/main",
+    kind: "s3",
+    supported: true,
+    measuredAt: "2026-12-03T02:00:00Z",
+    totalUsedBytes: 142_600_000,
+    bundlesBytes: 48_200_000,
+    bundleCount: 7,
+    activeBundlesBytes: 19_400_000,
+    supersededBundlesBytes: 28_800_000,
+    supersededBundleCount: 5,
+    blobsBytes: 94_382_000,
+    blobCount: 18,
+    referencedBlobsBytes: 79_182_000,
+    orphanBlobsBytes: 15_200_000,
+    orphanBlobCount: 3,
+    manifestBytes: 18_000,
+    reclaimableBytes: 44_000_000,
+    activeRefCount: 2,
+    oldestBlobAt: "2026-11-29T00:00:00Z",
+    newestBundleAt: "2026-12-03T01:58:00Z",
+    freeTier: {
+      provider: "cloudflare-r2",
+      storageLimitBytes: CLOUDFLARE_R2_FREE_STORAGE_BYTES,
+      safeRecommendedCapBytes: CLOUDFLARE_R2_SAFE_CAP_BYTES,
+      classALimitMonthly: 1_000_000,
+      classBLimitMonthly: 10_000_000,
+      usagePercent: 1.43,
+    },
+    policy: DEFAULT_R2_FREE_QUOTA_POLICY,
+    capUsagePercent: 1.5,
+    overWarning: false,
+    overCap: false,
+    ...overrides,
+  };
+}
+
+describe("formatQuotaBytes", () => {
+  test("formats decimal SI units aligned with Cloudflare R2 billing", () => {
+    expect(formatQuotaBytes(0)).toBe("0 B");
+    expect(formatQuotaBytes(null)).toBe("0 B");
+    expect(formatQuotaBytes(-10)).toBe("0 B");
+    expect(formatQuotaBytes(512)).toBe("512 B");
+    expect(formatQuotaBytes(18_000)).toBe("18 KB");
+    expect(formatQuotaBytes(142_600_000)).toBe("142.6 MB");
+    expect(formatQuotaBytes(CLOUDFLARE_R2_SAFE_CAP_BYTES)).toBe("9.5 GB");
+    expect(formatQuotaBytes(CLOUDFLARE_R2_FREE_STORAGE_BYTES)).toBe("10 GB");
+    expect(formatQuotaBytes(1_250_000_000_000)).toBe("1.25 TB");
+  });
+});
+
+describe("remote provider capability detection", () => {
+  test("identifies object-store remotes eligible for quota & rotation", () => {
+    expect(isQuotaSupportedRemote({ kind: "s3", providerHint: "r2" })).toBe(true);
+    expect(isQuotaSupportedRemote({ kind: "cf-r2", providerHint: "cf-r2" })).toBe(true);
+    expect(isQuotaSupportedRemote({ kind: "s3", providerHint: "s3" })).toBe(true);
+    expect(isQuotaSupportedRemote({ kind: "webdav", providerHint: "webdav" })).toBe(true);
+    expect(isQuotaSupportedRemote({ kind: "git", providerHint: "git-remote" })).toBe(false);
+    expect(isQuotaSupportedRemote({ kind: "git", providerHint: "local-folder" })).toBe(false);
+    expect(isQuotaSupportedRemote({ kind: "rclone", providerHint: "rclone" })).toBe(false);
+  });
+
+  test("identifies Cloudflare R2 remotes by provider, kind, or URL scheme", () => {
+    expect(isR2Remote({ kind: "s3", providerHint: "r2", url: "r2://bucket/main" })).toBe(true);
+    expect(isR2Remote({ kind: "cf-r2", providerHint: "cf-r2", url: "cf-r2://bucket" })).toBe(true);
+    expect(isR2Remote({ kind: "s3", providerHint: "s3", url: "s3://aws-bucket/main" })).toBe(false);
+  });
+});
+
+describe("getQuotaMeterSummary", () => {
+  test("computes normal R2 capacity summary with compact label", () => {
+    const summary = getQuotaMeterSummary(makeReport());
+    expect(summary.hasCap).toBe(true);
+    expect(summary.capBytes).toBe(CLOUDFLARE_R2_SAFE_CAP_BYTES);
+    expect(summary.tone).toBe("normal");
+    expect(summary.displayPercent).toBe(1.5);
+    expect(summary.barPercent).toBe(1.5);
+    expect(summary.compactLabel).toBe("142.6 MB / 9.5 GB");
+  });
+
+  test("switches to warn and danger tones and clamps bar width at 100%", () => {
+    const warnSummary = getQuotaMeterSummary(
+      makeReport({
+        totalUsedBytes: 8_075_000_000,
+        capUsagePercent: 85,
+        overWarning: true,
+        overCap: false,
+      }),
+    );
+    expect(warnSummary.tone).toBe("warn");
+    expect(warnSummary.barPercent).toBe(85);
+
+    const overSummary = getQuotaMeterSummary(
+      makeReport({
+        totalUsedBytes: 9_975_000_000,
+        capUsagePercent: 105,
+        overWarning: true,
+        overCap: true,
+      }),
+    );
+    expect(overSummary.tone).toBe("danger");
+    expect(overSummary.displayPercent).toBe(105);
+    expect(overSummary.barPercent).toBe(100);
+  });
+
+  test("handles unlimited S3/WebDAV remotes without free-tier limits cleanly", () => {
+    const unlimited = getQuotaMeterSummary(
+      makeReport({
+        totalUsedBytes: 250_000_000,
+        freeTier: null,
+        policy: { preset: "unlimited", maxBytes: null, onExceed: "warn" },
+        capUsagePercent: null,
+        overWarning: false,
+        overCap: false,
+      }),
+    );
+    expect(unlimited.hasCap).toBe(false);
+    expect(unlimited.capBytes).toBeNull();
+    expect(unlimited.displayPercent).toBeNull();
+    expect(unlimited.compactLabel).toBe("250 MB");
+  });
+});
+
+describe("quota editor draft conversion & clamping", () => {
+  test("round-trips r2-free, custom GB, and unlimited presets safely", () => {
+    const r2Draft = quotaPolicyToDraft(undefined, true);
+    expect(r2Draft.preset).toBe("r2-free");
+    expect(draftToQuotaPolicy(r2Draft).maxBytes).toBe(CLOUDFLARE_R2_SAFE_CAP_BYTES);
+
+    const customPolicy = draftToQuotaPolicy({
+      preset: "custom",
+      customGb: "4.5",
+      warnPercent: 120,
+      onExceed: "block",
+      compactBundles: true,
+      keepRecentBundles: 0,
+      pruneOrphanBlobs: true,
+      evictOldestBlobs: true,
+      maxAgeDays: "30",
+      targetPercent: 10,
+    });
+    expect(customPolicy).toEqual({
+      preset: "custom",
+      maxBytes: 4_500_000_000,
+      warnPercent: 99,
+      onExceed: "block",
+      rotate: {
+        compactBundles: true,
+        keepRecentBundles: 1,
+        pruneOrphanBlobs: true,
+        evictOldestBlobs: true,
+        maxAgeDays: 30,
+        targetPercent: 20,
+      },
+    });
+
+    const unlimitedPolicy = draftToQuotaPolicy({
+      ...r2Draft,
+      preset: "unlimited",
+      maxAgeDays: "",
+    });
+    expect(unlimitedPolicy.maxBytes).toBeNull();
+    expect(unlimitedPolicy.rotate?.maxAgeDays).toBeNull();
+  });
+});
+
+describe("quota & rotate browser-preview IPC mocks", () => {
+  test("supports getRemoteQuota, setRemoteQuota, dry-run preview, and live rotate", async () => {
+    const initial = await humaApi.getRemoteQuota("origin");
+    expect(initial.supported).toBe(true);
+    expect(initial.freeTier?.storageLimitBytes).toBe(CLOUDFLARE_R2_FREE_STORAGE_BYTES);
+    expect(initial.reclaimableBytes).toBeGreaterThan(0);
+
+    const dry = await humaApi.rotateRemote({ remoteName: "origin", dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect(dry.freedBytes).toBeGreaterThan(0);
+    expect(dry.afterBytes).toBeLessThan(dry.beforeBytes);
+
+    // Dry-run must not mutate stored usage
+    const afterDry = await humaApi.getRemoteQuota("origin");
+    expect(afterDry.totalUsedBytes).toBe(initial.totalUsedBytes);
+
+    const saved = await humaApi.setRemoteQuota("origin", {
+      preset: "custom",
+      maxBytes: 5_000_000_000,
+      warnPercent: 75,
+      onExceed: "rotate",
+      rotate: {
+        compactBundles: true,
+        keepRecentBundles: 2,
+        pruneOrphanBlobs: true,
+        evictOldestBlobs: false,
+        targetPercent: 80,
+      },
+    });
+    expect(saved.maxBytes).toBe(5_000_000_000);
+
+    const rotated = await humaApi.rotateRemote({ remoteName: "origin", dryRun: false });
+    expect(rotated.dryRun).toBe(false);
+    expect(rotated.freedBytes).toBeGreaterThan(0);
+    expect(rotated.quotaAfter.totalUsedBytes).toBe(rotated.afterBytes);
+    expect(rotated.quotaAfter.reclaimableBytes).toBe(0);
+  });
+});

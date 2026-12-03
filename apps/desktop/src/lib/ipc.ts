@@ -1,6 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { createDemoStore, type DemoStore } from "./demo-data.ts";
+import {
+  CLOUDFLARE_R2_FREE_CLASS_A_OPS,
+  CLOUDFLARE_R2_FREE_CLASS_B_OPS,
+  CLOUDFLARE_R2_FREE_STORAGE_BYTES,
+  CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  isQuotaSupportedRemote,
+  isR2Remote,
+} from "./quota-helpers.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -41,6 +49,9 @@ import type {
   ReconcileBranchesResult,
   RemoteKind,
   RemoteProvider,
+  RemoteQuotaPolicy,
+  RemoteQuotaReport,
+  RemoteRotateResult,
   RemotesListResult,
   ResetOnboardingResponse,
   SemanticDiffResult,
@@ -943,6 +954,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         endpoint: req.endpoint || undefined,
         region: req.region || undefined,
         accountId: req.accountId || undefined,
+        quota: req.quota ?? prev?.quota,
         hasStoredCredentials: hasNewCreds || Boolean(prev?.hasStoredCredentials),
         hasEncryptionPassphrase: req.provider === "git-remote" ? false : hasEncryption,
         isDefault,
@@ -952,6 +964,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         s.remotes[existingIdx] = item;
       } else {
         s.remotes.push(item);
+      }
+      if (s.config.remotes[req.name]) {
+        s.config.remotes[req.name].quota = item.quota;
       }
       return clone(item) as T;
     }
@@ -1014,6 +1029,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         url: `cf-r2://${bucket}${prefix}`,
         setAsDefault: true,
         encryptionPassphrase: args.passphrase,
+        quota: args.quota,
       });
       return {
         bucket,
@@ -1184,6 +1200,241 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       s.bootstrap.onboardingCompleted = false;
       s.permissions.onboardingCompleted = false;
       return { onboardingCompleted: false } satisfies ResetOnboardingResponse as T;
+    }
+
+    case "get_remote_quota": {
+      const targetName =
+        (typeof args.remoteName === "string" && args.remoteName.trim()) ||
+        s.config.defaultRemote ||
+        s.remotes[0]?.name ||
+        "origin";
+      const remote = s.remotes.find((r) => r.name === targetName);
+      if (!remote) {
+        throw { code: "NOT_FOUND", message: `Remote not found: ${targetName}` };
+      }
+
+      const recompute = (report: RemoteQuotaReport): RemoteQuotaReport => {
+        const policy = remote.quota ?? report.policy ?? {};
+        const maxBytes =
+          typeof policy.maxBytes === "number" && policy.maxBytes > 0 ? policy.maxBytes : null;
+        const warnPercent = policy.warnPercent ?? 80;
+        const capUsagePercent =
+          maxBytes !== null
+            ? Math.round((report.totalUsedBytes / maxBytes) * 1000) / 10
+            : null;
+        const freeTier = isR2Remote(remote)
+          ? {
+              provider: "cloudflare-r2",
+              storageLimitBytes: CLOUDFLARE_R2_FREE_STORAGE_BYTES,
+              safeRecommendedCapBytes: CLOUDFLARE_R2_SAFE_CAP_BYTES,
+              classALimitMonthly: CLOUDFLARE_R2_FREE_CLASS_A_OPS,
+              classBLimitMonthly: CLOUDFLARE_R2_FREE_CLASS_B_OPS,
+              usagePercent:
+                Math.round((report.totalUsedBytes / CLOUDFLARE_R2_FREE_STORAGE_BYTES) * 10000) /
+                100,
+            }
+          : null;
+
+        return {
+          ...report,
+          remoteName: remote.name,
+          remoteUrl: remote.url,
+          kind: remote.kind,
+          measuredAt: new Date().toISOString(),
+          policy,
+          freeTier,
+          capUsagePercent,
+          overWarning:
+            capUsagePercent !== null ? capUsagePercent >= warnPercent : false,
+          overCap: maxBytes !== null ? report.totalUsedBytes >= maxBytes : false,
+        };
+      };
+
+      if (!isQuotaSupportedRemote(remote)) {
+        return clone({
+          remoteName: remote.name,
+          remoteUrl: remote.url,
+          kind: remote.kind,
+          supported: false,
+          reason: "Plain Git remotes do not expose an object-store manifest.",
+          measuredAt: new Date().toISOString(),
+          totalUsedBytes: 0,
+          bundlesBytes: 0,
+          bundleCount: 0,
+          activeBundlesBytes: 0,
+          supersededBundlesBytes: 0,
+          supersededBundleCount: 0,
+          blobsBytes: 0,
+          blobCount: 0,
+          referencedBlobsBytes: 0,
+          orphanBlobsBytes: 0,
+          orphanBlobCount: 0,
+          manifestBytes: 0,
+          reclaimableBytes: 0,
+          activeRefCount: 0,
+          freeTier: null,
+          policy: remote.quota ?? {},
+          capUsagePercent: null,
+          overWarning: false,
+          overCap: false,
+        } satisfies RemoteQuotaReport) as T;
+      }
+
+      const existing = s.remoteQuotas[remote.name] ?? {
+        remoteName: remote.name,
+        remoteUrl: remote.url,
+        kind: remote.kind,
+        supported: true,
+        measuredAt: new Date().toISOString(),
+        totalUsedBytes: 24_800_000,
+        bundlesBytes: 9_600_000,
+        bundleCount: 3,
+        activeBundlesBytes: 6_200_000,
+        supersededBundlesBytes: 3_400_000,
+        supersededBundleCount: 2,
+        blobsBytes: 15_188_000,
+        blobCount: 5,
+        referencedBlobsBytes: 12_988_000,
+        orphanBlobsBytes: 2_200_000,
+        orphanBlobCount: 1,
+        manifestBytes: 12_000,
+        reclaimableBytes: 5_600_000,
+        activeRefCount: 1,
+        oldestBlobAt: new Date(Date.now() - 48 * 3_600_000).toISOString(),
+        newestBundleAt: new Date().toISOString(),
+        freeTier: null,
+        policy: remote.quota ?? {},
+        capUsagePercent: null,
+        overWarning: false,
+        overCap: false,
+      };
+      const updated = recompute(existing);
+      s.remoteQuotas[remote.name] = updated;
+      return clone(updated) as T;
+    }
+
+    case "set_remote_quota": {
+      const targetName = String(args.remoteName ?? "");
+      const remote = s.remotes.find((r) => r.name === targetName);
+      if (!remote) {
+        throw { code: "NOT_FOUND", message: `Remote not found: ${targetName}` };
+      }
+      const rawPolicy = (args.policy ?? {}) as RemoteQuotaPolicy;
+      const resolved: RemoteQuotaPolicy = {
+        ...rawPolicy,
+        maxBytes:
+          rawPolicy.preset === "r2-free"
+            ? rawPolicy.maxBytes ?? CLOUDFLARE_R2_SAFE_CAP_BYTES
+            : rawPolicy.preset === "unlimited"
+              ? null
+              : rawPolicy.maxBytes ?? null,
+      };
+      remote.quota = resolved;
+      if (s.config.remotes[targetName]) {
+        s.config.remotes[targetName].quota = resolved;
+      }
+      if (s.remoteQuotas[targetName]) {
+        s.remoteQuotas[targetName].policy = resolved;
+      }
+      return clone(resolved) as T;
+    }
+
+    case "rotate_remote": {
+      const targetName =
+        (typeof args.remoteName === "string" && args.remoteName.trim()) ||
+        s.config.defaultRemote ||
+        s.remotes[0]?.name ||
+        "origin";
+      const dryRun = Boolean(args.dryRun);
+      const before = await runDemoCommand<RemoteQuotaReport>("get_remote_quota", {
+        remoteName: targetName,
+      });
+
+      const policyRotate = before.policy.rotate ?? {};
+      const compactBundles = policyRotate.compactBundles ?? true;
+      const pruneOrphanBlobs = policyRotate.pruneOrphanBlobs ?? true;
+      const evictOldestBlobs =
+        args.evictOldestBlobs !== undefined
+          ? Boolean(args.evictOldestBlobs)
+          : Boolean(policyRotate.evictOldestBlobs);
+
+      const bundlesRemoved = compactBundles ? before.supersededBundleCount : 0;
+      const bundlesFreedBytes = compactBundles ? before.supersededBundlesBytes : 0;
+      const orphanBlobsRemoved = pruneOrphanBlobs ? before.orphanBlobCount : 0;
+      const orphanBlobsFreedBytes = pruneOrphanBlobs ? before.orphanBlobsBytes : 0;
+
+      let evictedBlobsRemoved = 0;
+      let evictedBlobsFreedBytes = 0;
+      const afterSafeBytes = Math.max(
+        before.manifestBytes,
+        before.totalUsedBytes - bundlesFreedBytes - orphanBlobsFreedBytes,
+      );
+      const maxBytes = before.policy.maxBytes ?? null;
+      const targetPct =
+        typeof args.targetPercent === "number"
+          ? args.targetPercent
+          : policyRotate.targetPercent ?? 80;
+      if (evictOldestBlobs && maxBytes && afterSafeBytes > (maxBytes * targetPct) / 100) {
+        const needed = Math.ceil(afterSafeBytes - (maxBytes * targetPct) / 100);
+        evictedBlobsFreedBytes = Math.min(before.referencedBlobsBytes, needed);
+        evictedBlobsRemoved = evictedBlobsFreedBytes > 0 ? Math.max(1, Math.min(before.blobCount, 2)) : 0;
+      }
+
+      const freedBytes = bundlesFreedBytes + orphanBlobsFreedBytes + evictedBlobsFreedBytes;
+      const afterBytes = Math.max(before.manifestBytes, before.totalUsedBytes - freedBytes);
+      const nextReport: RemoteQuotaReport = {
+        ...before,
+        measuredAt: new Date().toISOString(),
+        totalUsedBytes: afterBytes,
+        bundlesBytes: Math.max(0, before.bundlesBytes - bundlesFreedBytes),
+        bundleCount: Math.max(1, before.bundleCount - bundlesRemoved),
+        supersededBundlesBytes: Math.max(0, before.supersededBundlesBytes - bundlesFreedBytes),
+        supersededBundleCount: Math.max(0, before.supersededBundleCount - bundlesRemoved),
+        blobsBytes: Math.max(0, before.blobsBytes - orphanBlobsFreedBytes - evictedBlobsFreedBytes),
+        blobCount: Math.max(0, before.blobCount - orphanBlobsRemoved - evictedBlobsRemoved),
+        referencedBlobsBytes: Math.max(0, before.referencedBlobsBytes - evictedBlobsFreedBytes),
+        orphanBlobsBytes: Math.max(0, before.orphanBlobsBytes - orphanBlobsFreedBytes),
+        orphanBlobCount: Math.max(0, before.orphanBlobCount - orphanBlobsRemoved),
+        reclaimableBytes: Math.max(
+          0,
+          before.reclaimableBytes - bundlesFreedBytes - orphanBlobsFreedBytes,
+        ),
+        capUsagePercent:
+          maxBytes !== null ? Math.round((afterBytes / maxBytes) * 1000) / 10 : null,
+        overWarning:
+          maxBytes !== null
+            ? (afterBytes / maxBytes) * 100 >= (before.policy.warnPercent ?? 80)
+            : false,
+        overCap: maxBytes !== null ? afterBytes >= maxBytes : false,
+        freeTier: before.freeTier
+          ? {
+              ...before.freeTier,
+              usagePercent:
+                Math.round((afterBytes / CLOUDFLARE_R2_FREE_STORAGE_BYTES) * 10000) / 100,
+            }
+          : null,
+      };
+
+      if (!dryRun) {
+        s.remoteQuotas[targetName] = nextReport;
+      }
+
+      return clone({
+        remoteName: targetName,
+        dryRun,
+        beforeBytes: before.totalUsedBytes,
+        afterBytes,
+        freedBytes,
+        compactedBundleKey: bundlesRemoved > 0 ? `bundles/compact-${randomShortHex()}.bundle` : null,
+        bundlesRemoved,
+        bundlesFreedBytes,
+        orphanBlobsRemoved,
+        orphanBlobsFreedBytes,
+        evictedBlobsRemoved,
+        evictedBlobsFreedBytes,
+        skippedUnfetchedRefs: [],
+        quotaAfter: nextReport,
+      } satisfies RemoteRotateResult) as T;
     }
 
     default:
@@ -1358,7 +1609,31 @@ export const humaApi = {
     passphrase?: string;
     relogin?: boolean;
     pullAfter?: boolean;
+    quota?: RemoteQuotaPolicy;
   }) => invokeCommand<MountCloudflareResult>("mount_cloudflare_oauth", args),
+  getRemoteQuota: (remoteName?: string) =>
+    invokeCommand<RemoteQuotaReport>(
+      "get_remote_quota",
+      remoteName ? { remoteName } : {},
+    ),
+  setRemoteQuota: (remoteName: string, policy: RemoteQuotaPolicy) =>
+    invokeCommand<RemoteQuotaPolicy>("set_remote_quota", { remoteName, policy }),
+  rotateRemote: (args?: {
+    remoteName?: string;
+    dryRun?: boolean;
+    evictOldestBlobs?: boolean;
+    maxAgeDays?: number;
+    keepBundles?: number;
+    targetPercent?: number;
+  }) =>
+    invokeCommand<RemoteRotateResult>("rotate_remote", {
+      remoteName: args?.remoteName,
+      dryRun: args?.dryRun,
+      evictOldestBlobs: args?.evictOldestBlobs,
+      maxAgeDays: args?.maxAgeDays,
+      keepBundles: args?.keepBundles,
+      targetPercent: args?.targetPercent,
+    }),
   checkToolAvailability: () => invokeCommand<ToolAvailability>("check_tool_availability"),
 
   // 3.6 Updates & System Utilities

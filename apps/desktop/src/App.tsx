@@ -17,6 +17,7 @@ import {
   shouldShowPermissionBanner,
   summarizeDirectoryAudit,
 } from "./lib/permissions-helper.ts";
+import { isQuotaSupportedRemote } from "./lib/quota-helpers.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -35,6 +36,7 @@ import type {
   NavView,
   PermissionPane,
   PermissionsStatusReport,
+  RemoteQuotaReport,
   SettingsTab,
   StatusReport,
   ThemePreference,
@@ -82,6 +84,7 @@ export function App() {
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [hasMoreCommits, setHasMoreCommits] = useState(false);
   const [remotes, setRemotes] = useState<ConfiguredRemote[]>([]);
+  const [defaultRemoteQuota, setDefaultRemoteQuota] = useState<RemoteQuotaReport | null>(null);
   const [tools, setTools] = useState<ToolAvailability | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [permissions, setPermissions] = useState<PermissionsStatusReport | null>(null);
@@ -194,10 +197,32 @@ export function App() {
     setRefreshToken((n) => n + 1);
   }, []);
 
+  const refreshDefaultRemoteQuota = useCallback(
+    async (remoteList: ConfiguredRemote[], defaultName?: string | null) => {
+      const target =
+        remoteList.find((r) => r.isDefault) ??
+        (defaultName ? remoteList.find((r) => r.name === defaultName) : undefined) ??
+        remoteList[0] ??
+        null;
+      if (!target || !isQuotaSupportedRemote(target)) {
+        setDefaultRemoteQuota(null);
+        return;
+      }
+      try {
+        const report = await humaApi.getRemoteQuota(target.name);
+        setDefaultRemoteQuota(report.supported ? report : null);
+      } catch {
+        // Non-fatal; Overview continues cleanly without blocking
+      }
+    },
+    [],
+  );
+
   const refreshRemotes = useCallback(async () => {
     const res = await humaApi.listRemotes();
     setRemotes(res.remotes);
-  }, []);
+    void refreshDefaultRemoteQuota(res.remotes, res.defaultRemote);
+  }, [refreshDefaultRemoteQuota]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -251,7 +276,12 @@ export function App() {
       if (harRes.status === "fulfilled") setHarnesses(harRes.value.harnesses);
       if (daeRes.status === "fulfilled") setDaemon(daeRes.value);
       if (autoRes.status === "fulfilled") setAutostart(autoRes.value);
-      if (remRes.status === "fulfilled") setRemotes(remRes.value.remotes);
+      if (remRes.status === "fulfilled") {
+        setRemotes(remRes.value.remotes);
+        if (boot.initialized) {
+          void refreshDefaultRemoteQuota(remRes.value.remotes, remRes.value.defaultRemote);
+        }
+      }
       if (toolRes.status === "fulfilled") setTools(toolRes.value);
       if (updRes.status === "fulfilled") setUpdateState(updRes.value);
 
@@ -261,7 +291,7 @@ export function App() {
     } catch (err) {
       notifyError(err);
     }
-  }, [notifyError, refreshGitAndSessions]);
+  }, [notifyError, refreshDefaultRemoteQuota, refreshGitAndSessions]);
 
   useEffect(() => {
     void loadAll();
@@ -888,6 +918,7 @@ export function App() {
               daemon={daemon}
               harnesses={harnesses}
               remotes={remotes}
+              defaultRemoteQuota={defaultRemoteQuota}
               commits={commits}
               sessionCountsByHarness={sessionCountsByHarness}
               totalSessionsCount={unifiedSessions.length}
@@ -975,6 +1006,11 @@ export function App() {
               tr={tr}
               onRefreshRemotes={refreshRemotes}
               onSyncRemote={(remoteName) => handleSyncNow(remoteName)}
+              onQuotaUpdated={(remoteName, report) => {
+                if (remoteName === defaultRemoteName) {
+                  setDefaultRemoteQuota(report.supported ? report : null);
+                }
+              }}
               onNotify={notify}
             />
           )}

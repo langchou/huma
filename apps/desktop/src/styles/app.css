@@ -1964,3 +1964,198 @@ a:focus-visible {
   gap: 10px;
   flex-shrink: 0;
 }
+
+/* ============================================================================
+   Remote Storage Quota Meter & Expandable Rotation Drawer (Zero Nested Cards)
+   ============================================================================ */
+
+.btn-active-soft {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--accent);
+}
+
+.quota-pill-btn {
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+}
+
+.quota-pill-btn:hover {
+  opacity: 0.85;
+}
+
+.wizard-quota-opt {
+  padding-top: 4px;
+  border-top: 1px solid var(--line-2);
+}
+
+.remote-entry {
+  border-bottom: 1px solid var(--line-2);
+}
+
+.remote-entry:last-child {
+  border-bottom: none;
+}
+
+.remote-entry-head {
+  padding: 12px 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.quota-strip {
+  padding: 9px 15px 11px;
+  border-top: 1px solid var(--line-2);
+  background: var(--card-2);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.quota-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quota-strip-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.quota-strip-label {
+  font-size: 11.5px;
+  font-weight: 560;
+  color: var(--muted);
+}
+
+.quota-usage-val {
+  font-size: 12px;
+  font-weight: 580;
+  color: var(--fg);
+}
+
+.quota-usage-val.tone-warn {
+  color: var(--amber);
+}
+
+.quota-usage-val.tone-danger {
+  color: var(--red);
+}
+
+.quota-pct-muted {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.quota-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--pill);
+  overflow: hidden;
+}
+
+.quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 200ms ease-out;
+}
+
+.quota-fill.warn {
+  background: var(--amber);
+}
+
+.quota-fill.danger {
+  background: var(--red);
+}
+
+.quota-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+
+.quota-breakdown strong {
+  font-weight: 560;
+}
+
+.quota-sep {
+  color: var(--faint);
+}
+
+.quota-drawer {
+  padding: 13px 15px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.quota-drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-drawer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.quota-inline-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.quota-options-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quota-check-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.quota-mini-param {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.quota-preview-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--fg);
+}
+
+.quota-drawer-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-2);
+}

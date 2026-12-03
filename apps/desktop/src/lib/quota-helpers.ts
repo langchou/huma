@@ -1,0 +1,231 @@
+import type {
+  ConfiguredRemote,
+  RemoteQuotaExceedAction,
+  RemoteQuotaPolicy,
+  RemoteQuotaPreset,
+  RemoteQuotaReport,
+} from "./types.ts";
+
+export const CLOUDFLARE_R2_FREE_STORAGE_BYTES = 10_000_000_000;
+export const CLOUDFLARE_R2_SAFE_CAP_BYTES = 9_500_000_000;
+export const CLOUDFLARE_R2_FREE_CLASS_A_OPS = 1_000_000;
+export const CLOUDFLARE_R2_FREE_CLASS_B_OPS = 10_000_000;
+export const DECIMAL_GB_BYTES = 1_000_000_000;
+
+export const DEFAULT_R2_FREE_QUOTA_POLICY: RemoteQuotaPolicy = {
+  preset: "r2-free",
+  maxBytes: CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  warnPercent: 80,
+  onExceed: "rotate",
+  rotate: {
+    compactBundles: true,
+    keepRecentBundles: 2,
+    pruneOrphanBlobs: true,
+    evictOldestBlobs: false,
+    targetPercent: 80,
+  },
+};
+
+function trimFixed(value: number, digits: number): string {
+  return value.toFixed(digits).replace(/\.0+$/, "").replace(/(\.\d*[1-9])0+$/, "$1");
+}
+
+/**
+ * Formats byte counts in decimal SI units (1000-based) matching Cloudflare R2
+ * and cloud object storage billing (e.g. 9_500_000_000 -> "9.5 GB",
+ * 10_000_000_000 -> "10 GB", 142_600_000 -> "142.6 MB").
+ */
+export function formatQuotaBytes(bytes?: number | null): string {
+  if (bytes === undefined || bytes === null || Number.isNaN(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  if (bytes < 1_000) {
+    return `${Math.round(bytes)} B`;
+  }
+  const kb = bytes / 1_000;
+  if (kb < 1_000) {
+    return `${trimFixed(kb, kb >= 100 ? 0 : 1)} KB`;
+  }
+  const mb = kb / 1_000;
+  if (mb < 1_000) {
+    return `${trimFixed(mb, mb >= 100 ? 1 : 1)} MB`;
+  }
+  const gb = mb / 1_000;
+  if (gb < 1_000) {
+    return `${trimFixed(gb, gb >= 100 ? 1 : 2)} GB`;
+  }
+  const tb = gb / 1_000;
+  return `${trimFixed(tb, 2)} TB`;
+}
+
+export function isQuotaSupportedRemote(
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint">,
+): boolean {
+  return (
+    remote.providerHint === "r2" ||
+    remote.providerHint === "cf-r2" ||
+    remote.providerHint === "s3" ||
+    remote.providerHint === "webdav" ||
+    remote.kind === "cf-r2" ||
+    remote.kind === "s3" ||
+    remote.kind === "webdav"
+  );
+}
+
+export function isR2Remote(
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
+): boolean {
+  return (
+    remote.providerHint === "r2" ||
+    remote.providerHint === "cf-r2" ||
+    remote.kind === "cf-r2" ||
+    /^r2:\/\//i.test(remote.url) ||
+    /^cf-r2:\/\//i.test(remote.url)
+  );
+}
+
+export type QuotaVisualTone = "normal" | "warn" | "danger";
+
+export interface QuotaMeterSummary {
+  hasCap: boolean;
+  capBytes: number | null;
+  barPercent: number;
+  displayPercent: number | null;
+  tone: QuotaVisualTone;
+  compactLabel: string;
+}
+
+export function getQuotaMeterSummary(report: RemoteQuotaReport): QuotaMeterSummary {
+  const policyCap =
+    typeof report.policy.maxBytes === "number" && report.policy.maxBytes > 0
+      ? report.policy.maxBytes
+      : null;
+  const freeTierLimit = report.freeTier?.storageLimitBytes ?? null;
+  const capBytes = policyCap ?? freeTierLimit;
+  const hasCap = policyCap !== null;
+
+  const rawPercent =
+    report.capUsagePercent !== null && report.capUsagePercent !== undefined
+      ? report.capUsagePercent
+      : capBytes && capBytes > 0
+        ? (report.totalUsedBytes / capBytes) * 100
+        : null;
+
+  const displayPercent =
+    rawPercent !== null && Number.isFinite(rawPercent)
+      ? Math.max(0, Math.round(rawPercent * 10) / 10)
+      : null;
+
+  const barPercent =
+    displayPercent !== null
+      ? Math.min(100, Math.max(report.totalUsedBytes > 0 ? 1.5 : 0, displayPercent))
+      : 0;
+
+  let tone: QuotaVisualTone = "normal";
+  if (report.overCap || (displayPercent !== null && displayPercent >= 100)) {
+    tone = "danger";
+  } else if (report.overWarning) {
+    tone = "warn";
+  }
+
+  const usedText = formatQuotaBytes(report.totalUsedBytes);
+  const compactLabel = capBytes ? `${usedText} / ${formatQuotaBytes(capBytes)}` : usedText;
+
+  return {
+    hasCap,
+    capBytes,
+    barPercent,
+    displayPercent,
+    tone,
+    compactLabel,
+  };
+}
+
+export interface QuotaEditorDraft {
+  preset: RemoteQuotaPreset;
+  customGb: string;
+  warnPercent: number;
+  onExceed: RemoteQuotaExceedAction;
+  compactBundles: boolean;
+  keepRecentBundles: number;
+  pruneOrphanBlobs: boolean;
+  evictOldestBlobs: boolean;
+  maxAgeDays: string;
+  targetPercent: number;
+}
+
+export function quotaPolicyToDraft(
+  policy: RemoteQuotaPolicy | undefined | null,
+  defaultToR2Preset = false,
+): QuotaEditorDraft {
+  const p = policy ?? {};
+  const preset: RemoteQuotaPreset =
+    p.preset === "r2-free" || p.preset === "custom" || p.preset === "unlimited"
+      ? p.preset
+      : typeof p.maxBytes === "number" && p.maxBytes > 0
+        ? p.maxBytes === CLOUDFLARE_R2_SAFE_CAP_BYTES && defaultToR2Preset
+          ? "r2-free"
+          : "custom"
+        : defaultToR2Preset
+          ? "r2-free"
+          : "unlimited";
+
+  const customGbNum =
+    typeof p.maxBytes === "number" && p.maxBytes > 0
+      ? p.maxBytes / DECIMAL_GB_BYTES
+      : 9.5;
+
+  const r = p.rotate ?? {};
+  return {
+    preset,
+    customGb: trimFixed(customGbNum, 2),
+    warnPercent: clampInt(p.warnPercent ?? 80, 10, 99),
+    onExceed: p.onExceed ?? "rotate",
+    compactBundles: r.compactBundles ?? true,
+    keepRecentBundles: clampInt(r.keepRecentBundles ?? 2, 1, 50),
+    pruneOrphanBlobs: r.pruneOrphanBlobs ?? true,
+    evictOldestBlobs: r.evictOldestBlobs ?? false,
+    maxAgeDays:
+      typeof r.maxAgeDays === "number" && r.maxAgeDays > 0 ? String(Math.round(r.maxAgeDays)) : "",
+    targetPercent: clampInt(r.targetPercent ?? 80, 20, 95),
+  };
+}
+
+export function draftToQuotaPolicy(draft: QuotaEditorDraft): RemoteQuotaPolicy {
+  let maxBytes: number | null;
+  if (draft.preset === "r2-free") {
+    maxBytes = CLOUDFLARE_R2_SAFE_CAP_BYTES;
+  } else if (draft.preset === "custom") {
+    const parsedGb = Number(draft.customGb);
+    const safeGb = Number.isFinite(parsedGb) && parsedGb > 0 ? parsedGb : 9.5;
+    maxBytes = Math.max(1, Math.round(safeGb * DECIMAL_GB_BYTES));
+  } else {
+    maxBytes = null;
+  }
+
+  const parsedAge = draft.maxAgeDays.trim() ? Number(draft.maxAgeDays.trim()) : null;
+  const maxAgeDays =
+    parsedAge !== null && Number.isFinite(parsedAge) && parsedAge >= 1
+      ? clampInt(parsedAge, 1, 3650)
+      : null;
+
+  return {
+    preset: draft.preset,
+    maxBytes,
+    warnPercent: clampInt(draft.warnPercent, 10, 99),
+    onExceed: draft.onExceed,
+    rotate: {
+      compactBundles: draft.compactBundles,
+      keepRecentBundles: clampInt(draft.keepRecentBundles, 1, 50),
+      pruneOrphanBlobs: draft.pruneOrphanBlobs,
+      evictOldestBlobs: draft.evictOldestBlobs,
+      ...(maxAgeDays !== null ? { maxAgeDays } : { maxAgeDays: null }),
+      targetPercent: clampInt(draft.targetPercent, 20, 95),
+    },
+  };
+}
+
+export function clampInt(val: number, min: number, max: number): number {
+  if (!Number.isFinite(val)) return min;
+  return Math.min(max, Math.max(min, Math.round(val)));
+}
