@@ -330,6 +330,7 @@ pub fn run() {
             commands::verify_remote,
             commands::clear_remote_credentials,
             commands::mount_cloudflare_oauth,
+            commands::mount_google_drive_oauth,
             commands::get_remote_quota,
             commands::set_remote_quota,
             commands::rotate_remote,

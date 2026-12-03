@@ -361,6 +361,8 @@ pub struct DeleteBranchResponse {
 
 pub const CLOUDFLARE_R2_FREE_STORAGE_BYTES: u64 = 10_000_000_000;
 pub const CLOUDFLARE_R2_SAFE_CAP_BYTES: u64 = 9_500_000_000;
+pub const GOOGLE_DRIVE_FREE_STORAGE_BYTES: u64 = 15_000_000_000;
+pub const GOOGLE_DRIVE_SAFE_CAP_BYTES: u64 = 14_000_000_000;
 
 /// Accepts `null`, non-negative integer, or finite non-negative float (rounded to `u64`)
 /// so any pre-existing fractional percentage written to `config.json` remains backward-compatible.
@@ -447,7 +449,7 @@ pub struct RemoteRotatePolicy {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteQuotaPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset: Option<String>, // "r2-free" | "custom" | "unlimited"
+    pub preset: Option<String>, // "r2-free" | "gdrive-free" | "custom" | "unlimited"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
     #[serde(
@@ -468,8 +470,10 @@ pub struct RemoteFreeTierInfo {
     pub provider: String,
     pub storage_limit_bytes: u64,
     pub safe_recommended_cap_bytes: u64,
-    pub class_a_limit_monthly: u64,
-    pub class_b_limit_monthly: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_a_limit_monthly: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_b_limit_monthly: Option<u64>,
     pub usage_percent: f64,
 }
 
@@ -612,6 +616,55 @@ pub struct ClearRemoteCredentialsResponse {
     pub removed_passphrase: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertRemoteInput {
+    pub name: String,
+    pub mode: String,
+    pub provider: String,
+    pub url: String,
+    #[serde(default)]
+    pub set_as_default: Option<bool>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub access_key_id: Option<String>,
+    #[serde(default)]
+    pub secret_access_key: Option<String>,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub root_folder_id: Option<String>,
+    #[serde(default)]
+    pub encryption_passphrase: Option<String>,
+    #[serde(default)]
+    pub clear_encryption: Option<bool>,
+    #[serde(default)]
+    pub init_local_bare_repo: Option<bool>,
+    #[serde(default)]
+    pub quota: Option<RemoteQuotaPolicy>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MountCloudflareOauthResponse {
@@ -619,6 +672,30 @@ pub struct MountCloudflareOauthResponse {
     pub bucket_created: bool,
     pub authenticated_via_browser: bool,
     pub remote: ConfiguredRemote,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MountGoogleDriveOauthInput {
+    pub remote_name: Option<String>,
+    pub folder: Option<String>,
+    pub app_data: Option<bool>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub relogin: Option<bool>,
+    pub passphrase: Option<String>,
+    pub apply_free_tier_cap: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountGoogleDriveOauthResponse {
+    pub remote: ConfiguredRemote,
+    pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    pub authenticated_via_browser: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
