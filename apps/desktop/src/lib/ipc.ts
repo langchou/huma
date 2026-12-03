@@ -68,6 +68,10 @@ import type {
   StatusReport,
   StorageSyncResult,
   ToolAvailability,
+  UninstallExecuteResponse,
+  UninstallOptions,
+  UninstallPlanItem,
+  UninstallPreviewResponse,
   UpsertRemoteRequest,
   VerifyRemoteResult,
 } from "./types.ts";
@@ -1612,6 +1616,114 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     case "quit_app":
       return undefined as T;
 
+    case "preview_uninstall": {
+      const options = (args.options ?? {}) as Partial<UninstallOptions>;
+      const removeCli = options.removeCli !== false;
+      const purgeData = Boolean(options.purgeData);
+      const home = "/Users/dev";
+      const humaHome = `${home}/.huma`;
+      const items: UninstallPlanItem[] = [
+        {
+          kind: "daemon",
+          label: "Huma Sync Daemon",
+          path: `${humaHome}/daemon.pid`,
+          exists: s.daemon.running,
+        },
+        {
+          kind: "autostart",
+          label: "Login Item & LaunchAgent",
+          path: `${home}/Library/LaunchAgents/dev.huma.daemon.plist`,
+          exists: s.autostart.daemonLaunchAgentInstalled,
+        },
+        {
+          kind: "app",
+          label: "Huma Desktop App",
+          path: "/Applications/Huma.app",
+          exists: true,
+        },
+        {
+          kind: "cache",
+          label: "Desktop Cache & Preferences",
+          path: `${home}/Library/Caches/dev.huma.menubar`,
+          exists: true,
+        },
+      ];
+      if (removeCli) {
+        items.push(
+          {
+            kind: "cli",
+            label: "Bundled CLI (~/.local/bin/huma)",
+            path: `${home}/.local/bin/huma`,
+            exists: Boolean(s.tools.humaCli),
+          },
+          {
+            kind: "cli",
+            label: "Huma CLI (~/.huma/bin/huma)",
+            path: `${humaHome}/bin/huma`,
+            exists: false,
+          },
+        );
+      }
+      if (purgeData) {
+        items.push({
+          kind: "data",
+          label: "Local Session Repository & Credentials",
+          path: humaHome,
+          exists: s.bootstrap.initialized,
+        });
+      }
+      return clone({
+        items,
+        appBundlePath: "/Applications/Huma.app",
+        humaHome,
+        dataSizeBytes: s.bootstrap.initialized ? 184_500_000 : 0,
+      } satisfies UninstallPreviewResponse) as T;
+    }
+
+    case "execute_uninstall": {
+      const options = (args.options ?? {}) as Partial<UninstallOptions>;
+      const removeCli = options.removeCli !== false;
+      const purgeData = Boolean(options.purgeData);
+      const home = "/Users/dev";
+      const humaHome = `${home}/.huma`;
+
+      s.daemon.running = false;
+      s.daemon.pid = null;
+      if (s.daemon.state) {
+        s.daemon.state.status = "stopped";
+        s.daemon.state.paused = false;
+        s.daemon.state.phase = "idle";
+      }
+      s.autostart.appAutostartEnabled = false;
+      s.autostart.daemonLaunchAgentInstalled = false;
+      s.autostart.daemonLaunchAgentLoaded = false;
+
+      const removedImmediately: string[] = [
+        `${home}/Library/LaunchAgents/dev.huma.daemon.plist`,
+      ];
+      if (removeCli && s.tools.humaCli) {
+        s.tools.humaCli = false;
+        s.tools.humaCliPath = null;
+        s.bootstrap.cliVersion = null;
+        removedImmediately.push(`${home}/.local/bin/huma`);
+      }
+
+      const scheduledForExit: string[] = [
+        "/Applications/Huma.app",
+        `${home}/Library/Caches/dev.huma.menubar`,
+      ];
+      if (purgeData) {
+        scheduledForExit.push(humaHome);
+      }
+
+      emitDemoEvent("daemon:state-changed", s.daemon);
+      return clone({
+        started: true,
+        removedImmediately,
+        scheduledForExit,
+      } satisfies UninstallExecuteResponse) as T;
+    }
+
     default:
       throw { code: "UNKNOWN_COMMAND", message: `Unsupported demo command: ${cmd}` };
   }
@@ -1869,6 +1981,10 @@ export const humaApi = {
     }),
   resetOnboarding: () =>
     invokeCommand<ResetOnboardingResponse>("reset_onboarding"),
+  previewUninstall: (options: UninstallOptions) =>
+    invokeCommand<UninstallPreviewResponse>("preview_uninstall", { options }),
+  executeUninstall: (options: UninstallOptions) =>
+    invokeCommand<UninstallExecuteResponse>("execute_uninstall", { options }),
 
   // 3.8 Menu Bar Popover & Window Handoff
   openMainWindow: (

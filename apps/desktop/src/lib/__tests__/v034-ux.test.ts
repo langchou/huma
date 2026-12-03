@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { splitOverviewAgents } from "../agent-icons-data.ts";
+import { shortenHomePath, splitOverviewAgents } from "../agent-icons-data.ts";
 import { formatIpcError, humaApi } from "../ipc.ts";
 import { isGdriveRemote } from "../quota-helpers.ts";
 import type { DetectedHarnessInfo, HarnessType } from "../types.ts";
@@ -221,5 +221,59 @@ describe("v0.3.4 rclone Google Drive detection and resourceProfile config", () =
     // Restore balanced default
     const restored = await humaApi.updateConfig({ resourceProfile: "balanced" });
     expect(restored.resourceProfile).toBe("balanced");
+  });
+});
+
+describe("uninstall preview & execute IPC mocks", () => {
+  test("previewUninstall respects removeCli and purgeData flags and produces tilde-shortenable paths", async () => {
+    const defaultPlan = await humaApi.previewUninstall({
+      removeCli: true,
+      purgeData: false,
+    });
+    expect(defaultPlan.appBundlePath).toBe("/Applications/Huma.app");
+    expect(defaultPlan.dataSizeBytes).toBeGreaterThan(0);
+    expect(defaultPlan.items.some((i) => i.kind === "daemon")).toBe(true);
+    expect(defaultPlan.items.some((i) => i.kind === "autostart")).toBe(true);
+    expect(defaultPlan.items.some((i) => i.kind === "app")).toBe(true);
+    expect(defaultPlan.items.some((i) => i.kind === "cache")).toBe(true);
+    expect(defaultPlan.items.some((i) => i.kind === "cli")).toBe(true);
+    expect(defaultPlan.items.some((i) => i.kind === "data")).toBe(false);
+
+    for (const item of defaultPlan.items) {
+      const shortened = shortenHomePath(item.path, defaultPlan.humaHome);
+      expect(shortened.startsWith("/Users/")).toBe(false);
+    }
+
+    const keepCliPurgeData = await humaApi.previewUninstall({
+      removeCli: false,
+      purgeData: true,
+    });
+    expect(keepCliPurgeData.items.some((i) => i.kind === "cli")).toBe(false);
+    const dataItem = keepCliPurgeData.items.find((i) => i.kind === "data");
+    expect(dataItem).toBeDefined();
+    expect(shortenHomePath(dataItem!.path, keepCliPurgeData.humaHome)).toBe("~/.huma");
+  });
+
+  test("executeUninstall stops daemon, honors flags, and returns immediate + exit-scheduled targets", async () => {
+    const resKeepData = await humaApi.executeUninstall({
+      removeCli: false,
+      purgeData: false,
+    });
+    expect(resKeepData.started).toBe(true);
+    expect(resKeepData.removedImmediately.length).toBeGreaterThan(0);
+    expect(resKeepData.scheduledForExit.some((p) => p.endsWith("Huma.app"))).toBe(true);
+    expect(resKeepData.scheduledForExit.some((p) => p.endsWith("/.huma"))).toBe(false);
+
+    const resPurge = await humaApi.executeUninstall({
+      removeCli: true,
+      purgeData: true,
+    });
+    expect(resPurge.started).toBe(true);
+    expect(resPurge.scheduledForExit.some((p) => p.endsWith("/.huma"))).toBe(true);
+
+    // Restore demo daemon / autostart / cli state for test isolation
+    await humaApi.daemonStart();
+    await humaApi.setAppAutostart(true);
+    await humaApi.installBundledCli();
   });
 });

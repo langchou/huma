@@ -116,6 +116,33 @@ export interface ResetOnboardingResponse {
   onboardingCompleted: boolean;
 }
 
+export type UninstallPlanItemKind = "daemon" | "autostart" | "app" | "cache" | "cli" | "data";
+
+export interface UninstallOptions {
+  removeCli: boolean;
+  purgeData: boolean;
+}
+
+export interface UninstallPlanItem {
+  kind: UninstallPlanItemKind;
+  label: string;
+  path: string;
+  exists: boolean;
+}
+
+export interface UninstallPreviewResponse {
+  items: UninstallPlanItem[];
+  appBundlePath: string | null;
+  humaHome: string;
+  dataSizeBytes: number;
+}
+
+export interface UninstallExecuteResponse {
+  started: boolean;
+  removedImmediately: string[];
+  scheduledForExit: string[];
+}
+
 export interface HarnessConfigEntry {
   detected: boolean;
   enabled: boolean;

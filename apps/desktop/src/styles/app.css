@@ -487,6 +487,19 @@ a:focus-visible {
   border-color: color-mix(in srgb, var(--red) 40%, transparent);
 }
 
+.btn-danger-solid {
+  background: #c94a4a;
+  border-color: transparent;
+  color: #ffffff;
+  font-weight: 560;
+}
+
+.btn-danger-solid:hover:not(:disabled) {
+  background: #b63d3d;
+  border-color: transparent;
+  color: #ffffff;
+}
+
 .btn-link {
   border: none;
   background: transparent;
@@ -2184,6 +2197,7 @@ a:focus-visible {
   .modal-backdrop,
   .update-modal,
   .onboarding-modal,
+  .uninstall-modal,
   .agent-select-popover,
   .pop-float-menu {
     animation: none;
@@ -3190,4 +3204,96 @@ a:focus-visible {
 
 .textarea::placeholder {
   color: var(--muted);
+}
+
+/* ============================================================================
+   Bento Uninstall Confirmation Modal (Settings › General)
+   ============================================================================ */
+
+.uninstall-modal {
+  width: 100%;
+  max-width: 560px;
+  max-height: 86vh;
+  border-radius: 20px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: modalPopIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.uninstall-modal-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--fg-2);
+}
+
+.uninstall-opt-row {
+  cursor: pointer;
+  align-items: flex-start;
+}
+
+.uninstall-opt-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.uninstall-preview-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.uninstall-plan-list {
+  max-height: 224px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.uninstall-plan-row {
+  padding: 9px 13px;
+  gap: 10px;
+}
+
+.uninstall-plan-row.missing {
+  opacity: 0.62;
+}
+
+.uninstall-plan-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.uninstall-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.uninstall-plan-label {
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--fg);
+}
+
+.uninstall-plan-path {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.uninstall-plan-status {
+  font-size: 11px;
+  font-weight: 540;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.uninstall-plan-status.exists {
+  color: var(--fg-2);
 }

@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   HumaBirdMark,
+  IconAlert,
   IconChevronDown,
   IconChevronRight,
   IconExternalLink,
@@ -9,6 +10,7 @@ import {
   IconLock,
   IconShieldCheck,
   IconSync,
+  IconX,
 } from "../components/Icons.tsx";
 import {
   resolveAuditEntryHarness,
@@ -39,6 +41,8 @@ import type {
   ResourceProfile,
   SettingsTab,
   ThemePreference,
+  UninstallExecuteResponse,
+  UninstallPreviewResponse,
 } from "../lib/types.ts";
 
 interface SettingsViewProps {
@@ -114,6 +118,20 @@ export function SettingsView({
   const [showOtherAgents, setShowOtherAgents] = useState(false);
   const [showNotFoundDirs, setShowNotFoundDirs] = useState(false);
 
+  // Uninstall confirmation modal state
+  const [uninstallOpen, setUninstallOpen] = useState(false);
+  const [uninstallRemoveCli, setUninstallRemoveCli] = useState(true);
+  const [uninstallPurgeData, setUninstallPurgeData] = useState(false);
+  const [uninstallPreview, setUninstallPreview] = useState<UninstallPreviewResponse | null>(null);
+  const [loadingUninstallPreview, setLoadingUninstallPreview] = useState(false);
+  const [uninstallPreviewError, setUninstallPreviewError] = useState<string | null>(null);
+  const [uninstalling, setUninstalling] = useState(false);
+  const [uninstallExecError, setUninstallExecError] = useState<string | null>(null);
+  const [uninstallExecResult, setUninstallExecResult] = useState<UninstallExecuteResponse | null>(
+    null,
+  );
+  const uninstallPreviewSeqRef = useRef(0);
+
   useEffect(() => {
     setDeviceName(config?.deviceName ?? "");
     setDefaultBranch(config?.defaultBranch ?? "main");
@@ -140,6 +158,72 @@ export function SettingsView({
       void loadLogs();
     }
   }, [tab]);
+
+  useEffect(() => {
+    if (!uninstallOpen) return;
+    const seq = ++uninstallPreviewSeqRef.current;
+    setLoadingUninstallPreview(true);
+    setUninstallPreviewError(null);
+    void humaApi
+      .previewUninstall({
+        removeCli: uninstallRemoveCli,
+        purgeData: uninstallPurgeData,
+      })
+      .then((res) => {
+        if (uninstallPreviewSeqRef.current === seq) {
+          setUninstallPreview(res);
+        }
+      })
+      .catch((err) => {
+        if (uninstallPreviewSeqRef.current === seq) {
+          setUninstallPreviewError(formatIpcError(err));
+        }
+      })
+      .finally(() => {
+        if (uninstallPreviewSeqRef.current === seq) {
+          setLoadingUninstallPreview(false);
+        }
+      });
+  }, [uninstallOpen, uninstallRemoveCli, uninstallPurgeData]);
+
+  useEffect(() => {
+    if (!uninstallOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !uninstalling && !uninstallExecResult?.started) {
+        setUninstallOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [uninstallOpen, uninstalling, uninstallExecResult]);
+
+  const openUninstallModal = () => {
+    setUninstallRemoveCli(true);
+    setUninstallPurgeData(false);
+    setUninstallPreviewError(null);
+    setUninstallExecError(null);
+    setUninstallExecResult(null);
+    setUninstallOpen(true);
+  };
+
+  const handleConfirmUninstall = async () => {
+    if (uninstalling || uninstallExecResult?.started) return;
+    setUninstalling(true);
+    setUninstallExecError(null);
+    try {
+      const res = await humaApi.executeUninstall({
+        removeCli: uninstallRemoveCli,
+        purgeData: uninstallPurgeData,
+      });
+      setUninstallExecResult(res);
+      onNotify(tr.settings.uninstallStartedNotice, "info");
+    } catch (err) {
+      const msg = formatIpcError(err);
+      setUninstallExecError(msg);
+      onNotify(msg, "error");
+      setUninstalling(false);
+    }
+  };
 
   const saveGeneralIdentity = () => {
     const patch: ConfigPatch = {};
@@ -223,7 +307,8 @@ export function SettingsView({
 
         {/* Tab 1: General */}
         {tab === "general" && (
-          <div className="list">
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="list">
             <div className="list-row" style={{ flexWrap: "wrap" }}>
               <div>
                 <div style={{ fontWeight: 540 }}>{tr.settings.theme}</div>
@@ -402,6 +487,25 @@ export function SettingsView({
                 {tr.settings.cliReinstall}
               </button>
             </div>
+          </div>
+
+          <div className="list">
+            <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
+              <div style={{ flex: 1, minWidth: 240 }}>
+                <div style={{ fontWeight: 540 }}>{tr.settings.uninstallTitle}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                  {tr.settings.uninstallDesc}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-danger chrome"
+                onClick={openUninstallModal}
+              >
+                {tr.settings.uninstallTriggerBtn}
+              </button>
+            </div>
+          </div>
           </div>
         )}
 
@@ -1191,6 +1295,222 @@ export function SettingsView({
           </div>
         )}
       </div>
+
+      {/* Bento Uninstall Confirmation Modal */}
+      {uninstallOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !uninstalling && !uninstallExecResult?.started) {
+              setUninstallOpen(false);
+            }
+          }}
+        >
+          <div
+            className="uninstall-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="uninstall-modal-title"
+          >
+            <div className="update-modal-header">
+              <div className="update-modal-title-wrap">
+                <h2 id="uninstall-modal-title" className="update-modal-title">
+                  {tr.settings.uninstallModalTitle}
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn plain chrome"
+                aria-label={tr.settings.uninstallCancelBtn}
+                disabled={uninstalling || Boolean(uninstallExecResult?.started)}
+                onClick={() => setUninstallOpen(false)}
+              >
+                <IconX size={11} />
+              </button>
+            </div>
+
+            <div className="update-modal-body">
+              <p className="uninstall-modal-desc">{tr.settings.uninstallModalDesc}</p>
+
+              {/* Uninstall Options */}
+              <div className="onboard-section-list">
+                <label className="onboard-row uninstall-opt-row">
+                  <div className="uninstall-opt-copy">
+                    <div className="onboard-row-title">{tr.settings.uninstallRemoveCliLabel}</div>
+                    <div className="onboard-row-sub">{tr.settings.uninstallRemoveCliDesc}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-check"
+                    checked={uninstallRemoveCli}
+                    disabled={uninstalling || Boolean(uninstallExecResult?.started)}
+                    onChange={(e) => setUninstallRemoveCli(e.target.checked)}
+                  />
+                </label>
+
+                <label className="onboard-row uninstall-opt-row">
+                  <div className="uninstall-opt-copy">
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
+                      <span className="onboard-row-title">{tr.settings.uninstallPurgeDataLabel}</span>
+                      {uninstallPreview && uninstallPreview.dataSizeBytes > 0 && (
+                        <span className="pill tabular">
+                          {formatBytes(uninstallPreview.dataSizeBytes)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="onboard-row-sub">{tr.settings.uninstallPurgeDataSafeHint}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="toggle-check"
+                    checked={uninstallPurgeData}
+                    disabled={uninstalling || Boolean(uninstallExecResult?.started)}
+                    onChange={(e) => setUninstallPurgeData(e.target.checked)}
+                  />
+                </label>
+              </div>
+
+              {uninstallPurgeData && (
+                <div className="notice-box notice-red" role="alert">
+                  <IconAlert size={14} />
+                  <span>{tr.settings.uninstallPurgeDataWarning}</span>
+                </div>
+              )}
+
+              {/* Live Preview Plan */}
+              <div className="uninstall-preview-section">
+                <div className="section-bar" style={{ marginBottom: 6 }}>
+                  <span className="section-label">{tr.settings.uninstallPreviewHeading}</span>
+                  {uninstallPreview && uninstallPreview.dataSizeBytes > 0 && (
+                    <span className="pill tabular">
+                      {tr.settings.uninstallLocalDataBadge(
+                        formatBytes(uninstallPreview.dataSizeBytes),
+                      )}
+                    </span>
+                  )}
+                </div>
+
+                {uninstallPreviewError ? (
+                  <div className="notice-box notice-red" role="alert">
+                    <IconAlert size={14} />
+                    <span>{uninstallPreviewError}</span>
+                  </div>
+                ) : loadingUninstallPreview && !uninstallPreview ? (
+                  <div className="onboard-section-list">
+                    <div className="onboard-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                        <IconSync size={12} className="spin" />
+                        <span>{tr.settings.uninstallLoadingPreview}</span>
+                      </span>
+                    </div>
+                  </div>
+                ) : uninstallPreview && uninstallPreview.items.length > 0 ? (
+                  <div className="onboard-section-list uninstall-plan-list">
+                    {uninstallPreview.items.map((item, idx) => {
+                      const shortPath = shortenHomePath(
+                        item.path,
+                        uninstallPreview.humaHome || bootstrap?.humaHome,
+                      );
+                      const kindLabel =
+                        tr.settings.uninstallKindLabels[item.kind] ?? item.kind;
+                      return (
+                        <div
+                          key={`${item.kind}-${item.path}-${idx}`}
+                          className={`onboard-row uninstall-plan-row ${
+                            item.exists ? "" : "missing"
+                          }`}
+                        >
+                          <div className="uninstall-plan-main">
+                            <div className="uninstall-plan-head">
+                              <span
+                                className={`pill ${item.kind === "data" ? "pill-red" : ""}`}
+                              >
+                                {kindLabel}
+                              </span>
+                              <span className="uninstall-plan-label truncate">{item.label}</span>
+                            </div>
+                            <div
+                              className="mono truncate uninstall-plan-path selectable"
+                              title={shortPath}
+                            >
+                              {shortPath}
+                            </div>
+                          </div>
+                          <span
+                            className={`uninstall-plan-status ${
+                              item.exists ? "exists" : "missing"
+                            }`}
+                          >
+                            {item.exists
+                              ? tr.settings.uninstallItemFound
+                              : tr.settings.uninstallItemMissing}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="onboard-section-list">
+                    <div className="onboard-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                      {tr.settings.uninstallPreviewEmpty}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {uninstallExecError && (
+                <div className="notice-box notice-red" role="alert">
+                  <IconAlert size={14} />
+                  <span>{uninstallExecError}</span>
+                </div>
+              )}
+
+              {uninstallExecResult?.started && (
+                <div className="notice-box notice-neutral" role="status">
+                  <IconSync size={14} className="spin" />
+                  <span>{tr.settings.uninstallStartedNotice}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="update-modal-footer">
+              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                {tr.settings.uninstallRemoteSafeNote}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn chrome"
+                  disabled={uninstalling || Boolean(uninstallExecResult?.started)}
+                  onClick={() => setUninstallOpen(false)}
+                >
+                  {tr.settings.uninstallCancelBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger-solid chrome"
+                  disabled={
+                    uninstalling ||
+                    loadingUninstallPreview ||
+                    Boolean(uninstallExecResult?.started)
+                  }
+                  onClick={() => void handleConfirmUninstall()}
+                >
+                  {uninstalling || uninstallExecResult?.started ? (
+                    <>
+                      <IconSync size={12} className="spin" />
+                      <span>{tr.settings.uninstallRunningBtn}</span>
+                    </>
+                  ) : (
+                    <span>{tr.settings.uninstallConfirmBtn}</span>
+                  )}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
