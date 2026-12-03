@@ -1019,6 +1019,7 @@ export function App() {
               config={config}
               autostart={autostart}
               harnesses={harnesses}
+              sessionCountsByHarness={sessionCountsByHarness}
               permissions={permissions}
               checkingPermissions={checkingPermissions}
               updateState={updateState}

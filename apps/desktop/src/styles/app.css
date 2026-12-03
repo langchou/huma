@@ -311,6 +311,7 @@ a:focus-visible {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .page-wrap {
@@ -512,7 +513,9 @@ a:focus-visible {
 /* Segmented Control (Magpie .set-tabs) */
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  max-width: 100%;
   padding: 2px;
   border-radius: 8px;
   background: var(--seg-track);
@@ -579,6 +582,45 @@ a:focus-visible {
   background: var(--card-2);
 }
 
+.agent-row-compact {
+  min-height: 44px;
+  padding: 8px 14px;
+}
+
+.disclosure-row {
+  min-height: 38px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 520;
+  color: var(--muted);
+}
+
+.disclosure-row:hover {
+  color: var(--fg);
+}
+
+.disclosure-item {
+  background: color-mix(in srgb, var(--card-2) 60%, var(--card));
+}
+
+/* Harmonized Brand Agent Icon Badges & Inline Glyphs */
+.agent-icon-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.agent-icon-bare {
+  display: inline-block;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
 .section-bar {
   display: flex;
   align-items: baseline;
@@ -638,8 +680,8 @@ a:focus-visible {
 .tag-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
+  gap: 5px;
+  padding: 2px 7px;
   border-radius: 5px;
   font-size: 11.5px;
   font-weight: 520;
@@ -871,26 +913,195 @@ a:focus-visible {
 }
 
 .sessions-toolbar {
-  padding: 10px 14px;
+  padding: 9px 14px;
   background: var(--card);
   border-bottom: 1px solid var(--line);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   flex-shrink: 0;
 }
 
-.agent-filter-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow-x: auto;
-  max-width: 100%;
-  padding-bottom: 1px;
+.sessions-search-wrap {
+  flex: 1 1 200px;
+  min-width: 160px;
+  max-width: 340px;
 }
 
+.sessions-toolbar-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Custom Magpie-Style Agent Pop-up Dropdown */
+.agent-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.agent-select-trigger {
+  height: 27px;
+  min-width: 158px;
+  max-width: 230px;
+  padding: 0 8px 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.agent-select-trigger:hover {
+  background: var(--pill-hover);
+}
+
+.agent-select.open .agent-select-trigger {
+  background: var(--card);
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
+}
+
+.agent-select-trigger-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-select-all-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ctl-fg);
+  flex-shrink: 0;
+}
+
+.agent-select-label {
+  color: var(--fg);
+}
+
+.agent-select-count {
+  font-size: 11px;
+  font-weight: 480;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.agent-select-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  flex-shrink: 0;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.agent-select-chevron.flipped {
+  transform: rotate(180deg);
+}
+
+.agent-select-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  min-width: 224px;
+  max-width: 276px;
+  max-height: 296px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  z-index: 45;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--pop-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  animation: popoverPopIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes popoverPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.agent-select-option {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 460;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 90ms ease-out;
+}
+
+.agent-select-option:hover,
+.agent-select-option.active {
+  background: var(--pill);
+}
+
+.agent-select-option.selected {
+  background: var(--sel);
+  font-weight: 560;
+}
+
+.agent-select-option-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agent-select-option-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agent-select-check {
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+
+.agent-select-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-2);
+}
+
+/* Wrapping preset pill (used in Remotes wizard; zero horizontal scroll) */
 .agent-pill {
   height: 27px;
   padding: 0 10px;
@@ -936,6 +1147,7 @@ a:focus-visible {
 
 .sessions-list-pane {
   overflow-y: auto;
+  overflow-x: hidden;
   border-right: 1px solid var(--line);
   background: var(--bg);
 }
@@ -965,6 +1177,7 @@ a:focus-visible {
 
 .session-detail-pane {
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--card);
   padding: 16px 18px 24px;
   display: flex;
@@ -1014,7 +1227,9 @@ a:focus-visible {
   font-family: var(--code);
   font-size: 12px;
   color: var(--fg-2);
-  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* ============================================================================
@@ -1053,6 +1268,7 @@ a:focus-visible {
   background: var(--bg);
   border-right: 1px solid var(--line);
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px 8px;
   display: flex;
   flex-direction: column;
@@ -1133,6 +1349,7 @@ a:focus-visible {
   height: 46%;
   min-height: 176px;
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--card);
   border-bottom: 1px solid var(--line);
 }
@@ -1194,6 +1411,7 @@ a:focus-visible {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg);
   padding: 14px 16px 20px;
   display: flex;
@@ -1375,7 +1593,8 @@ a:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   .modal-backdrop,
   .update-modal,
-  .onboarding-modal {
+  .onboarding-modal,
+  .agent-select-popover {
     animation: none;
   }
 }
@@ -1414,6 +1633,7 @@ a:focus-visible {
 .update-modal-body {
   padding: 16px 18px;
   overflow-y: auto;
+  overflow-x: hidden;
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -1733,6 +1953,7 @@ a:focus-visible {
 .onboarding-body {
   padding: 18px 20px;
   overflow-y: auto;
+  overflow-x: hidden;
   flex: 1;
   min-height: 0;
 }
@@ -1788,6 +2009,7 @@ a:focus-visible {
 .onboard-agent-list {
   max-height: 264px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .onboard-row {

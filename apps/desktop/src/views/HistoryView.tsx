@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   IconArrowDown,
   IconArrowUp,
@@ -748,7 +749,10 @@ export function HistoryView({
                               <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 5 }}>
                                 <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                                   <span className={`pill ${badgeClass}`}>{badgeText}</span>
-                                  <span className="tag-chip">{getHarnessMeta(harness).displayName}</span>
+                                  <span className="tag-chip">
+                                    <AgentIcon harness={harness} variant="bare" size={13} />
+                                    <span>{getHarnessMeta(harness).displayName}</span>
+                                  </span>
                                   <span className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
                                     {projectName}
                                   </span>
