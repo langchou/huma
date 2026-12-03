@@ -1,5 +1,12 @@
 import { useEffect, useState } from "react";
-import { HumaBirdMark, IconFolder, IconLock } from "../components/Icons.tsx";
+import {
+  HumaBirdMark,
+  IconExternalLink,
+  IconFolder,
+  IconLock,
+  IconShieldCheck,
+  IconSync,
+} from "../components/Icons.tsx";
 import {
   formatBytes,
   formatSpeed,
@@ -7,6 +14,7 @@ import {
   type TranslationBundle,
 } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
+import { summarizeDirectoryAudit } from "../lib/permissions-helper.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -17,6 +25,8 @@ import type {
   HarnessType,
   HumaConfig,
   LanguagePreference,
+  PermissionPane,
+  PermissionsStatusReport,
   SettingsTab,
   ThemePreference,
 } from "../lib/types.ts";
@@ -27,6 +37,8 @@ interface SettingsViewProps {
   config: HumaConfig | null;
   autostart: AutostartStatus | null;
   harnesses: DetectedHarnessInfo[];
+  permissions: PermissionsStatusReport | null;
+  checkingPermissions: boolean;
   updateState: DesktopUpdateState | null;
   languagePref: LanguagePreference;
   theme: ThemePreference;
@@ -40,6 +52,9 @@ interface SettingsViewProps {
   onToggleHarness: (harness: HarnessType, enabled: boolean) => Promise<void>;
   onRescanHarnesses: () => Promise<void>;
   onSetupAntigravitySkill: (uninstall: boolean) => Promise<void>;
+  onRefreshPermissions: () => Promise<void>;
+  onOpenPermissionSettings: (pane: PermissionPane) => Promise<void>;
+  onReopenOnboarding: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onOpenUpdateModal: () => void;
   onCopyText: (text: string) => void;
@@ -52,6 +67,8 @@ export function SettingsView({
   config,
   autostart,
   harnesses,
+  permissions,
+  checkingPermissions,
   updateState,
   languagePref,
   theme,
@@ -65,6 +82,9 @@ export function SettingsView({
   onToggleHarness,
   onRescanHarnesses,
   onSetupAntigravitySkill,
+  onRefreshPermissions,
+  onOpenPermissionSettings,
+  onReopenOnboarding,
   onCheckUpdates,
   onOpenUpdateModal,
   onCopyText,
@@ -141,8 +161,14 @@ export function SettingsView({
     ["general", tr.settings.tabs.general],
     ["daemon", tr.settings.tabs.daemon],
     ["agents", tr.settings.tabs.agents],
+    ["permissions", tr.settings.tabs.permissions],
     ["updates", tr.settings.tabs.updates],
   ];
+
+  const platform = permissions?.platform ?? bootstrap?.platform ?? "macos";
+  const isMac = platform === "macos";
+  const fdaGranted = permissions?.fullDiskAccess === "granted";
+  const dirAudit = summarizeDirectoryAudit(permissions?.directories ?? []);
 
   const currentVersion = updateState?.currentVersion ?? bootstrap?.appVersion ?? "0.3.0";
   const updatePhase = updateState?.phase ?? "idle";
@@ -525,7 +551,205 @@ export function SettingsView({
           </div>
         )}
 
-        {/* Tab 4: Updates & About */}
+        {/* Tab 4: Permissions & Privacy */}
+        {tab === "permissions" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            <div className="list">
+              {isMac && (
+                <div className="list-row" style={{ flexWrap: "wrap", alignItems: "flex-start", padding: "12px 14px" }}>
+                  <div style={{ flex: 1, minWidth: 260 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontWeight: 540 }}>{tr.permissions.settingsFdaTitle}</span>
+                      <span className={`pill ${fdaGranted ? "pill-green" : ""}`}>
+                        <span
+                          className={`status-dot ${fdaGranted ? "green" : "muted"}`}
+                          style={{ width: 6, height: 6 }}
+                        />
+                        <span>
+                          {fdaGranted
+                            ? tr.onboardingModal.fdaGranted
+                            : tr.onboardingModal.fdaNotGranted}
+                        </span>
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4, maxWidth: "66ch" }}>
+                      {tr.permissions.settingsFdaDesc}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm chrome"
+                      onClick={() => void onRefreshPermissions()}
+                      disabled={checkingPermissions}
+                    >
+                      <IconSync size={11} className={checkingPermissions ? "spin" : undefined} />
+                      <span>{tr.permissions.recheck}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${fdaGranted ? "" : "btn-primary"} chrome`}
+                      onClick={() => void onOpenPermissionSettings("fullDiskAccess")}
+                    >
+                      <IconExternalLink size={11} />
+                      <span>{tr.permissions.openSystemSettings}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="list-row" style={{ flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: 240 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <span style={{ fontWeight: 540 }}>{tr.permissions.loginItemsTitle}</span>
+                    {autostart?.daemonLaunchAgentSupported && autostart.daemonLaunchAgentInstalled && (
+                      <span className="pill pill-green">{tr.settings.launchAgentBadge}</span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                    {tr.permissions.loginItemsDesc}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  {isMac && (
+                    <button
+                      type="button"
+                      className="btn btn-sm chrome"
+                      onClick={() => void onOpenPermissionSettings("loginItems")}
+                    >
+                      <IconExternalLink size={11} />
+                      <span>{tr.permissions.openLoginItems}</span>
+                    </button>
+                  )}
+                  <input
+                    type="checkbox"
+                    className="toggle-check"
+                    aria-label={tr.permissions.loginItemsTitle}
+                    checked={Boolean(autostart?.appAutostartEnabled)}
+                    onChange={(e) => void onToggleAutostart(e.target.checked)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Local Directory Readability Audit */}
+            <div>
+              <div className="section-bar">
+                <span className="section-label">{tr.permissions.auditHeading}</span>
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  {permissions && (
+                    <span className="section-hint tabular">
+                      {tr.permissions.auditSummary(
+                        dirAudit.readable,
+                        dirAudit.denied,
+                        dirAudit.notFound,
+                      )}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-link chrome"
+                    onClick={() => void onRefreshPermissions()}
+                    disabled={checkingPermissions}
+                  >
+                    {tr.permissions.recheck}
+                  </button>
+                </div>
+              </div>
+
+              <div className="list">
+                {!permissions ? (
+                  <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                    {tr.permissions.auditChecking}
+                  </div>
+                ) : permissions.directories.length === 0 ? (
+                  <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                    {tr.permissions.auditEmpty}
+                  </div>
+                ) : (
+                  permissions.directories.map((entry) => (
+                    <div key={entry.id} className="list-row" style={{ flexWrap: "wrap" }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 540 }}>{entry.label}</div>
+                        <div
+                          className="mono selectable truncate"
+                          style={{ fontSize: 11.5, color: "var(--muted)" }}
+                        >
+                          {entry.path}
+                        </div>
+                      </div>
+                      <span
+                        className={`pill ${
+                          entry.status === "readable"
+                            ? "pill-green"
+                            : entry.status === "permission_denied"
+                              ? "pill-amber"
+                              : ""
+                        }`}
+                      >
+                        {entry.status === "readable"
+                          ? tr.permissions.statusReadable
+                          : entry.status === "permission_denied"
+                            ? tr.permissions.statusDenied
+                            : tr.permissions.statusNotFound}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Least-Privilege & Onboarding Reset */}
+            <div className="list">
+              <div className="list-row" style={{ flexWrap: "wrap", alignItems: "flex-start", padding: "12px 14px" }}>
+                <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flex: 1, minWidth: 260 }}>
+                  <span style={{ color: "var(--green)", display: "inline-flex", marginTop: 2 }}>
+                    <IconShieldCheck size={15} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <span style={{ fontWeight: 540 }}>{tr.permissions.guaranteeTitle}</span>
+                      {(permissions?.requestedAuxiliaryPermissions.length ?? 0) === 0 && (
+                        <span className="pill pill-green tabular">{tr.permissions.zeroAuxBadge}</span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4, maxWidth: "66ch" }}>
+                      {tr.permissions.guaranteeDesc}
+                    </div>
+                  </div>
+                </div>
+                {isMac && (
+                  <button
+                    type="button"
+                    className="btn btn-sm chrome"
+                    onClick={() => void onOpenPermissionSettings("privacySecurity")}
+                  >
+                    <IconExternalLink size={11} />
+                    <span>{tr.permissions.openPrivacySecurity}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="list-row" style={{ flexWrap: "wrap" }}>
+                <div>
+                  <div style={{ fontWeight: 540 }}>{tr.permissions.reopenOnboardingTitle}</div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                    {tr.permissions.reopenOnboardingDesc}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm chrome"
+                  onClick={() => void onReopenOnboarding()}
+                >
+                  {tr.permissions.reopenOnboardingBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Tab 5: Updates & About */}
         {tab === "updates" && (
           <div className="list">
             <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>

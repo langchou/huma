@@ -1,11 +1,33 @@
-import { useState } from "react";
-import { IconAlert, IconFolder, IconLock, IconPlus } from "../components/Icons.tsx";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  IconAlert,
+  IconCheck,
+  IconFolder,
+  IconLock,
+  IconPlus,
+  IconSliders,
+  IconSync,
+} from "../components/Icons.tsx";
 import { formatRelativeTime, type TranslationBundle } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
+import {
+  DEFAULT_R2_FREE_QUOTA_POLICY,
+  draftToQuotaPolicy,
+  formatQuotaBytes,
+  getQuotaMeterSummary,
+  isQuotaSupportedRemote,
+  isR2Remote,
+  quotaPolicyToDraft,
+  type QuotaEditorDraft,
+} from "../lib/quota-helpers.ts";
 import type {
   ConfiguredRemote,
   Locale,
   RemoteProvider,
+  RemoteQuotaExceedAction,
+  RemoteQuotaPreset,
+  RemoteQuotaReport,
+  RemoteRotateResult,
   ToolAvailability,
   UpsertRemoteRequest,
 } from "../lib/types.ts";
@@ -17,6 +39,7 @@ interface RemotesViewProps {
   tr: TranslationBundle;
   onRefreshRemotes: () => Promise<void>;
   onSyncRemote: (remoteName: string) => Promise<void>;
+  onQuotaUpdated?: (remoteName: string, report: RemoteQuotaReport) => void;
   onNotify: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
@@ -54,6 +77,7 @@ interface WizardFormState {
   passphrase: string;
   clearEncryption: boolean;
   setAsDefault: boolean;
+  enableR2FreeQuota: boolean;
 }
 
 function emptyWizard(): WizardFormState {
@@ -81,6 +105,7 @@ function emptyWizard(): WizardFormState {
     passphrase: "",
     clearEncryption: false,
     setAsDefault: false,
+    enableR2FreeQuota: true,
   };
 }
 
@@ -100,6 +125,7 @@ function wizardFromRemote(remote: ConfiguredRemote): WizardFormState {
   base.region = remote.region ?? (remote.providerHint === "r2" ? "auto" : "us-east-1");
   base.accountId = remote.accountId ?? "";
   base.setAsDefault = remote.isDefault;
+  base.enableR2FreeQuota = remote.quota?.preset === "r2-free";
 
   if (remote.providerHint === "r2") {
     const parsed = parseBucketAndPrefix(remote.url, "r2://");
@@ -165,6 +191,7 @@ export function RemotesView({
   tr,
   onRefreshRemotes,
   onSyncRemote,
+  onQuotaUpdated,
   onNotify,
 }: RemotesViewProps) {
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -172,6 +199,139 @@ export function RemotesView({
   const [saving, setSaving] = useState(false);
   const [testingName, setTestingName] = useState<string | null>(null);
   const [busyRemote, setBusyRemote] = useState<string | null>(null);
+
+  // Per-remote storage quota & rotation drawer state
+  const [quotas, setQuotas] = useState<Record<string, RemoteQuotaReport>>({});
+  const [loadingQuotas, setLoadingQuotas] = useState<Record<string, boolean>>({});
+  const [quotaErrors, setQuotaErrors] = useState<Record<string, string | null>>({});
+  const [expandedQuotaRemote, setExpandedQuotaRemote] = useState<string | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, QuotaEditorDraft>>({});
+  const [rotateResults, setRotateResults] = useState<Record<string, RemoteRotateResult>>({});
+  const [savingQuotaRemote, setSavingQuotaRemote] = useState<string | null>(null);
+  const [rotatingOp, setRotatingOp] = useState<{ name: string; dryRun: boolean } | null>(null);
+  const requestedQuotasRef = useRef<Set<string>>(new Set());
+
+  const loadQuota = useCallback(
+    async (remoteName: string) => {
+      setLoadingQuotas((prev) => ({ ...prev, [remoteName]: true }));
+      setQuotaErrors((prev) => ({ ...prev, [remoteName]: null }));
+      try {
+        const report = await humaApi.getRemoteQuota(remoteName);
+        setQuotas((prev) => ({ ...prev, [remoteName]: report }));
+        onQuotaUpdated?.(remoteName, report);
+      } catch (err) {
+        setQuotaErrors((prev) => ({ ...prev, [remoteName]: formatIpcError(err) }));
+      } finally {
+        setLoadingQuotas((prev) => ({ ...prev, [remoteName]: false }));
+      }
+    },
+    [onQuotaUpdated],
+  );
+
+  // Measure object-store remotes lazily on mount / when new remotes appear
+  useEffect(() => {
+    const activeNames = new Set(remotes.map((r) => r.name));
+    for (const seen of requestedQuotasRef.current) {
+      if (!activeNames.has(seen)) {
+        requestedQuotasRef.current.delete(seen);
+      }
+    }
+    for (const remote of remotes) {
+      if (!isQuotaSupportedRemote(remote)) continue;
+      if (requestedQuotasRef.current.has(remote.name)) continue;
+      requestedQuotasRef.current.add(remote.name);
+      void loadQuota(remote.name);
+    }
+  }, [remotes, loadQuota]);
+
+  const toggleQuotaDrawer = (remote: ConfiguredRemote) => {
+    if (expandedQuotaRemote === remote.name) {
+      setExpandedQuotaRemote(null);
+      return;
+    }
+    const existingReport = quotas[remote.name];
+    setDrafts((prev) => ({
+      ...prev,
+      [remote.name]: quotaPolicyToDraft(
+        existingReport?.policy ?? remote.quota,
+        isR2Remote(remote),
+      ),
+    }));
+    setExpandedQuotaRemote(remote.name);
+    if (!existingReport && !loadingQuotas[remote.name]) {
+      void loadQuota(remote.name);
+    }
+  };
+
+  const updateDraft = (remote: ConfiguredRemote, patch: Partial<QuotaEditorDraft>) => {
+    setDrafts((prev) => {
+      const base =
+        prev[remote.name] ??
+        quotaPolicyToDraft(quotas[remote.name]?.policy ?? remote.quota, isR2Remote(remote));
+      return {
+        ...prev,
+        [remote.name]: { ...base, ...patch },
+      };
+    });
+  };
+
+  const handleSaveQuotaPolicy = async (remote: ConfiguredRemote) => {
+    const draft =
+      drafts[remote.name] ??
+      quotaPolicyToDraft(quotas[remote.name]?.policy ?? remote.quota, isR2Remote(remote));
+    const policy = draftToQuotaPolicy(draft);
+    setSavingQuotaRemote(remote.name);
+    try {
+      const saved = await humaApi.setRemoteQuota(remote.name, policy);
+      setDrafts((prev) => ({
+        ...prev,
+        [remote.name]: quotaPolicyToDraft(saved, isR2Remote(remote)),
+      }));
+      await onRefreshRemotes();
+      await loadQuota(remote.name);
+      onNotify(tr.quota.savedToast(remote.name), "success");
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setSavingQuotaRemote(null);
+    }
+  };
+
+  const handleRotateRemote = async (remote: ConfiguredRemote, dryRun: boolean) => {
+    const draft =
+      drafts[remote.name] ??
+      quotaPolicyToDraft(quotas[remote.name]?.policy ?? remote.quota, isR2Remote(remote));
+    const maxAgeParsed = draft.maxAgeDays.trim() ? Number(draft.maxAgeDays.trim()) : undefined;
+    const maxAgeDays =
+      maxAgeParsed !== undefined && Number.isFinite(maxAgeParsed) && maxAgeParsed >= 1
+        ? Math.min(3650, Math.round(maxAgeParsed))
+        : undefined;
+
+    setRotatingOp({ name: remote.name, dryRun });
+    try {
+      const result = await humaApi.rotateRemote({
+        remoteName: remote.name,
+        dryRun,
+        evictOldestBlobs: draft.evictOldestBlobs,
+        maxAgeDays,
+        keepBundles: draft.keepRecentBundles,
+        targetPercent: draft.targetPercent,
+      });
+      setRotateResults((prev) => ({ ...prev, [remote.name]: result }));
+      if (!dryRun && result.quotaAfter) {
+        setQuotas((prev) => ({ ...prev, [remote.name]: result.quotaAfter }));
+        onQuotaUpdated?.(remote.name, result.quotaAfter);
+        onNotify(
+          tr.quota.rotatedToast(remote.name, formatQuotaBytes(result.freedBytes)),
+          "success",
+        );
+      }
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setRotatingOp(null);
+    }
+  };
 
   const openAddWizard = () => {
     const next = emptyWizard();
@@ -212,6 +372,7 @@ export function RemotesView({
           remoteName,
           passphrase: form.passphrase.trim() || undefined,
           pullAfter: false,
+          quota: form.enableR2FreeQuota ? DEFAULT_R2_FREE_QUOTA_POLICY : undefined,
         });
       } else {
         const computedEndpoint =
@@ -262,11 +423,26 @@ export function RemotesView({
               : undefined,
           clearEncryption: form.clearEncryption || undefined,
           initLocalBareRepo: form.provider === "local-folder" ? true : undefined,
+          quota:
+            form.mode === "add" &&
+            (form.provider === "r2" || form.provider === "cf-r2") &&
+            form.enableR2FreeQuota
+              ? DEFAULT_R2_FREE_QUOTA_POLICY
+              : undefined,
         };
         await humaApi.upsertRemote(req);
       }
 
       await onRefreshRemotes();
+      if (
+        form.provider === "r2" ||
+        form.provider === "cf-r2" ||
+        form.provider === "s3" ||
+        form.provider === "webdav"
+      ) {
+        requestedQuotasRef.current.add(remoteName);
+        void loadQuota(remoteName);
+      }
       setWizardOpen(false);
       onNotify(tr.toasts.remoteSaved(remoteName), "success");
     } catch (err) {
@@ -712,6 +888,24 @@ export function RemotesView({
                     )}
                   </label>
                 )}
+
+                {form.mode === "add" && (form.provider === "r2" || form.provider === "cf-r2") && (
+                  <div className="field span-2 wizard-quota-opt">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={form.enableR2FreeQuota}
+                        onChange={(e) =>
+                          setForm((p) => ({ ...p, enableR2FreeQuota: e.target.checked }))
+                        }
+                      />
+                      <span style={{ fontWeight: 540 }}>{tr.remotes.wizardR2FreeCapCheck}</span>
+                    </label>
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: 23 }}>
+                      {tr.remotes.wizardR2FreeCapHint}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div
@@ -776,104 +970,526 @@ export function RemotesView({
               </button>
             </div>
           ) : (
-            remotes.map((r) => (
-              <div
-                key={r.name}
-                className="list-row"
-                style={{ flexWrap: "wrap", padding: "12px 15px" }}
-              >
-                <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
-                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 600 }}>{r.name}</span>
-                    <span className="tag-chip">
-                      {tr.remotes.providers[r.providerHint] ?? r.kind}
-                    </span>
-                    {r.isDefault && (
-                      <span className="pill pill-accent">{tr.remotes.defaultBadge}</span>
-                    )}
-                    {r.hasEncryptionPassphrase ? (
-                      <span className="pill pill-green">
-                        <IconLock size={11} />
-                        <span>{tr.remotes.e2eeBadge}</span>
-                      </span>
-                    ) : r.providerHint === "git-remote" ? (
-                      <span className="pill">{tr.remotes.plainGitBadge}</span>
-                    ) : null}
-                    {r.hasStoredCredentials && (
-                      <span className="pill">{tr.remotes.credsStored}</span>
-                    )}
-                  </div>
+            remotes.map((r) => {
+              const quotaSupported = isQuotaSupportedRemote(r);
+              const report = quotas[r.name] ?? null;
+              const isLoadingQuota = Boolean(loadingQuotas[r.name]);
+              const quotaErr = quotaErrors[r.name] ?? null;
+              const isExpanded = expandedQuotaRemote === r.name;
+              const meter = report && report.supported ? getQuotaMeterSummary(report) : null;
+              const draft =
+                drafts[r.name] ??
+                quotaPolicyToDraft(report?.policy ?? r.quota, isR2Remote(r));
+              const rotateRes = rotateResults[r.name] ?? null;
+              const isSavingPolicy = savingQuotaRemote === r.name;
+              const isDryRunning = rotatingOp?.name === r.name && rotatingOp.dryRun;
+              const isRotatingNow = rotatingOp?.name === r.name && !rotatingOp.dryRun;
+              const anyRotateBusy = rotatingOp?.name === r.name;
 
+              const presetOptions: Array<[RemoteQuotaPreset, string]> = [
+                ["r2-free", tr.quota.presetR2Free],
+                ["custom", tr.quota.presetCustom],
+                ["unlimited", tr.quota.presetUnlimited],
+              ];
+              const exceedOptions: Array<[RemoteQuotaExceedAction, string]> = [
+                ["rotate", tr.quota.onExceedRotate],
+                ["block", tr.quota.onExceedBlock],
+                ["warn", tr.quota.onExceedWarn],
+              ];
+
+              return (
+                <div key={r.name} className="remote-entry">
                   <div
-                    className="mono selectable truncate"
-                    style={{ fontSize: 12, color: "var(--muted)" }}
-                    title={r.url}
+                    className="remote-entry-head"
+                    style={{ flexWrap: "wrap" }}
                   >
-                    {r.url}
-                    {r.endpoint ? ` · ${r.endpoint}` : ""}
+                    <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 600 }}>{r.name}</span>
+                        <span className="tag-chip">
+                          {tr.remotes.providers[r.providerHint] ?? r.kind}
+                        </span>
+                        {r.isDefault && (
+                          <span className="pill pill-accent">{tr.remotes.defaultBadge}</span>
+                        )}
+                        {r.hasEncryptionPassphrase ? (
+                          <span className="pill pill-green">
+                            <IconLock size={11} />
+                            <span>{tr.remotes.e2eeBadge}</span>
+                          </span>
+                        ) : r.providerHint === "git-remote" ? (
+                          <span className="pill">{tr.remotes.plainGitBadge}</span>
+                        ) : null}
+                        {r.hasStoredCredentials && (
+                          <span className="pill">{tr.remotes.credsStored}</span>
+                        )}
+                      </div>
+
+                      <div
+                        className="mono selectable truncate"
+                        style={{ fontSize: 12, color: "var(--muted)" }}
+                        title={r.url}
+                      >
+                        {r.url}
+                        {r.endpoint ? ` · ${r.endpoint}` : ""}
+                      </div>
+
+                      <div className="tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                        {tr.daemon.lastUpload}: {formatRelativeTime(r.updatedAt, locale)}
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {quotaSupported && (
+                        <button
+                          type="button"
+                          className={`btn btn-sm chrome ${isExpanded ? "btn-active-soft" : ""}`}
+                          onClick={() => toggleQuotaDrawer(r)}
+                          aria-expanded={isExpanded}
+                        >
+                          <IconSliders size={11} />
+                          <span>{tr.quota.toggleBtn}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm chrome"
+                        onClick={() => handleTest(r.name)}
+                        disabled={testingName === r.name || busyRemote === r.name}
+                      >
+                        {testingName === r.name ? tr.remotes.testing : tr.remotes.testConn}
+                      </button>
+                      {!r.isDefault && (
+                        <button
+                          type="button"
+                          className="btn btn-sm chrome"
+                          onClick={() => handleSetDefault(r.name)}
+                          disabled={busyRemote === r.name}
+                        >
+                          {tr.remotes.setDefault}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm chrome"
+                        onClick={() => onSyncRemote(r.name)}
+                        disabled={busyRemote === r.name}
+                      >
+                        {tr.remotes.syncThis}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm chrome"
+                        onClick={() => openEditWizard(r)}
+                        disabled={busyRemote === r.name}
+                      >
+                        {tr.remotes.edit}
+                      </button>
+                      {(r.hasStoredCredentials || r.hasEncryptionPassphrase) && (
+                        <button
+                          type="button"
+                          className="btn btn-sm chrome"
+                          onClick={() => handleClearCreds(r.name)}
+                          disabled={busyRemote === r.name}
+                        >
+                          {tr.remotes.clearCreds}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger chrome"
+                        onClick={() => handleRemove(r.name)}
+                        disabled={busyRemote === r.name}
+                      >
+                        {tr.remotes.remove}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                    {tr.daemon.lastUpload}: {formatRelativeTime(r.updatedAt, locale)}
-                  </div>
-                </div>
+                  {/* Live Storage Usage & R2 Free-Tier Capacity Meter */}
+                  {quotaSupported && (
+                    <div className="quota-strip">
+                      <div className="quota-strip-head">
+                        <div className="quota-strip-title-row">
+                          <span className="quota-strip-label">{tr.quota.usageLabel}</span>
+                          {meter && report ? (
+                            <>
+                              <span
+                                className={`mono tabular quota-usage-val ${
+                                  meter.tone === "danger"
+                                    ? "tone-danger"
+                                    : meter.tone === "warn"
+                                      ? "tone-warn"
+                                      : ""
+                                }`}
+                              >
+                                {meter.compactLabel}
+                              </span>
+                              {meter.displayPercent !== null && (
+                                <span className="mono tabular quota-pct-muted">
+                                  {meter.displayPercent.toFixed(1)}%
+                                </span>
+                              )}
+                              {report.freeTier && (
+                                <span
+                                  className="pill tabular"
+                                  title={tr.quota.r2FreeContext(report.freeTier.usagePercent)}
+                                >
+                                  {tr.quota.r2FreeBadge}
+                                </span>
+                              )}
+                              {report.overCap ? (
+                                <span className="pill pill-red">{tr.quota.overCapBadge}</span>
+                              ) : report.overWarning ? (
+                                <span className="pill pill-amber">{tr.quota.warnBadge}</span>
+                              ) : !meter.hasCap && !report.freeTier ? (
+                                <span className="pill">{tr.quota.unlimitedLabel}</span>
+                              ) : null}
+                            </>
+                          ) : isLoadingQuota ? (
+                            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                              {tr.quota.loading}
+                            </span>
+                          ) : quotaErr ? (
+                            <span style={{ fontSize: 11.5, color: "var(--muted)" }} title={quotaErr}>
+                              {tr.quota.loadError}
+                            </span>
+                          ) : null}
+                        </div>
 
-                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() => handleTest(r.name)}
-                    disabled={testingName === r.name || busyRemote === r.name}
-                  >
-                    {testingName === r.name ? tr.remotes.testing : tr.remotes.testConn}
-                  </button>
-                  {!r.isDefault && (
-                    <button
-                      type="button"
-                      className="btn btn-sm chrome"
-                      onClick={() => handleSetDefault(r.name)}
-                      disabled={busyRemote === r.name}
-                    >
-                      {tr.remotes.setDefault}
-                    </button>
+                        <button
+                          type="button"
+                          className="icon-btn plain chrome"
+                          title={tr.quota.refresh}
+                          aria-label={tr.quota.refresh}
+                          disabled={isLoadingQuota}
+                          onClick={() => void loadQuota(r.name)}
+                        >
+                          <IconSync size={12} className={isLoadingQuota ? "spin" : undefined} />
+                        </button>
+                      </div>
+
+                      {meter && report && (
+                        <>
+                          {meter.capBytes !== null && (
+                            <div className="quota-track" aria-hidden="true">
+                              <div
+                                className={`quota-fill ${
+                                  meter.tone === "danger"
+                                    ? "danger"
+                                    : meter.tone === "warn"
+                                      ? "warn"
+                                      : ""
+                                }`}
+                                style={{ width: `${meter.barPercent}%` }}
+                              />
+                            </div>
+                          )}
+
+                          <div className="quota-breakdown tabular">
+                            <span>
+                              {tr.quota.bundlesLabel}:{" "}
+                              <strong className="mono">{formatQuotaBytes(report.bundlesBytes)}</strong>{" "}
+                              <span style={{ color: "var(--muted)" }}>({report.bundleCount})</span>
+                            </span>
+                            <span className="quota-sep" aria-hidden="true">·</span>
+                            <span>
+                              {tr.quota.blobsLabel}:{" "}
+                              <strong className="mono">{formatQuotaBytes(report.blobsBytes)}</strong>{" "}
+                              <span style={{ color: "var(--muted)" }}>({report.blobCount})</span>
+                            </span>
+                            <span className="quota-sep" aria-hidden="true">·</span>
+                            <span>
+                              {tr.quota.reclaimableLabel}:{" "}
+                              <strong
+                                className="mono"
+                                style={{
+                                  color:
+                                    report.reclaimableBytes > 0 ? "var(--accent)" : "var(--fg-2)",
+                                }}
+                              >
+                                {formatQuotaBytes(report.reclaimableBytes)}
+                              </strong>
+                            </span>
+                            {report.freeTier && (
+                              <>
+                                <span className="quota-sep" aria-hidden="true">·</span>
+                                <span style={{ color: "var(--muted)" }}>
+                                  {tr.quota.r2FreeContext(report.freeTier.usagePercent)}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() => onSyncRemote(r.name)}
-                    disabled={busyRemote === r.name}
-                  >
-                    {tr.remotes.syncThis}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() => openEditWizard(r)}
-                    disabled={busyRemote === r.name}
-                  >
-                    {tr.remotes.edit}
-                  </button>
-                  {(r.hasStoredCredentials || r.hasEncryptionPassphrase) && (
-                    <button
-                      type="button"
-                      className="btn btn-sm chrome"
-                      onClick={() => handleClearCreds(r.name)}
-                      disabled={busyRemote === r.name}
-                    >
-                      {tr.remotes.clearCreds}
-                    </button>
+
+                  {/* Expandable Quota & Rotate Policy Drawer */}
+                  {quotaSupported && isExpanded && (
+                    <div className="quota-drawer">
+                      <div className="quota-drawer-section">
+                        <div className="quota-drawer-row">
+                          <span className="field-label">{tr.quota.presetLabel}</span>
+                          <div className="segmented chrome">
+                            {presetOptions.map(([presetId, presetLabel]) => (
+                              <button
+                                key={presetId}
+                                type="button"
+                                className={`seg-btn ${draft.preset === presetId ? "active" : ""}`}
+                                onClick={() =>
+                                  updateDraft(r, {
+                                    preset: presetId,
+                                    ...(presetId === "r2-free" ? { customGb: "9.5" } : {}),
+                                  })
+                                }
+                              >
+                                {presetLabel}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {draft.preset !== "unlimited" && (
+                          <div className="quota-inline-inputs">
+                            {draft.preset === "custom" && (
+                              <label className="field" style={{ maxWidth: 160 }}>
+                                <span className="field-label">{tr.quota.customGbLabel}</span>
+                                <input
+                                  type="number"
+                                  className="input input-sm mono tabular"
+                                  min={0.1}
+                                  step={0.5}
+                                  value={draft.customGb}
+                                  onChange={(e) => updateDraft(r, { customGb: e.target.value })}
+                                />
+                              </label>
+                            )}
+                            <label className="field" style={{ maxWidth: 160 }}>
+                              <span className="field-label">{tr.quota.warnPercentLabel}</span>
+                              <input
+                                type="number"
+                                className="input input-sm mono tabular"
+                                min={10}
+                                max={99}
+                                value={draft.warnPercent}
+                                onChange={(e) =>
+                                  updateDraft(r, { warnPercent: Number(e.target.value) || 80 })
+                                }
+                              />
+                            </label>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="quota-drawer-section">
+                        <div className="quota-drawer-row">
+                          <span className="field-label">{tr.quota.onExceedLabel}</span>
+                          <div className="segmented chrome">
+                            {exceedOptions.map(([actionId, actionLabel]) => (
+                              <button
+                                key={actionId}
+                                type="button"
+                                className={`seg-btn ${draft.onExceed === actionId ? "active" : ""}`}
+                                onClick={() => updateDraft(r, { onExceed: actionId })}
+                              >
+                                {actionLabel}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="quota-drawer-section">
+                        <span className="field-label">{tr.quota.rotateSectionLabel}</span>
+                        <div className="quota-options-col">
+                          <div className="quota-check-inline">
+                            <label className="checkbox-row">
+                              <input
+                                type="checkbox"
+                                checked={draft.compactBundles}
+                                onChange={(e) =>
+                                  updateDraft(r, { compactBundles: e.target.checked })
+                                }
+                              />
+                              <span>{tr.quota.compactBundles}</span>
+                            </label>
+                            <div className="quota-mini-param">
+                              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                {tr.quota.keepRecentLabel}
+                              </span>
+                              <input
+                                type="number"
+                                className="input input-sm mono tabular"
+                                style={{ width: 64 }}
+                                min={1}
+                                max={50}
+                                disabled={!draft.compactBundles}
+                                value={draft.keepRecentBundles}
+                                onChange={(e) =>
+                                  updateDraft(r, {
+                                    keepRecentBundles: Number(e.target.value) || 2,
+                                  })
+                                }
+                              />
+                              {tr.quota.keepRecentUnit && (
+                                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                  {tr.quota.keepRecentUnit}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <label className="checkbox-row">
+                            <input
+                              type="checkbox"
+                              checked={draft.pruneOrphanBlobs}
+                              onChange={(e) =>
+                                updateDraft(r, { pruneOrphanBlobs: e.target.checked })
+                              }
+                            />
+                            <span>{tr.quota.pruneOrphanBlobs}</span>
+                          </label>
+
+                          <div>
+                            <label className="checkbox-row">
+                              <input
+                                type="checkbox"
+                                checked={draft.evictOldestBlobs}
+                                onChange={(e) =>
+                                  updateDraft(r, { evictOldestBlobs: e.target.checked })
+                                }
+                              />
+                              <span>{tr.quota.evictOldestBlobs}</span>
+                            </label>
+                            <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: 23, marginTop: 2 }}>
+                              {tr.quota.evictOldestHint}
+                            </div>
+                          </div>
+
+                          <div className="quota-inline-inputs" style={{ paddingTop: 2 }}>
+                            <label className="field" style={{ maxWidth: 180 }}>
+                              <span className="field-label">{tr.quota.maxAgeDaysLabel}</span>
+                              <input
+                                type="number"
+                                className="input input-sm mono tabular"
+                                min={1}
+                                max={3650}
+                                placeholder={tr.quota.maxAgeDaysPlaceholder}
+                                value={draft.maxAgeDays}
+                                onChange={(e) => updateDraft(r, { maxAgeDays: e.target.value })}
+                              />
+                            </label>
+                            <label className="field" style={{ maxWidth: 160 }}>
+                              <span className="field-label">{tr.quota.targetPercentLabel}</span>
+                              <input
+                                type="number"
+                                className="input input-sm mono tabular"
+                                min={20}
+                                max={95}
+                                value={draft.targetPercent}
+                                onChange={(e) =>
+                                  updateDraft(r, { targetPercent: Number(e.target.value) || 80 })
+                                }
+                              />
+                            </label>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Inline Dry-Run Preview / Post-Rotate Summary */}
+                      {rotateRes && (
+                        <div
+                          className={`notice-box ${rotateRes.dryRun ? "quota-preview-box" : "notice-green"}`}
+                        >
+                          <span style={{ flexShrink: 0, marginTop: 1 }}>
+                            {rotateRes.dryRun ? <IconSliders size={13} /> : <IconCheck size={13} />}
+                          </span>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+                            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                              <span style={{ fontWeight: 560 }}>
+                                {rotateRes.dryRun ? tr.quota.previewTitle : tr.quota.rotatedTitle}
+                              </span>
+                              <span className="mono tabular" style={{ fontSize: 11.5 }}>
+                                {tr.quota.previewSummary(
+                                  formatQuotaBytes(rotateRes.beforeBytes),
+                                  formatQuotaBytes(rotateRes.afterBytes),
+                                  formatQuotaBytes(rotateRes.freedBytes),
+                                )}
+                              </span>
+                            </div>
+                            {rotateRes.freedBytes === 0 ? (
+                              <div style={{ color: "var(--muted)" }}>{tr.quota.previewZero}</div>
+                            ) : (
+                              <div className="tabular" style={{ display: "flex", flexWrap: "wrap", gap: "2px 12px", color: "var(--fg-2)" }}>
+                                {rotateRes.bundlesRemoved > 0 && (
+                                  <span>
+                                    {tr.quota.previewBundles(
+                                      rotateRes.bundlesRemoved,
+                                      formatQuotaBytes(rotateRes.bundlesFreedBytes),
+                                    )}
+                                  </span>
+                                )}
+                                {rotateRes.orphanBlobsRemoved > 0 && (
+                                  <span>
+                                    {tr.quota.previewOrphans(
+                                      rotateRes.orphanBlobsRemoved,
+                                      formatQuotaBytes(rotateRes.orphanBlobsFreedBytes),
+                                    )}
+                                  </span>
+                                )}
+                                {rotateRes.evictedBlobsRemoved > 0 && (
+                                  <span>
+                                    {tr.quota.previewEvicted(
+                                      rotateRes.evictedBlobsRemoved,
+                                      formatQuotaBytes(rotateRes.evictedBlobsFreedBytes),
+                                    )}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {rotateRes.skippedUnfetchedRefs.length > 0 && (
+                              <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                {tr.quota.skippedRefsNote(rotateRes.skippedUnfetchedRefs.length)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="quota-drawer-footer">
+                        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm chrome"
+                            disabled={anyRotateBusy || isSavingPolicy}
+                            onClick={() => void handleRotateRemote(r, true)}
+                          >
+                            {isDryRunning ? tr.quota.dryRunning : tr.quota.dryRunBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm chrome"
+                            disabled={anyRotateBusy || isSavingPolicy}
+                            onClick={() => void handleRotateRemote(r, false)}
+                          >
+                            {isRotatingNow ? tr.quota.rotating : tr.quota.rotateNowBtn}
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary chrome"
+                          disabled={isSavingPolicy || anyRotateBusy}
+                          onClick={() => void handleSaveQuotaPolicy(r)}
+                        >
+                          {isSavingPolicy ? tr.quota.savingPolicy : tr.quota.savePolicyBtn}
+                        </button>
+                      </div>
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger chrome"
-                    onClick={() => handleRemove(r.name)}
-                    disabled={busyRemote === r.name}
-                  >
-                    {tr.remotes.remove}
-                  </button>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

@@ -12,6 +12,7 @@ import {
   getHarnessMeta,
   type TranslationBundle,
 } from "../lib/i18n.ts";
+import { getQuotaMeterSummary } from "../lib/quota-helpers.ts";
 import type {
   AppBootstrap,
   ConfiguredRemote,
@@ -21,6 +22,7 @@ import type {
   HarnessType,
   HumaConfig,
   Locale,
+  RemoteQuotaReport,
   StatusReport,
 } from "../lib/types.ts";
 
@@ -31,6 +33,7 @@ interface OverviewViewProps {
   daemon: DaemonStatusReport | null;
   harnesses: DetectedHarnessInfo[];
   remotes: ConfiguredRemote[];
+  defaultRemoteQuota: RemoteQuotaReport | null;
   commits: GitLogEntry[];
   sessionCountsByHarness: Record<string, number>;
   totalSessionsCount: number;
@@ -60,6 +63,7 @@ export function OverviewView({
   daemon,
   harnesses,
   remotes,
+  defaultRemoteQuota,
   commits,
   sessionCountsByHarness,
   totalSessionsCount,
@@ -90,6 +94,14 @@ export function OverviewView({
     (config?.defaultRemote ? remotes.find((r) => r.name === config.defaultRemote) : undefined) ??
     remotes[0] ??
     null;
+
+  const activeQuotaSummary =
+    defaultRemote &&
+    defaultRemoteQuota &&
+    defaultRemoteQuota.supported &&
+    defaultRemoteQuota.remoteName === defaultRemote.name
+      ? getQuotaMeterSummary(defaultRemoteQuota)
+      : null;
 
   const detectedCount = harnesses.filter((h) => h.detected).length;
 
@@ -237,6 +249,22 @@ export function OverviewView({
             </div>
 
             <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              {activeQuotaSummary && (
+                <button
+                  type="button"
+                  className={`pill quota-pill-btn mono tabular chrome ${
+                    activeQuotaSummary.tone === "danger"
+                      ? "pill-red"
+                      : activeQuotaSummary.tone === "warn"
+                        ? "pill-amber"
+                        : ""
+                  }`}
+                  title={tr.quota.overviewPillTitle}
+                  onClick={onNavigateRemotes}
+                >
+                  {activeQuotaSummary.compactLabel}
+                </button>
+              )}
               {defaultRemote?.hasEncryptionPassphrase && (
                 <span className="pill pill-green">
                   <IconLock size={11} />

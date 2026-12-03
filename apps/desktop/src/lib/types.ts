@@ -15,7 +15,10 @@ export type Locale = "en" | "zh-CN";
 export type LanguagePreference = Locale | "auto";
 export type ThemePreference = "system" | "light" | "dark";
 export type NavView = "overview" | "sessions" | "history" | "remotes" | "settings";
-export type SettingsTab = "general" | "daemon" | "agents" | "updates";
+export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "updates";
+export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
+export type DirectoryAccessStatus = "readable" | "permission_denied" | "not_found";
+export type FullDiskAccessState = "granted" | "not_granted" | "not_applicable";
 export type RemoteKind = "cf-r2" | "s3" | "webdav" | "git" | "rclone";
 export type RemoteProvider =
   | "r2"
@@ -34,6 +37,7 @@ export interface IpcError {
 
 export interface AppBootstrap {
   initialized: boolean;
+  onboardingCompleted: boolean;
   humaHome: string;
   repoDir: string;
   appVersion: string;
@@ -45,11 +49,127 @@ export interface AppBootstrap {
   closeToTray?: boolean;
 }
 
+export interface DirectoryAccessEntry {
+  id: string;
+  label: string;
+  path: string;
+  status: DirectoryAccessStatus;
+}
+
+export interface PermissionsStatusReport {
+  platform: "macos" | "windows" | "linux";
+  onboardingCompleted: boolean;
+  fullDiskAccess: FullDiskAccessState;
+  loginItemEnabled: boolean;
+  anyDirectoryDenied: boolean;
+  directories: DirectoryAccessEntry[];
+  requestedAuxiliaryPermissions: string[];
+}
+
+export interface OpenPermissionSettingsResponse {
+  opened: boolean;
+  pane: string;
+  message?: string | null;
+}
+
+export interface CompleteOnboardingRequest {
+  startDaemon?: boolean;
+  enableAutostart?: boolean;
+  initIfNeeded?: boolean;
+}
+
+export interface CompleteOnboardingResponse {
+  onboardingCompleted: boolean;
+  initialized: boolean;
+  daemonStarted: boolean;
+  autostartEnabled: boolean;
+}
+
+export interface ResetOnboardingResponse {
+  onboardingCompleted: boolean;
+}
+
 export interface HarnessConfigEntry {
   detected: boolean;
   enabled: boolean;
   dataDir: string | null;
   detectedAt?: string;
+}
+
+export type RemoteQuotaPreset = "r2-free" | "custom" | "unlimited";
+export type RemoteQuotaExceedAction = "rotate" | "block" | "warn";
+
+export interface RemoteRotatePolicy {
+  compactBundles?: boolean;
+  keepRecentBundles?: number;
+  pruneOrphanBlobs?: boolean;
+  evictOldestBlobs?: boolean;
+  maxAgeDays?: number | null;
+  targetPercent?: number;
+}
+
+export interface RemoteQuotaPolicy {
+  preset?: RemoteQuotaPreset;
+  maxBytes?: number | null;
+  warnPercent?: number;
+  onExceed?: RemoteQuotaExceedAction;
+  rotate?: RemoteRotatePolicy;
+}
+
+export interface RemoteFreeTierInfo {
+  provider: string;
+  storageLimitBytes: number;
+  safeRecommendedCapBytes: number;
+  classALimitMonthly: number;
+  classBLimitMonthly: number;
+  usagePercent: number;
+}
+
+export interface RemoteQuotaReport {
+  remoteName: string;
+  remoteUrl: string;
+  kind: string;
+  supported: boolean;
+  reason?: string;
+  measuredAt: string;
+  totalUsedBytes: number;
+  bundlesBytes: number;
+  bundleCount: number;
+  activeBundlesBytes: number;
+  supersededBundlesBytes: number;
+  supersededBundleCount: number;
+  blobsBytes: number;
+  blobCount: number;
+  referencedBlobsBytes: number;
+  orphanBlobsBytes: number;
+  orphanBlobCount: number;
+  manifestBytes: number;
+  reclaimableBytes: number;
+  activeRefCount: number;
+  oldestBlobAt?: string | null;
+  newestBundleAt?: string | null;
+  freeTier: RemoteFreeTierInfo | null;
+  policy: RemoteQuotaPolicy;
+  capUsagePercent: number | null;
+  overWarning: boolean;
+  overCap: boolean;
+}
+
+export interface RemoteRotateResult {
+  remoteName: string;
+  dryRun: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  freedBytes: number;
+  compactedBundleKey?: string | null;
+  bundlesRemoved: number;
+  bundlesFreedBytes: number;
+  orphanBlobsRemoved: number;
+  orphanBlobsFreedBytes: number;
+  evictedBlobsRemoved: number;
+  evictedBlobsFreedBytes: number;
+  skippedUnfetchedRefs: string[];
+  quotaAfter: RemoteQuotaReport;
 }
 
 export interface RemoteConfigEntry {
@@ -58,6 +178,7 @@ export interface RemoteConfigEntry {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  quota?: RemoteQuotaPolicy;
   updatedAt: string;
 }
 
@@ -637,6 +758,7 @@ export interface ConfiguredRemote {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  quota?: RemoteQuotaPolicy;
   hasStoredCredentials: boolean;
   hasEncryptionPassphrase: boolean;
   isDefault: boolean;
@@ -666,6 +788,7 @@ export interface UpsertRemoteRequest {
   encryptionPassphrase?: string;
   clearEncryption?: boolean;
   initLocalBareRepo?: boolean;
+  quota?: RemoteQuotaPolicy;
 }
 
 export interface VerifyRemoteResult {
