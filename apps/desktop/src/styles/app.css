@@ -92,14 +92,24 @@ a:focus-visible {
 }
 
 /* ============================================================================
-   App Shell: Frameless Editorial Top Bar + Alabaster/Obsidian Sidebar
+   App Shell: Full-Height Flush Sidebar + Editorial Bento Main Column (Magpie)
    ============================================================================ */
 
 .app-shell {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   height: 100vh;
   width: 100vw;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.main-column {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   background: var(--bg);
 }
@@ -107,21 +117,22 @@ a:focus-visible {
 .topbar {
   height: var(--top-h);
   min-height: var(--top-h);
-  padding: 0 16px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line-2);
+  padding: 0 14px 0 20px;
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-shrink: 0;
+  transition: padding-left 160ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.topbar.platform-macos {
-  --top-h: 52px;
-  height: 52px;
-  min-height: 52px;
-  padding-left: 84px;
+.topbar.sidebar-collapsed {
+  padding-left: 14px;
+}
+
+.topbar.platform-macos.sidebar-collapsed {
+  padding-left: 82px;
 }
 
 .topbar-left {
@@ -131,15 +142,11 @@ a:focus-visible {
   min-width: 0;
 }
 
-.topbar-brand {
+.topbar-collapsed-controls {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 13.5px;
-  font-weight: 620;
-  letter-spacing: -0.015em;
-  color: var(--fg);
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .topbar-crumb-sep {
@@ -148,44 +155,88 @@ a:focus-visible {
 }
 
 .topbar-crumb {
-  color: var(--muted);
-  font-weight: 480;
+  color: var(--fg-2);
+  font-weight: 540;
   font-size: 13px;
+  letter-spacing: -0.01em;
 }
 
 .topbar-right {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
-.shell-body {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
+.topbar-sync-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--ctl-fg);
 }
 
-/* Sidebar */
+.topbar-sync-btn:hover:not(:disabled) {
+  background: var(--pill);
+  color: var(--fg);
+}
+
+/* Full-Height Sidebar */
 .sidebar {
   width: var(--side-w);
   min-width: var(--side-w);
+  height: 100%;
   background: var(--bg);
   border-right: 1px solid var(--line-2);
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 12px 10px 14px;
+  padding: 0;
   flex-shrink: 0;
+  overflow: hidden;
   transition: width 160ms cubic-bezier(0.16, 1, 0.3, 1),
-    min-width 160ms cubic-bezier(0.16, 1, 0.3, 1);
+    min-width 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 120ms ease-out;
 }
 
 .sidebar.collapsed {
-  width: 58px;
-  min-width: 58px;
-  padding: 12px 9px 14px;
+  width: 0;
+  min-width: 0;
+  border-right-width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar-head {
+  height: var(--top-h);
+  min-height: var(--top-h);
+  padding: 0 12px 0 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sidebar-head.platform-macos {
+  padding: 0 12px 0 78px;
+  justify-content: flex-end;
+}
+
+.sidebar-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sidebar-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 6px 10px 14px;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 @media (max-width: 860px) {
@@ -217,11 +268,6 @@ a:focus-visible {
   gap: 8px;
   cursor: pointer;
   transition: background-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out;
-}
-
-.sidebar.collapsed .nav-item {
-  justify-content: center;
-  padding: 0;
 }
 
 .nav-item:hover {
@@ -281,12 +327,6 @@ a:focus-visible {
   flex-direction: column;
   gap: 3px;
   transition: border-color 140ms ease-out, transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.sidebar.collapsed .side-daemon-pill {
-  padding: 9px 0;
-  align-items: center;
-  border-radius: 999px;
 }
 
 .side-daemon-pill:hover {

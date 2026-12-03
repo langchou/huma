@@ -292,7 +292,12 @@ fn normalize_gdrive_url(raw: &str) -> IpcResult<String> {
             ));
         }
         let folder_id = segments[1];
-        if folder_id.starts_with('-') || folder_id.chars().any(char::is_whitespace) {
+        if folder_id.is_empty()
+            || folder_id.starts_with('-')
+            || !folder_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
             return Err(IpcError::invalid_input(format!(
                 "Invalid Google Drive folder ID \"{folder_id}\"."
             )));
@@ -677,14 +682,37 @@ pub fn upsert_remote_sync(
                 ),
                 _ => (None, None, None, None, None, None, None, None),
             };
-            let token_replaced = access_token.is_some() || refresh_token.is_some();
+            let client_id_changed = match (&client_id, &prev_cid) {
+                (Some(new_cid), Some(old_cid)) => new_cid != old_cid,
+                _ => false,
+            };
+            let refresh_token_provided = refresh_token.is_some();
+            let token_replaced =
+                access_token.is_some() || refresh_token_provided || client_id_changed;
+            let next_client_secret = if client_id_changed {
+                client_secret
+            } else {
+                client_secret.or(prev_csec)
+            };
+            let next_refresh_token = if client_id_changed {
+                refresh_token
+            } else {
+                refresh_token.or(prev_rt)
+            };
+            let next_access_token = if access_token.is_some() {
+                access_token
+            } else if refresh_token_provided || client_id_changed {
+                None
+            } else {
+                prev_at
+            };
             creds.remotes.insert(
                 name.clone(),
                 StoredRemoteCredential::Gdrive {
                     client_id: client_id.or(prev_cid),
-                    client_secret: client_secret.or(prev_csec),
-                    refresh_token: refresh_token.or(prev_rt),
-                    access_token: access_token.or(prev_at),
+                    client_secret: next_client_secret,
+                    refresh_token: next_refresh_token,
+                    access_token: next_access_token,
                     access_token_expires_at: if token_replaced { None } else { prev_at_exp },
                     account_email: account_email.or(prev_email),
                     root_folder_id: root_folder_id.or(prev_root_id),

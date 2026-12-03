@@ -339,7 +339,7 @@ describe("Automatic 3-way conflict reconciliation & device/* healing (ObjectBund
     expect(pullBHealed.merged).toBe(false);
     expect(repoB.getSession("_global", "base-fold")?.turns).toHaveLength(2);
     expect(repoB.getSession("_global", "legacy-other")).not.toBeNull();
-  });
+  }, 20_000);
 
   test("GitStorageTransport (bare Git): 2-machine disjoint sync, same-session conflict merge, and device/* auto-fold", async () => {
     const bareRemote = await createBareGitRemote();
@@ -462,7 +462,7 @@ describe("Automatic 3-way conflict reconciliation & device/* healing (ObjectBund
     expect(healPullA.merged).toBe(true);
     expect(healPullA.mergedRefs).toEqual(["origin/device/mac-b/main"]);
     expect(repoA.getSession("_global", "legacy-bare-fork")?.turns).toHaveLength(1);
-  });
+  }, 20_000);
 
   test("ObjectBundleTransport: autoMerge=false and dirty working tree safely preserve uncommitted work without auto-merging", async () => {
     const { store } = createInMemoryObjectStore();

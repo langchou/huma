@@ -224,35 +224,34 @@ export function SettingsView({
           <div className="list">
             <div className="list-row" style={{ flexWrap: "wrap" }}>
               <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.deviceName}</div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.theme}</div>
                 <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.deviceNameDesc}
+                  {tr.settings.themeDesc}
                 </div>
               </div>
-              <input
-                className="input mono"
-                style={{ width: 210 }}
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-                onBlur={saveGeneralIdentity}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveGeneralIdentity();
-                }}
-              />
-            </div>
-
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div style={{ fontWeight: 540 }}>{tr.settings.defaultBranch}</div>
-              <input
-                className="input mono"
-                style={{ width: 210 }}
-                value={defaultBranch}
-                onChange={(e) => setDefaultBranch(e.target.value)}
-                onBlur={saveGeneralIdentity}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveGeneralIdentity();
-                }}
-              />
+              <div className="segmented chrome">
+                <button
+                  type="button"
+                  className={`seg-btn ${theme === "system" ? "active" : ""}`}
+                  onClick={() => onChangeTheme("system")}
+                >
+                  {tr.top.themeSystem}
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${theme === "light" ? "active" : ""}`}
+                  onClick={() => onChangeTheme("light")}
+                >
+                  {tr.top.themeLight}
+                </button>
+                <button
+                  type="button"
+                  className={`seg-btn ${theme === "dark" ? "active" : ""}`}
+                  onClick={() => onChangeTheme("dark")}
+                >
+                  {tr.top.themeDark}
+                </button>
+              </div>
             </div>
 
             <div className="list-row" style={{ flexWrap: "wrap" }}>
@@ -289,34 +288,35 @@ export function SettingsView({
 
             <div className="list-row" style={{ flexWrap: "wrap" }}>
               <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.theme}</div>
+                <div style={{ fontWeight: 540 }}>{tr.settings.deviceName}</div>
                 <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.themeDesc}
+                  {tr.settings.deviceNameDesc}
                 </div>
               </div>
-              <div className="segmented chrome">
-                <button
-                  type="button"
-                  className={`seg-btn ${theme === "system" ? "active" : ""}`}
-                  onClick={() => onChangeTheme("system")}
-                >
-                  {tr.top.themeSystem}
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${theme === "light" ? "active" : ""}`}
-                  onClick={() => onChangeTheme("light")}
-                >
-                  {tr.top.themeLight}
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${theme === "dark" ? "active" : ""}`}
-                  onClick={() => onChangeTheme("dark")}
-                >
-                  {tr.top.themeDark}
-                </button>
-              </div>
+              <input
+                className="input mono"
+                style={{ width: 210 }}
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+                onBlur={saveGeneralIdentity}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveGeneralIdentity();
+                }}
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div style={{ fontWeight: 540 }}>{tr.settings.defaultBranch}</div>
+              <input
+                className="input mono"
+                style={{ width: 210 }}
+                value={defaultBranch}
+                onChange={(e) => setDefaultBranch(e.target.value)}
+                onBlur={saveGeneralIdentity}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveGeneralIdentity();
+                }}
+              />
             </div>
 
             <label className="list-row" style={{ cursor: "pointer" }}>

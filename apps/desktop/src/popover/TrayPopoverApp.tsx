@@ -376,7 +376,7 @@ export function TrayPopoverApp() {
   const activeFreeTier = quotaSummary && quotaReport?.freeTier ? quotaReport.freeTier : null;
   const isGdriveFreeTier = activeFreeTier?.provider === "google-drive";
   const quotaCardLabel =
-    isGdriveFreeTier || isGdriveDefault ? "Drive 15 GB" : tr.popover.quotaTitle;
+    isGdriveFreeTier || isGdriveDefault ? tr.quota.gdriveFreeBadge : tr.popover.quotaTitle;
   const quotaCardTitle = activeFreeTier
     ? isGdriveFreeTier
       ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)

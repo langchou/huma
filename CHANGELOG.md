@@ -2,6 +2,44 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.3.3] - 2026-12-03
+
+<!-- lang:en -->
+### Features
+
+- **Native Google Drive (`gdrive://`) Remote & PKCE Browser OAuth**: Added a first-class, zero-binary Google Drive REST API v3 storage backend supporting visible My Drive folders (`gdrive://HumaSync`), explicit folder IDs (`gdrive://folder/<id>`), and hidden `gdrive://appDataFolder` vaults. Includes a loopback (`127.0.0.1:0`) OAuth 2.0 PKCE `S256` browser mount flow (`huma remote mount-gdrive` and Huma Desktop guided wizard with Google Cloud OAuth Desktop JSON paste helper), automatic 401 token refresh with single-flight mutex and atomic `0600` credential persistence, resumable `>5 MiB` chunked uploads with HTTP `308` `Range` tracking, client-side AES-256-GCM encryption + parallel lossless compression + incremental Git bundles, Google Drive 15 GB free-tier quota accounting (`--preset gdrive-free` with `14 GB` safe cap), and crash-safe 3-stage storage rotation.
+- **Menu Bar Dropdown Popover (`Alabaster Editorial Bento` & `Matte Obsidian Bento`)**: Added a compact, instant-launch System Tray / Menu Bar popover window featuring real-data Day/Week activity curves (with previous-period comparison and dashed forecast), a circular cloud quota donut ring (supporting Cloudflare R2 10 GB and Google Drive 15 GB free tiers), a live idle-aware daemon status card with quick Sync/Pause/Resume controls, a subtle isometric wireframe illustration, and seamless one-click handoff into the full Huma Desktop window.
+- **Magpie-Style Top-Level `Agents` View with Core/Daemon Opt-In Enforcement**: Promoted agent management to a dedicated top-level **Agents** sidebar view displaying clean `Connected / Not connected` switches for every detected AI coding tool. Disabling an agent is now enforced end-to-end across `@huma/core`, CLI ingest/commit/sync, and the background `huma daemon` tick loop so disconnected agents are strictly skipped.
+
+### Improvements
+
+- **Full Desktop GUI Alabaster / Obsidian Editorial Bento Redesign**: Redesigned Overview, Agents, Sessions, Git Commit History, Upload Destinations, Onboarding, and Settings around a calm editorial bento card architecture with calibrated Light (`Alabaster`) and Dark (`Matte Obsidian`) surface hierarchies, a frameless full-height left/right split layout with vertically centered macOS traffic lights and zero horizontal topbar chrome, a minimalist single-icon top-right Sync action (moving Appearance and Language switches cleanly to `Settings › General`), tighter typographic rhythm, and unified status/quota pills.
+- **Authentic Official Bare Agent Icons & macOS Dock Icon Cache Refresh**: Replaced boxed placeholder agent badges with authentic, bare, crisp official brand icons (MIT-licensed from `yetone/magpie` and `lobehub/icons`), paired with a theme-adaptive internal Huma mark that cleanly adapts between light and dark surfaces. Added macOS LaunchServices (`lsregister`) and Dock icon cache refresh in `install-desktop.sh` so the high-contrast white-background / black-Huma external app icon updates immediately on upgrade.
+
+### Security
+
+- **Google Drive OAuth, Transport & Cross-Platform Hardening**: Replaced `cmd /c start` on Windows with `rundll32 url.dll,FileProtocolHandler` after strict `http(s)://` URL validation so `&` query separators in Google OAuth URLs can never be interpreted by `cmd.exe`; added `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and strict CSP headers plus unref'd keep-alive socket cleanup on the local OAuth callback server; enforced Path B advisory locking (`supportsConditionalWrite = false`) and paginated `nextPageToken` duplicate deletion in `GoogleDriveObjectStore`; cleared stale `accessToken` / `clientSecret` / `refreshToken` entries across CLI, storage manager, and Rust IPC whenever `refreshToken` or `clientId` changes; and tightened `folder/<id>` validation to ASCII `[a-zA-Z0-9._-]`.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 新功能
+
+- **原生 Google Drive（`gdrive://`）云端存储与 PKCE 浏览器 OAuth 一键挂载**：新增零外部二进制依赖的 Google Drive REST API v3 原生存储后端，全面支持可见的我的云端硬盘目录（`gdrive://HumaSync`）、指定目录 ID（`gdrive://folder/<id>`）以及隐藏应用空间（`gdrive://appDataFolder`）。内置本地回环（`127.0.0.1:0`）OAuth 2.0 PKCE `S256` 浏览器授权流程（支持 `huma remote mount-gdrive` 与桌面端可视化向导及 Google Cloud OAuth JSON 一键粘贴解析）、带单飞互斥锁的 401 自动令牌刷新与 `0600` 原子凭据回写、支持 HTTP `308` `Range` 断点续传的 `>5 MiB` 分片上传、客户端 AES-256-GCM 端到端加密 + 并行无损压缩 + 增量 Git Bundle、Google Drive 15 GB 免费额度计量（`--preset gdrive-free` 默认 `14 GB` 安全上限），以及崩溃安全三阶段存储轮转。
+- **菜单栏下拉浮窗（Alabaster 浅色编辑便当 / Matte Obsidian 哑光黑曜石便当）**：新增点击系统托盘/菜单栏即时展开的精致下拉浮窗，集成本地真实数据的日/周活跃趋势曲线（含上周期对比与虚线预测）、圆形云端配额环形图（适配 Cloudflare R2 10 GB 与 Google Drive 15 GB 免费额度）、实时后台守护进程卡片（快捷同步/暂停/恢复）、等距线框插画，以及一键无缝切换至 Huma Desktop 主窗口。
+- **Magpie 风格独立顶级 `Agent` 视图与内核/守护进程级开关强制生效**：将 AI 工具管理提升为独立顶级侧边栏视图，为每款本机检测到的 AI 编程工具提供清晰的 `已连接 / 未连接` 开关。关闭任意 Agent 后，`@huma/core`、CLI 摄取/提交/同步以及后台 `huma daemon` 轮询将严格跳过该工具，确保真正按需追踪。
+
+### 改进与优化
+
+- **Huma Desktop 全界面 Alabaster / Obsidian Editorial Bento 视觉重塑**：统一重构概览、Agent、会话、提交历史、上游挂载、首次引导与设置中心，采用克制的编辑风便当卡片层级与精心校准的浅色（Alabaster）/深色（Matte Obsidian）表面对比度；升级为通顶左右分栏无边界布局（顶部取消独立横栏，macOS 交通灯与侧栏图标水平齐平）、右上角精简为单图标同步按钮（明暗主题与语言切换统一收纳至「设置 › 常规」顶部），排版节奏与状态/配额胶囊全面统一。
+- **官方原版裸图标与 macOS 图标缓存刷新**：采用来自 MIT 协议 `yetone/magpie` 与 `lobehub/icons` 的高清官方原版裸图标取代旧版带框徽章，应用内 Huma 标识升级为自适应浅色/深色主题形态；并在 `install-desktop.sh` 中增加 macOS LaunchServices（`lsregister`）与 Dock 图标缓存刷新逻辑，确保白底黑鸟外部应用图标在升级后即时生效。
+
+### 安全增强
+
+- **Google Drive OAuth、传输层与跨平台安全加固**：Windows 浏览器拉起由 `cmd /c start` 改为严格校验 `http(s)://` 后的 `rundll32 url.dll,FileProtocolHandler`，彻底杜绝 OAuth URL 中 `&` 参数被 `cmd.exe` 解析截断的风险；为本地 OAuth 回调响应补充 `Cache-Control: no-store`、`Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff` 与严格 CSP 头，并对长连接套接字执行 unref + 定时强关防止退出阻塞；在 `GoogleDriveObjectStore` 启用 Path B 租约锁（`supportsConditionalWrite = false`）与跟随 `nextPageToken` 的全分页重复文件清理；在 CLI、存储管理器与 Rust IPC 中统一处理 `refreshToken` 或 `clientId` 切换时的旧令牌与旧密钥清理，并将 `folder/<id>` 校验收紧至 ASCII `[a-zA-Z0-9._-]`。
+<!-- /lang:zh-CN -->
+
 ## [v0.3.2] - 2026-12-03
 
 <!-- lang:en -->

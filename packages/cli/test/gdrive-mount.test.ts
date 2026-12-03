@@ -3,11 +3,13 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { createConnection } from "node:net";
 import {
   getRemoteCredential,
   GOOGLE_DRIVE_FREE_STORAGE_BYTES,
   GOOGLE_DRIVE_SAFE_CAP_BYTES,
   HumaRepository,
+  setRemoteCredential,
 } from "@huma/core";
 import {
   getRemoteEncryptionPassphrase,
@@ -15,6 +17,7 @@ import {
   GOOGLE_DRIVE_SCOPE_APPDATA,
   GOOGLE_DRIVE_SCOPE_FILE,
 } from "@huma/storage";
+import { buildBrowserCommand } from "../src/browser.ts";
 import { prepareGoogleDriveMount } from "../src/gdrive-mount.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/index.ts");
@@ -713,5 +716,148 @@ describe("Google Drive CLI OAuth Mount & Commands", () => {
       expect(persistedCred.accountEmail).toBe("cli-user@example.com");
     }
     expect(statSync(mountedRepo.paths.credentialsPath).mode & 0o777).toBe(0o600);
+  });
+
+  test("buildBrowserCommand avoids cmd.exe on Windows and validates http(s) URLs", () => {
+    const oauthUrl =
+      "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A1234&state=xyz&scope=drive";
+    expect(buildBrowserCommand(oauthUrl, "win32")).toEqual([
+      "rundll32",
+      "url.dll,FileProtocolHandler",
+      oauthUrl,
+    ]);
+    expect(buildBrowserCommand(oauthUrl, "darwin")).toEqual(["open", oauthUrl]);
+    expect(buildBrowserCommand(oauthUrl, "linux")).toEqual(["xdg-open", oauthUrl]);
+
+    // Reject dangerous schemes and control characters
+    expect(buildBrowserCommand("javascript:alert(1)", "win32")).toBeNull();
+    expect(buildBrowserCommand("file:///etc/passwd", "win32")).toBeNull();
+    expect(buildBrowserCommand("https://example.com/?a=1\ncalc.exe", "win32")).toBeNull();
+    expect(buildBrowserCommand("", "win32")).toBeNull();
+  });
+
+  test("OAuth callback sends security headers, unrefs lingering keep-alive sockets, and does not inherit stale clientSecret/refreshToken when clientId changes", async () => {
+    const home = createTempDir("huma-cli-gdrive-reclient-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-reclient" });
+
+    // Seed an existing Google Drive credential under an old clientId with a secret and refresh token
+    setRemoteCredential(repo.paths, "origin", {
+      kind: "gdrive",
+      clientId: "old-client.apps.googleusercontent.com",
+      clientSecret: "OLD-LEAKY-SECRET",
+      refreshToken: "old-client-refresh-token",
+      accessToken: "old-client-access-token",
+      encryptionPassphrase: "keep-e2ee-passphrase",
+    });
+
+    // Mock server for the NEW secretless PKCE client (omits refresh_token in response to test non-inheritance!)
+    let receivedClientId = "";
+    let receivedClientSecret: string | null = null;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/oauth/token" && req.method === "POST") {
+          const form = new URLSearchParams(await req.text());
+          receivedClientId = form.get("client_id") ?? "";
+          receivedClientSecret = form.get("client_secret");
+          if (receivedClientSecret) {
+            return Response.json({ error: "invalid_client" }, { status: 401 });
+          }
+          return Response.json({
+            access_token: "new-client-access-token",
+            expires_in: 3600,
+            token_type: "Bearer",
+          });
+        }
+        if (url.pathname === "/drive/v3/about") {
+          return Response.json({
+            user: { emailAddress: "new-client@example.com", displayName: "New Client" },
+          });
+        }
+        return Response.json({ files: [] });
+      },
+    });
+    activeServers.push(server);
+    const origin = `http://127.0.0.1:${server.port}`;
+
+    const captured: {
+      callbackHeaders: Headers | null;
+      notFoundHeaders: Headers | null;
+      spareSocket: ReturnType<typeof createConnection> | null;
+    } = {
+      callbackHeaders: null,
+      notFoundHeaders: null,
+      spareSocket: null,
+    };
+
+    try {
+      const result = await prepareGoogleDriveMount({
+        repo,
+        remoteName: "origin",
+        folder: "HumaSync",
+        clientId: "new-pkce-client.apps.googleusercontent.com",
+        openBrowser: false,
+        apiBaseUrl: `${origin}/drive/v3`,
+        uploadBaseUrl: `${origin}/upload/drive/v3`,
+        tokenUrl: `${origin}/oauth/token`,
+        fetchImpl: closeFetch,
+        log: () => {},
+        onAuthUrl: async (authUrlStr) => {
+          const authUrl = new URL(authUrlStr);
+          const redirectUri = new URL(authUrl.searchParams.get("redirect_uri")!);
+          const state = authUrl.searchParams.get("state")!;
+
+          // Open a spare keep-alive TCP socket to simulate browser preconnect
+          const sock = createConnection({
+            host: "127.0.0.1",
+            port: Number(redirectUri.port),
+          });
+          captured.spareSocket = sock;
+          await new Promise<void>((resolveConn) => sock.once("connect", resolveConn));
+
+          const nfRes = await closeFetch(`http://127.0.0.1:${redirectUri.port}/other`);
+          captured.notFoundHeaders = nfRes.headers;
+          await nfRes.text();
+
+          const cbRes = await closeFetch(
+            `${redirectUri.toString()}?code=pkce-code-123&state=${encodeURIComponent(state)}`,
+          );
+          expect(cbRes.status).toBe(200);
+          captured.callbackHeaders = cbRes.headers;
+          await cbRes.text();
+        },
+      });
+
+      expect(result.authenticatedViaBrowser).toBe(true);
+      expect(receivedClientId).toBe("new-pkce-client.apps.googleusercontent.com");
+      expect(receivedClientSecret).toBeNull();
+
+      // Security headers on callback 200 and 404 responses
+      for (const hdrs of [captured.callbackHeaders, captured.notFoundHeaders]) {
+        expect(hdrs).not.toBeNull();
+        expect(hdrs!.get("cache-control")).toBe("no-store");
+        expect(hdrs!.get("referrer-policy")).toBe("no-referrer");
+        expect(hdrs!.get("x-content-type-options")).toBe("nosniff");
+        expect(hdrs!.get("content-security-policy")).toBe(
+          "default-src 'none'; style-src 'unsafe-inline'",
+        );
+      }
+
+      // Stored credentials must NOT retain old clientSecret or old refreshToken, while preserving E2EE passphrase
+      const cred = getRemoteCredential(repo.paths, "origin");
+      expect(cred?.kind).toBe("gdrive");
+      if (cred?.kind === "gdrive") {
+        expect(cred.clientId).toBe("new-pkce-client.apps.googleusercontent.com");
+        expect(cred.clientSecret).toBeUndefined();
+        expect(cred.refreshToken).toBeUndefined();
+        expect(cred.accessToken).toBe("new-client-access-token");
+        expect(cred.encryptionPassphrase).toBe("keep-e2ee-passphrase");
+      }
+    } finally {
+      captured.spareSocket?.destroy();
+    }
   });
 });

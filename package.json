@@ -1,7 +1,7 @@
 {
   "name": "huma-monorepo",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Git-Native Zero-Server Multi-Harness AI Coding Session Version Control",
   "workspaces": [
     "packages/*"

@@ -207,6 +207,14 @@ function buildTargetGdriveUrl(folder?: string, appData?: boolean): {
   };
 }
 
+const OAUTH_CALLBACK_SECURITY_HEADERS: Record<string, string> = {
+  Connection: "close",
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+};
+
 function waitForOAuthCallback(options: {
   clientId: string;
   scope: string;
@@ -232,6 +240,11 @@ function waitForOAuthCallback(options: {
       if (server) {
         const activeServer = server;
         server = null;
+        try {
+          activeServer.unref();
+        } catch {
+          // ignore
+        }
         if (forceClose) {
           try {
             activeServer.stop(true);
@@ -239,11 +252,22 @@ function waitForOAuthCallback(options: {
             // ignore
           }
         } else {
-          // Stop accepting new connections immediately and allow the HTTP response to flush cleanly
+          // Stop accepting new connections immediately and allow the HTTP response to flush cleanly,
+          // then force-close any lingering browser keep-alive sockets via an unref'd timer.
           try {
             activeServer.stop(false);
           } catch {
             // ignore
+          }
+          const forceStopTimer = setTimeout(() => {
+            try {
+              activeServer.stop(true);
+            } catch {
+              // ignore
+            }
+          }, 150);
+          if (typeof (forceStopTimer as { unref?: () => void }).unref === "function") {
+            (forceStopTimer as { unref: () => void }).unref();
           }
         }
       }
@@ -282,7 +306,10 @@ function waitForOAuthCallback(options: {
           if (req.method !== "GET" || reqUrl.pathname !== OAUTH_CALLBACK_PATH) {
             return new Response("Not Found", {
               status: 404,
-              headers: { "Content-Type": "text/plain; charset=utf-8", Connection: "close" },
+              headers: {
+                "Content-Type": "text/plain; charset=utf-8",
+                ...OAUTH_CALLBACK_SECURITY_HEADERS,
+              },
             });
           }
 
@@ -295,7 +322,10 @@ function waitForOAuthCallback(options: {
               }),
               {
                 status: 200,
-                headers: { "Content-Type": "text/html; charset=utf-8", Connection: "close" },
+                headers: {
+                  "Content-Type": "text/html; charset=utf-8",
+                  ...OAUTH_CALLBACK_SECURITY_HEADERS,
+                },
               },
             );
           }
@@ -316,7 +346,10 @@ function waitForOAuthCallback(options: {
               }),
               {
                 status: 400,
-                headers: { "Content-Type": "text/html; charset=utf-8", Connection: "close" },
+                headers: {
+                  "Content-Type": "text/html; charset=utf-8",
+                  ...OAUTH_CALLBACK_SECURITY_HEADERS,
+                },
               },
             );
           }
@@ -335,7 +368,10 @@ function waitForOAuthCallback(options: {
               }),
               {
                 status: 400,
-                headers: { "Content-Type": "text/html; charset=utf-8", Connection: "close" },
+                headers: {
+                  "Content-Type": "text/html; charset=utf-8",
+                  ...OAUTH_CALLBACK_SECURITY_HEADERS,
+                },
               },
             );
           }
@@ -351,7 +387,10 @@ function waitForOAuthCallback(options: {
               }),
               {
                 status: 400,
-                headers: { "Content-Type": "text/html; charset=utf-8", Connection: "close" },
+                headers: {
+                  "Content-Type": "text/html; charset=utf-8",
+                  ...OAUTH_CALLBACK_SECURITY_HEADERS,
+                },
               },
             );
           }
@@ -369,7 +408,10 @@ function waitForOAuthCallback(options: {
             }),
             {
               status: 200,
-              headers: { "Content-Type": "text/html; charset=utf-8", Connection: "close" },
+              headers: {
+                "Content-Type": "text/html; charset=utf-8",
+                ...OAUTH_CALLBACK_SECURITY_HEADERS,
+              },
             },
           );
         },
@@ -447,24 +489,22 @@ export async function prepareGoogleDriveMount(
 
   // Resolution priority: explicit flags > --client-json > env vars > previously stored credentials.json
   const explicitClientId = options.clientId?.trim() || jsonClient?.clientId;
-  const clientId =
-    explicitClientId ||
-    process.env.HUMA_GDRIVE_CLIENT_ID?.trim() ||
-    existingGdrive?.clientId?.trim() ||
-    undefined;
+  const resolvedInputClientId =
+    explicitClientId || process.env.HUMA_GDRIVE_CLIENT_ID?.trim() || undefined;
+  const clientId = resolvedInputClientId || existingGdrive?.clientId?.trim() || undefined;
+
+  // Reuse existing verified credentials only when not forcing `--relogin` and clientId did not change
+  const clientIdChanged =
+    Boolean(resolvedInputClientId) &&
+    Boolean(existingGdrive?.clientId) &&
+    resolvedInputClientId !== existingGdrive?.clientId;
 
   const clientSecret =
     options.clientSecret?.trim() ||
     jsonClient?.clientSecret ||
     process.env.HUMA_GDRIVE_CLIENT_SECRET?.trim() ||
-    existingGdrive?.clientSecret?.trim() ||
+    (clientIdChanged ? undefined : existingGdrive?.clientSecret?.trim()) ||
     undefined;
-
-  // Reuse existing verified credentials when not forcing `--relogin` and clientId did not change
-  const clientIdChanged =
-    Boolean(explicitClientId) &&
-    Boolean(existingGdrive?.clientId) &&
-    explicitClientId !== existingGdrive?.clientId;
 
   if (
     !options.relogin &&
@@ -546,7 +586,7 @@ export async function prepareGoogleDriveMount(
     ...(clientSecret ? { clientSecret } : {}),
     ...(tokens.refreshToken
       ? { refreshToken: tokens.refreshToken }
-      : existingGdrive?.refreshToken
+      : !clientIdChanged && existingGdrive?.refreshToken
         ? { refreshToken: existingGdrive.refreshToken }
         : {}),
     accessToken: tokens.accessToken,

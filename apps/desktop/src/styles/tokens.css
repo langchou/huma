@@ -100,7 +100,7 @@
   --ring-w: 2px;
   --ring-off: 2px;
   --side-w: 214px;
-  --top-h: 48px;
+  --top-h: 44px;
 }
 
 :root[data-theme="dark"] {

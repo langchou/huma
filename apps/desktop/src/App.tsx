@@ -634,14 +634,6 @@ export function App() {
     }
   };
 
-  const handleToggleLanguageQuick = () => {
-    void handleChangeLanguage(locale === "zh-CN" ? "en" : "zh-CN");
-  };
-
-  const handleCycleTheme = () => {
-    setTheme((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
-  };
-
   const handleUpdateConfig = async (patch: ConfigPatch) => {
     try {
       const next = await humaApi.updateConfig(patch);
@@ -868,38 +860,38 @@ export function App() {
   });
   const deniedDirsCount = summarizeDirectoryAudit(permissions?.directories ?? []).denied;
 
+  const platform = bootstrap?.platform ?? "macos";
+
   return (
     <div className="app-shell">
-      <TitleBar
-        platform={bootstrap?.platform ?? "macos"}
+      <Sidebar
+        platform={platform}
         nav={nav}
-        locale={locale}
-        theme={theme}
-        sidebarCollapsed={sidebarCollapsed}
-        syncing={syncing || daemon?.state?.phase === "uploading"}
-        updateState={updateState}
+        collapsed={sidebarCollapsed}
+        connectedAgentsCount={connectedAgentsCount}
+        sessionsCount={unifiedSessions.length}
+        commitsCount={commits.length}
+        remotesCount={remotes.length}
+        daemon={daemon}
+        defaultRemote={defaultRemoteName}
+        appVersion={bootstrap?.appVersion ?? "0.3.3"}
         tr={tr}
+        onSelectNav={setNav}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
-        onOpenUpdateModal={() => setUpdateModalOpen(true)}
-        onSnoozeUpdate={() => void handleSnoozeUpdate()}
-        onSyncNow={() => void handleSyncNow()}
-        onCycleTheme={handleCycleTheme}
-        onToggleLanguage={handleToggleLanguageQuick}
       />
 
-      <div className="shell-body">
-        <Sidebar
+      <div className="main-column">
+        <TitleBar
+          platform={platform}
           nav={nav}
-          collapsed={sidebarCollapsed}
-          connectedAgentsCount={connectedAgentsCount}
-          sessionsCount={unifiedSessions.length}
-          commitsCount={commits.length}
-          remotesCount={remotes.length}
-          daemon={daemon}
-          defaultRemote={defaultRemoteName}
-          appVersion={bootstrap?.appVersion ?? "0.3.3"}
+          sidebarCollapsed={sidebarCollapsed}
+          syncing={syncing || daemon?.state?.phase === "uploading"}
+          updateState={updateState}
           tr={tr}
-          onSelectNav={setNav}
+          onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
+          onOpenUpdateModal={() => setUpdateModalOpen(true)}
+          onSnoozeUpdate={() => void handleSnoozeUpdate()}
+          onSyncNow={() => void handleSyncNow()}
         />
 
         <main className="workspace">

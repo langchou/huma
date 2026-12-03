@@ -1,8 +1,9 @@
 use crate::cli::{
     compute_child_proxy_env, install_bundled_cli_atomic, resolve_writable_cwd,
-    resolve_writable_cwd_with_fallbacks, run_git_checked, run_huma_json_with_env,
-    strip_ansi_escapes, DEFAULT_NO_PROXY,
+    resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, DEFAULT_NO_PROXY,
 };
+#[cfg(unix)]
+use crate::cli::run_huma_json_with_env;
 use crate::commands::{
     build_navigate_event, canonicalize_reveal_target, validate_external_http_url,
 };
@@ -37,10 +38,12 @@ use crate::tray::{
 use crate::{decide_window_close_action, WindowCloseAction};
 use crate::remotes::{
     build_mount_google_drive_command, build_remote_quota_args, build_remote_rotate_args,
-    infer_provider_hint, list_remotes_sync, mount_google_drive_oauth,
-    normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote, upsert_remote_sync,
-    validate_and_normalize_quota_policy, UpsertRemoteParams,
+    infer_provider_hint, list_remotes_sync, normalize_remote_url_for_provider,
+    set_remote_quota_sync, upsert_remote, upsert_remote_sync, validate_and_normalize_quota_policy,
+    UpsertRemoteParams,
 };
+#[cfg(unix)]
+use crate::remotes::mount_google_drive_oauth;
 use crate::sessions::{get_session_detail, list_projects_sync};
 use crate::types::{
     ConfigPatch, DesktopPrefs, MountGoogleDriveOauthInput, NavigateEvent, PermissionGrantState,
@@ -3035,6 +3038,9 @@ fn gdrive_url_normalization_provider_hint_and_traversal_guards() {
         "gdrive://folder/",
         "gdrive://folder/-bad-id",
         "gdrive://folder/bad id with space",
+        "gdrive://folder/id?query=1",
+        "gdrive://folder/id'quote",
+        "gdrive://folder/中文id",
         "../secret",
         "gdrive://../secret",
         "gdrive://HumaSync/../other",
@@ -3233,6 +3239,80 @@ fn gdrive_upsert_remote_sync_stores_0600_creds_without_leakage_and_preserves_ref
             assert_eq!(account_email.as_deref(), Some("bob@example.com"));
         }
         other => panic!("expected merged Gdrive credential, got {other:?}"),
+    }
+
+    // 5b. Replacing refresh_token WITHOUT providing a new access_token MUST clear stale access_token & expiry
+    let _ = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive-main".to_string(),
+            mode: "edit".to_string(),
+            provider: "gdrive".to_string(),
+            url: "gdrive://Backups/Huma".to_string(),
+            refresh_token: Some("1//0g-NEW-REFRESH-TOKEN".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("replace gdrive refresh_token");
+    let after_rt_creds = load_credentials(&paths).expect("reload creds after refresh_token update");
+    match after_rt_creds.remotes.get("gdrive-main") {
+        Some(StoredRemoteCredential::Gdrive {
+            client_id,
+            client_secret,
+            refresh_token,
+            access_token,
+            access_token_expires_at,
+            ..
+        }) => {
+            assert_eq!(
+                client_id.as_deref(),
+                Some("123456.apps.googleusercontent.com")
+            );
+            assert_eq!(client_secret.as_deref(), Some("GOCSPX-super-secret-value"));
+            assert_eq!(refresh_token.as_deref(), Some("1//0g-NEW-REFRESH-TOKEN"));
+            assert_eq!(
+                access_token.as_deref(),
+                None,
+                "stale access_token MUST be cleared when refresh_token changes without explicit access_token"
+            );
+            assert_eq!(access_token_expires_at.as_deref(), None);
+        }
+        other => panic!("expected updated Gdrive credential, got {other:?}"),
+    }
+
+    // 5c. Switching client_id MUST clear mismatched client_secret, refresh_token, and access_token
+    let _ = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "gdrive-main".to_string(),
+            mode: "edit".to_string(),
+            provider: "gdrive".to_string(),
+            url: "gdrive://Backups/Huma".to_string(),
+            client_id: Some("999999.apps.googleusercontent.com".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("switch gdrive client_id");
+    let after_cid_creds = load_credentials(&paths).expect("reload creds after client_id switch");
+    match after_cid_creds.remotes.get("gdrive-main") {
+        Some(StoredRemoteCredential::Gdrive {
+            client_id,
+            client_secret,
+            refresh_token,
+            access_token,
+            access_token_expires_at,
+            ..
+        }) => {
+            assert_eq!(
+                client_id.as_deref(),
+                Some("999999.apps.googleusercontent.com")
+            );
+            assert_eq!(client_secret.as_deref(), None);
+            assert_eq!(refresh_token.as_deref(), None);
+            assert_eq!(access_token.as_deref(), None);
+            assert_eq!(access_token_expires_at.as_deref(), None);
+        }
+        other => panic!("expected re-cliented Gdrive credential, got {other:?}"),
     }
 
     // 6. has_remote_credentials for gdrive requires non-empty refresh_token, access_token, or client_id (or encryption)

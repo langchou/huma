@@ -1,27 +1,11 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
 import { formatSpeed } from "../lib/i18n.ts";
-import type {
-  DesktopUpdateState,
-  Locale,
-  NavView,
-  ThemePreference,
-} from "../lib/types.ts";
-import {
-  HumaBirdMark,
-  IconArrowUp,
-  IconMonitor,
-  IconMoon,
-  IconSidebar,
-  IconSun,
-  IconSync,
-  IconX,
-} from "./Icons.tsx";
+import type { DesktopUpdateState, NavView } from "../lib/types.ts";
+import { HumaBirdMark, IconArrowUp, IconSidebar, IconSync, IconX } from "./Icons.tsx";
 
 interface TitleBarProps {
   platform: "macos" | "windows" | "linux";
   nav: NavView;
-  locale: Locale;
-  theme: ThemePreference;
   sidebarCollapsed: boolean;
   syncing: boolean;
   updateState: DesktopUpdateState | null;
@@ -30,8 +14,6 @@ interface TitleBarProps {
   onOpenUpdateModal: () => void;
   onSnoozeUpdate: () => void;
   onSyncNow: () => void;
-  onCycleTheme: () => void;
-  onToggleLanguage: () => void;
 }
 
 function isSnoozed(snoozedUntil?: string | null): boolean {
@@ -43,8 +25,6 @@ function isSnoozed(snoozedUntil?: string | null): boolean {
 export function TitleBar({
   platform,
   nav,
-  locale,
-  theme,
   sidebarCollapsed,
   syncing,
   updateState,
@@ -53,8 +33,6 @@ export function TitleBar({
   onOpenUpdateModal,
   onSnoozeUpdate,
   onSyncNow,
-  onCycleTheme,
-  onToggleLanguage,
 }: TitleBarProps) {
   const showUpdatePill = (() => {
     if (!updateState) return false;
@@ -62,7 +40,11 @@ export function TitleBar({
     if (phase === "idle" || phase === "upToDate" || phase === "checking") return false;
     if (phase === "available" || phase === "readyToRestart") {
       if (isSnoozed(snoozedUntil)) return false;
-      if (skippedVersion && latestVersion && skippedVersion.replace(/^v/i, "") === latestVersion.replace(/^v/i, "")) {
+      if (
+        skippedVersion &&
+        latestVersion &&
+        skippedVersion.replace(/^v/i, "") === latestVersion.replace(/^v/i, "")
+      ) {
         return false;
       }
     }
@@ -96,37 +78,37 @@ export function TitleBar({
     return { label: tr.top.updateAvailable, canSnooze: true, isError: false };
   })();
 
-  const themeTitle =
-    theme === "system"
-      ? tr.top.themeSystem
-      : theme === "light"
-        ? tr.top.themeLight
-        : tr.top.themeDark;
+  const syncLabel = syncing ? tr.top.syncing : tr.top.syncNow;
 
   return (
     <header
-      className={`topbar chrome ${platform === "macos" ? "platform-macos" : ""}`}
+      className={`topbar chrome ${platform === "macos" ? "platform-macos" : ""} ${
+        sidebarCollapsed ? "sidebar-collapsed" : ""
+      }`}
       data-tauri-drag-region
     >
       <div className="topbar-left" data-tauri-drag-region>
-        <button
-          type="button"
-          className="icon-btn plain"
-          onClick={onToggleSidebar}
-          title={sidebarCollapsed ? tr.top.expandSidebar : tr.top.collapseSidebar}
-          aria-label={sidebarCollapsed ? tr.top.expandSidebar : tr.top.collapseSidebar}
-        >
-          <IconSidebar size={14} />
-        </button>
+        {sidebarCollapsed && (
+          <div className="topbar-collapsed-controls">
+            <button
+              type="button"
+              className="icon-btn plain"
+              onClick={onToggleSidebar}
+              title={tr.top.expandSidebar}
+              aria-label={tr.top.expandSidebar}
+            >
+              <IconSidebar size={15} />
+            </button>
+            <span className="huma-inline-mark" aria-hidden="true">
+              <HumaBirdMark size={18} />
+            </span>
+            <span className="topbar-crumb-sep">/</span>
+          </div>
+        )}
 
-        <div className="topbar-brand" data-tauri-drag-region>
-          <span className="huma-inline-mark" aria-hidden="true">
-            <HumaBirdMark size={18} />
-          </span>
-          <span>{tr.appName}</span>
-          <span className="topbar-crumb-sep">/</span>
-          <span className="topbar-crumb">{tr.nav[nav]}</span>
-        </div>
+        <span className="topbar-crumb truncate" data-tauri-drag-region>
+          {tr.nav[nav]}
+        </span>
       </div>
 
       <div className="topbar-right">
@@ -159,38 +141,13 @@ export function TitleBar({
 
         <button
           type="button"
-          className="btn btn-sm"
+          className="icon-btn plain topbar-sync-btn"
           onClick={onSyncNow}
           disabled={syncing}
+          title={syncLabel}
+          aria-label={syncLabel}
         >
-          <IconSync size={13} className={syncing ? "spin" : undefined} />
-          <span>{syncing ? tr.top.syncing : tr.top.syncNow}</span>
-        </button>
-
-        <button
-          type="button"
-          className="icon-btn"
-          onClick={onCycleTheme}
-          title={themeTitle}
-          aria-label={themeTitle}
-        >
-          {theme === "system" ? (
-            <IconMonitor size={14} />
-          ) : theme === "light" ? (
-            <IconSun size={14} />
-          ) : (
-            <IconMoon size={14} />
-          )}
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-sm mono"
-          onClick={onToggleLanguage}
-          title={tr.settings.language}
-          style={{ minWidth: 32, padding: "0 7px" }}
-        >
-          {locale === "zh-CN" ? "EN" : "中"}
+          <IconSync size={15} className={syncing ? "spin" : undefined} />
         </button>
       </div>
     </header>

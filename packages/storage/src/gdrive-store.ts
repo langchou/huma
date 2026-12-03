@@ -495,6 +495,18 @@ function parseOptionalInt(val: string | number | undefined): number | undefined 
   return undefined;
 }
 
+function parseGoogleResumableRangeEnd(rangeHeader: string | null): number | null {
+  if (!rangeHeader) {
+    return null;
+  }
+  const match = /^bytes=0-(\d+)$/i.exec(rangeHeader.trim());
+  if (!match) {
+    return null;
+  }
+  const endByte = Number.parseInt(match[1]!, 10);
+  return Number.isSafeInteger(endByte) && endByte >= 0 ? endByte : null;
+}
+
 /**
  * Native Google Drive REST API v3 `RemoteObjectStore` (zero external binaries).
  *
@@ -502,12 +514,13 @@ function parseOptionalInt(val: string | number | undefined): number | undefined 
  * - Both `drive` (My Drive folders / folder IDs) and hidden `appDataFolder` spaces
  * - OAuth 2.0 automatic token refresh (proactive 120s margin + HTTP 401 single retry) with in-flight mutex
  * - Atomic token persistence back to `0600` `~/.huma/credentials.json`
- * - Query-injection-safe `q=` escaping, deduplicated concurrent folder creation, conditional CAS writes,
+ * - Query-injection-safe `q=` escaping, deduplicated concurrent folder creation, best-effort
+ *   conditional write checks paired with advisory locking in ObjectBundleTransport,
  *   multipart uploads (<= 5 MiB), resumable uploads (> 5 MiB), and Retry-After backoff on 429/5xx.
  */
 export class GoogleDriveObjectStore implements RemoteObjectStore {
   readonly transportKind = "gdrive" as const;
-  readonly supportsConditionalWrite = true;
+  readonly supportsConditionalWrite = false;
 
   readonly space: "drive" | "appDataFolder";
   readonly folderPathSegments: string[];
@@ -773,31 +786,61 @@ export class GoogleDriveObjectStore implements RemoteObjectStore {
     throw new Error("Google Drive request exceeded maximum retry attempts.");
   }
 
-  private async listFilesByQuery(q: string, pageSize = 10, fields = DRIVE_FILE_FIELDS): Promise<DriveFileMeta[]> {
-    const url = new URL(`${this.apiBaseUrl}/files`);
-    url.searchParams.set("spaces", this.space);
-    url.searchParams.set("q", q);
-    url.searchParams.set("orderBy", "modifiedTime desc");
-    url.searchParams.set("pageSize", String(pageSize));
-    url.searchParams.set("fields", `files(${fields})`);
+  private async listFilesByQuery(
+    q: string,
+    pageSize = 10,
+    fields = DRIVE_FILE_FIELDS,
+    followPagination = false,
+  ): Promise<DriveFileMeta[]> {
+    const collected: DriveFileMeta[] = [];
+    let pageToken: string | undefined;
+    const seenPageTokens = new Set<string>();
 
-    const res = await this.driveFetch((token) =>
-      this.fetchImpl(url.toString(), {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/json",
-        },
-      }),
-    );
+    while (true) {
+      const url = new URL(`${this.apiBaseUrl}/files`);
+      url.searchParams.set("spaces", this.space);
+      url.searchParams.set("q", q);
+      url.searchParams.set("orderBy", "modifiedTime desc");
+      url.searchParams.set("pageSize", String(pageSize));
+      url.searchParams.set(
+        "fields",
+        followPagination ? `nextPageToken,files(${fields})` : `files(${fields})`,
+      );
+      if (pageToken) {
+        url.searchParams.set("pageToken", pageToken);
+      }
 
-    if (!res.ok) {
-      const detail = await readGoogleErrorDetail(res);
-      throw new Error(`Google Drive files.list failed (HTTP ${res.status}): ${detail}`);
+      const res = await this.driveFetch((token) =>
+        this.fetchImpl(url.toString(), {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+          },
+        }),
+      );
+
+      if (!res.ok) {
+        const detail = await readGoogleErrorDetail(res);
+        throw new Error(`Google Drive files.list failed (HTTP ${res.status}): ${detail}`);
+      }
+
+      const data = (await res.json()) as { files?: DriveFileMeta[]; nextPageToken?: string };
+      if (Array.isArray(data.files)) {
+        collected.push(...data.files);
+      }
+
+      if (!followPagination || !data.nextPageToken) {
+        break;
+      }
+      if (seenPageTokens.has(data.nextPageToken)) {
+        break;
+      }
+      seenPageTokens.add(data.nextPageToken);
+      pageToken = data.nextPageToken;
     }
 
-    const data = (await res.json()) as { files?: DriveFileMeta[] };
-    return Array.isArray(data.files) ? data.files : [];
+    return collected;
   }
 
   private async findFolder(parentId: string, name: string): Promise<string | null> {
@@ -910,13 +953,18 @@ export class GoogleDriveObjectStore implements RemoteObjectStore {
     return currentParentId;
   }
 
-  private async findFilesInFolder(parentId: string, fileName: string): Promise<DriveFileMeta[]> {
+  private async findFilesInFolder(
+    parentId: string,
+    fileName: string,
+    options?: { allPages?: boolean },
+  ): Promise<DriveFileMeta[]> {
     const q =
       `name = '${escapeDriveQueryValue(fileName)}' and ` +
       `'${escapeDriveQueryValue(parentId)}' in parents and ` +
       `mimeType != '${GOOGLE_DRIVE_FOLDER_MIME_TYPE}' and ` +
       `trashed = false`;
-    return this.listFilesByQuery(q, 10, DRIVE_FILE_FIELDS);
+    const allPages = options?.allPages === true;
+    return this.listFilesByQuery(q, allPages ? 100 : 10, DRIVE_FILE_FIELDS, allPages);
   }
 
   private async uploadSmall(
@@ -1054,10 +1102,32 @@ export class GoogleDriveObjectStore implements RemoteObjectStore {
         throw new PreconditionFailedError(`Google Drive precondition failed (HTTP 412) for "${fileName}".`);
       }
 
-      if (!isFinalChunk && chunkRes.status === 308) {
+      if (chunkRes.status === 308) {
         await chunkRes.arrayBuffer().catch(() => {});
-        offset = end;
-        continue;
+        const rangeHeader = chunkRes.headers.get("range");
+        const rangeEnd = parseGoogleResumableRangeEnd(rangeHeader);
+        if (rangeEnd !== null) {
+          const nextOffset = rangeEnd + 1;
+          if (nextOffset <= offset || nextOffset > total) {
+            throw new Error(
+              `Google Drive resumable upload for "${fileName}" returned invalid Range "${rangeHeader}" at offset ${offset}/${total}.`,
+            );
+          }
+          if (nextOffset === total) {
+            throw new Error(
+              `Google Drive resumable upload for "${fileName}" returned HTTP 308 after all ${total} bytes were acknowledged.`,
+            );
+          }
+          offset = nextOffset;
+          continue;
+        }
+        if (!isFinalChunk) {
+          offset = end;
+          continue;
+        }
+        throw new Error(
+          `Google Drive resumable upload final chunk for "${fileName}" returned HTTP 308 without a valid Range header.`,
+        );
       }
 
       if (chunkRes.ok) {
@@ -1307,7 +1377,7 @@ export class GoogleDriveObjectStore implements RemoteObjectStore {
       return;
     }
 
-    const files = await this.findFilesInFolder(parentId, fileName);
+    const files = await this.findFilesInFolder(parentId, fileName, { allPages: true });
     for (const file of files) {
       const url = `${this.apiBaseUrl}/files/${encodeURIComponent(file.id)}`;
       const res = await this.driveFetch((token) =>

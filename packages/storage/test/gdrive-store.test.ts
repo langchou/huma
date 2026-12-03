@@ -22,6 +22,7 @@ import {
   escapeDriveQueryValue,
   exchangeGoogleOAuthCode,
   generatePkcePair,
+  getRemoteEncryptionPassphrase,
   getRemoteQuota,
   GOOGLE_DRIVE_FOLDER_MIME_TYPE,
   GOOGLE_DRIVE_SCOPE_APPDATA,
@@ -1503,5 +1504,280 @@ describe("GoogleDriveObjectStore & GoogleDriveStorageTransport Integration", () 
     const sessB = repoB.getSession("_global", sess.slug);
     expect(sessB?.turns).toHaveLength(1);
     expect(sessB?.artifacts).toContain("active.bin.huma-blob.json");
+  });
+
+  test("supportsConditionalWrite is false so ObjectBundleTransport enforces Path B advisory locking while write() keeps best-effort checks", async () => {
+    const writtenNames: string[] = [];
+    const mock = startMockGoogleDriveServer({
+      beforeRequest(req, url) {
+        if (req.method === "POST" && url.pathname === "/upload/drive/v3/files") {
+          writtenNames.push("upload-post");
+        }
+        return null;
+      },
+    });
+    const home = createTempDir("huma-gdrive-lock-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-lock" });
+
+    const sess = await repo.createSession({
+      projectFingerprint: "_global",
+      title: "Lock Test",
+      slug: "lock-test",
+      sourceHarness: "claude-code",
+    });
+    await repo.appendTurn("_global", sess.slug, { role: "user", content: "lock check" });
+    await repo.commit({ all: true, message: "lock test commit" });
+
+    const transport = new GoogleDriveStorageTransport(
+      repo,
+      "origin",
+      "gdrive://LockVault",
+      { kind: "gdrive", accessToken: "access-token-initial" },
+      {
+        apiBaseUrl: mock.apiBaseUrl,
+        uploadBaseUrl: mock.uploadBaseUrl,
+        tokenUrl: mock.tokenUrl,
+        fetchImpl: mock.fetchImpl,
+      },
+    );
+
+    expect(transport.driveStore.supportsConditionalWrite).toBe(false);
+
+    // Spy on store.write & store.delete to verify Path B advisory lock ("locks/sync.lock.json") is acquired & released
+    const touchedKeys: string[] = [];
+    const origWrite = transport.driveStore.write.bind(transport.driveStore);
+    const origDelete = transport.driveStore.delete.bind(transport.driveStore);
+    transport.driveStore.write = async (key, bytes, options) => {
+      touchedKeys.push(`write:${key}`);
+      return origWrite(key, bytes, options);
+    };
+    transport.driveStore.delete = async (key) => {
+      touchedKeys.push(`delete:${key}`);
+      return origDelete(key);
+    };
+
+    const res = await transport.push();
+    expect(res.updated).toBe(true);
+    expect(touchedKeys).toContain("write:locks/sync.lock.json");
+    expect(touchedKeys).toContain("delete:locks/sync.lock.json");
+    expect(writtenNames.length).toBeGreaterThan(0);
+  });
+
+  test("resumable upload parses partial 308 Range headers on intermediate and final chunks with exact byte integrity", async () => {
+    const totalLen = 768 * 1024; // 768 KiB (3 x 256 KiB chunks)
+    const payload = new Uint8Array(totalLen);
+    for (let i = 0; i < totalLen; i += 1) {
+      payload[i] = (i * 31 + 17) & 0xff;
+    }
+    const expectedSha = createHash("sha256").update(payload).digest("hex");
+
+    const receivedBuffer = new Uint8Array(totalLen);
+    let committedBytes = 0;
+    let putCount = 0;
+    let finalChunkPartialTriggered = false;
+    const seenContentRanges: string[] = [];
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/drive/v3/files" && req.method === "GET") {
+          return Response.json({ files: [] });
+        }
+        if (url.pathname === "/drive/v3/files" && req.method === "POST") {
+          const meta = (await req.json()) as { name: string };
+          return Response.json({ id: `folder-${meta.name}`, name: meta.name });
+        }
+        if (url.pathname === "/upload/drive/v3/files" && req.method === "POST") {
+          return new Response(null, {
+            status: 200,
+            headers: { Location: `${url.origin}/upload/session/partial-308` },
+          });
+        }
+        if (url.pathname === "/upload/session/partial-308" && req.method === "PUT") {
+          putCount += 1;
+          const cr = req.headers.get("content-range") ?? "";
+          seenContentRanges.push(cr);
+          const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(cr);
+          if (!m) {
+            return Response.json({ error: { message: "bad Content-Range" } }, { status: 400 });
+          }
+          const start = Number.parseInt(m[1]!, 10);
+          const endIncl = Number.parseInt(m[2]!, 10);
+          const chunk = new Uint8Array(await req.arrayBuffer());
+          expect(start).toBe(committedBytes);
+          expect(endIncl - start + 1).toBe(chunk.byteLength);
+
+          // 1st PUT: accept only half (128 KiB) of the 256 KiB chunk and return 308 Range: bytes=0-131071
+          if (putCount === 1) {
+            const acceptLen = 128 * 1024;
+            receivedBuffer.set(chunk.subarray(0, acceptLen), start);
+            committedBytes = start + acceptLen;
+            return new Response(null, {
+              status: 308,
+              headers: { Range: `bytes=0-${committedBytes - 1}` },
+            });
+          }
+
+          // Final chunk: on first attempt, accept only half and return 308 with partial Range!
+          if (endIncl + 1 === totalLen && !finalChunkPartialTriggered) {
+            finalChunkPartialTriggered = true;
+            const acceptLen = Math.floor(chunk.byteLength / 2);
+            receivedBuffer.set(chunk.subarray(0, acceptLen), start);
+            committedBytes = start + acceptLen;
+            return new Response(null, {
+              status: 308,
+              headers: { Range: `bytes=0-${committedBytes - 1}` },
+            });
+          }
+
+          receivedBuffer.set(chunk, start);
+          committedBytes = start + chunk.byteLength;
+          if (committedBytes < totalLen) {
+            return new Response(null, {
+              status: 308,
+              headers: { Range: `bytes=0-${committedBytes - 1}` },
+            });
+          }
+
+          return Response.json({
+            id: "uploaded-partial-id",
+            name: "partial.bin",
+            version: "1",
+            size: String(totalLen),
+          });
+        }
+        return Response.json({ error: { message: "unhandled" } }, { status: 404 });
+      },
+    });
+    activeServers.push(server);
+    const origin = `http://127.0.0.1:${server.port}`;
+
+    const store = new GoogleDriveObjectStore({
+      space: "drive",
+      folderPath: "PartialVault",
+      accessToken: "access-token-initial",
+      apiBaseUrl: `${origin}/drive/v3`,
+      uploadBaseUrl: `${origin}/upload/drive/v3`,
+      tokenUrl: `${origin}/oauth/token`,
+      fetchImpl: closeFetch,
+      resumableThresholdBytes: 1024,
+      resumableChunkBytes: 256 * 1024,
+    });
+
+    const res = await store.write("partial.bin", payload);
+    expect(res.etag).toBe("1");
+    expect(finalChunkPartialTriggered).toBe(true);
+    expect(committedBytes).toBe(totalLen);
+    expect(createHash("sha256").update(receivedBuffer).digest("hex")).toBe(expectedSha);
+    // Second PUT must resume from byte 131072 (not 262144!)
+    expect(seenContentRanges[1]).toMatch(/^bytes 131072-/);
+  });
+
+  test("delete() follows nextPageToken pagination to remove >10 duplicate files in a folder", async () => {
+    const duplicateIds = Array.from({ length: 15 }, (_, idx) => `dup-file-${idx + 1}`);
+    const deletedIds: string[] = [];
+    const listPageTokensSeen: Array<string | null> = [];
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/drive/v3/files" && req.method === "GET") {
+          const q = url.searchParams.get("q") ?? "";
+          if (q.includes(GOOGLE_DRIVE_FOLDER_MIME_TYPE) && !q.includes("!=")) {
+            return Response.json({ files: [{ id: "folder-dup", name: "DupVault" }] });
+          }
+          const pageToken = url.searchParams.get("pageToken");
+          listPageTokensSeen.push(pageToken);
+          const remaining = duplicateIds.filter((id) => !deletedIds.includes(id));
+          if (!pageToken) {
+            return Response.json({
+              nextPageToken: "page-2",
+              files: remaining.slice(0, 6).map((id) => ({ id, name: "dup.bin", version: "1" })),
+            });
+          }
+          if (pageToken === "page-2") {
+            return Response.json({
+              nextPageToken: "page-3",
+              files: remaining.slice(6, 12).map((id) => ({ id, name: "dup.bin", version: "1" })),
+            });
+          }
+          return Response.json({
+            files: remaining.slice(12).map((id) => ({ id, name: "dup.bin", version: "1" })),
+          });
+        }
+        const delMatch = /^\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname);
+        if (delMatch && req.method === "DELETE") {
+          deletedIds.push(decodeURIComponent(delMatch[1]!));
+          return new Response(null, { status: 204 });
+        }
+        return Response.json({ error: { message: "unhandled" } }, { status: 404 });
+      },
+    });
+    activeServers.push(server);
+    const origin = `http://127.0.0.1:${server.port}`;
+
+    const store = new GoogleDriveObjectStore({
+      space: "drive",
+      folderPath: "DupVault",
+      accessToken: "access-token-initial",
+      apiBaseUrl: `${origin}/drive/v3`,
+      uploadBaseUrl: `${origin}/upload/drive/v3`,
+      tokenUrl: `${origin}/oauth/token`,
+      fetchImpl: closeFetch,
+    });
+
+    await store.delete("dup.bin");
+    expect(listPageTokensSeen).toEqual([null, "page-2", "page-3"]);
+    expect(deletedIds).toEqual(duplicateIds);
+  });
+
+  test("manager.ts clears mismatched clientSecret/refreshToken/accessToken when clientId changes and clears stale accessToken when refreshToken changes", async () => {
+    const home = createTempDir("huma-gdrive-manager-reclient-");
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-mgr" });
+
+    await addRemote(repo, "origin", "gdrive://HumaSync", {
+      clientId: "cid-v1.apps.googleusercontent.com",
+      clientSecret: "secret-v1",
+      refreshToken: "refresh-v1",
+      accessToken: "access-v1",
+      accessTokenExpiresAt: "2026-12-03T18:00:00.000Z",
+      passphrase: "keep-my-passphrase",
+    });
+
+    // Updating refreshToken without accessToken clears stale accessToken & expiry while keeping clientSecret
+    await setRemoteUrl(repo, "origin", "gdrive://HumaSync", {
+      refreshToken: "refresh-v2",
+    });
+    const afterRefresh = getRemoteCredential(repo.paths, "origin");
+    expect(afterRefresh?.kind).toBe("gdrive");
+    if (afterRefresh?.kind === "gdrive") {
+      expect(afterRefresh.clientId).toBe("cid-v1.apps.googleusercontent.com");
+      expect(afterRefresh.clientSecret).toBe("secret-v1");
+      expect(afterRefresh.refreshToken).toBe("refresh-v2");
+      expect(afterRefresh.accessToken).toBeUndefined();
+      expect(afterRefresh.accessTokenExpiresAt).toBeUndefined();
+    }
+    expect(getRemoteEncryptionPassphrase(repo.paths, "origin")).toBe("keep-my-passphrase");
+
+    // Switching clientId clears mismatched clientSecret, refreshToken, accessToken & expiry
+    await setRemoteUrl(repo, "origin", "gdrive://HumaSync", {
+      clientId: "cid-v2.apps.googleusercontent.com",
+    });
+    const afterClientSwitch = getRemoteCredential(repo.paths, "origin");
+    expect(afterClientSwitch?.kind).toBe("gdrive");
+    if (afterClientSwitch?.kind === "gdrive") {
+      expect(afterClientSwitch.clientId).toBe("cid-v2.apps.googleusercontent.com");
+      expect(afterClientSwitch.clientSecret).toBeUndefined();
+      expect(afterClientSwitch.refreshToken).toBeUndefined();
+      expect(afterClientSwitch.accessToken).toBeUndefined();
+      expect(afterClientSwitch.accessTokenExpiresAt).toBeUndefined();
+    }
+    expect(getRemoteEncryptionPassphrase(repo.paths, "origin")).toBe("keep-my-passphrase");
   });
 });

@@ -1,16 +1,19 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
 import type { DaemonStatusReport, NavView } from "../lib/types.ts";
 import {
+  HumaBirdMark,
   IconAgents,
   IconHistory,
   IconOverview,
   IconRemotes,
   IconSessions,
   IconSettings,
+  IconSidebar,
   IconX,
 } from "./Icons.tsx";
 
 interface SidebarProps {
+  platform: "macos" | "windows" | "linux";
   nav: NavView;
   collapsed: boolean;
   connectedAgentsCount: number;
@@ -22,6 +25,7 @@ interface SidebarProps {
   appVersion: string;
   tr: TranslationBundle;
   onSelectNav: (nav: NavView) => void;
+  onToggleSidebar: () => void;
 }
 
 export function getDaemonIndicator(
@@ -62,6 +66,7 @@ export function getDaemonIndicator(
 }
 
 export function Sidebar({
+  platform,
   nav,
   collapsed,
   connectedAgentsCount,
@@ -73,6 +78,7 @@ export function Sidebar({
   appVersion,
   tr,
   onSelectNav,
+  onToggleSidebar,
 }: SidebarProps) {
   const navItems: Array<{
     id: NavView;
@@ -111,52 +117,82 @@ export function Sidebar({
   const indicator = getDaemonIndicator(daemon, tr);
 
   return (
-    <aside className={`sidebar chrome ${collapsed ? "collapsed" : ""}`}>
-      <nav className="sidebar-nav" aria-label="Main navigation">
-        {navItems.map((item) => (
+    <aside
+      className={`sidebar chrome ${collapsed ? "collapsed" : ""}`}
+      aria-hidden={collapsed}
+    >
+      <div
+        className={`sidebar-head ${platform === "macos" ? "platform-macos" : ""}`}
+        data-tauri-drag-region
+      >
+        {platform !== "macos" && (
+          <span className="huma-inline-mark" aria-hidden="true">
+            <HumaBirdMark size={18} />
+          </span>
+        )}
+        <div className="sidebar-head-actions">
           <button
-            key={item.id}
             type="button"
-            className={`nav-item ${nav === item.id ? "active" : ""}`}
-            onClick={() => onSelectNav(item.id)}
-            title={collapsed ? item.label : undefined}
+            className="icon-btn plain"
+            onClick={onToggleSidebar}
+            tabIndex={collapsed ? -1 : 0}
+            title={tr.top.collapseSidebar}
+            aria-label={tr.top.collapseSidebar}
           >
-            <span className="nav-item-left">
-              {item.icon}
-              {!collapsed && <span className="truncate">{item.label}</span>}
-            </span>
-            {!collapsed && item.badge !== undefined && (
-              <span className="nav-badge">{item.badge}</span>
-            )}
+            <IconSidebar size={15} />
           </button>
-        ))}
-      </nav>
+          {platform === "macos" && (
+            <span className="huma-inline-mark" aria-hidden="true">
+              <HumaBirdMark size={18} />
+            </span>
+          )}
+        </div>
+      </div>
 
-      <div className="sidebar-foot">
-        <button
-          type="button"
-          className="side-daemon-pill"
-          onClick={() => onSelectNav("overview")}
-          title={indicator.text}
-        >
-          <div className="side-daemon-row">
-            {indicator.tone === "error" ? (
-              <span className="status-err-mark" aria-label="Error">
-                <IconX size={9} />
+      <div className="sidebar-body">
+        <nav className="sidebar-nav" aria-label="Main navigation">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className={`nav-item ${nav === item.id ? "active" : ""}`}
+              onClick={() => onSelectNav(item.id)}
+              tabIndex={collapsed ? -1 : 0}
+            >
+              <span className="nav-item-left">
+                {item.icon}
+                <span className="truncate">{item.label}</span>
               </span>
-            ) : (
-              <span
-                className={`status-dot ${indicator.tone} ${indicator.pulse ? "pulse" : ""}`}
-              />
-            )}
-            {!collapsed && <span className="truncate">{indicator.text}</span>}
-          </div>
-          {!collapsed && (
+              {item.badge !== undefined && <span className="nav-badge">{item.badge}</span>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-foot">
+          <button
+            type="button"
+            className="side-daemon-pill"
+            onClick={() => onSelectNav("overview")}
+            title={indicator.text}
+            tabIndex={collapsed ? -1 : 0}
+          >
+            <div className="side-daemon-row">
+              {indicator.tone === "error" ? (
+                <span className="status-err-mark" aria-label="Error">
+                  <IconX size={9} />
+                </span>
+              ) : (
+                <span
+                  className={`status-dot ${indicator.tone} ${indicator.pulse ? "pulse" : ""}`}
+                />
+              )}
+              <span className="truncate">{indicator.text}</span>
+            </div>
             <div className="side-daemon-meta mono truncate tabular">
               {defaultRemote ?? tr.daemon.noRemote} · v{appVersion}
             </div>
-          )}
-        </button>
+          </button>
+        </div>
       </div>
     </aside>
   );

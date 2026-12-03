@@ -439,7 +439,7 @@ export function RemotesView({
       setForm((prev) => ({
         ...prev,
         gdriveClientId: parsed.clientId,
-        gdriveClientSecret: parsed.clientSecret ?? prev.gdriveClientSecret,
+        gdriveClientSecret: parsed.clientSecret ?? "",
       }));
       setGdriveJsonStatus({
         state: "parsed",

@@ -55,7 +55,7 @@ AI-assisted coding produces high-value engineering context — architectural tra
 | **Hard to sync & clone sessions across machines without running a server** | `huma mount cloudflare` mounts Cloudflare R2 directly via browser OAuth (`wrangler login`) — zero server to deploy or maintain, zero manual API keys, and automatic session clone on every new laptop. |
 | **Sessions shouldn't clutter your business code repo** | Zero files written inside your project directory. `huma` links sessions to projects automatically via **Git Root Commit + normalized Remote URL fingerprint** inside isolated `~/.huma/repo/`. |
 | **Concurrent work across two laptops causes overwrites or broken conflicts** | Every turn is an individual file (`0001_<device>_<hash>.json`). `huma pull` / `huma sync` / `huma daemon` perform automatic lossless structural 3-way merges with zero conflict markers, auto-fold remote `device/*` branches, and record structured `MergeRecord` metadata — never force-overwriting another machine's work. |
-| **Locked into one cloud vendor or sync protocol** | Hot-switch anytime between **Cloudflare R2 (Browser OAuth)**, **Native Git**, **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist), **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
+| **Locked into one cloud vendor or sync protocol** | Hot-switch anytime between **Cloudflare R2 (Browser OAuth)**, **Native Google Drive (`gdrive://`, PKCE OAuth)**, **Native Git**, **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist), **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
 | **Want to continue an old checkpoint in another AI harness** | `huma checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into native resumable transcripts or a portable `HANDOFF.md` bundle. |
 
 ---
@@ -90,12 +90,14 @@ Verifies canonical `SHA256SUMS` (and `codesign --verify --deep --strict` on macO
 
 **What's included in Huma Desktop:**
 
+- **Menu Bar Dropdown Popover (`Alabaster Editorial Bento` & `Matte Obsidian Bento`)**: Click the System Tray / Menu Bar icon for an instant bento dropdown showing real-data Day/Week session activity curves (with previous-period comparison and forecast), a circular cloud quota donut ring (Cloudflare R2 10 GB and Google Drive 15 GB), a live daemon control card, an isometric wireframe illustration, and one-click handoff to the main window.
+- **Alabaster / Obsidian Editorial Bento GUI & Authentic Official Agent Icons**: Calm editorial bento card hierarchy in both Light (`Alabaster`) and Dark (`Matte Obsidian`) themes, crisp bare official brand icons across all 33 AI coding tools (MIT-licensed from `yetone/magpie` / `lobehub/icons`), a theme-adaptive internal Huma mark, and a white-background / black-Huma external app icon (with automatic macOS LaunchServices / Dock icon cache refresh in `install-desktop.sh`).
+- **Magpie-Style Top-Level `Agents` Opt-In View**: Dedicated sidebar workspace displaying `Connected / Not connected` toggles for every detected AI agent — enforced end-to-end across `@huma/core`, CLI ingest/commit/sync, and the background `huma daemon` so disconnected tools are strictly skipped.
 - **Compliant 3-Step Onboarding & Permissions Center**: Guided first-run setup (Welcome & Language -> Permissions & Preferences -> Agent Detection) that never triggers surprise macOS permission popups on launch and gates startup scans, background sync, and tray `Sync Now` until you confirm. Includes silent Full Disk Access detection, allowlisted System Settings deep links, per-agent directory audits across all 33 agents, and a dedicated **Settings › Permissions & Privacy** tab.
-- **Overview, System Tray & White-on-Black Brand Mark**: Inverted high-contrast black Huma silhouette on a clean white squircle app icon, live repository telemetry, compact remote capacity pill, detected-only agent rows with custom harmonized SVG icons, idle-aware background daemon controls (`Start` / `Pause` / `Resume` / `Sync Now`), tray quick actions, and Close-to-Tray.
-- **Sessions by Agent with Custom Dropdown Filter**: Filter tracked and live sessions across all 33 supported AI agents via a calm single-row keyboard-accessible `AgentSelect` popover dropdown (displaying custom vector agent icons and counts with zero horizontal UI scrollbars), inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
+- **Sessions by Agent with Custom Dropdown Filter**: Filter tracked and live sessions across all 33 supported AI agents via a calm single-row keyboard-accessible `AgentSelect` popover dropdown with bare official icons and tabular session counts, inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
 - **Git Commit History & Dual Diff**: Multi-lane SVG commit DAG graph, branch and checkpoint management, one-click structural 3-way merge, and Semantic Diff / Raw Git Diff inspection with direct session jump links.
-- **7 Visual Upload Destinations with Live Quota, Rotation & Finder-Safe `cf-r2`**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, guaranteed writable Wrangler work dirs + macOS `scutil --proxy` inheritance for Finder-launched apps, clean ANSI-free diagnostics, live Cloudflare R2 10 GB free-tier usage meters, and an inline Quota & Rotation drawer (dry-run preview + one-click rotate).
-- **5-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents (detected agents upfront + collapsible full 33-agent catalog), Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
+- **8 Visual Upload Destinations Including Native Google Drive (`gdrive://`)**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Google Drive (Native PKCE Browser OAuth with OAuth JSON paste helper, My Drive folder or hidden `appDataFolder`, and 15 GB free-tier 14 GB safe cap)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, guaranteed writable Wrangler work dirs + macOS `scutil --proxy` inheritance for Finder-launched apps, clean ANSI-free diagnostics, live free-tier usage meters, and an inline Quota & Rotation drawer (dry-run preview + one-click rotate).
+- **5-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents, Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
 
 > **macOS Gatekeeper & Signing Note**: Official builds sign `Huma.app` inside-out and automatically upgrade to Apple Developer ID signing + notarization whenever `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY`, and Apple notarization secrets (`APPLE_NOTARY_PROFILE`, or `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`) are configured in Release CI. For ad-hoc signed community builds, use the one-line `install-desktop.sh` installer above so `SHA256SUMS` and `codesign` are verified and quarantine flags are cleared cleanly without Gatekeeper warnings.
 
@@ -108,7 +110,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.2 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.3 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build CLI from source (requires Bun >= 1.3)
@@ -180,17 +182,23 @@ Every backend speaks huma's Git-native bundle + content-addressed blob protocol 
 
 - **Parallel lossless compression and smart triage**: Git bundles and large blobs (`>1 MiB`, such as `.db` / `.pb` mirrors or long transcripts) are compressed across worker threads (`HUMACMP1` gzip level 4, with automatic raw `0x00` bypass for already-compressed media/archives), indexed in `manifest.blobs` to eliminate redundant remote checks, and transferred in parallel (`HUMA_SYNC_CONCURRENCY`, default `6`). Built-in content triage keeps essential mirrors while skipping cache/junk directories, large archives/videos, non-essential artifacts over `10 MiB` (`HUMA_MAX_ARTIFACT_BYTES`), and bloated `transcript_full.jsonl` files over `512 KiB` (`HUMA_SYNC_FULL_TRANSCRIPT=1` to include).
 - **Optional client-side E2E encryption (`AES-256-GCM`)**: Pass `--passphrase <secret>` (on `mount`, `clone`, `remote add/set-url`, or one-off `push`/`pull`/`sync`) or set `HUMA_PASSPHRASE` / `HUMA_ENCRYPTION_KEY` to encrypt bundles and blobs (`HUMAENC1` with `scrypt` key derivation + authenticated GCM headers) before anything leaves your machine.
-- **Cloudflare R2 10 GB free-tier quota caps & crash-safe 3-stage rotation**: Measure billed remote storage in a single manifest read (`huma remote quota`), enforce hard caps before uploading (`huma remote quota set origin --preset r2-free` pins a safe `9.5 GB` cap with `onExceed: "rotate"`, or choose `--on-exceed block|warn`), and reclaim space atomically with `huma remote rotate` (commit-before-delete bundle compaction, conservative unfetched-branch-safe orphan blob pruning, and opt-in FIFO oldest-blob eviction preserving every Git ref and text turn). Also manageable visually inside Huma Desktop's **Upload Destinations** capacity bar and rotation drawer.
+- **Cloudflare R2 (10 GB) & Google Drive (15 GB) free-tier quota caps & crash-safe 3-stage rotation**: Measure billed remote storage in a single manifest read (`huma remote quota`), enforce hard caps before uploading (`--preset r2-free` pins a `9.5 GB` safe cap; `--preset gdrive-free` pins a `14 GB` safe cap, both with `onExceed: "rotate"`, or choose `--on-exceed block|warn`), and reclaim space atomically with `huma remote rotate` (commit-before-delete bundle compaction, conservative unfetched-branch-safe orphan blob pruning, and opt-in FIFO oldest-blob eviction preserving every Git ref and text turn). Also manageable visually inside Huma Desktop's **Upload Destinations** capacity bar, Menu Bar popover donut ring, and rotation drawer.
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
 | **Cloudflare R2 (Browser OAuth, Zero Server)** | `cf-r2://huma-storage` | `wrangler` (auto via `huma mount cloudflare`) | **1-click browser login**, zero keys, zero server, auto-clone on new laptops |
+| **Native Google Drive (PKCE OAuth, Zero Binary)** | `gdrive://HumaSync` / `gdrive://appDataFolder` / `gdrive://folder/<id>` | **None** | Pure REST API v3, PKCE browser login (`huma remote mount-gdrive`), auto-refresh, resumable `>5 MiB` uploads, advisory lease lock, 15 GB free-tier quota (`14 GB` safe cap) |
 | **Native Git** (GitHub / GitLab / SSH / NAS) | `git@github.com:...` / `https://...git` | `git` only | Git fast-forward + device branch auto-fork |
 | **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist) | `webdavs://...` / `webdav://...` | **None** | Auto `MKCOL` + HTTP `ETag`/`If-Match` CAS + Blob Store |
 | **Native S3 / Cloudflare R2 / MinIO / OSS** | `r2://...` / `s3://...` | **None** | `Bun.S3Client` SigV4 + Manifest CAS + Blob Store |
-| **Optional `rclone://`** (Google Drive / OneDrive / `crypt`) | `rclone://<remote>/<path>` | `rclone` CLI | Bundle transport + Advisory lease CAS + Blob Store |
+| **Optional `rclone://`** (OneDrive / Dropbox / `crypt`) | `rclone://<remote>/<path>` | `rclone` CLI | Bundle transport + Advisory lease CAS + Blob Store |
 
 ```bash
+# Native Google Drive (zero external binary, PKCE browser OAuth, visible folder or hidden --app-data)
+huma remote mount-gdrive HumaSync \
+  --client-json ~/Downloads/client_secret_desktop.json \
+  --preset gdrive-free --passphrase "your-secret-passphrase"
+
 # Native WebDAV (Jianguoyun / Nextcloud / Synology NAS / Alist)
 huma remote add origin webdavs://dav.example.com/dav/huma \
   --username alice --password app-password
@@ -205,11 +213,12 @@ huma remote add origin git@github.com:you/my-ai-sessions.git
 # Verify & hot-switch anytime
 huma remote verify origin
 
-# Inspect Cloudflare R2 10 GB free-tier usage, enforce a 9.5 GB cap, and preview/run crash-safe rotation
+# Inspect R2 (10 GB) or Google Drive (15 GB) free-tier usage, enforce a safe cap, and preview/run rotation
 huma remote quota origin
-huma remote quota set origin --preset r2-free   # 9.5 GB cap, 80% warning, auto-rotate on exceed
-huma remote rotate origin --dry-run             # Preview reclaimable bundles & orphan blobs
-huma remote rotate origin                       # Compact bundles & prune orphan blobs (commit-before-delete)
+huma remote quota set origin --preset r2-free     # 9.5 GB cap, 80% warning, auto-rotate on exceed
+huma remote quota set origin --preset gdrive-free # 14 GB cap, 80% warning, auto-rotate on exceed
+huma remote rotate origin --dry-run               # Preview reclaimable bundles & orphan blobs
+huma remote rotate origin                         # Compact bundles & prune orphan blobs (commit-before-delete)
 ```
 
 ---
@@ -292,7 +301,7 @@ huma daemon status
 huma daemon stop
 ```
 
-> Prefer a visual interface? Launch **Huma Desktop** on macOS, Windows, or Linux for full session browsing, Git DAG & Semantic Diff inspection, 7 guided cloud destinations, idle daemon controls, and System Tray integration.
+> Prefer a visual interface? Launch **Huma Desktop** on macOS, Windows, or Linux for the Menu Bar dropdown popover, Alabaster/Obsidian Editorial Bento GUI, per-agent Connect/Disconnect switches, full session browsing, Git DAG & Semantic Diff inspection, and 8 guided cloud destinations (including Cloudflare R2 and native Google Drive).
 
 ### Branching, Merging, Checkpoints, Semantic Diff & Time-Travel Checkout
 
@@ -337,7 +346,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against SHA256SUMS + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.3.2   # Inspect or install a specific release tag
+huma update --version v0.3.3   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -369,8 +378,9 @@ huma lang auto                 # Reset to system locale auto-detection
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | Restore a session (`.db`/`.pb` mirror, native harness, or handoff) or switch branches |
-| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
-| `huma remote quota [show \| set] [remote]` | Inspect remote storage usage and R2 10 GB free-tier headroom, or configure capacity caps (`--preset r2-free`, `--max-gb`, `--on-exceed`) |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Google Drive (`gdrive://`), Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
+| `huma remote mount-gdrive [folder] [--app-data] [--client-json <file>]` | Zero-binary Google Drive PKCE browser OAuth mount (`gdrive://`), optional hidden `appDataFolder`, `--preset gdrive-free`, and E2E encryption |
+| `huma remote quota [show \| set] [remote]` | Inspect remote storage usage and R2 10 GB / Google Drive 15 GB free-tier headroom, or configure capacity caps (`--preset r2-free\|gdrive-free`, `--max-gb`, `--on-exceed`) |
 | `huma remote rotate [remote] [--dry-run] [--evict-oldest-blobs]` | Crash-safe commit-before-delete 3-stage rotation: compact delta bundles, prune orphan blobs, and optionally FIFO-evict oldest blobs |
 | `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | Push, pull, or bidirectionally sync commits, tags, and blobs in parallel with automatic 3-way conflict merge & `device/*` branch auto-folding |
 | `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | Manage idle-aware incremental background daemon, live controls, and macOS LaunchAgent autostart |
@@ -390,8 +400,8 @@ flowchart LR
     H["33 Session-Backed AI Harnesses\n(Antigravity · Claude Code · Codex · OpenCode · Cursor · Gemini CLI · Kimi · Pi · ...)"] --> A["@huma/adapters\nBidirectional Transcript & State Adapters"]
     A --> C["@huma/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
     C --> R["~/.huma/repo/\nIsolated Git Repository"]
-    R --> S["@huma/storage\nCloudflare R2 OAuth · Native Git · WebDAV · S3/R2 · rclone · E2E Crypto"]
-    S --> B["Zero-Server Cloud Storage\nR2 Bucket · Git Remote · WebDAV · S3 · rclone"]
+    R --> S["@huma/storage\nCloudflare R2 OAuth · Google Drive · Native Git · WebDAV · S3/R2 · rclone · E2E Crypto"]
+    S --> B["Zero-Server Cloud Storage\nR2 Bucket · Google Drive · Git Remote · WebDAV · S3 · rclone"]
     D["huma daemon\nfs.watch + Poll Loop"] -. auto-snapshot & sync .-> A
     D -.-> S
     C --> O["huma checkout\nNative Writeback / ConversationService / Portable HANDOFF.md"]

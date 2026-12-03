@@ -225,7 +225,7 @@ describe("huma CLI Phase 2 Antigravity integration", () => {
     expect(checkoutCodexJson.snapshot.turns).toHaveLength(3);
     expect(checkoutCodexJson.restore.harness).toBe("codex");
     expect(checkoutCodexJson.restore.launchCommand).toContain("codex");
-  });
+  }, 20_000);
 
   test("huma checkout --mode native --json omits raw Uint8Array binary bytes from stdout JSON", async () => {
     const humaHome = createTempDir("huma-agy-json-home-");

@@ -1,5 +1,6 @@
 import {
   deleteRemoteCredential,
+  type GdriveCredential,
   getRemoteCredential,
   HumaConfigSchema,
   type HumaRepository,
@@ -178,9 +179,29 @@ function persistCredentialsIfProvided(
     if (hasExplicitGdriveFields) {
       const existing = getRemoteCredential(repo.paths, name);
       const prevGdrive = existing?.kind === "gdrive" ? existing : null;
+      const clientIdChanged =
+        Boolean(clientId) &&
+        Boolean(prevGdrive?.clientId) &&
+        clientId !== prevGdrive?.clientId;
+      const tokenReplaced =
+        accessToken !== undefined || refreshToken !== undefined || clientIdChanged;
+
+      const baseGdrive: Partial<GdriveCredential> = prevGdrive ? { ...prevGdrive } : {};
+      if (clientIdChanged) {
+        delete baseGdrive.clientSecret;
+        delete baseGdrive.refreshToken;
+        delete baseGdrive.accessToken;
+        delete baseGdrive.accessTokenExpiresAt;
+      } else if (refreshToken !== undefined && accessToken === undefined) {
+        delete baseGdrive.accessToken;
+        delete baseGdrive.accessTokenExpiresAt;
+      } else if (tokenReplaced && accessTokenExpiresAt === undefined) {
+        delete baseGdrive.accessTokenExpiresAt;
+      }
+
       setRemoteCredential(repo.paths, name, {
+        ...baseGdrive,
         kind: "gdrive",
-        ...(prevGdrive ?? {}),
         ...(clientId !== undefined ? { clientId } : {}),
         ...(clientSecret !== undefined ? { clientSecret } : {}),
         ...(refreshToken !== undefined ? { refreshToken } : {}),
