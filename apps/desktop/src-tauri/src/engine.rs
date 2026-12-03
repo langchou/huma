@@ -1,0 +1,3273 @@
+//! In-process Pure-Rust Huma v2 Engine (`huma-core` + `huma-storage` + `huma-adapters`).
+//!
+//! Eliminates all external Bun/`huma` CLI and `git` subprocess calls by invoking the workspace
+//! crates directly inside the single Huma Desktop process.
+
+use crate::config::{
+    load_config, now_iso_string, read_json_object, update_config, write_json_atomic,
+};
+use crate::error::{IpcError, IpcResult};
+use crate::paths::{expand_tilde, HumaPaths};
+use crate::types::{
+    CheckpointRef, CommitFileStat, ConfigPatch, DeleteBranchResponse, DetectHarnessesResponse,
+    DlpAuditEventItem, ExportGitLayoutResult, GitCommitDetailResponse, GitLogEntry, GitLogResponse,
+    GitRefsResponse, HarnessDetectionItem, HydrateHeadResult, InitHumaResponse,
+    ListSessionsResponse, LocalBranchRef, ProjectSummary, SearchSessionHit, SearchSessionsResult,
+    SearchTurnHit, SessionArtifactEntry, SessionDetailResponse, SessionHeadSummary,
+    SetupAntigravityResponse, StatusResponse, SynthesizeHeadsResult, V1MigrationReport,
+    V1MigrationStatus,
+};
+use chrono::{SecondsFormat, TimeZone, Utc};
+use huma_adapters::{
+    exported_session_to_ingest_request, hydrated_head_data_to_snapshot_with_options, AdapterEnv,
+    AdapterRegistry, ExportOptions, HydrateBridgeOptions, IngestBridgeOptions, ListFilter,
+    LiveSessionSummary, RestoreMode, RestoreOptions,
+};
+use huma_core::cas::LocalCasStore;
+use huma_core::db::{SessionListFilter, V2Database};
+use huma_core::dlp::DefaultDlpScanner;
+use huma_core::export::{export_to_git_layout, ExportGitOptions};
+use huma_core::fingerprint::{resolve_project_identity_with_options, ResolveProjectOptions};
+use huma_core::hlc::{Hlc, HlcClock};
+use huma_core::ids::{sanitize_device_id, ContentHash, HarnessId, HeadId, ProjectId, SessionId};
+use huma_core::ingest::{
+    create_explicit_fork, hydrate_head_snapshot_with_options, ingest_exported_session,
+    resolve_restore_target_conversation_id, synthesize_heads as core_synthesize_heads,
+    ExplicitForkRequest, HydrateOptions, SynthesizeRequest,
+};
+use huma_core::migrate::{migrate_v1_repo, MigrationOptions, MigrationReport};
+use huma_core::model::{
+    ArtifactKind, DlpActionTaken, DlpAuditEvent, DlpStatus, DlpTargetKind, ForkReason, HeadStatus,
+    HwalEvent, HwalEventPayload, LocalHeadBinding, Project, Session, SessionHead, SnapshotKind,
+    SnapshotObject, TurnObject, TurnType,
+};
+use huma_core::tcc::is_macos_tcc_protected_path_for;
+use huma_core::traits::DlpPolicy;
+use huma_core::wal::hwal_event_to_outbox_record;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use uuid::Uuid;
+
+/// Parameters for in-process live session ingestion (`snapshot_now` & `SyncService`).
+#[derive(Debug, Clone, Default)]
+pub struct IngestSessionsParams {
+    pub message: Option<String>,
+    pub all: bool,
+    pub project_fingerprint: Option<String>,
+    pub session_slug: Option<String>,
+    pub harness: Option<String>,
+    pub include_full_transcript: bool,
+    pub include_native_mirror: bool,
+    pub snapshot_kind: Option<SnapshotKind>,
+    pub checkpoint_name: Option<String>,
+    pub force: bool,
+}
+
+/// Summary returned by an in-process ingestion pass.
+#[derive(Debug, Clone, Default)]
+pub struct IngestBatchSummary {
+    pub created: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub total_turns_added: usize,
+    pub total_artifacts_written: usize,
+    pub artifacts_skipped: usize,
+    pub dlp_findings_count: usize,
+    pub latest_snapshot_hash: Option<String>,
+    pub latest_session_slug: Option<String>,
+}
+
+/// Thread-safe in-process Huma v2 Engine shared via Tauri `AppState`.
+pub struct V2Engine {
+    paths: HumaPaths,
+    env_override: Option<AdapterEnv>,
+    db_slot: Mutex<Option<Arc<V2Database>>>,
+    cas_slot: Mutex<Option<Arc<LocalCasStore>>>,
+    clock_slot: Mutex<Option<Arc<HlcClock>>>,
+    dlp_scanner: Arc<DefaultDlpScanner>,
+}
+
+impl V2Engine {
+    pub fn new(paths: HumaPaths) -> Self {
+        Self {
+            paths,
+            env_override: None,
+            db_slot: Mutex::new(None),
+            cas_slot: Mutex::new(None),
+            clock_slot: Mutex::new(None),
+            dlp_scanner: Arc::new(DefaultDlpScanner::new()),
+        }
+    }
+
+    pub fn with_adapter_env(paths: HumaPaths, env: AdapterEnv) -> Self {
+        Self {
+            paths,
+            env_override: Some(env),
+            db_slot: Mutex::new(None),
+            cas_slot: Mutex::new(None),
+            clock_slot: Mutex::new(None),
+            dlp_scanner: Arc::new(DefaultDlpScanner::new()),
+        }
+    }
+
+    pub fn paths(&self) -> &HumaPaths {
+        &self.paths
+    }
+
+    pub fn adapter_env(&self) -> AdapterEnv {
+        self.env_override
+            .clone()
+            .unwrap_or_else(AdapterEnv::current)
+    }
+
+    pub fn adapter_registry(&self) -> AdapterRegistry {
+        AdapterRegistry::with_all_defaults(self.adapter_env())
+    }
+
+    pub fn dlp_scanner(&self) -> &Arc<DefaultDlpScanner> {
+        &self.dlp_scanner
+    }
+
+    pub fn resolve_device_id(&self) -> String {
+        if self.paths.config_path.is_file() {
+            if let Ok(root) = read_json_object(&self.paths.config_path) {
+                if let Some(id) = root
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return sanitize_device_id(id);
+                }
+            }
+        }
+        default_device_id()
+    }
+
+    pub fn resolve_device_name(&self) -> String {
+        if self.paths.config_path.is_file() {
+            if let Ok(root) = read_json_object(&self.paths.config_path) {
+                if let Some(name) = root
+                    .get("deviceName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return name.to_string();
+                }
+            }
+        }
+        default_device_name()
+    }
+
+    pub fn resolve_dlp_policy(&self) -> DlpPolicy {
+        if self.paths.config_path.is_file() {
+            if let Ok(root) = read_json_object(&self.paths.config_path) {
+                if let Some(val) = root.get("dlpPolicy") {
+                    if let Ok(policy) = serde_json::from_value::<DlpPolicy>(val.clone()) {
+                        return policy;
+                    }
+                }
+            }
+        }
+        DlpPolicy::default()
+    }
+
+    /// Opens (and caches) `V2Database`, `LocalCasStore`, and `HlcClock` under `~/.huma/v2/`.
+    /// Requires Huma to be initialized unless `create_if_missing == true`.
+    pub fn open_store_inner(
+        &self,
+        create_if_missing: bool,
+    ) -> IpcResult<(Arc<V2Database>, Arc<LocalCasStore>, Arc<HlcClock>)> {
+        if !create_if_missing && !self.paths.is_initialized() {
+            return Err(IpcError::not_initialized(
+                &self.paths.home.to_string_lossy(),
+            ));
+        }
+
+        let db = {
+            let mut guard = self
+                .db_slot
+                .lock()
+                .map_err(|_| IpcError::internal("V2Database mutex poisoned"))?;
+            if let Some(existing) = guard.as_ref() {
+                // Re-open if underlying db file was deleted (e.g., reset/tests)
+                if self.paths.v2_db_path.is_file() {
+                    Arc::clone(existing)
+                } else {
+                    let reopened = Arc::new(
+                        V2Database::open(&self.paths.v2_db_path).map_err(map_core_err)?,
+                    );
+                    *guard = Some(Arc::clone(&reopened));
+                    reopened
+                }
+            } else {
+                fs::create_dir_all(&self.paths.v2_home).map_err(|e| {
+                    IpcError::io(
+                        format!(
+                            "Failed to create v2 store directory {}",
+                            self.paths.v2_home.display()
+                        ),
+                        e,
+                    )
+                })?;
+                let opened = Arc::new(
+                    V2Database::open(&self.paths.v2_db_path).map_err(map_core_err)?,
+                );
+                *guard = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+
+        let cas = {
+            let mut guard = self
+                .cas_slot
+                .lock()
+                .map_err(|_| IpcError::internal("LocalCasStore mutex poisoned"))?;
+            if let Some(existing) = guard.as_ref() {
+                if self.paths.v2_home.join("objects").is_dir() {
+                    Arc::clone(existing)
+                } else {
+                    let reopened =
+                        Arc::new(LocalCasStore::open(&self.paths.v2_home).map_err(map_core_err)?);
+                    *guard = Some(Arc::clone(&reopened));
+                    reopened
+                }
+            } else {
+                let opened =
+                    Arc::new(LocalCasStore::open(&self.paths.v2_home).map_err(map_core_err)?);
+                *guard = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+
+        let clock = {
+            let mut guard = self
+                .clock_slot
+                .lock()
+                .map_err(|_| IpcError::internal("HlcClock mutex poisoned"))?;
+            if let Some(existing) = guard.as_ref() {
+                Arc::clone(existing)
+            } else {
+                let device_id = self.resolve_device_id();
+                let created = Arc::new(HlcClock::for_device(&device_id));
+                *guard = Some(Arc::clone(&created));
+                created
+            }
+        };
+
+        Ok((db, cas, clock))
+    }
+
+    pub fn open_store(&self) -> IpcResult<(Arc<V2Database>, Arc<LocalCasStore>, Arc<HlcClock>)> {
+        self.open_store_inner(false)
+    }
+
+    /// Initializes `~/.huma/v2/index.db`, `LocalCasStore`, and `~/.huma/config.json` in pure Rust.
+    pub async fn init_huma(
+        &self,
+        default_branch: Option<&str>,
+        device_id: Option<&str>,
+        device_name: Option<&str>,
+    ) -> IpcResult<InitHumaResponse> {
+        let already_initialized = self.paths.is_initialized();
+
+        fs::create_dir_all(&self.paths.home).map_err(|e| {
+            IpcError::io(
+                format!("Failed to create Huma home {}", self.paths.home.display()),
+                e,
+            )
+        })?;
+        fs::create_dir_all(&self.paths.v2_home).map_err(|e| {
+            IpcError::io(
+                format!(
+                    "Failed to create Huma v2 directory {}",
+                    self.paths.v2_home.display()
+                ),
+                e,
+            )
+        })?;
+
+        let (db, _cas, _clock) = self.open_store_inner(true)?;
+
+        // Detect available harnesses in pure Rust via AdapterRegistry
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let detections = registry.detect_all(&env).await;
+
+        let now = now_iso_string();
+        let mut root = if self.paths.config_path.is_file() {
+            read_json_object(&self.paths.config_path).unwrap_or_default()
+        } else {
+            Map::new()
+        };
+
+        root.entry("schemaVersion".to_string())
+            .or_insert_with(|| json!(2));
+
+        if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = sanitize_device_id(id);
+            root.insert("deviceId".to_string(), Value::String(clean));
+        } else if root
+            .get("deviceId")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            root.insert("deviceId".to_string(), Value::String(default_device_id()));
+        }
+
+        if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
+            root.insert("deviceName".to_string(), Value::String(name.to_string()));
+        } else if root
+            .get("deviceName")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            root.insert(
+                "deviceName".to_string(),
+                Value::String(default_device_name()),
+            );
+        }
+
+        if let Some(branch) = default_branch.map(str::trim).filter(|s| !s.is_empty()) {
+            root.insert(
+                "defaultBranch".to_string(),
+                Value::String(branch.to_string()),
+            );
+        } else {
+            root.entry("defaultBranch".to_string())
+                .or_insert_with(|| json!("main"));
+        }
+
+        root.entry("autoSync".to_string())
+            .or_insert_with(|| json!(true));
+        root.entry("defaultRemote".to_string())
+            .or_insert(Value::Null);
+        root.entry("remotes".to_string())
+            .or_insert_with(|| json!({}));
+        root.entry("idleSeconds".to_string())
+            .or_insert_with(|| json!(180));
+        root.entry("intervalSeconds".to_string())
+            .or_insert_with(|| json!(300));
+        root.entry("resourceProfile".to_string())
+            .or_insert_with(|| json!("balanced"));
+        root.entry("createdAt".to_string())
+            .or_insert_with(|| Value::String(now.clone()));
+
+        let mut harnesses_map = root
+            .get("harnesses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for det in &detections {
+            let key = det.harness.as_str().to_string();
+            let existing_enabled = harnesses_map
+                .get(&key)
+                .and_then(|v| v.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if det.detected || harnesses_map.contains_key(&key) {
+                harnesses_map.insert(
+                    key,
+                    json!({
+                        "detected": det.detected,
+                        "enabled": existing_enabled,
+                        "dataDir": det.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                        "detectedAt": now,
+                    }),
+                );
+            }
+        }
+        root.insert("harnesses".to_string(), Value::Object(harnesses_map));
+        root.insert("updatedAt".to_string(), Value::String(now));
+
+        write_json_atomic(&self.paths.config_path, &Value::Object(root), 0o644)?;
+
+        // Refresh HLC clock with finalized deviceId
+        if let Ok(mut guard) = self.clock_slot.lock() {
+            let dev_id = self.resolve_device_id();
+            *guard = Some(Arc::new(HlcClock::for_device(&dev_id)));
+        }
+
+        let head_commit = latest_snapshot_hash(&db);
+        let config = load_config(&self.paths)?;
+
+        Ok(InitHumaResponse {
+            already_initialized,
+            config,
+            head_commit,
+        })
+    }
+
+    /// Detects all 33+ harnesses directly via `AdapterRegistry::with_all_defaults`, merging user
+    /// `enabled` overrides from `config.json`.
+    pub async fn detect_harnesses(&self) -> DetectHarnessesResponse {
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let detections = registry.detect_all(&env).await;
+
+        let config_harnesses: Map<String, Value> = self
+            .paths
+            .config_path
+            .is_file()
+            .then(|| read_json_object(&self.paths.config_path).ok())
+            .flatten()
+            .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
+
+        let items = detections
+            .into_iter()
+            .map(|det| {
+                let id = det.harness.as_str().to_string();
+                let enabled = config_harnesses
+                    .get(&id)
+                    .and_then(|v| v.get("enabled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                HarnessDetectionItem {
+                    harness: id,
+                    display_name: det.display_name,
+                    detected: det.detected,
+                    enabled,
+                    data_dir: det.data_dir.map(|p| p.to_string_lossy().into_owned()),
+                }
+            })
+            .collect();
+
+        DetectHarnessesResponse { harnesses: items }
+    }
+
+    /// Returns the set of harnesses NOT explicitly disabled (`enabled: false`) in `config.json`.
+    pub fn enabled_harness_set(&self) -> HashSet<HarnessId> {
+        let config_harnesses: Map<String, Value> = self
+            .paths
+            .config_path
+            .is_file()
+            .then(|| read_json_object(&self.paths.config_path).ok())
+            .flatten()
+            .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
+
+        let mut enabled_set = HashSet::new();
+        for id in self.adapter_registry().ids() {
+            let enabled = config_harnesses
+                .get(id.as_str())
+                .and_then(|v| v.get("enabled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if enabled {
+                enabled_set.insert(id);
+            }
+        }
+        enabled_set
+    }
+
+    /// Lists live sessions from enabled adapters directly in pure Rust.
+    pub async fn list_live_sessions(
+        &self,
+        harness_filter: Option<HarnessId>,
+        include_subagents: bool,
+    ) -> Vec<LiveSessionSummary> {
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let enabled = self.enabled_harness_set();
+
+        let filter = ListFilter {
+            env: Some(env),
+            project_path: None,
+            include_subagents,
+            limit: None,
+            modified_after_ms: None,
+        };
+
+        let mut all_live = Vec::new();
+        for adapter in registry.list() {
+            let hid = adapter.id();
+            if let Some(want) = harness_filter {
+                if hid != want {
+                    continue;
+                }
+            } else if !enabled.contains(&hid) {
+                continue;
+            }
+            if let Ok(mut items) = adapter.list_sessions(&filter).await {
+                all_live.append(&mut items);
+            }
+        }
+
+        all_live.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        all_live
+    }
+
+    /// Returns fast pure-Rust repository status directly from SQLite `index.db` (plus optional live scan).
+    pub async fn get_status(&self, include_live: bool) -> IpcResult<StatusResponse> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let config = read_json_object(&self.paths.config_path)?;
+        let device_id = self.resolve_device_id();
+        let default_branch = config
+            .get("defaultBranch")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        let default_remote = config
+            .get("defaultRemote")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let harnesses = config
+            .get("harnesses")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let projects = db.list_projects(None).map_err(map_core_err)?;
+        let total_sessions = db.count_sessions(None).map_err(map_core_err)?;
+        let head_commit = latest_snapshot_hash(&db);
+        let head_short_sha = head_commit
+            .as_deref()
+            .map(|sha| sha.chars().take(7).collect::<String>());
+
+        let pending_count = match default_remote.as_deref() {
+            Some(remote) => db
+                .list_pending_outbox_events(remote, false, 10_000)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0),
+            None => db
+                .list_all_outbox_events(10_000)
+                .map(|v| v.len() as u64)
+                .unwrap_or(0),
+        };
+
+        let live_sessions_count = if include_live {
+            self.list_live_sessions(None, false).await.len() as u64
+        } else {
+            0
+        };
+
+        Ok(StatusResponse {
+            huma_home: self.paths.home.to_string_lossy().into_owned(),
+            device_id,
+            branch: Some(default_branch),
+            head_commit,
+            head_short_sha,
+            is_clean: pending_count == 0,
+            total_projects: projects.len() as u64,
+            total_sessions,
+            pending_files_count: pending_count,
+            detected_harnesses: harnesses,
+            live_sessions_count,
+        })
+    }
+
+    /// Lists projects directly from SQLite `V2Database` enriched with local device paths.
+    pub fn list_projects_sync(&self) -> IpcResult<Vec<ProjectSummary>> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let projects = db.list_projects(None).map_err(map_core_err)?;
+        let device_paths = read_device_paths_map(&self.paths);
+
+        let mut out = Vec::with_capacity(projects.len());
+        for project in projects {
+            let pid = project.project_id.as_str().to_string();
+            let session_count = db
+                .count_sessions(Some(&project.project_id))
+                .unwrap_or(0) as usize;
+            let local_paths = device_paths.get(&pid).cloned().unwrap_or_default();
+            out.push(ProjectSummary {
+                meta: project_to_legacy_meta(&project),
+                session_count,
+                local_paths,
+            });
+        }
+        out.sort_by(|a, b| {
+            let fa = a
+                .meta
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let fb = b
+                .meta
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            fa.cmp(fb)
+        });
+        Ok(out)
+    }
+
+    /// Lists all tracked v2 sessions (with multi-head `heads`, `dlpRedactionsCount`,
+    /// `hasUnhydratedMirror`) and optional live harness sessions overlay.
+    pub async fn list_sessions(
+        &self,
+        project_fingerprint: Option<&str>,
+        harness: Option<&str>,
+        include_live: bool,
+        include_subagents: bool,
+    ) -> IpcResult<ListSessionsResponse> {
+        let (db, _cas, _clock) = self.open_store()?;
+
+        let project_filter = match project_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fp) => Some(
+                ProjectId::new(fp)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid projectFingerprint: {e}")))?,
+            ),
+            None => None,
+        };
+        let harness_filter = match harness.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => Some(
+                HarnessId::from_str(h)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid harness: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let projects_list = db.list_projects(None).map_err(map_core_err)?;
+        let project_map: HashMap<String, Project> = projects_list
+            .iter()
+            .map(|p| (p.project_id.as_str().to_string(), p.clone()))
+            .collect();
+        let device_paths = read_device_paths_map(&self.paths);
+
+        let mut projects = Vec::with_capacity(projects_list.len());
+        for project in &projects_list {
+            let pid = project.project_id.as_str().to_string();
+            let session_count = db
+                .count_sessions(Some(&project.project_id))
+                .unwrap_or(0) as usize;
+            let local_paths = device_paths.get(&pid).cloned().unwrap_or_default();
+            projects.push(ProjectSummary {
+                meta: project_to_legacy_meta(project),
+                session_count,
+                local_paths,
+            });
+        }
+        projects.sort_by(|a, b| {
+            let fa = a
+                .meta
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let fb = b
+                .meta
+                .get("fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            fa.cmp(fb)
+        });
+
+        let session_items = db
+            .list_sessions(&SessionListFilter {
+                org_id: None,
+                project_id: project_filter.clone(),
+                harness: harness_filter,
+                include_archived: true,
+                limit: 2_000,
+                offset: 0,
+            })
+            .map_err(map_core_err)?;
+
+        let mut sessions = Vec::with_capacity(session_items.len());
+        for item in session_items {
+            let sid = item.session.session_id;
+            let heads = db.list_heads(sid).unwrap_or_default();
+            let tags = db.list_active_session_tags(sid).unwrap_or_default();
+            let dlp_events = db.list_dlp_audit_events(sid).unwrap_or_default();
+            let dlp_redactions_count: u64 = dlp_events
+                .iter()
+                .map(|ev| u64::from(ev.match_count.max(1)))
+                .sum();
+            let has_unhydrated_mirror = heads.iter().any(|h| {
+                h.has_native_mirror && !h.native_mirror_hydrated && !h.native_mirror_redacted
+            });
+
+            let head_summaries: Vec<SessionHeadSummary> =
+                heads.iter().map(session_head_to_summary).collect();
+            let primary_head = pick_primary_head(&heads);
+            let artifact_count: u64 = primary_head
+                .map(|h| h.artifact_count)
+                .unwrap_or_else(|| heads.iter().map(|h| h.artifact_count).max().unwrap_or(0));
+            let merge_count = heads
+                .iter()
+                .filter(|h| {
+                    h.forked_from
+                        .as_ref()
+                        .is_some_and(|f| f.reason == ForkReason::Synthesize)
+                        || h.status == HeadStatus::Synthesized
+                })
+                .count();
+            let turn_count = primary_head
+                .map(|h| h.turn_count)
+                .unwrap_or(item.total_turn_count);
+            let last_turn_at = heads
+                .iter()
+                .filter_map(|h| h.last_turn_at.as_deref())
+                .max()
+                .map(ToString::to_string)
+                .or(item.latest_activity_at.clone());
+
+            let proj_fp = item.session.project_id.as_str().to_string();
+            let proj_name = project_map
+                .get(&proj_fp)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| proj_fp.clone());
+
+            let meta = session_to_legacy_meta(&item.session, primary_head, &tags);
+
+            sessions.push(json!({
+                "projectFingerprint": proj_fp,
+                "projectName": proj_name,
+                "meta": meta,
+                "turnCount": turn_count,
+                "artifactCount": artifact_count,
+                "mergeCount": merge_count,
+                "lastTurnAt": last_turn_at,
+                "sessionId": sid.to_string(),
+                "headCount": head_summaries.len(),
+                "heads": head_summaries,
+                "dlpRedactionsCount": dlp_redactions_count,
+                "hasUnhydratedMirror": has_unhydrated_mirror,
+            }));
+        }
+
+        let mut live_sessions = Vec::new();
+        let mut untracked_live_sessions = Vec::new();
+
+        if include_live {
+            let env = self.adapter_env();
+            let resolve_opts = ResolveProjectOptions {
+                home_dir: Some(env.home_dir.to_string_lossy().into_owned()),
+                is_macos: env.is_macos,
+            };
+            let raw_live = self
+                .list_live_sessions(harness_filter, include_subagents)
+                .await;
+
+            for live in raw_live {
+                let identity = resolve_project_identity_with_options(
+                    live.project_path.as_deref(),
+                    &resolve_opts,
+                );
+                let live_fp = identity.project_id.as_str().to_string();
+                if let Some(ref want_fp) = project_filter {
+                    if want_fp.as_str() != live_fp {
+                        continue;
+                    }
+                }
+
+                let binding = db
+                    .find_binding(live.harness, &live.conversation_id)
+                    .ok()
+                    .flatten();
+
+                let (sync_state, tracked_slug, tracked_turn_count, tracked_updated_at) =
+                    if let Some(b) = binding {
+                        let sess = db.get_session(b.session_id).ok().flatten();
+                        let head = db.get_head(b.session_id, &b.head_id).ok().flatten();
+                        let slug = sess
+                            .as_ref()
+                            .map(|s| s.display_slug.clone())
+                            .or_else(|| Some(b.session_id.to_string()));
+                        let tracked_turns = head
+                            .as_ref()
+                            .map(|h| h.turn_count)
+                            .unwrap_or(b.last_ingested_turn_cnt);
+                        let tracked_upd = head
+                            .as_ref()
+                            .and_then(|h| h.last_turn_at.clone())
+                            .or_else(|| head.as_ref().map(|h| hlc_to_iso(h.updated_hlc)))
+                            .or(Some(b.bound_at.clone()));
+
+                        let is_modified = match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
+                            (Some(cur), Some(prev)) if cur > prev + 1000 => true,
+                            _ => live
+                                .step_count
+                                .is_some_and(|sc| sc > tracked_turns && sc > b.last_ingested_turn_cnt),
+                        };
+                        (
+                            if is_modified { "modified" } else { "synced" },
+                            slug,
+                            tracked_turns,
+                            tracked_upd,
+                        )
+                    } else {
+                        ("untracked", None, 0, None)
+                    };
+
+                let entry = json!({
+                    "summary": {
+                        "harness": live.harness.as_str(),
+                        "conversationId": live.conversation_id,
+                        "title": live.title,
+                        "projectPath": live.project_path,
+                        "workspacePaths": live.workspace_paths,
+                        "updatedAt": live.updated_at,
+                        "stepCount": live.step_count,
+                        "status": live.status,
+                        "harnessProjectId": live.harness_project_id,
+                        "parentConversationId": live.parent_conversation_id,
+                        "hasTranscript": live.has_transcript,
+                        "hasNativeStore": live.has_native_store,
+                    },
+                    "projectFingerprint": live_fp,
+                    "projectName": identity.name,
+                    "syncState": sync_state,
+                    "trackedSlug": tracked_slug,
+                    "trackedTurnCount": tracked_turn_count,
+                    "trackedUpdatedAt": tracked_updated_at,
+                });
+
+                if sync_state == "untracked" {
+                    untracked_live_sessions.push(entry.clone());
+                }
+                live_sessions.push(entry);
+            }
+        }
+
+        Ok(ListSessionsResponse {
+            projects,
+            sessions,
+            live_sessions,
+            untracked_live_sessions,
+        })
+    }
+
+    /// Loads detailed session state for a specific session and optional head (`headId`), including
+    /// all sibling `heads`, `dlpAuditEvents`, causal turns, artifacts, context, and snapshot history.
+    pub fn get_session_detail(
+        &self,
+        project_fingerprint: &str,
+        session_slug: &str,
+        session_id_opt: Option<&str>,
+        head_id_opt: Option<&str>,
+        _ref_name: Option<&str>,
+    ) -> IpcResult<SessionDetailResponse> {
+        let (db, cas, _clock) = self.open_store()?;
+        let session =
+            resolve_session(&db, session_id_opt, Some(project_fingerprint), Some(session_slug))?;
+        let sid = session.session_id;
+        let heads = db.list_heads(sid).map_err(map_core_err)?;
+        let tags = db.list_active_session_tags(sid).unwrap_or_default();
+        let dlp_audit_events: Vec<DlpAuditEventItem> = db
+            .list_dlp_audit_events(sid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(dlp_audit_to_dto)
+            .collect();
+
+        let active_head = if let Some(hid_raw) = head_id_opt.map(str::trim).filter(|s| !s.is_empty())
+        {
+            heads
+                .iter()
+                .find(|h| h.head_id.as_str() == hid_raw)
+                .ok_or_else(|| {
+                    IpcError::not_found(format!(
+                        "Head \"{hid_raw}\" not found on session \"{sid}\""
+                    ))
+                })?
+                .clone()
+        } else {
+            pick_primary_head(&heads)
+                .cloned()
+                .ok_or_else(|| IpcError::not_found(format!("Session \"{sid}\" has no heads")))?
+        };
+
+        let hydrated = hydrate_head_snapshot_with_options(
+            &db,
+            cas.as_ref(),
+            sid,
+            &active_head.head_id,
+            HydrateOptions {
+                allow_unhydrated_chunks: true,
+            },
+        )
+        .map_err(map_core_err)?;
+
+        let turns: Vec<Value> = hydrated
+            .turns
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| turn_to_frontend_value(t, (idx as u64) + 1))
+            .collect();
+
+        let artifacts: Vec<SessionArtifactEntry> = hydrated
+            .artifacts
+            .iter()
+            .filter(|a| a.artifact_kind != ArtifactKind::Context)
+            .map(|a| SessionArtifactEntry {
+                relative_name: a.relative_path.clone(),
+                is_blob_pointer: a.artifact_kind == ArtifactKind::NativeMirror || !a.hydrated,
+                size_bytes: a.size_bytes,
+                artifact_kind: Some(a.artifact_kind.as_str().to_string()),
+                hydrated: Some(a.hydrated),
+                dlp_status: Some(a.dlp_status.as_str().to_string()),
+                is_native_mirror: matches!(a.artifact_kind, ArtifactKind::NativeMirror),
+                dlp_redacted: matches!(
+                    a.dlp_status,
+                    DlpStatus::StrippedByPolicy | DlpStatus::Redacted
+                ),
+            })
+            .collect();
+
+        let context = hydrated.context_markdown.unwrap_or_default();
+
+        // Synthesize turns across the session serve as v2 merge/synthesis records
+        let merges: Vec<Value> = db
+            .list_turns_for_session(sid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| t.turn_type == TurnType::Synthesize)
+            .map(|t| {
+                json!({
+                    "schemaVersion": 2,
+                    "id": t.turn_hash.as_str(),
+                    "mergedAt": t.created_at,
+                    "baseCommit": t.parent_turn_ids.first().map(|h| h.as_str()).unwrap_or(""),
+                    "oursBranch": active_head.head_id.as_str(),
+                    "oursCommit": t.parent_turn_ids.first().map(|h| h.as_str()).unwrap_or(""),
+                    "theirsBranch": t.source_harness.as_str(),
+                    "theirsCommit": t.parent_turn_ids.get(1).map(|h| h.as_str()).unwrap_or(""),
+                    "strategy": "synthesize",
+                    "conflictsResolved": [],
+                    "summary": t.content,
+                })
+            })
+            .collect();
+
+        let snapshots = db
+            .list_snapshots_for_head(sid, &active_head.head_id, 100)
+            .unwrap_or_default();
+        let commits: Vec<GitLogEntry> = snapshots
+            .iter()
+            .map(|snap| snapshot_to_log_entry(snap, &session, &active_head))
+            .collect();
+
+        let head_summaries: Vec<SessionHeadSummary> =
+            heads.iter().map(session_head_to_summary).collect();
+        let meta = session_to_legacy_meta(&session, Some(&active_head), &tags);
+
+        Ok(SessionDetailResponse {
+            project_fingerprint: session.project_id.as_str().to_string(),
+            session_id: Some(sid.to_string()),
+            active_head_id: Some(active_head.head_id.as_str().to_string()),
+            heads: head_summaries,
+            dlp_audit_events,
+            meta,
+            turns,
+            artifacts,
+            context,
+            merges,
+            commits,
+        })
+    }
+
+    /// Ingests live sessions from enabled adapters directly into `V2Database` + `LocalCasStore`
+    /// using `exported_session_to_ingest_request` + `ingest_exported_session`.
+    pub async fn ingest_sessions(
+        &self,
+        params: IngestSessionsParams,
+    ) -> IpcResult<IngestBatchSummary> {
+        let (db, cas, clock) = self.open_store()?;
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let device_id = self.resolve_device_id();
+        let dlp_policy = self.resolve_dlp_policy();
+
+        let harness_filter = match params
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(h) => Some(
+                HarnessId::from_str(h)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid harness: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let live_list = self.list_live_sessions(harness_filter, false).await;
+        let resolve_opts = ResolveProjectOptions {
+            home_dir: Some(env.home_dir.to_string_lossy().into_owned()),
+            is_macos: env.is_macos,
+        };
+
+        let mut summary = IngestBatchSummary::default();
+        let mut device_paths_updates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for live in live_list {
+            let identity =
+                resolve_project_identity_with_options(live.project_path.as_deref(), &resolve_opts);
+            let live_fp = identity.project_id.as_str();
+
+            if let Some(want_fp) = params
+                .project_fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if live_fp != want_fp {
+                    continue;
+                }
+            }
+
+            let existing_binding = db
+                .find_binding(live.harness, &live.conversation_id)
+                .ok()
+                .flatten();
+
+            if let Some(want_slug) = params
+                .session_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let matches_conv = live.conversation_id == want_slug;
+                let matches_bound_slug = existing_binding.as_ref().is_some_and(|b| {
+                    b.session_id.to_string() == want_slug
+                        || db
+                            .get_session(b.session_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| s.display_slug == want_slug)
+                });
+                if !matches_conv && !matches_bound_slug {
+                    continue;
+                }
+            }
+
+            // Conservative mtime fast-skip unless explicitly forced or checkpoint requested
+            if !params.force && params.checkpoint_name.is_none() {
+                if let Some(ref b) = existing_binding {
+                    let unchanged_mtime = match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
+                        (Some(cur), Some(prev)) => cur <= prev,
+                        _ => false,
+                    };
+                    let unchanged_turns = live
+                        .step_count
+                        .is_none_or(|sc| sc <= b.last_ingested_turn_cnt);
+                    if unchanged_mtime && unchanged_turns {
+                        summary.unchanged += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(adapter) = registry.get(live.harness) else {
+                continue;
+            };
+
+            let export_opts = ExportOptions {
+                env: Some(env.clone()),
+                include_tool_results: true,
+                include_system_messages: true,
+                include_native_mirror: params.include_native_mirror,
+                include_full_transcript: params.include_full_transcript,
+                since_step_index: None,
+            };
+
+            let exported = match adapter.export_session(&live.conversation_id, &export_opts).await {
+                Ok(exp) => exp,
+                Err(_) => continue,
+            };
+
+            let mut bridge_opts = IngestBridgeOptions::for_device(&device_id)
+                .with_adapter_env(&env)
+                .with_project_identity(identity.clone())
+                .with_snapshot_kind(params.snapshot_kind.unwrap_or(SnapshotKind::HeadLatest));
+
+            if let Some(org_id) = crate::remotes::default_remote_org_id(&self.paths) {
+                bridge_opts = bridge_opts.with_org_id(org_id);
+            }
+            if let Some(mtime) = live.updated_mtime_ms {
+                bridge_opts = bridge_opts.with_source_mtime_ms(mtime);
+            }
+            if let Some(ref cp) = params.checkpoint_name {
+                bridge_opts = bridge_opts.with_checkpoint_name(cp.clone());
+            }
+
+            let ingest_req = exported_session_to_ingest_request(&exported, &bridge_opts);
+            let outcome = ingest_exported_session(
+                &ingest_req,
+                &db,
+                cas.as_ref(),
+                &clock,
+                self.dlp_scanner.as_ref(),
+                &dlp_policy,
+            )
+            .map_err(map_core_err)?;
+
+            if outcome.created_new_session {
+                summary.created += 1;
+            } else if outcome.turns_added > 0
+                || outcome.artifacts_stored > 0
+                || params.checkpoint_name.is_some()
+            {
+                summary.updated += 1;
+            } else {
+                summary.unchanged += 1;
+            }
+
+            summary.total_turns_added += outcome.turns_added;
+            summary.total_artifacts_written += outcome.artifacts_stored;
+            summary.dlp_findings_count += outcome.dlp_findings_count;
+            summary.latest_snapshot_hash = Some(outcome.snapshot_hash.to_string());
+            if let Ok(Some(sess)) = db.get_session(outcome.session_id) {
+                summary.latest_session_slug = Some(sess.display_slug);
+            }
+
+            // Record non-TCC local project path into local-only device-paths.json
+            if let Some(ref proj_path) = live.project_path {
+                let home_str = env.home_dir.to_string_lossy();
+                if !is_macos_tcc_protected_path_for(proj_path, Some(&home_str), env.is_macos) {
+                    device_paths_updates
+                        .entry(outcome.project_id.as_str().to_string())
+                        .or_default()
+                        .insert(proj_path.clone());
+                }
+            }
+        }
+
+        if !device_paths_updates.is_empty() {
+            let _ = merge_device_paths(&self.paths, &device_paths_updates);
+        }
+
+        Ok(summary)
+    }
+
+    /// Executes `snapshot_now` in pure Rust and returns the exact `SnapshotResult` JSON contract.
+    pub async fn snapshot_now(&self, params: IngestSessionsParams) -> IpcResult<Value> {
+        let config = load_config(&self.paths)?;
+        let branch = config
+            .get("defaultBranch")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        let msg = params
+            .message
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Snapshot captured by Huma v2".to_string());
+
+        let batch = self.ingest_sessions(params).await?;
+        let committed = batch.created > 0 || batch.updated > 0 || batch.total_turns_added > 0;
+        let sha = batch.latest_snapshot_hash.clone();
+        let short_sha = sha
+            .as_deref()
+            .map(|s| s.chars().take(7).collect::<String>());
+
+        Ok(json!({
+            "committed": committed,
+            "reason": if committed { Value::Null } else { json!("No new session changes detected") },
+            "sha": sha,
+            "shortSha": short_sha,
+            "branch": branch,
+            "message": msg,
+            "filesCommitted": batch.total_turns_added + batch.total_artifacts_written,
+            "ingestion": {
+                "created": batch.created,
+                "updated": batch.updated,
+                "unchanged": batch.unchanged,
+                "totalTurnsAdded": batch.total_turns_added,
+                "totalArtifactsWritten": batch.total_artifacts_written,
+                "artifactsSkipped": batch.artifacts_skipped,
+            }
+        }))
+    }
+
+    /// Instant SQLite FTS5 (+ short CJK LIKE fallback) full-text search across sessions and turns.
+    pub fn search_sessions(
+        &self,
+        query: &str,
+        project_fingerprint: Option<&str>,
+        harness: Option<&str>,
+        limit: usize,
+    ) -> IpcResult<SearchSessionsResult> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let started = Instant::now();
+        let effective_limit = limit.clamp(1, 200);
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(SearchSessionsResult {
+                query: String::new(),
+                duration_ms: 0,
+                session_hits: Vec::new(),
+                turn_hits: Vec::new(),
+            });
+        }
+
+        let want_fp = project_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let want_harness = match harness.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => Some(
+                HarnessId::from_str(h)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid harness: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let fetch_limit = if want_fp.is_some() || want_harness.is_some() {
+            effective_limit.saturating_mul(4).min(400)
+        } else {
+            effective_limit
+        };
+
+        let raw = db
+            .search_sessions_and_turns(trimmed, fetch_limit)
+            .map_err(map_core_err)?;
+
+        let mut session_project_cache: HashMap<SessionId, String> = HashMap::new();
+        let mut session_hits = Vec::new();
+        for hit in raw.sessions {
+            session_project_cache.insert(hit.session_id, hit.project_id.as_str().to_string());
+            if let Some(fp) = want_fp {
+                if hit.project_id.as_str() != fp {
+                    continue;
+                }
+            }
+            if let Some(h) = want_harness {
+                if hit.origin_harness != h {
+                    continue;
+                }
+            }
+            let snippet = format!("{} ({})", hit.title, hit.display_slug);
+            session_hits.push(SearchSessionHit {
+                session_id: hit.session_id.to_string(),
+                project_fingerprint: hit.project_id.as_str().to_string(),
+                title: hit.title,
+                display_slug: hit.display_slug,
+                snippet,
+            });
+            if session_hits.len() >= effective_limit {
+                break;
+            }
+        }
+
+        let mut turn_hits = Vec::new();
+        for hit in raw.turns {
+            if let Some(h) = want_harness {
+                if hit.source_harness != h {
+                    continue;
+                }
+            }
+            if let Some(fp) = want_fp {
+                let proj_fp = if let Some(cached) = session_project_cache.get(&hit.session_id) {
+                    cached.clone()
+                } else {
+                    let fetched = db
+                        .get_session(hit.session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.project_id.as_str().to_string())
+                        .unwrap_or_default();
+                    session_project_cache.insert(hit.session_id, fetched.clone());
+                    fetched
+                };
+                if proj_fp != fp {
+                    continue;
+                }
+            }
+            turn_hits.push(SearchTurnHit {
+                turn_hash: hit.turn_hash.to_string(),
+                session_id: hit.session_id.to_string(),
+                role: hit.role.as_str().to_string(),
+                snippet: hit.content_preview,
+                created_at: hit.created_at,
+            });
+            if turn_hits.len() >= effective_limit {
+                break;
+            }
+        }
+
+        Ok(SearchSessionsResult {
+            query: trimmed.to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            session_hits,
+            turn_hits,
+        })
+    }
+
+    /// Combines local SQLite FTS5 search with Mode B Enterprise KMS server-side global search
+    /// (`GET /v2/search`) when the target/default remote is a `"huma-server"` configured for
+    /// `enterprise-kms`. Zero-Knowledge E2EE remotes never transmit search queries to the server.
+    pub async fn search_sessions_with_enterprise(
+        &self,
+        query: &str,
+        project_fingerprint: Option<&str>,
+        harness: Option<&str>,
+        limit: usize,
+        remote_name: Option<&str>,
+    ) -> IpcResult<SearchSessionsResult> {
+        let started = Instant::now();
+        let mut local = self.search_sessions(query, project_fingerprint, harness, limit)?;
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(local);
+        }
+
+        let effective_limit = limit.clamp(1, 200);
+        let want_harness = harness
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| {
+                HarnessId::from_str(h)
+                    .map(|id| id.as_str().to_string())
+                    .unwrap_or_else(|_| h.to_string())
+            });
+
+        if let Ok(Some((_rname, catalog, true))) =
+            crate::remotes::build_mode_b_search_catalog(&self.paths, self, remote_name)
+        {
+            if let Ok(remote_res) = catalog
+                .search_server(trimmed, project_fingerprint, Some(effective_limit))
+                .await
+            {
+                let mut seen_sessions: HashSet<String> = local
+                    .session_hits
+                    .iter()
+                    .map(|h| h.session_id.clone())
+                    .collect();
+                for hit in remote_res.sessions {
+                    if local.session_hits.len() >= effective_limit {
+                        break;
+                    }
+                    if let Some(ref h) = want_harness {
+                        if hit.origin_harness != *h {
+                            continue;
+                        }
+                    }
+                    let sid = hit.session_id.to_string();
+                    if seen_sessions.insert(sid.clone()) {
+                        let snippet = format!("{} ({})", hit.title, hit.display_slug);
+                        local.session_hits.push(SearchSessionHit {
+                            session_id: sid,
+                            project_fingerprint: hit.project_id.as_str().to_string(),
+                            title: hit.title,
+                            display_slug: hit.display_slug,
+                            snippet,
+                        });
+                    }
+                }
+
+                let mut seen_turns: HashSet<String> = local
+                    .turn_hits
+                    .iter()
+                    .map(|h| h.turn_hash.clone())
+                    .collect();
+                for hit in remote_res.turns {
+                    if local.turn_hits.len() >= effective_limit {
+                        break;
+                    }
+                    if let Some(ref h) = want_harness {
+                        if hit.source_harness != *h {
+                            continue;
+                        }
+                    }
+                    let th = hit.turn_hash.to_string();
+                    if seen_turns.insert(th.clone()) {
+                        local.turn_hits.push(SearchTurnHit {
+                            turn_hash: th,
+                            session_id: hit.session_id.to_string(),
+                            role: hit.role,
+                            snippet: hit.content_preview,
+                            created_at: hit.created_at,
+                        });
+                    }
+                }
+            }
+        }
+
+        local.duration_ms = started.elapsed().as_millis() as u64;
+        Ok(local)
+    }
+
+    /// Queries DLP audit events for a specific session/head or globally across all sessions.
+    pub fn get_dlp_audit(
+        &self,
+        session_id_opt: Option<&str>,
+        head_id_opt: Option<&str>,
+        limit: usize,
+    ) -> IpcResult<Vec<DlpAuditEventItem>> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let effective_limit = limit.clamp(1, 500);
+        let head_filter = head_id_opt.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(sid_raw) = session_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            let sid = SessionId::from_str(sid_raw)
+                .map_err(|e| IpcError::invalid_input(format!("Invalid sessionId: {e}")))?;
+            let events = db.list_dlp_audit_events(sid).map_err(map_core_err)?;
+            return Ok(events
+                .into_iter()
+                .filter(|ev| head_filter.is_none_or(|hf| ev.head_id.as_str() == hf))
+                .take(effective_limit)
+                .map(dlp_audit_to_dto)
+                .collect());
+        }
+
+        let events = db
+            .with_raw_connection(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, head_id, target_kind, target_ref, rule_id,
+                            action_taken, match_count, created_at
+                     FROM dlp_audit_events
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT ?1",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![effective_limit as i64])?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let head_id: String = row.get(2)?;
+                    if head_filter.is_some_and(|hf| hf != head_id) {
+                        continue;
+                    }
+                    let row_id: i64 = row.get(0)?;
+                    out.push(DlpAuditEventItem {
+                        id: row_id.to_string(),
+                        session_id: row.get(1)?,
+                        head_id,
+                        target_kind: row.get(3)?,
+                        target_ref: row.get(4)?,
+                        rule_id: row.get(5)?,
+                        action_taken: row.get(6)?,
+                        match_count: row.get::<_, i64>(7)?.max(0) as u32,
+                        created_at: row.get(8)?,
+                    });
+                }
+                Ok(out)
+            })
+            .map_err(map_core_err)?;
+
+        Ok(events)
+    }
+
+    /// Explicitly synthesizes `>= 2` heads of a session into a new continuation head with a
+    /// multi-parent `TurnType::Synthesize` DAG node.
+    pub fn synthesize_heads(
+        &self,
+        session_id: &str,
+        source_head_ids: Vec<String>,
+        title: Option<String>,
+        summary: Option<String>,
+        target_harness: Option<String>,
+    ) -> IpcResult<SynthesizeHeadsResult> {
+        let (db, cas, clock) = self.open_store()?;
+        let sid = SessionId::from_str(session_id.trim())
+            .map_err(|e| IpcError::invalid_input(format!("Invalid sessionId: {e}")))?;
+
+        let session = db
+            .get_session(sid)
+            .map_err(map_core_err)?
+            .ok_or_else(|| IpcError::not_found(format!("Session not found: {sid}")))?;
+
+        if source_head_ids.len() < 2 {
+            return Err(IpcError::invalid_input(
+                "At least 2 source head IDs are required to synthesize.",
+            ));
+        }
+
+        let parsed_heads: Vec<HeadId> = source_head_ids
+            .iter()
+            .map(|h| {
+                HeadId::parse(h.trim())
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid headId \"{h}\": {e}")))
+            })
+            .collect::<IpcResult<Vec<_>>>()?;
+
+        let harness = match target_harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(h) => HarnessId::from_str(h)
+                .map_err(|e| IpcError::invalid_input(format!("Invalid targetHarness: {e}")))?,
+            None => db
+                .get_head(sid, &parsed_heads[0])
+                .ok()
+                .flatten()
+                .map(|h| h.harness)
+                .unwrap_or(session.origin_harness),
+        };
+
+        let clean_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let clean_summary = summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let content = match (&clean_title, &clean_summary) {
+            (Some(t), Some(s)) => format!("# {t}\n\n{s}"),
+            (Some(t), None) => format!("# {t}\n\nSynthesized {} heads.", parsed_heads.len()),
+            (None, Some(s)) => s.clone(),
+            (None, None) => format!(
+                "Synthesized {} heads into a unified continuation.",
+                parsed_heads.len()
+            ),
+        };
+
+        let branch_name = clean_title.as_deref().map(|t| {
+            let slug = huma_core::ids::display_slugify(t, "synth", 24);
+            format!("synth-{slug}")
+        });
+
+        let dlp_policy = self.resolve_dlp_policy();
+        let req = SynthesizeRequest {
+            session_id: sid,
+            source_head_ids: parsed_heads,
+            device_id: self.resolve_device_id(),
+            owner_actor_id: None,
+            harness,
+            branch_name,
+            content,
+            note_summary: clean_summary.or(clean_title),
+            model: None,
+            created_at: None,
+            mark_sources_synthesized: false,
+        };
+
+        let outcome = core_synthesize_heads(
+            &req,
+            &db,
+            cas.as_ref(),
+            &clock,
+            self.dlp_scanner.as_ref(),
+            &dlp_policy,
+        )
+        .map_err(map_core_err)?;
+
+        Ok(SynthesizeHeadsResult {
+            session_id: sid.to_string(),
+            new_head_id: outcome.head.head_id.as_str().to_string(),
+            turn_hash: outcome.synthesize_turn.turn_hash.to_string(),
+            snapshot_hash: outcome.snapshot.snapshot_hash.to_string(),
+        })
+    }
+
+    /// Lazily hydrates a head's missing chunks on demand from a Mode A or Mode B (`huma-server`)
+    /// remote (or confirms local hydration when all chunks are already cached).
+    pub async fn hydrate_head(
+        &self,
+        session_id: &str,
+        head_id: &str,
+        remote_name: Option<&str>,
+    ) -> IpcResult<HydrateHeadResult> {
+        let (db, cas, _clock) = self.open_store()?;
+        let sid = SessionId::from_str(session_id.trim())
+            .map_err(|e| IpcError::invalid_input(format!("Invalid sessionId: {e}")))?;
+        let hid = HeadId::parse(head_id.trim())
+            .map_err(|e| IpcError::invalid_input(format!("Invalid headId: {e}")))?;
+
+        let head = db
+            .get_head(sid, &hid)
+            .map_err(map_core_err)?
+            .ok_or_else(|| IpcError::not_found(format!("Head not found: {sid}/{hid}")))?;
+
+        // Check if all required chunks are already present locally in CAS
+        let missing_local_chunks = count_missing_local_chunks(&db, &cas, &head)?;
+        if missing_local_chunks == 0 {
+            if head.has_native_mirror && !head.native_mirror_hydrated && !head.native_mirror_redacted
+            {
+                let mut updated = head.clone();
+                updated.native_mirror_hydrated = true;
+                let _ = db.upsert_head(&updated);
+            }
+            return Ok(HydrateHeadResult {
+                session_id: sid.to_string(),
+                head_id: hid.as_str().to_string(),
+                chunks_downloaded: 0,
+                bytes_downloaded: 0,
+                hydrated: true,
+            });
+        }
+
+        let report = if crate::remotes::is_mode_b_remote(&self.paths, remote_name)? {
+            let session_project_id = db
+                .get_session(sid)
+                .ok()
+                .flatten()
+                .map(|s| s.project_id.to_string());
+            let (_resolved_name, sync_engine, _hydration_mode) =
+                crate::remotes::build_mode_b_engine(
+                    &self.paths,
+                    self,
+                    remote_name,
+                    session_project_id.as_deref(),
+                )
+                .await?;
+            sync_engine
+                .hydrate_head(&db, &cas, sid, &hid)
+                .await
+                .map_err(|e| {
+                    IpcError::with_detail(
+                        "HYDRATE_ERROR",
+                        "Failed to hydrate head chunks via Mode B presigned GET",
+                        e.to_string(),
+                    )
+                })?
+        } else {
+            let (resolved_name, sync_engine, _hydration_mode) =
+                crate::remotes::build_mode_a_engine(&self.paths, remote_name).await?;
+            sync_engine
+                .hydrate_head_on_demand(&db, &cas, &resolved_name, sid, &hid)
+                .await
+                .map_err(|e| {
+                    IpcError::with_detail(
+                        "HYDRATE_ERROR",
+                        "Failed to hydrate head chunks",
+                        e.to_string(),
+                    )
+                })?
+        };
+
+        Ok(HydrateHeadResult {
+            session_id: sid.to_string(),
+            head_id: hid.as_str().to_string(),
+            chunks_downloaded: report.chunks_fetched,
+            bytes_downloaded: report.bytes_fetched,
+            hydrated: report.native_mirror_hydrated
+                || count_missing_local_chunks(&db, &cas, &head).unwrap_or(1) == 0,
+        })
+    }
+
+    /// Restores a session head into a local harness with multi-head coexistence (UUIDv5 anti-overwrite
+    /// routing + automatic lazy hydration + Pi multi-head tree restore).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_session(
+        &self,
+        target: &str,
+        project_fingerprint: Option<&str>,
+        session_slug: Option<&str>,
+        session_id_opt: Option<&str>,
+        head_id_opt: Option<&str>,
+        target_conversation_id_opt: Option<&str>,
+        to: Option<&str>,
+        mode: Option<&str>,
+        force: bool,
+        dry_run: bool,
+        out_dir: Option<&str>,
+    ) -> IpcResult<Value> {
+        let (db, cas, _clock) = self.open_store()?;
+        let session = resolve_session(
+            &db,
+            session_id_opt.or(Some(target)),
+            project_fingerprint,
+            session_slug.or(Some(target)),
+        )?;
+        let sid = session.session_id;
+        let heads = db.list_heads(sid).map_err(map_core_err)?;
+        let active_head = if let Some(hid_raw) = head_id_opt.map(str::trim).filter(|s| !s.is_empty())
+        {
+            heads
+                .iter()
+                .find(|h| h.head_id.as_str() == hid_raw)
+                .ok_or_else(|| {
+                    IpcError::not_found(format!(
+                        "Head \"{hid_raw}\" not found on session \"{sid}\""
+                    ))
+                })?
+                .clone()
+        } else {
+            pick_primary_head(&heads)
+                .cloned()
+                .ok_or_else(|| IpcError::not_found(format!("Session \"{sid}\" has no heads")))?
+        };
+
+        let restore_mode = match mode.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("native") => RestoreMode::Native,
+            Some("conversation-service") => RestoreMode::ConversationService,
+            Some("handoff") => RestoreMode::Handoff,
+            Some("agy-cli") => RestoreMode::AgyCli,
+            _ => RestoreMode::Auto,
+        };
+
+        let (target_harness, effective_mode) = match to.map(str::trim).filter(|s| !s.is_empty()) {
+            Some("handoff") => (active_head.harness, RestoreMode::Handoff),
+            Some(h) => (
+                HarnessId::from_str(h)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid target harness: {e}")))?,
+                restore_mode,
+            ),
+            None => (active_head.harness, restore_mode),
+        };
+
+        // Auto-hydrate on demand before native restore if a remote is configured
+        if effective_mode != RestoreMode::Handoff
+            && !dry_run
+            && active_head.has_native_mirror
+            && !active_head.native_mirror_hydrated
+            && !active_head.native_mirror_redacted
+        {
+            let _ = self
+                .hydrate_head(&sid.to_string(), active_head.head_id.as_str(), None)
+                .await;
+        }
+
+        // Resolve collision-free destination conversation ID
+        let resolved_conv_id = if let Some(explicit_cid) = target_conversation_id_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let binding = LocalHeadBinding {
+                harness: target_harness,
+                source_conversation_id: explicit_cid.to_string(),
+                session_id: sid,
+                head_id: active_head.head_id.clone(),
+                bound_project_id: session.project_id.clone(),
+                last_ingested_mtime_ms: None,
+                last_ingested_turn_cnt: active_head.turn_count,
+                bound_at: now_iso_string(),
+            };
+            if !dry_run {
+                let _ = db.upsert_binding(&binding);
+            }
+            explicit_cid.to_string()
+        } else {
+            let resolution =
+                resolve_restore_target_conversation_id(&db, target_harness, &active_head, false)
+                    .map_err(map_core_err)?;
+            resolution.target_conversation_id
+        };
+
+        let hydrated = hydrate_head_snapshot_with_options(
+            &db,
+            cas.as_ref(),
+            sid,
+            &active_head.head_id,
+            HydrateOptions {
+                allow_unhydrated_chunks: true,
+            },
+        )
+        .map_err(map_core_err)?;
+
+        // Tree-native multi-head restore for `pi` / `pi-desktop`: attach sibling heads
+        let mut bridge_opts = HydrateBridgeOptions::default();
+        if matches!(target_harness, HarnessId::Pi | HarnessId::PiDesktop) && heads.len() > 1 {
+            let mut extra = Vec::new();
+            for sibling in &heads {
+                if sibling.head_id == active_head.head_id {
+                    continue;
+                }
+                if let Ok(sib_hydrated) = hydrate_head_snapshot_with_options(
+                    &db,
+                    cas.as_ref(),
+                    sid,
+                    &sibling.head_id,
+                    HydrateOptions {
+                        allow_unhydrated_chunks: true,
+                    },
+                ) {
+                    extra.push(sib_hydrated);
+                }
+            }
+            bridge_opts = bridge_opts.with_additional_heads(extra);
+        }
+
+        let snapshot = hydrated_head_data_to_snapshot_with_options(hydrated, bridge_opts)
+            .map_err(|e| IpcError::internal(format!("Failed preparing restore snapshot: {e}")))?;
+
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let adapter = registry.get(target_harness).ok_or_else(|| {
+            IpcError::not_found(format!(
+                "No adapter registered for harness \"{}\"",
+                target_harness.as_str()
+            ))
+        })?;
+
+        let device_paths = read_device_paths_map(&self.paths);
+        let target_project_path = device_paths
+            .get(session.project_id.as_str())
+            .and_then(|v| v.first())
+            .map(PathBuf::from);
+
+        let restore_opts = RestoreOptions {
+            env: Some(env),
+            target_project_path,
+            target_conversation_id: Some(resolved_conv_id),
+            mode: effective_mode,
+            model: None,
+            out_dir: out_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde),
+            dry_run,
+            force,
+        };
+
+        let result = adapter
+            .restore_head(&snapshot, &restore_opts)
+            .await
+            .map_err(|e| {
+                IpcError::with_detail("RESTORE_ERROR", "Failed to restore session head", e.to_string())
+            })?;
+
+        let mut restored_files: Vec<String> = Vec::new();
+        if let Some(ref p) = result.native_path {
+            restored_files.push(p.to_string_lossy().into_owned());
+        }
+        if let Some(ref p) = result.handoff_path {
+            restored_files.push(p.to_string_lossy().into_owned());
+        }
+
+        Ok(json!({
+            "kind": "session_restored",
+            "restore": {
+                "harness": result.harness.as_str(),
+                "mode": format_restore_mode(result.mode),
+                "conversationId": result.conversation_id,
+                "launchCommand": result.launch_command,
+                "instructions": result.instructions,
+                "handoffPath": result.handoff_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "nativePath": result.native_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "backupPath": result.backup_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "restoredFiles": restored_files,
+                "warnings": result.warnings,
+            }
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure-Rust v2 Timeline, Checkpoint, Fork & Diff (replacing git.rs)
+    // -----------------------------------------------------------------------
+
+    /// Maps v2 heads & checkpoints into `GitRefsResponse` without spawning `git`.
+    pub fn list_refs(&self) -> IpcResult<GitRefsResponse> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let config = load_config(&self.paths)?;
+        let default_branch = config
+            .get("defaultBranch")
+            .and_then(Value::as_str)
+            .unwrap_or("main")
+            .to_string();
+        let default_remote = config
+            .get("defaultRemote")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        let head_commit = latest_snapshot_hash(&db);
+        let pending_count = match default_remote.as_deref() {
+            Some(r) => db
+                .list_pending_outbox_events(r, false, 100)
+                .map(|v| v.len())
+                .unwrap_or(0),
+            None => 0,
+        };
+
+        let mut local_branches = Vec::new();
+        let mut checkpoints = Vec::new();
+
+        let mut seen_heads = HashSet::new();
+
+        // Main logical timeline branch
+        if let Some(ref hc) = head_commit {
+            seen_heads.insert(default_branch.clone());
+            local_branches.push(LocalBranchRef {
+                name: default_branch.clone(),
+                is_current: true,
+                commit_sha: hc.clone(),
+                short_sha: hc.chars().take(7).collect(),
+                subject: "Latest v2 snapshot".to_string(),
+                committed_at: now_iso_string(),
+                is_device_branch: false,
+                upstream: default_remote.as_ref().map(|r| format!("{r}/v2")),
+                ahead: Some(pending_count as u64),
+                behind: Some(0),
+            });
+        }
+
+        // Expose active heads as branch refs for HistoryView navigation
+        let sessions = db
+            .list_sessions(&SessionListFilter {
+                include_archived: false,
+                limit: 200,
+                ..Default::default()
+            })
+            .map_err(map_core_err)?;
+
+        for item in sessions {
+            let heads = db.list_heads(item.session.session_id).unwrap_or_default();
+            for head in heads {
+                let name = head.head_id.as_str().to_string();
+                if !seen_heads.insert(name.clone()) {
+                    continue;
+                }
+                let sha = head
+                    .head_snapshot_hash
+                    .as_ref()
+                    .map(|h| h.as_str().to_string())
+                    .unwrap_or_default();
+                let short_sha: String = sha.chars().take(7).collect();
+                local_branches.push(LocalBranchRef {
+                    name,
+                    is_current: false,
+                    commit_sha: sha,
+                    short_sha,
+                    subject: format!("{} ({})", item.session.title, head.harness.as_str()),
+                    committed_at: head
+                        .last_turn_at
+                        .clone()
+                        .unwrap_or_else(|| hlc_to_iso(head.updated_hlc)),
+                    is_device_branch: true,
+                    upstream: None,
+                    ahead: None,
+                    behind: None,
+                });
+
+                // Collect explicit checkpoints on this head
+                if let Ok(snaps) = db.list_snapshots_for_head(item.session.session_id, &head.head_id, 50)
+                {
+                    for snap in snaps {
+                        if snap.snapshot_kind == SnapshotKind::Checkpoint {
+                            let cp_name = snap
+                                .checkpoint_name
+                                .clone()
+                                .unwrap_or_else(|| snap.snapshot_hash.as_str()[..8].to_string());
+                            let sha = snap.snapshot_hash.as_str().to_string();
+                            checkpoints.push(CheckpointRef {
+                                name: cp_name.clone(),
+                                tag_name: format!("checkpoint/{cp_name}"),
+                                short_sha: sha.chars().take(7).collect(),
+                                commit_sha: sha,
+                                subject: format!("Checkpoint {cp_name} ({})", item.session.title),
+                                created_at: snap.created_at,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        checkpoints.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+
+        Ok(GitRefsResponse {
+            head_branch: Some(default_branch),
+            head_commit,
+            is_clean: pending_count == 0,
+            local_branches,
+            remote_branches: Vec::new(),
+            checkpoints,
+        })
+    }
+
+    /// Queries HLC-ordered v2 snapshots into `GitLogResponse` without spawning `git`.
+    pub fn list_log(
+        &self,
+        limit: usize,
+        skip: usize,
+        ref_name: Option<&str>,
+        project_fingerprint: Option<&str>,
+        search: Option<&str>,
+    ) -> IpcResult<GitLogResponse> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let effective_limit = limit.clamp(1, 500);
+        let search_lower = search
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let ref_filter = ref_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "all" && *s != "main");
+        let fp_filter = project_fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        struct SnapshotLogRow {
+            sha: String,
+            head_id: String,
+            parent_sha: Option<String>,
+            kind: String,
+            cp_name: Option<String>,
+            created_at: String,
+            project_id: String,
+            display_slug: String,
+            title: String,
+            device: String,
+            harness: String,
+        }
+
+        let rows: Vec<SnapshotLogRow> = db
+            .with_raw_connection(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT sn.snapshot_hash, sn.head_id, sn.parent_snapshot_hash,
+                            sn.snapshot_kind, sn.checkpoint_name, sn.created_at,
+                            s.project_id, s.display_slug, s.title, h.owner_device_id, h.harness
+                     FROM snapshots sn
+                     JOIN sessions s ON s.session_id = sn.session_id
+                     LEFT JOIN session_heads h
+                       ON h.session_id = sn.session_id AND h.head_id = sn.head_id
+                     ORDER BY sn.hlc DESC
+                     LIMIT 2000",
+                )?;
+                let mut q = stmt.query([])?;
+                let mut out = Vec::new();
+                while let Some(r) = q.next()? {
+                    out.push(SnapshotLogRow {
+                        sha: r.get(0)?,
+                        head_id: r.get(1)?,
+                        parent_sha: r.get(2)?,
+                        kind: r.get(3)?,
+                        cp_name: r.get(4)?,
+                        created_at: r.get(5)?,
+                        project_id: r.get(6)?,
+                        display_slug: r.get(7)?,
+                        title: r.get(8)?,
+                        device: r
+                            .get::<_, Option<String>>(9)?
+                            .unwrap_or_else(|| "local-device".to_string()),
+                        harness: r
+                            .get::<_, Option<String>>(10)?
+                            .unwrap_or_else(|| "manual".to_string()),
+                    });
+                }
+                Ok(out)
+            })
+            .map_err(map_core_err)?;
+
+        let mut filtered = Vec::new();
+        for SnapshotLogRow {
+            sha,
+            head_id,
+            parent_sha,
+            kind,
+            cp_name,
+            created_at,
+            project_id,
+            display_slug,
+            title,
+            device,
+            harness,
+        } in rows
+        {
+            if let Some(fp) = fp_filter {
+                if project_id != fp {
+                    continue;
+                }
+            }
+            if let Some(rf) = ref_filter {
+                let cp_matches = cp_name
+                    .as_deref()
+                    .is_some_and(|c| c == rf || format!("checkpoint/{c}") == rf);
+                if head_id != rf && !cp_matches {
+                    continue;
+                }
+            }
+            let short_sha: String = sha.chars().take(7).collect();
+            let subject = match (&cp_name, kind.as_str()) {
+                (Some(cp), _) => format!("Checkpoint {cp}: {title}"),
+                (None, "synthesize") => format!("Synthesize heads: {title}"),
+                (None, "fork") => format!("Fork head ({harness}): {title}"),
+                _ => format!("Snapshot ({harness}): {title}"),
+            };
+            if let Some(ref needle) = search_lower {
+                let hay = format!(
+                    "{subject} {sha} {short_sha} {device} {harness} {project_id} {display_slug} {head_id}"
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(needle) {
+                    continue;
+                }
+            }
+
+            let mut trailers = HashMap::new();
+            trailers.insert("Huma-Device".to_string(), device.clone());
+            trailers.insert("Huma-Harness".to_string(), harness.clone());
+            trailers.insert("Huma-Head".to_string(), head_id.clone());
+            trailers.insert("Huma-Project".to_string(), project_id.clone());
+
+            let checkpoints_vec = cp_name
+                .into_iter()
+                .map(|c| format!("checkpoint/{c}"))
+                .collect::<Vec<_>>();
+            let mut refs = vec![head_id.clone()];
+            refs.extend(checkpoints_vec.iter().cloned());
+
+            filtered.push(GitLogEntry {
+                sha,
+                short_sha,
+                parents: parent_sha.into_iter().collect(),
+                refs,
+                branches: vec![head_id],
+                checkpoints: checkpoints_vec,
+                author_name: device.clone(),
+                author_email: format!("{device}@huma.local"),
+                authored_at: created_at,
+                subject,
+                body: String::new(),
+                trailers,
+                projects_touched: vec![project_id],
+                sessions_touched: vec![display_slug],
+                files_count: 1,
+                insertions: 0,
+                deletions: 0,
+            });
+        }
+
+        let total = filtered.len();
+        let has_more = skip.saturating_add(effective_limit) < total;
+        let entries = filtered
+            .into_iter()
+            .skip(skip)
+            .take(effective_limit)
+            .collect();
+
+        Ok(GitLogResponse { entries, has_more })
+    }
+
+    /// Inspects a single v2 snapshot by SHA (full or short prefix) without spawning `git`.
+    pub fn commit_detail(
+        &self,
+        sha: &str,
+        include_semantic_diff: bool,
+    ) -> IpcResult<GitCommitDetailResponse> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let snap = resolve_snapshot_by_prefix(&db, sha)?;
+        let session = db
+            .get_session(snap.session_id)
+            .map_err(map_core_err)?
+            .ok_or_else(|| IpcError::not_found(format!("Session not found for snapshot {sha}")))?;
+        let head = db
+            .get_head(snap.session_id, &snap.head_id)
+            .map_err(map_core_err)?
+            .ok_or_else(|| IpcError::not_found(format!("Head not found for snapshot {sha}")))?;
+
+        let commit = snapshot_to_log_entry(&snap, &session, &head);
+        let files: Vec<CommitFileStat> = snap
+            .artifacts
+            .iter()
+            .map(|a| CommitFileStat {
+                status: "M".to_string(),
+                path: format!(
+                    "projects/{}/sessions/{}/artifacts/{}",
+                    session.project_id.as_str(),
+                    session.display_slug,
+                    a.relative_path
+                ),
+                old_path: None,
+                insertions: 0,
+                deletions: 0,
+                binary: a.artifact_kind == ArtifactKind::NativeMirror,
+            })
+            .collect();
+
+        let semantic_diff = if include_semantic_diff {
+            let parent_ref = snap
+                .parent_snapshot_hash
+                .as_ref()
+                .map(|h| h.as_str().to_string());
+            self.diff(
+                parent_ref.as_deref(),
+                Some(snap.snapshot_hash.as_str()),
+                Some(session.project_id.as_str()),
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        Ok(GitCommitDetailResponse {
+            commit,
+            files,
+            raw_diff: String::new(),
+            semantic_diff,
+        })
+    }
+
+    /// Computes a semantic diff between two v2 snapshots directly from SQLite.
+    pub fn diff(
+        &self,
+        ref_a: Option<&str>,
+        ref_b: Option<&str>,
+        project_fingerprint: Option<&str>,
+    ) -> IpcResult<Value> {
+        let (db, _cas, _clock) = self.open_store()?;
+        let snap_b = match ref_b.map(str::trim).filter(|s| !s.is_empty() && *s != "HEAD") {
+            Some(r) => Some(resolve_snapshot_by_prefix(&db, r)?),
+            None => latest_snapshot_hash(&db)
+                .and_then(|h| ContentHash::parse(&h).ok())
+                .and_then(|ch| db.get_snapshot(&ch).ok().flatten()),
+        };
+
+        let Some(after) = snap_b else {
+            return Ok(json!({
+                "refA": ref_a.unwrap_or(""),
+                "refB": ref_b.unwrap_or("HEAD"),
+                "mergeBase": Value::Null,
+                "hasChanges": false,
+                "totalFilesChanged": 0,
+                "projects": [],
+                "otherFiles": [],
+                "rawDiff": "",
+            }));
+        };
+
+        let before = match ref_a.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(r) => resolve_snapshot_by_prefix(&db, r).ok(),
+            None => after
+                .parent_snapshot_hash
+                .as_ref()
+                .and_then(|h| db.get_snapshot(h).ok().flatten()),
+        };
+
+        let session = db.get_session(after.session_id).ok().flatten();
+        let proj_fp = session
+            .as_ref()
+            .map(|s| s.project_id.as_str().to_string())
+            .or_else(|| project_fingerprint.map(ToString::to_string))
+            .unwrap_or_else(|| "_global".to_string());
+        let slug = session
+            .as_ref()
+            .map(|s| s.display_slug.clone())
+            .unwrap_or_else(|| after.session_id.to_string());
+
+        let before_arts: HashMap<&str, u64> = before
+            .as_ref()
+            .map(|b| {
+                b.artifacts
+                    .iter()
+                    .map(|a| (a.relative_path.as_str(), a.size_bytes))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut artifact_diffs = Vec::new();
+        for art in &after.artifacts {
+            let prev_size = before_arts.get(art.relative_path.as_str()).copied();
+            let kind = match prev_size {
+                None => "added",
+                Some(sz) if sz != art.size_bytes => "modified",
+                _ => continue,
+            };
+            artifact_diffs.push(json!({
+                "kind": kind,
+                "projectFingerprint": proj_fp,
+                "sessionSlug": slug,
+                "artifactName": art.relative_path,
+                "path": format!("projects/{proj_fp}/sessions/{slug}/artifacts/{}", art.relative_path),
+                "isBlobPointer": art.artifact_kind == ArtifactKind::NativeMirror,
+                "beforeSizeBytes": prev_size,
+                "afterSizeBytes": art.size_bytes,
+            }));
+        }
+
+        let has_changes = !artifact_diffs.is_empty()
+            || before.as_ref().map(|b| &b.tip_turn_hash) != Some(&after.tip_turn_hash);
+
+        Ok(json!({
+            "refA": before.as_ref().map(|b| b.snapshot_hash.as_str()).unwrap_or(""),
+            "refB": after.snapshot_hash.as_str(),
+            "mergeBase": before.as_ref().map(|b| b.snapshot_hash.as_str()),
+            "hasChanges": has_changes,
+            "totalFilesChanged": artifact_diffs.len(),
+            "projects": [{
+                "fingerprint": proj_fp,
+                "kind": if before.is_some() { "modified" } else { "added" },
+                "metaBefore": Value::Null,
+                "metaAfter": Value::Null,
+                "sessions": [{
+                    "projectFingerprint": proj_fp,
+                    "sessionSlug": slug,
+                    "kind": if before.is_some() { "modified" } else { "added" },
+                    "title": session.as_ref().map(|s| s.title.as_str()).unwrap_or(&slug),
+                    "metaBefore": Value::Null,
+                    "metaAfter": Value::Null,
+                    "metaChanges": [],
+                    "turns": [],
+                    "artifacts": artifact_diffs,
+                    "contextChanged": false,
+                    "contextDiff": Value::Null,
+                    "mergesAdded": [],
+                }]
+            }],
+            "otherFiles": [],
+            "rawDiff": "",
+        }))
+    }
+
+    /// Creates an explicit v2 checkpoint (`SnapshotKind::Checkpoint`) without spawning `git`.
+    pub async fn create_checkpoint(
+        &self,
+        name: Option<&str>,
+        message: Option<&str>,
+        project_fingerprint: Option<&str>,
+        session_slug: Option<&str>,
+    ) -> IpcResult<Value> {
+        let cp_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("cp-{}", Utc::now().format("%Y%m%d-%H%M%S")));
+
+        let batch = self
+            .ingest_sessions(IngestSessionsParams {
+                message: message.map(ToString::to_string),
+                all: session_slug.is_none(),
+                project_fingerprint: project_fingerprint.map(ToString::to_string),
+                session_slug: session_slug.map(ToString::to_string),
+                harness: None,
+                include_full_transcript: false,
+                include_native_mirror: true,
+                snapshot_kind: Some(SnapshotKind::Checkpoint),
+                checkpoint_name: Some(cp_name.clone()),
+                force: true,
+            })
+            .await?;
+
+        let commit_sha = if let Some(sha) = batch.latest_snapshot_hash {
+            Some(sha)
+        } else {
+            // If no live session was matched, create a checkpoint snapshot on the latest tracked head
+            let (db, cas, clock) = self.open_store()?;
+            create_checkpoint_on_latest_head(&db, cas.as_ref(), &clock, &cp_name, project_fingerprint, session_slug)?
+        };
+
+        Ok(json!({
+            "name": cp_name,
+            "tagName": format!("checkpoint/{cp_name}"),
+            "commitSha": commit_sha,
+            "message": message.unwrap_or(&cp_name),
+        }))
+    }
+
+    /// Creates a v2 explicit fork head (maps `git_create_branch` onto v2 Fork-First DAG).
+    pub fn create_branch(
+        &self,
+        name: &str,
+        from_ref: Option<&str>,
+        checkout: bool,
+    ) -> IpcResult<Value> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(IpcError::invalid_input("Invalid branch name"));
+        }
+        let (db, cas, clock) = self.open_store()?;
+
+        // Attempt to fork the referenced head (or latest head) into a new branch head
+        let sessions = db
+            .list_sessions(&SessionListFilter {
+                include_archived: false,
+                limit: 10,
+                ..Default::default()
+            })
+            .map_err(map_core_err)?;
+
+        if let Some(first) = sessions.first() {
+            let heads = db.list_heads(first.session.session_id).unwrap_or_default();
+            let source_head = from_ref
+                .and_then(|r| heads.iter().find(|h| h.head_id.as_str() == r))
+                .or_else(|| pick_primary_head(&heads));
+
+            if let Some(src) = source_head {
+                let outcome = create_explicit_fork(
+                    &ExplicitForkRequest {
+                        session_id: first.session.session_id,
+                        source_head_id: src.head_id.clone(),
+                        target_device_id: self.resolve_device_id(),
+                        target_owner_actor_id: None,
+                        target_harness: src.harness,
+                        branch_name: Some(trimmed.to_string()),
+                        fork_reason: ForkReason::ManualFork,
+                        target_conversation_id: None,
+                        bind_locally: false,
+                        created_at: None,
+                    },
+                    &db,
+                    cas.as_ref(),
+                    &clock,
+                )
+                .map_err(map_core_err)?;
+
+                return Ok(json!({
+                    "name": outcome.head.head_id.as_str(),
+                    "commitSha": outcome.snapshot.snapshot_hash.as_str(),
+                    "isCurrent": checkout,
+                }));
+            }
+        }
+
+        Ok(json!({
+            "name": trimmed,
+            "isCurrent": checkout,
+        }))
+    }
+
+    /// Maps `git_switch_branch` cleanly in v2 (updates `defaultBranch` in config.json; zero `git`).
+    pub fn switch_branch(&self, name: &str) -> IpcResult<Value> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(IpcError::invalid_input("Invalid branch name"));
+        }
+        let (db, _cas, _clock) = self.open_store()?;
+
+        update_config(
+            &self.paths,
+            &ConfigPatch {
+                default_branch: Some(trimmed.to_string()),
+                ..Default::default()
+            },
+        )?;
+
+        let commit_sha = if let Ok(hid) = HeadId::parse(trimmed) {
+            db.list_sessions(&SessionListFilter {
+                include_archived: false,
+                limit: 500,
+                ..Default::default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|item| {
+                db.get_head(item.session.session_id, &hid)
+                    .ok()
+                    .flatten()
+                    .and_then(|h| h.head_snapshot_hash.map(|s| s.as_str().to_string()))
+            })
+            .or_else(|| latest_snapshot_hash(&db))
+        } else {
+            latest_snapshot_hash(&db)
+        };
+
+        Ok(json!({
+            "name": trimmed,
+            "commitSha": commit_sha,
+            "isCurrent": true,
+        }))
+    }
+
+    /// Maps `git_delete_branch` cleanly in v2 by archiving a matching `SessionHead` if found.
+    pub fn delete_branch(&self, name: &str) -> IpcResult<DeleteBranchResponse> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(IpcError::invalid_input("Invalid branch name"));
+        }
+        let (db, _cas, _clock) = self.open_store()?;
+        if let Ok(hid) = HeadId::parse(trimmed) {
+            let sessions = db
+                .list_sessions(&SessionListFilter {
+                    include_archived: true,
+                    limit: 500,
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            for item in sessions {
+                if let Ok(Some(mut head)) = db.get_head(item.session.session_id, &hid) {
+                    head.status = HeadStatus::Archived;
+                    let _ = db.upsert_head(&head);
+                    break;
+                }
+            }
+        }
+        Ok(DeleteBranchResponse {
+            deleted: trimmed.to_string(),
+        })
+    }
+
+    /// Maps legacy `git_merge` cleanly onto v2 (v2 uses Fork-First Multi-Head coexistence + explicit
+    /// `synthesize_heads`; returns a clean zero-conflict status without invoking `git`).
+    pub fn merge_branch(&self, ref_name: &str, dry_run: bool) -> IpcResult<Value> {
+        let _ = self.open_store()?;
+        Ok(json!({
+            "status": if dry_run { "dry_run" } else { "coexisting" },
+            "merged": false,
+            "conflictsDetected": 0,
+            "conflictsResolved": 0,
+            "resolutions": [],
+            "sessionsTouched": [],
+            "mergeCommit": Value::Null,
+            "message": format!("Huma v2 preserves multi-head branches without destructive Git merges. Use Synthesize Heads to combine \"{ref_name}\" cleanly."),
+        }))
+    }
+
+    // -----------------------------------------------------------------------
+    // v1 -> v2 Lossless Migration & Git Layout Exporter (ADR-12)
+    // -----------------------------------------------------------------------
+
+    pub fn get_v1_migration_status(&self) -> V1MigrationStatus {
+        let v1_repo_exists = self.paths.v1_repo_exists();
+        let migrated = self.paths.v2_migrated();
+        let report = if migrated {
+            fs::read_to_string(&self.paths.v2_migration_report_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<MigrationReport>(&raw).ok())
+                .map(core_migration_report_to_dto)
+        } else {
+            None
+        };
+
+        V1MigrationStatus {
+            v1_repo_exists,
+            v1_home_path: self.paths.home.to_string_lossy().into_owned(),
+            v2_home_path: self.paths.v2_home.to_string_lossy().into_owned(),
+            migrated,
+            report,
+        }
+    }
+
+    /// Migrates an existing `~/.huma/repo/` v1 repository losslessly into `~/.huma/v2/`
+    /// without invoking `git` and leaving `~/.huma/repo/` 100% untouched.
+    pub fn run_v1_migration(
+        &self,
+        passphrase: Option<&str>,
+        _overwrite: bool,
+    ) -> IpcResult<V1MigrationReport> {
+        if !self.paths.v1_repo_exists() {
+            return Err(IpcError::not_found(format!(
+                "No legacy v1 repository found at {}",
+                self.paths.repo_dir.display()
+            )));
+        }
+
+        // Best-effort cleanup of any legacy external v1 daemon PID before migrating
+        crate::sync_service::stop_legacy_v1_daemon_if_present(&self.paths);
+
+        let (db, cas, _clock) = self.open_store_inner(true)?;
+        let opts = MigrationOptions {
+            local_device_id: None,
+            legacy_decryption_secret: passphrase
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            enqueue_outbox_events: true,
+            ..Default::default()
+        };
+
+        let report = migrate_v1_repo(
+            &self.paths.home,
+            &self.paths.v2_home,
+            &db,
+            &cas,
+            &opts,
+            |_| {},
+        )
+        .map_err(map_core_err)?;
+
+        // Ensure config.json exists if v1 repo had none
+        if !self.paths.config_path.is_file() {
+            let now = now_iso_string();
+            let cfg = json!({
+                "schemaVersion": 2,
+                "deviceId": report.config_summary.device_id,
+                "deviceName": report.config_summary.device_name.clone().unwrap_or_else(default_device_name),
+                "defaultBranch": report.config_summary.default_branch.clone().unwrap_or_else(|| "main".to_string()),
+                "autoSync": report.config_summary.auto_sync,
+                "defaultRemote": report.config_summary.default_remote,
+                "harnesses": {},
+                "remotes": report.config_summary.remotes,
+                "createdAt": now,
+                "updatedAt": now,
+            });
+            write_json_atomic(&self.paths.config_path, &cfg, 0o644)?;
+        }
+
+        Ok(core_migration_report_to_dto(report))
+    }
+
+    /// Exports projects/sessions/heads from `V2Database` + `LocalCasStore` into a human-readable
+    /// Git-ready directory layout (`export_to_git_layout`, zero `git` dependency).
+    pub fn export_git_layout(
+        &self,
+        out_dir: &str,
+        project_fingerprint: Option<&str>,
+        session_id: Option<&str>,
+        head_id: Option<&str>,
+        include_archived: bool,
+    ) -> IpcResult<ExportGitLayoutResult> {
+        let trimmed_out = out_dir.trim();
+        if trimmed_out.is_empty() || trimmed_out.contains('\0') {
+            return Err(IpcError::invalid_input("outDir cannot be empty."));
+        }
+        let (db, cas, _clock) = self.open_store()?;
+
+        let project_id = match project_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(fp) => Some(
+                ProjectId::new(fp)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid projectFingerprint: {e}")))?,
+            ),
+            None => None,
+        };
+        let parsed_session_id = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => Some(
+                SessionId::from_str(sid)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid sessionId: {e}")))?,
+            ),
+            None => None,
+        };
+        let parsed_head_id = match head_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hid) => Some(
+                HeadId::parse(hid)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid headId: {e}")))?,
+            ),
+            None => None,
+        };
+
+        let opts = ExportGitOptions {
+            out_dir: expand_tilde(trimmed_out),
+            project_id,
+            session_id: parsed_session_id,
+            head_id: parsed_head_id,
+            include_archived,
+        };
+
+        let report = export_to_git_layout(&db, &cas, &opts).map_err(map_core_err)?;
+        Ok(ExportGitLayoutResult {
+            out_dir: report.out_dir.to_string_lossy().into_owned(),
+            projects_exported: report.projects_exported,
+            sessions_exported: report.sessions_exported,
+            heads_exported: report.heads_exported,
+            turns_exported: report.turns_exported,
+            artifacts_exported: report.artifacts_exported,
+            skipped_unhydrated: report.skipped_unhydrated_artifacts.len(),
+        })
+    }
+}
+
+/// Pure-Rust Antigravity skill installer/uninstaller (replaces legacy `huma setup antigravity`).
+pub fn setup_antigravity_skill_sync(uninstall: bool) -> IpcResult<SetupAntigravityResponse> {
+    let skill_dir = crate::paths::user_home_dir()
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("huma");
+    let skill_file = skill_dir.join("SKILL.md");
+
+    if uninstall {
+        if skill_dir.exists() {
+            fs::remove_dir_all(&skill_dir).map_err(|e| {
+                IpcError::io(
+                    format!("Failed to remove Antigravity skill at {}", skill_dir.display()),
+                    e,
+                )
+            })?;
+            return Ok(SetupAntigravityResponse {
+                action: "uninstalled".to_string(),
+                skill_path: skill_dir.to_string_lossy().into_owned(),
+            });
+        }
+        return Ok(SetupAntigravityResponse {
+            action: "not_installed".to_string(),
+            skill_path: skill_dir.to_string_lossy().into_owned(),
+        });
+    }
+
+    fs::create_dir_all(&skill_dir).map_err(|e| {
+        IpcError::io(
+            format!("Failed to create skill directory {}", skill_dir.display()),
+            e,
+        )
+    })?;
+    let content = "---\nname: huma\ndescription: Reference Huma Desktop v2 synchronized multi-head AI coding sessions and handoff context.\n---\n\n# Huma Session Sync\n\nHuma Desktop v2 automatically indexes and syncs local Antigravity and multi-agent sessions inside `~/.huma/v2/`.\n";
+    fs::write(&skill_file, content).map_err(|e| {
+        IpcError::io(
+            format!("Failed to write skill file {}", skill_file.display()),
+            e,
+        )
+    })?;
+
+    Ok(SetupAntigravityResponse {
+        action: "installed".to_string(),
+        skill_path: skill_dir.to_string_lossy().into_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers & Conversions
+// ---------------------------------------------------------------------------
+
+pub fn map_core_err(err: huma_core::CoreError) -> IpcError {
+    match err {
+        huma_core::CoreError::NotFound { entity, id } => {
+            IpcError::not_found(format!("{entity} not found: {id}"))
+        }
+        huma_core::CoreError::InvalidIdentifier {
+            kind,
+            value,
+            reason,
+        } => IpcError::invalid_input(format!("Invalid {kind} \"{value}\": {reason}")),
+        other => IpcError::with_detail("CORE_ERROR", other.to_string(), ""),
+    }
+}
+
+pub fn default_device_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Huma-Desktop".to_string())
+}
+
+pub fn default_device_id() -> String {
+    sanitize_device_id(&default_device_name())
+}
+
+pub fn hlc_to_iso(hlc: Hlc) -> String {
+    Utc.timestamp_millis_opt(hlc.physical_ms as i64)
+        .single()
+        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .unwrap_or_else(now_iso_string)
+}
+
+fn format_restore_mode(mode: RestoreMode) -> &'static str {
+    match mode {
+        RestoreMode::Auto => "auto",
+        RestoreMode::Native => "native",
+        RestoreMode::ConversationService => "conversation-service",
+        RestoreMode::Handoff => "handoff",
+        RestoreMode::AgyCli => "agy-cli",
+    }
+}
+
+pub fn session_head_to_summary(head: &SessionHead) -> SessionHeadSummary {
+    SessionHeadSummary {
+        head_id: head.head_id.as_str().to_string(),
+        session_id: head.session_id.to_string(),
+        owner_device_id: head.owner_device_id.clone(),
+        harness: head.harness.as_str().to_string(),
+        source_conversation_id: head.source_conversation_id.clone(),
+        head_snapshot_hash: head.head_snapshot_hash.as_ref().map(|h| h.to_string()),
+        tip_turn_hash: head.tip_turn_hash.as_ref().map(|h| h.to_string()),
+        forked_from_head_id: head
+            .forked_from
+            .as_ref()
+            .map(|f| f.head_id.as_str().to_string()),
+        forked_from_turn_hash: head
+            .forked_from
+            .as_ref()
+            .and_then(|f| f.turn_hash.as_ref().map(|h| h.to_string())),
+        fork_reason: head
+            .forked_from
+            .as_ref()
+            .map(|f| f.reason.as_str().to_string()),
+        status: head.status.as_str().to_string(),
+        turn_count: head.turn_count,
+        artifact_count: head.artifact_count,
+        has_native_mirror: head.has_native_mirror,
+        native_mirror_hydrated: head.native_mirror_hydrated,
+        native_mirror_redacted: head.native_mirror_redacted,
+        last_turn_at: head.last_turn_at.clone(),
+        updated_at: hlc_to_iso(head.updated_hlc),
+    }
+}
+
+pub fn dlp_audit_to_dto(ev: DlpAuditEvent) -> DlpAuditEventItem {
+    DlpAuditEventItem {
+        id: ev.id.unwrap_or(0).to_string(),
+        session_id: ev.session_id.to_string(),
+        head_id: ev.head_id.as_str().to_string(),
+        target_kind: match ev.target_kind {
+            DlpTargetKind::Turn => "turn",
+            DlpTargetKind::UserArtifact => "user_artifact",
+            DlpTargetKind::NativeMirror => "native_mirror",
+        }
+        .to_string(),
+        target_ref: ev.target_ref,
+        rule_id: ev.rule_id,
+        action_taken: match ev.action_taken {
+            DlpActionTaken::Redacted => "redacted",
+            DlpActionTaken::Stripped => "stripped",
+            DlpActionTaken::Blocked => "blocked",
+            DlpActionTaken::Warned => "warned",
+        }
+        .to_string(),
+        match_count: ev.match_count,
+        created_at: ev.created_at,
+    }
+}
+
+fn core_migration_report_to_dto(report: MigrationReport) -> V1MigrationReport {
+    V1MigrationReport {
+        projects_migrated: report.v2_project_count,
+        sessions_migrated: report.v2_session_count,
+        heads_migrated: report.sessions.len() as u64,
+        turns_migrated: report.v2_turn_count,
+        artifacts_migrated: report.v2_artifact_count,
+        missing_blobs_count: report.missing_blobs.len() as u64,
+        v1_untouched: true,
+        migrated_at: report.migrated_at,
+    }
+}
+
+fn pick_primary_head(heads: &[SessionHead]) -> Option<&SessionHead> {
+    heads
+        .iter()
+        .filter(|h| h.status == HeadStatus::Active)
+        .max_by_key(|h| h.updated_hlc)
+        .or_else(|| heads.iter().max_by_key(|h| h.updated_hlc))
+}
+
+fn project_to_legacy_meta(project: &Project) -> Value {
+    json!({
+        "schemaVersion": 2,
+        "fingerprint": project.project_id.as_str(),
+        "name": project.name,
+        "kind": project.kind.as_str(),
+        "gitRootCommit": project.git_root_commit,
+        "gitRemoteUrl": project.git_remote_url,
+        "harnesses": project.harnesses.iter().map(|h| h.as_str()).collect::<Vec<_>>(),
+        "createdAt": project.created_at,
+        "updatedAt": hlc_to_iso(project.updated_hlc),
+    })
+}
+
+fn session_to_legacy_meta(
+    session: &Session,
+    active_head: Option<&SessionHead>,
+    tags: &[String],
+) -> Value {
+    let source_harness = active_head
+        .map(|h| h.harness.as_str())
+        .unwrap_or_else(|| session.origin_harness.as_str());
+    let source_conv = active_head
+        .and_then(|h| h.source_conversation_id.as_deref())
+        .or(session.origin_conversation_id.as_deref());
+    let source_device = active_head
+        .map(|h| h.owner_device_id.as_str())
+        .unwrap_or(session.origin_device_id.as_str());
+
+    json!({
+        "schemaVersion": 2,
+        "id": session.session_id.to_string(),
+        "slug": session.display_slug,
+        "title": session.title,
+        "sourceHarness": source_harness,
+        "sourceConversationId": source_conv,
+        "sourceDevice": source_device,
+        "codeCommitSha": Value::Null,
+        "codeBranch": Value::Null,
+        "tags": tags,
+        "createdAt": session.created_at,
+        "updatedAt": hlc_to_iso(session.updated_hlc),
+    })
+}
+
+fn turn_to_frontend_value(turn: &TurnObject, sequence: u64) -> Value {
+    json!({
+        "schemaVersion": 2,
+        "id": turn.turn_hash.as_str(),
+        "turnHash": turn.turn_hash.as_str(),
+        "parentTurnIds": turn.parent_turn_ids.iter().map(|h| h.as_str()).collect::<Vec<_>>(),
+        "sequence": sequence,
+        "stepIndex": turn.step_index,
+        "role": turn.role.as_str(),
+        "type": turn.turn_type.as_str(),
+        "sourceHarness": turn.source_harness.as_str(),
+        "sourceDevice": turn.source_device,
+        "createdAt": turn.created_at,
+        "model": turn.model,
+        "status": turn.status.as_str(),
+        "content": turn.content,
+        "thinking": turn.thinking,
+        "dlpRedactions": turn.dlp_redactions,
+    })
+}
+
+fn snapshot_to_log_entry(
+    snap: &SnapshotObject,
+    session: &Session,
+    head: &SessionHead,
+) -> GitLogEntry {
+    let sha = snap.snapshot_hash.as_str().to_string();
+    let short_sha: String = sha.chars().take(7).collect();
+    let checkpoints = snap
+        .checkpoint_name
+        .as_ref()
+        .map(|c| vec![format!("checkpoint/{c}")])
+        .unwrap_or_default();
+    let mut refs = vec![head.head_id.as_str().to_string()];
+    refs.extend(checkpoints.iter().cloned());
+
+    let subject = match (&snap.checkpoint_name, snap.snapshot_kind) {
+        (Some(cp), _) => format!("Checkpoint {cp}: {}", session.title),
+        (None, SnapshotKind::Synthesize) => format!("Synthesize heads: {}", session.title),
+        (None, SnapshotKind::Fork) => {
+            format!("Fork head ({}): {}", head.harness.as_str(), session.title)
+        }
+        _ => format!("Snapshot ({}): {}", head.harness.as_str(), session.title),
+    };
+
+    let mut trailers = HashMap::new();
+    trailers.insert("Huma-Device".to_string(), head.owner_device_id.clone());
+    trailers.insert("Huma-Harness".to_string(), head.harness.as_str().to_string());
+    trailers.insert("Huma-Head".to_string(), head.head_id.as_str().to_string());
+    trailers.insert(
+        "Huma-Project".to_string(),
+        session.project_id.as_str().to_string(),
+    );
+
+    GitLogEntry {
+        sha,
+        short_sha,
+        parents: snap
+            .parent_snapshot_hash
+            .iter()
+            .map(|h| h.as_str().to_string())
+            .collect(),
+        refs,
+        branches: vec![head.head_id.as_str().to_string()],
+        checkpoints,
+        author_name: head.owner_device_id.clone(),
+        author_email: format!("{}@huma.local", head.owner_device_id),
+        authored_at: snap.created_at.clone(),
+        subject,
+        body: String::new(),
+        trailers,
+        projects_touched: vec![session.project_id.as_str().to_string()],
+        sessions_touched: vec![session.display_slug.clone()],
+        files_count: snap.artifacts.len().max(1) as u64,
+        insertions: 0,
+        deletions: 0,
+    }
+}
+
+fn latest_snapshot_hash(db: &V2Database) -> Option<String> {
+    db.with_raw_connection(|conn| {
+        let mut stmt =
+            conn.prepare("SELECT snapshot_hash FROM snapshots ORDER BY hlc DESC LIMIT 1")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get::<_, String>(0)?))
+        } else {
+            Ok(None)
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+fn resolve_snapshot_by_prefix(db: &V2Database, sha_or_prefix: &str) -> IpcResult<SnapshotObject> {
+    let trimmed = sha_or_prefix.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::invalid_input("Snapshot SHA cannot be empty."));
+    }
+    if let Ok(full) = ContentHash::parse(trimmed) {
+        if let Some(snap) = db.get_snapshot(&full).map_err(map_core_err)? {
+            return Ok(snap);
+        }
+    }
+    let found_hash: Option<String> = db
+        .with_raw_connection(|conn| {
+            let pattern = format!("{trimmed}%");
+            if let Some(h) = conn
+                .prepare(
+                    "SELECT snapshot_hash FROM snapshots WHERE snapshot_hash LIKE ?1 ORDER BY hlc DESC LIMIT 1",
+                )?
+                .query(rusqlite::params![pattern])?
+                .next()?
+                .map(|r| r.get::<_, String>(0))
+                .transpose()?
+            {
+                return Ok(Some(h));
+            }
+            if let Some(h) = conn
+                .prepare(
+                    "SELECT head_snapshot_hash FROM session_heads WHERE head_id = ?1 AND head_snapshot_hash IS NOT NULL ORDER BY updated_hlc DESC LIMIT 1",
+                )?
+                .query(rusqlite::params![trimmed])?
+                .next()?
+                .map(|r| r.get::<_, String>(0))
+                .transpose()?
+            {
+                return Ok(Some(h));
+            }
+            let cp_name = trimmed.strip_prefix("checkpoint/").unwrap_or(trimmed);
+            Ok(conn
+                .prepare(
+                    "SELECT snapshot_hash FROM snapshots WHERE checkpoint_name = ?1 ORDER BY hlc DESC LIMIT 1",
+                )?
+                .query(rusqlite::params![cp_name])?
+                .next()?
+                .map(|r| r.get::<_, String>(0))
+                .transpose()?)
+        })
+        .map_err(map_core_err)?;
+
+    let hash_str = found_hash
+        .ok_or_else(|| IpcError::not_found(format!("Snapshot not found: \"{trimmed}\"")))?;
+    let ch = ContentHash::parse(&hash_str).map_err(map_core_err)?;
+    db.get_snapshot(&ch)
+        .map_err(map_core_err)?
+        .ok_or_else(|| IpcError::not_found(format!("Snapshot not found: \"{trimmed}\"")))
+}
+
+fn resolve_session(
+    db: &V2Database,
+    session_id_opt: Option<&str>,
+    project_fingerprint: Option<&str>,
+    session_slug: Option<&str>,
+) -> IpcResult<Session> {
+    // 1. Direct UUIDv7 sessionId lookup
+    if let Some(raw_sid) = session_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(sid) = SessionId::from_str(raw_sid) {
+            if let Some(sess) = db.get_session(sid).map_err(map_core_err)? {
+                return Ok(sess);
+            }
+        }
+    }
+
+    // 2. Fallback: session_slug itself may be a UUIDv7 sessionId
+    if let Some(raw_slug) = session_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(sid) = SessionId::from_str(raw_slug) {
+            if let Some(sess) = db.get_session(sid).map_err(map_core_err)? {
+                return Ok(sess);
+            }
+        }
+    }
+
+    // 3. Lookup by (project_fingerprint, display_slug) or display_slug / origin_conversation_id
+    let proj_filter = project_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|fp| ProjectId::new(fp).ok());
+
+    let items = db
+        .list_sessions(&SessionListFilter {
+            project_id: proj_filter,
+            include_archived: true,
+            limit: 2_000,
+            ..Default::default()
+        })
+        .map_err(map_core_err)?;
+
+    if let Some(slug) = session_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        // Also support "<projectFingerprint>/<slug>" targets
+        let target_slug = slug.rsplit('/').next().unwrap_or(slug);
+        if let Some(found) = items.into_iter().find(|it| {
+            it.session.display_slug == target_slug
+                || it.session.session_id.to_string() == target_slug
+                || it.session.origin_conversation_id.as_deref() == Some(target_slug)
+        }) {
+            return Ok(found.session);
+        }
+    }
+
+    Err(IpcError::not_found(format!(
+        "Session not found: {}/{}",
+        project_fingerprint.unwrap_or("*"),
+        session_slug.or(session_id_opt).unwrap_or("")
+    )))
+}
+
+fn count_missing_local_chunks(
+    db: &V2Database,
+    cas: &LocalCasStore,
+    head: &SessionHead,
+) -> IpcResult<usize> {
+    let Some(ref snap_hash) = head.head_snapshot_hash else {
+        return Ok(0);
+    };
+    let Some(snap) = db.get_snapshot(snap_hash).map_err(map_core_err)? else {
+        return Ok(0);
+    };
+    let mut missing = 0usize;
+    for art in &snap.artifacts {
+        if art.dlp_status == DlpStatus::StrippedByPolicy {
+            continue;
+        }
+        for ch in &art.chunk_hashes {
+            if !huma_core::traits::CasStore::has_chunk(cas, ch.as_str()) {
+                missing += 1;
+            }
+        }
+    }
+    Ok(missing)
+}
+
+fn create_checkpoint_on_latest_head(
+    db: &V2Database,
+    cas: &LocalCasStore,
+    clock: &HlcClock,
+    cp_name: &str,
+    project_fingerprint: Option<&str>,
+    session_slug: Option<&str>,
+) -> IpcResult<Option<String>> {
+    let proj_filter = project_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|fp| ProjectId::new(fp).ok());
+    let sessions = db
+        .list_sessions(&SessionListFilter {
+            project_id: proj_filter,
+            include_archived: false,
+            limit: 100,
+            ..Default::default()
+        })
+        .map_err(map_core_err)?;
+
+    let target_session = if let Some(slug) = session_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        sessions
+            .into_iter()
+            .find(|s| s.session.display_slug == slug || s.session.session_id.to_string() == slug)
+            .map(|s| s.session)
+    } else {
+        sessions.into_iter().next().map(|s| s.session)
+    };
+
+    let Some(session) = target_session else {
+        return Ok(None);
+    };
+    let heads = db.list_heads(session.session_id).map_err(map_core_err)?;
+    let Some(mut head) = pick_primary_head(&heads).cloned() else {
+        return Ok(None);
+    };
+
+    let prev_snap = head
+        .head_snapshot_hash
+        .as_ref()
+        .and_then(|h| db.get_snapshot(h).ok().flatten());
+    let hlc = clock.tick();
+    let created_at = now_iso_string();
+    let artifacts = prev_snap
+        .as_ref()
+        .map(|s| s.artifacts.clone())
+        .unwrap_or_default();
+    let context_blob_sha256 = prev_snap.as_ref().and_then(|s| s.context_blob_sha256.clone());
+
+    let snap_hash = huma_core::hash::hash_snapshot(&huma_core::hash::SnapshotHashInput {
+        session_id: session.session_id,
+        head_id: head.head_id.clone(),
+        parent_snapshot_hash: head.head_snapshot_hash.clone(),
+        tip_turn_hash: head.tip_turn_hash.clone(),
+        snapshot_kind: SnapshotKind::Checkpoint,
+        checkpoint_name: Some(cp_name.to_string()),
+        context_blob_sha256: context_blob_sha256.clone(),
+        artifacts: artifacts.clone(),
+        created_at: created_at.clone(),
+    })
+    .map_err(map_core_err)?;
+
+    let mut snapshot = SnapshotObject {
+        snapshot_hash: snap_hash.clone(),
+        session_id: session.session_id,
+        head_id: head.head_id.clone(),
+        parent_snapshot_hash: head.head_snapshot_hash.clone(),
+        tip_turn_hash: head.tip_turn_hash.clone(),
+        snapshot_kind: SnapshotKind::Checkpoint,
+        checkpoint_name: Some(cp_name.to_string()),
+        context_blob_sha256,
+        artifacts,
+        pack_hash: None,
+        created_at,
+        hlc,
+    };
+
+    let pack_entry = huma_core::cas::pack_entry_for_snapshot(&snapshot).map_err(map_core_err)?;
+    let pack_receipt = huma_core::traits::CasStore::write_pack(cas, &[pack_entry])
+        .map_err(map_core_err)?;
+    let pack_hash = pack_receipt.pack_hash.clone();
+    snapshot.pack_hash = Some(pack_hash.clone());
+
+    let required_chunks: Vec<ContentHash> = snapshot
+        .artifacts
+        .iter()
+        .filter(|a| a.dlp_status != DlpStatus::StrippedByPolicy)
+        .flat_map(|a| a.chunk_hashes.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let head_hlc = clock.tick();
+    head.head_snapshot_hash = Some(snap_hash.clone());
+    head.updated_hlc = head_hlc;
+
+    let head_advance = HwalEvent {
+        event_id: Uuid::now_v7(),
+        hlc: head_hlc,
+        payload: HwalEventPayload::HeadAdvance {
+            project_id: session.project_id.clone(),
+            session_id: session.session_id,
+            head_id: head.head_id.clone(),
+            harness: head.harness,
+            source_conversation_id: head.source_conversation_id.clone(),
+            snapshot_hash: snap_hash.clone(),
+            tip_turn_hash: head.tip_turn_hash.clone(),
+            pack_hash,
+            required_chunks,
+            forked_from: head.forked_from.clone(),
+        },
+    };
+    let head_outbox =
+        hwal_event_to_outbox_record(&head_advance, &snapshot.created_at).map_err(map_core_err)?;
+
+    db.with_immediate_tx(|tx| {
+        tx.insert_snapshot(&snapshot)?;
+        tx.upsert_head(&head)?;
+        tx.enqueue_outbox_event(&head_outbox)?;
+        Ok(())
+    })
+    .map_err(map_core_err)?;
+
+    Ok(Some(snap_hash.to_string()))
+}
+
+pub fn read_device_paths_map(paths: &HumaPaths) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    let candidate = if paths.v2_home.join("device-paths.json").is_file() {
+        paths.v2_home.join("device-paths.json")
+    } else {
+        paths.device_paths_path.clone()
+    };
+    let Ok(raw) = fs::read_to_string(&candidate) else {
+        return map;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return map;
+    };
+    if let Some(projects) = val.get("projects").and_then(Value::as_object) {
+        for (fp, entry) in projects {
+            let paths_vec = entry
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            map.insert(fp.clone(), paths_vec);
+        }
+    }
+    map
+}
+
+fn merge_device_paths(
+    paths: &HumaPaths,
+    updates: &BTreeMap<String, BTreeSet<String>>,
+) -> IpcResult<()> {
+    let target_path = paths.v2_home.join("device-paths.json");
+    let mut existing = read_device_paths_map(paths);
+    let mut changed = false;
+    for (fp, new_paths) in updates {
+        let entry = existing.entry(fp.clone()).or_default();
+        for p in new_paths {
+            if !entry.contains(p) {
+                entry.push(p.clone());
+                changed = true;
+            }
+        }
+    }
+    if !changed && target_path.is_file() {
+        return Ok(());
+    }
+    let mut projects_obj = Map::new();
+    for (fp, list) in existing {
+        projects_obj.insert(fp, json!({ "paths": list }));
+    }
+    let doc = json!({
+        "schemaVersion": 2,
+        "projects": projects_obj,
+        "updatedAt": now_iso_string(),
+    });
+    write_json_atomic(&target_path, &doc, 0o644)
+}
+
+/// Ensures path is within non-TCC boundaries (delegating to `huma_core::tcc`).
+pub fn is_tcc_safe_watch_path(path: &Path, home_dir: &Path) -> bool {
+    let p_str = path.to_string_lossy();
+    let h_str = home_dir.to_string_lossy();
+    !is_macos_tcc_protected_path_for(&p_str, Some(&h_str), cfg!(target_os = "macos"))
+}

@@ -758,14 +758,48 @@ a:focus-visible {
   flex-shrink: 0;
 }
 
-/* Theme-Adaptive In-App Huma Brand Mark (Obsidian on Light, Alabaster on Dark) */
+/* Brand In-App Huma Mark: always clean white tile (#FFFFFF) with crisp black Huma (#0A0A0A) in Light & Dark themes */
 .huma-inline-mark {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   line-height: 1;
-  color: var(--fg);
+  background: #ffffff;
+  color: #0a0a0a;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 7px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  padding: 2px;
   flex-shrink: 0;
+}
+
+.huma-inline-mark-xs {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  padding: 2px;
+}
+
+.huma-inline-mark-sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  padding: 2px;
+}
+
+.huma-inline-mark-md {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  padding: 3px;
+}
+
+.huma-inline-mark-lg {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  padding: 5px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
 }
 
 .huma-inline-mark svg {
@@ -2577,12 +2611,13 @@ a:focus-visible {
   width: 42px;
   height: 42px;
   border-radius: 12px;
-  background: var(--pill);
-  border: 1px solid var(--bento-line);
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.09);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--fg);
+  color: #0a0a0a;
   flex-shrink: 0;
 }
 
@@ -2996,11 +3031,11 @@ a:focus-visible {
 
 .provider-card-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .provider-card-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -3302,4 +3337,225 @@ a:focus-visible {
 
 .uninstall-plan-status.exists {
   color: var(--fg-2);
+}
+
+/* ============================================================================
+   Huma v2 Surfaces: FTS5 Strip, Multi-Head Fork Tree, DLP Audit, Compact/GC & Migration
+   ============================================================================ */
+
+.fts-search-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--card-2);
+  border-bottom: 1px solid var(--line-2);
+}
+
+.session-fts-snippet {
+  font-size: 11.5px;
+  color: var(--fg-2);
+  background: var(--card-2);
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  padding: 3px 8px;
+}
+
+.head-tree-panel {
+  border-radius: 14px;
+  border: 1px solid var(--line-2);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.head-tree-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--card-2);
+  color: var(--fg-2);
+}
+
+.head-tree-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.head-tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line-2);
+  transition: background-color 120ms ease-out;
+}
+
+.head-tree-row:last-child {
+  border-bottom: none;
+}
+
+.head-tree-row:hover {
+  background: color-mix(in srgb, var(--card) 75%, transparent);
+}
+
+.head-tree-row.active {
+  background: var(--card);
+}
+
+.head-tree-select {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 3px 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.head-tree-connector {
+  color: var(--faint);
+  font-size: 12px;
+  margin-right: 1px;
+}
+
+.head-tree-label {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--fg);
+  max-width: 220px;
+}
+
+.head-tree-turns {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.dlp-banner-card {
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--amber) 24%, var(--line-2));
+  background: var(--amber-soft);
+  overflow: hidden;
+}
+
+.dlp-banner-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+  text-align: left;
+}
+
+.dlp-audit-list {
+  border-top: 1px solid color-mix(in srgb, var(--amber) 18%, var(--line-2));
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+}
+
+.dlp-audit-row {
+  padding: 8px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.dlp-audit-row:last-child {
+  border-bottom: none;
+}
+
+.maint-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-2);
+}
+
+.maint-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.maint-action-block {
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--line-2);
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.maint-action-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.maint-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.migration-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border-radius: 12px;
+  border: 1px solid var(--line-2);
+  background: var(--card-2);
+  overflow: hidden;
+}
+
+@media (max-width: 540px) {
+  .migration-stats-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.migration-stat-cell {
+  padding: 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-right: 1px solid var(--line-2);
+}
+
+.migration-stat-cell:last-child {
+  border-right: none;
+}
+
+.migration-stat-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.migration-stat-val {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--fg);
 }

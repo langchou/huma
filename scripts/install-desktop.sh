@@ -9,26 +9,21 @@
 #   HUMA_VERSION        Release tag to install, e.g. v0.3.0 (default: latest)
 #   HUMA_APP_DIR        Destination directory for Huma.app (macOS default: /Applications,
 #                       falling back to ~/Applications) or Huma.AppImage (Linux default: ~/.local/bin)
-#   HUMA_BIN_DIR        Destination directory for the bundled `huma` CLI (default: ~/.local/bin)
 #   HUMA_UPDATE_MIRROR  Optional HTTPS mirror prefix for bulk archive downloads only
 #                       (integrity metadata latest.json & SHA256SUMS always come from GitHub)
-#   HUMA_NO_CLI         Set to 1 to skip installing bundled `huma` CLI to ~/.local/bin/huma
 #   HUMA_OPEN           Set to 1 to open Huma.app automatically after macOS installation
 
 set -eu
 
 REPO="${HUMA_REPO:-langchou/huma}"
 VERSION="${HUMA_VERSION:-latest}"
-BIN_DIR="${HUMA_BIN_DIR:-${HUMA_INSTALL_DIR:-$HOME/.local/bin}}"
 MIRROR_RAW="${HUMA_UPDATE_MIRROR:-}"
-NO_CLI="${HUMA_NO_CLI:-0}"
 OPEN_APP="${HUMA_OPEN:-0}"
 GITHUB_BASE="${HUMA_GITHUB_BASE:-https://github.com}"
 GITHUB_API_BASE="${HUMA_GITHUB_API_BASE:-https://api.github.com}"
 
 TMPDIR_WORK=""
 SAME_FS_STAGE=""
-CLI_STAGE=""
 
 say() {
   printf '%s\n' "$*"
@@ -44,9 +39,6 @@ err() {
 }
 
 cleanup() {
-  if [ -n "$CLI_STAGE" ] && [ -e "$CLI_STAGE" ]; then
-    rm -f "$CLI_STAGE" 2>/dev/null || true
-  fi
   if [ -n "$SAME_FS_STAGE" ] && [ -e "$SAME_FS_STAGE" ]; then
     rm -rf "$SAME_FS_STAGE" 2>/dev/null || true
   fi
@@ -244,7 +236,7 @@ resolve_platform_and_asset() {
       case "$arch_raw" in
         x86_64|amd64) ARCH="x64" ;;
         *)
-          err "unsupported Linux desktop architecture: ${arch_raw} (currently supported: x64 AppImage; for Linux arm64 CLI use install.sh)"
+          err "unsupported Linux desktop architecture: ${arch_raw} (currently supported: x64 AppImage; see GitHub Releases for huma-server binaries)"
           ;;
       esac
       ASSET="Huma-linux-${ARCH}.AppImage"
@@ -451,54 +443,14 @@ install_macos_app() {
 
   say "Installed Huma.app (${RESOLVED_TAG}) to ${dest_app} (quarantine cleared)."
 
-  cli_installed="0"
-  bundled_cli="${dest_app}/Contents/Resources/bin/huma"
-  if [ "$NO_CLI" != "1" ] && [ -f "$bundled_cli" ] && [ ! -L "$bundled_cli" ]; then
-    if [ -L "$BIN_DIR" ]; then
-      err "refusing to install bundled CLI into symlinked directory ${BIN_DIR}"
-    fi
-    mkdir -p "$BIN_DIR"
-    if [ -L "${BIN_DIR}/huma" ]; then
-      err "refusing to overwrite symlink at ${BIN_DIR}/huma"
-    fi
-    CLI_STAGE="${BIN_DIR}/.huma.tmp.$$"
-    cp "$bundled_cli" "$CLI_STAGE"
-    chmod 0755 "$CLI_STAGE"
-    if command -v xattr >/dev/null 2>&1; then
-      xattr -d com.apple.quarantine "$CLI_STAGE" 2>/dev/null || true
-    fi
-    mv -f "$CLI_STAGE" "${BIN_DIR}/huma"
-    CLI_STAGE=""
-    cli_installed="1"
-    say "Installed bundled CLI to ${BIN_DIR}/huma."
-  fi
-
   if [ "$OPEN_APP" = "1" ] && command -v open >/dev/null 2>&1; then
     open "$dest_app" || true
-  fi
-
-  if [ "$cli_installed" = "1" ]; then
-    case ":${PATH}:" in
-      *":${BIN_DIR}:"*)
-        ;;
-      *)
-        say ""
-        say "Add ${BIN_DIR} to your PATH to run 'huma' directly:"
-        say "  export PATH=\"${BIN_DIR}:\$PATH\""
-        say ""
-        say "Persist it in your shell profile (~/.zshrc):"
-        say "  echo 'export PATH=\"${BIN_DIR}:\$PATH\"' >> ~/.zshrc"
-        ;;
-    esac
   fi
 
   say ""
   say "Next steps:"
   say "  open \"${dest_app}\"            # Launch Huma Desktop"
-  if [ "$cli_installed" = "1" ]; then
-    say "  huma --version                 # Verify bundled CLI installation"
-  fi
-  say "  huma mount cloudflare          # Zero-server Cloudflare R2 setup (or configure in Desktop Remotes)"
+  say "  Configure cloud sync (S3/R2/OSS/WebDAV/Google Drive or huma-server) inside Huma Desktop -> Remotes."
 }
 
 install_linux_appimage() {
@@ -554,9 +506,7 @@ install_linux_appimage() {
   say ""
   say "Next steps:"
   say "  \"${dest_app}\"                 # Launch Huma Desktop"
-  if ! command -v huma >/dev/null 2>&1; then
-    say "  curl -fsSL ${GITHUB_BASE}/${REPO}/releases/latest/download/install.sh | sh  # Optional standalone CLI"
-  fi
+  say "  Configure cloud sync (S3/R2/OSS/WebDAV/Google Drive or huma-server) inside Huma Desktop -> Remotes."
 }
 
 main() {

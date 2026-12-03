@@ -8,6 +8,7 @@ import { Sidebar } from "./components/Sidebar.tsx";
 import { TitleBar } from "./components/TitleBar.tsx";
 import { Toast, type ToastMessage } from "./components/Toast.tsx";
 import { UpdateModal } from "./components/UpdateModal.tsx";
+import { V1MigrationModal } from "./components/V1MigrationModal.tsx";
 import { filterConnectedAgents } from "./lib/agent-icons-data.ts";
 import { getTranslations } from "./lib/i18n.ts";
 import { formatIpcError, humaApi, subscribeEvent } from "./lib/ipc.ts";
@@ -44,6 +45,8 @@ import type {
   StatusReport,
   ThemePreference,
   ToolAvailability,
+  V1MigrationReport,
+  V1MigrationStatus,
 } from "./lib/types.ts";
 import { AgentsView } from "./views/AgentsView.tsx";
 import { HistoryView } from "./views/HistoryView.tsx";
@@ -100,6 +103,7 @@ export function App() {
   const [tools, setTools] = useState<ToolAvailability | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [permissions, setPermissions] = useState<PermissionsStatusReport | null>(null);
+  const [migrationStatus, setMigrationStatus] = useState<V1MigrationStatus | null>(null);
 
   // Cross-view selection & modal state
   const [selectedAgent, setSelectedAgent] = useState<HarnessType | "all">("all");
@@ -107,6 +111,7 @@ export function App() {
   const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [migrationModalOpen, setMigrationModalOpen] = useState(false);
   const [permissionBannerDismissed, setPermissionBannerDismissed] = useState(false);
   const [runtimePermissionDenied, setRuntimePermissionDenied] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
@@ -308,6 +313,9 @@ export function App() {
       }
 
       setOnboardingOpen(false);
+      if (boot.migrationPromptNeeded) {
+        setMigrationModalOpen(true);
+      }
       // Fire every independent IPC call concurrently and update each slice immediately
       // on resolution (no single Promise.allSettled barrier blocking initial paint).
       const progressiveTasks: Promise<unknown>[] = [
@@ -330,6 +338,7 @@ export function App() {
           .catch(() => {}),
         humaApi.checkToolAvailability().then(setTools).catch(() => {}),
         humaApi.updateGetState().then(setUpdateState).catch(() => {}),
+        humaApi.getV1MigrationStatus().then(setMigrationStatus).catch(() => {}),
       ];
 
       if (boot.initialized) {
@@ -713,20 +722,29 @@ export function App() {
     }
   };
 
-  const handleInstallCli = async () => {
-    try {
-      const res = await humaApi.installBundledCli();
+  const handleMigrationCompleted = useCallback(
+    (report: V1MigrationReport) => {
+      setMigrationStatus((prev) => ({
+        v1RepoExists: prev?.v1RepoExists ?? true,
+        v1HomePath: prev?.v1HomePath ?? "~/.huma/repo",
+        v2HomePath: prev?.v2HomePath ?? "~/.huma/v2",
+        migrated: true,
+        report,
+      }));
       setBootstrap((prev) =>
-        prev ? { ...prev, cliVersion: res.cliVersion ?? prev.appVersion } : prev,
+        prev
+          ? {
+              ...prev,
+              initialized: true,
+              v2Migrated: true,
+              migrationPromptNeeded: false,
+            }
+          : prev,
       );
-      const label = res.cliVersion
-        ? `${res.targetPath} (v${res.cliVersion})`
-        : res.targetPath;
-      notify(label, "success");
-    } catch (err) {
-      notifyError(err);
-    }
-  };
+      void refreshGitAndSessions({ includeLive: false });
+    },
+    [refreshGitAndSessions],
+  );
 
   const handleToggleHarness = async (harness: HarnessType, enabled: boolean) => {
     try {
@@ -918,7 +936,7 @@ export function App() {
         remotesCount={remotes.length}
         daemon={daemon}
         defaultRemote={defaultRemoteName}
-        appVersion={bootstrap?.appVersion ?? "0.3.4"}
+        appVersion={bootstrap?.appVersion ?? "2.0.0"}
         tr={tr}
         onSelectNav={setNav}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
@@ -1112,6 +1130,7 @@ export function App() {
               permissions={permissions}
               checkingPermissions={checkingPermissions}
               updateState={updateState}
+              migrationStatus={migrationStatus}
               languagePref={languagePref}
               theme={theme}
               tr={tr}
@@ -1120,7 +1139,7 @@ export function App() {
               onChangeLanguage={handleChangeLanguage}
               onChangeTheme={setTheme}
               onToggleAutostart={handleToggleAutostart}
-              onInstallCli={handleInstallCli}
+              onOpenMigrationWizard={() => setMigrationModalOpen(true)}
               onToggleHarness={handleToggleHarness}
               onRescanHarnesses={handleRescanHarnesses}
               onSetupAntigravitySkill={handleSetupAntigravitySkill}
@@ -1170,6 +1189,15 @@ export function App() {
           notify(tr.toasts.stagedOnQuit, "info");
         }}
         onOpenReleasePage={handleOpenExternalUrl}
+      />
+
+      <V1MigrationModal
+        open={migrationModalOpen}
+        status={migrationStatus}
+        tr={tr}
+        onClose={() => setMigrationModalOpen(false)}
+        onMigrated={handleMigrationCompleted}
+        onNotify={notify}
       />
 
       <Toast toast={toast} />

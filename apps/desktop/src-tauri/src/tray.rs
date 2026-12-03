@@ -1,5 +1,4 @@
 use crate::config::{load_desktop_prefs, resolve_effective_locale};
-use crate::daemon::{get_daemon_status_sync, pause_daemon, resume_daemon, sync_now_daemon};
 use crate::types::{
     DaemonStatusReport, DesktopPrefs, GitOperationStatusEvent, NavigateEvent, UpdatePhase,
 };
@@ -428,7 +427,7 @@ pub fn refresh_tray_menu(app: &AppHandle) {
         let state = app_clone.state::<AppState>();
         let (locale, _) = resolve_effective_locale(&state.paths);
         let is_zh = locale.eq_ignore_ascii_case("zh-cn");
-        let daemon_report = get_daemon_status_sync(&state.paths);
+        let daemon_report = state.sync_service.status().await;
         let update_state = state.updater.get_state().await;
         let prefs = load_desktop_prefs(&state.paths);
         let sync_enabled = is_tray_sync_enabled(&prefs, state.paths.is_initialized());
@@ -452,7 +451,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     let (locale, _) = resolve_effective_locale(&state.paths);
     let is_zh = locale.eq_ignore_ascii_case("zh-cn");
-    let daemon_report = get_daemon_status_sync(&state.paths);
+    let daemon_report = state.sync_service.status_blocking();
     let prefs = load_desktop_prefs(&state.paths);
     let sync_enabled = is_tray_sync_enabled(&prefs, state.paths.is_initialized());
     let menu = build_tray_menu_inner(
@@ -516,13 +515,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 message: None,
                             },
                         );
-                        let _ = sync_now_daemon(
-                            &state.paths,
-                            state.resource_dir.clone(),
-                            None,
-                            None,
-                        )
-                        .await;
+                        let _ = state.sync_service.sync_now(None, None).await;
                         let _ = app_handle.emit(
                             "git:operation-status",
                             GitOperationStatusEvent {
@@ -531,7 +524,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 message: None,
                             },
                         );
-                        let report = get_daemon_status_sync(&state.paths);
+                        let report = state.sync_service.status().await;
                         let _ = app_handle.emit("daemon:state-changed", &report);
                         refresh_tray_menu(&app_handle);
                     });
@@ -539,7 +532,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 ID_TOGGLE_PAUSE => {
                     tauri::async_runtime::spawn(async move {
                         let state = app_handle.state::<AppState>();
-                        let status = get_daemon_status_sync(&state.paths);
+                        let status = state.sync_service.status().await;
                         let is_paused = status
                             .state
                             .as_ref()
@@ -547,11 +540,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         if is_paused {
-                            let _ = resume_daemon(&state.paths, state.resource_dir.clone()).await;
+                            let _ = state.sync_service.resume().await;
                         } else {
-                            let _ = pause_daemon(&state.paths, state.resource_dir.clone()).await;
+                            let _ = state.sync_service.pause().await;
                         }
-                        let report = get_daemon_status_sync(&state.paths);
+                        let report = state.sync_service.status().await;
                         let _ = app_handle.emit("daemon:state-changed", &report);
                         refresh_tray_menu(&app_handle);
                     });
@@ -617,6 +610,8 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     tauri::async_runtime::spawn(async move {
                         let state = app_handle.state::<AppState>();
                         state.explicit_quit.store(true, Ordering::SeqCst);
+                        // Gracefully stop & flush in-process SyncService before exit
+                        let _ = state.sync_service.stop(false).await;
                         // Magpie pattern: if verified update is staged, apply silently on quit
                         if state.updater.has_staged_update().await {
                             let _ = state.updater.apply_staged_update(false).await;

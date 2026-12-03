@@ -1,13 +1,21 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
   IconAlert,
   IconArrowUpRight,
+  IconBranch,
   IconCamera,
   IconCheck,
-  IconCopy,
+  IconChevronDown,
+  IconChevronRight,
+  IconCloudDownload,
+  IconFolder,
   IconSearch,
+  IconShieldCheck,
+  IconSync,
+  IconSynthesize,
+  IconX,
 } from "../components/Icons.tsx";
 import { filterDetectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
 import {
@@ -18,19 +26,31 @@ import {
   type TranslationBundle,
 } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
-import { normalizeSessionTimelineCommit } from "../lib/session-helpers.ts";
+import {
+  buildSessionHeadTree,
+  countSessionHeads,
+  flattenSessionHeadTree,
+  formatHeadLabel,
+  hasUnhydratedHeads,
+  normalizeSessionTimelineCommit,
+  resolveActiveHead,
+} from "../lib/session-helpers.ts";
 import type {
   CheckoutResult,
   DetectedHarnessInfo,
+  DlpAuditEvent,
   HarnessType,
   ListSessionsResult,
   LiveSyncState,
   Locale,
+  SearchSessionsResult,
   SessionDetail,
+  SessionHeadSummary,
 } from "../lib/types.ts";
 
 export interface UnifiedSessionRow {
   key: string;
+  sessionId?: string;
   projectFingerprint: string;
   projectName: string;
   slug: string;
@@ -39,6 +59,10 @@ export interface UnifiedSessionRow {
   state: LiveSyncState;
   turnsCount: number;
   mergesCount: number;
+  headCount: number;
+  heads: SessionHeadSummary[];
+  dlpRedactionsCount: number;
+  hasUnhydratedMirror: boolean;
   updatedAt: string;
   conversationId: string | null;
   isUntrackedLive: boolean;
@@ -79,7 +103,6 @@ const POPULAR_CROSS_IMPORT_TARGETS: HarnessType[] = [
 
 function formatSessionProjectLabel(projectName: string): string {
   const shortened = shortenHomePath(projectName);
-  // If a session's project name is still a multi-segment path, display the concise folder name
   if (shortened.includes("/") || shortened.includes("\\")) {
     const trimmed = shortened.replace(/[\\/]+$/, "");
     const parts = trimmed.split(/[\\/]/).filter(Boolean);
@@ -117,6 +140,7 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       liveBySlug.get(key) ?? (convKey ? liveByConvId.get(convKey) : undefined) ?? "synced";
     return {
       key,
+      sessionId: s.sessionId || s.meta.id,
       projectFingerprint: s.projectFingerprint,
       projectName: s.projectName || s.projectFingerprint,
       slug: s.meta.slug,
@@ -125,6 +149,10 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       state: liveState,
       turnsCount: s.turnCount,
       mergesCount: s.mergeCount,
+      headCount: countSessionHeads(s),
+      heads: s.heads ?? [],
+      dlpRedactionsCount: s.dlpRedactionsCount ?? 0,
+      hasUnhydratedMirror: hasUnhydratedHeads(s),
       updatedAt: s.lastTurnAt || s.meta.updatedAt,
       conversationId: s.meta.sourceConversationId,
       isUntrackedLive: false,
@@ -143,6 +171,10 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       state: "untracked",
       turnsCount: untracked.summary.stepCount ?? 0,
       mergesCount: 0,
+      headCount: 1,
+      heads: [],
+      dlpRedactionsCount: 0,
+      hasUnhydratedMirror: false,
       updatedAt: untracked.summary.updatedAt,
       conversationId: untracked.summary.conversationId,
       isUntrackedLive: true,
@@ -169,16 +201,32 @@ export function SessionsView({
   refreshToken,
 }: SessionsViewProps) {
   const [search, setSearch] = useState("");
+  const [ftsResult, setFtsResult] = useState<SearchSessionsResult | null>(null);
+  const [ftsSearching, setFtsSearching] = useState(false);
   const [stateFilter, setStateFilter] = useState<"all" | LiveSyncState>("all");
   const [detailTab, setDetailTab] = useState<DetailTab>("merges");
   const [restoreMode, setRestoreMode] = useState<RestoreMode>("native");
   const [crossTarget, setCrossTarget] = useState<HarnessType>("claude-code");
   const [detail, setDetail] = useState<SessionDetail | null>(null);
+  const [selectedHeadId, setSelectedHeadId] = useState<string | null>(null);
+  const [dlpEvents, setDlpEvents] = useState<DlpAuditEvent[]>([]);
+  const [dlpExpanded, setDlpExpanded] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [hydratingHeadId, setHydratingHeadId] = useState<string | null>(null);
   const [snapshotting, setSnapshotting] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [exportingGit, setExportingGit] = useState(false);
   const [restoreResult, setRestoreResult] = useState<CheckoutResult | null>(null);
+  const [detailReloadSeq, setDetailReloadSeq] = useState(0);
 
+  // Explicit Synthesize modal state
+  const [synthOpen, setSynthOpen] = useState(false);
+  const [synthHeadIds, setSynthHeadIds] = useState<string[]>([]);
+  const [synthTargetHarness, setSynthTargetHarness] = useState<HarnessType>("antigravity");
+  const [synthSummary, setSynthSummary] = useState("");
+  const [synthesizing, setSynthesizing] = useState(false);
+
+  const searchSeqRef = useRef(0);
   const allRows = useMemo(() => buildUnifiedSessions(sessionsData), [sessionsData]);
 
   const countsByAgent = useMemo(() => {
@@ -212,30 +260,90 @@ export function SessionsView({
     return ordered;
   }, [harnesses]);
 
+  // Debounced instant FTS5 full-text search
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setFtsResult(null);
+      setFtsSearching(false);
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    setFtsSearching(true);
+    const timer = setTimeout(() => {
+      void humaApi
+        .searchSessions({
+          query: trimmed,
+          harness: selectedAgent === "all" ? undefined : selectedAgent,
+          limit: 40,
+        })
+        .then((res) => {
+          if (searchSeqRef.current === seq) {
+            setFtsResult(res);
+          }
+        })
+        .catch(() => {
+          if (searchSeqRef.current === seq) {
+            setFtsResult(null);
+          }
+        })
+        .finally(() => {
+          if (searchSeqRef.current === seq) {
+            setFtsSearching(false);
+          }
+        });
+    }, 160);
+
+    return () => clearTimeout(timer);
+  }, [search, selectedAgent]);
+
+  // Build quick FTS5 snippet lookup by sessionId or project/slug
+  const ftsSnippetByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!ftsResult || !search.trim()) return map;
+    for (const hit of ftsResult.sessionHits) {
+      if (hit.sessionId) map.set(`id:${hit.sessionId}`, hit.snippet);
+      if (hit.projectFingerprint && hit.displaySlug) {
+        map.set(`key:${hit.projectFingerprint}/${hit.displaySlug}`, hit.snippet);
+      }
+    }
+    for (const th of ftsResult.turnHits) {
+      if (th.sessionId && !map.has(`id:${th.sessionId}`)) {
+        map.set(`id:${th.sessionId}`, th.snippet);
+      }
+    }
+    return map;
+  }, [ftsResult, search]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allRows.filter((row) => {
       if (selectedAgent !== "all" && row.harness !== selectedAgent) return false;
       if (stateFilter !== "all" && row.state !== stateFilter) return false;
-      if (
-        q &&
-        !(
+      if (q) {
+        const localMatch =
           row.title.toLowerCase().includes(q) ||
           row.projectName.toLowerCase().includes(q) ||
-          row.slug.toLowerCase().includes(q)
-        )
-      ) {
-        return false;
+          row.slug.toLowerCase().includes(q);
+        const ftsMatch =
+          (row.sessionId && ftsSnippetByKey.has(`id:${row.sessionId}`)) ||
+          ftsSnippetByKey.has(`key:${row.key}`);
+        if (!localMatch && !ftsMatch) {
+          return false;
+        }
       }
       return true;
     });
-  }, [allRows, selectedAgent, stateFilter, search]);
+  }, [allRows, selectedAgent, stateFilter, search, ftsSnippetByKey]);
 
   const currentRow = useMemo(() => {
     if (filtered.length === 0) return null;
     if (selectedSessionKey) {
       const exact = filtered.find(
-        (r) => r.key === selectedSessionKey || r.slug === selectedSessionKey,
+        (r) =>
+          r.key === selectedSessionKey ||
+          r.slug === selectedSessionKey ||
+          (r.sessionId && r.sessionId === selectedSessionKey),
       );
       if (exact) return exact;
     }
@@ -248,10 +356,17 @@ export function SessionsView({
     }
   }, [currentRow, selectedSessionKey, onSelectSessionKey]);
 
+  // Reset per-session head selection & DLP disclosure when switching sessions
   useEffect(() => {
+    setSelectedHeadId(null);
+    setDlpExpanded(false);
     setRestoreResult(null);
+  }, [currentRow?.key]);
+
+  useEffect(() => {
     if (!currentRow || currentRow.isUntrackedLive) {
       setDetail(null);
+      setDlpEvents([]);
       return;
     }
     let cancelled = false;
@@ -260,13 +375,31 @@ export function SessionsView({
       .getSessionDetail({
         projectFingerprint: currentRow.projectFingerprint,
         sessionSlug: currentRow.slug,
+        sessionId: currentRow.sessionId,
+        headId: selectedHeadId ?? undefined,
       })
       .then((res) => {
-        if (!cancelled) setDetail(res);
+        if (cancelled) return;
+        setDetail(res);
+        if (res.dlpAuditEvents && res.dlpAuditEvents.length > 0) {
+          setDlpEvents(res.dlpAuditEvents);
+        } else if (res.sessionId || currentRow.sessionId) {
+          void humaApi
+            .getDlpAudit({ sessionId: res.sessionId ?? currentRow.sessionId, limit: 50 })
+            .then((evts) => {
+              if (!cancelled) setDlpEvents(evts);
+            })
+            .catch(() => {
+              if (!cancelled) setDlpEvents([]);
+            });
+        } else {
+          setDlpEvents([]);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
           setDetail(null);
+          setDlpEvents([]);
           onNotify(formatIpcError(err), "error");
         }
       })
@@ -276,7 +409,17 @@ export function SessionsView({
     return () => {
       cancelled = true;
     };
-  }, [currentRow?.key, refreshToken]);
+  }, [currentRow?.key, selectedHeadId, refreshToken, detailReloadSeq]);
+
+  const headTreeNodes = useMemo(() => {
+    const heads = detail?.heads ?? currentRow?.heads ?? [];
+    return flattenSessionHeadTree(buildSessionHeadTree(heads));
+  }, [detail?.heads, currentRow?.heads]);
+
+  const activeHead = useMemo(
+    () => resolveActiveHead(detail, selectedHeadId) ?? headTreeNodes[0]?.head ?? null,
+    [detail, selectedHeadId, headTreeNodes],
+  );
 
   const timelineEntries = useMemo(() => {
     if (!detail) return [];
@@ -308,7 +451,10 @@ export function SessionsView({
     for (const m of detail.merges ?? []) {
       const shaRef = m.oursCommit || m.theirsCommit || m.id;
       const short = shaRef.slice(0, 7);
-      if (seen.has(short) || items.some((it) => it.isMerge && it.branch === m.theirsBranch && it.time === m.mergedAt)) {
+      if (
+        seen.has(short) ||
+        items.some((it) => it.isMerge && it.branch === m.theirsBranch && it.time === m.mergedAt)
+      ) {
         continue;
       }
       items.push({
@@ -330,20 +476,63 @@ export function SessionsView({
 
   const renderStatePill = (st: LiveSyncState) => {
     if (st === "synced") return <span className="pill pill-green">{tr.sessions.stateSynced}</span>;
-    if (st === "modified") return <span className="pill pill-amber">{tr.sessions.stateModified}</span>;
+    if (st === "modified")
+      return <span className="pill pill-amber">{tr.sessions.stateModified}</span>;
     return <span className="pill">{tr.sessions.stateUntracked}</span>;
   };
 
-  const buildCheckoutCommand = (row: UnifiedSessionRow): string => {
-    if (restoreMode === "handoff") {
-      return `huma checkout ${row.slug} --mode handoff`;
+  const handleHydrateHead = useCallback(
+    async (head: SessionHeadSummary) => {
+      const sid = detail?.sessionId ?? currentRow?.sessionId ?? head.sessionId;
+      if (!sid || hydratingHeadId) return;
+      setHydratingHeadId(head.headId);
+      try {
+        const res = await humaApi.hydrateHead({ sessionId: sid, headId: head.headId });
+        onNotify(
+          tr.sessions.hydratedToast(res.chunksDownloaded, formatBytes(res.bytesDownloaded)),
+          "success",
+        );
+        setDetailReloadSeq((n) => n + 1);
+      } catch (err) {
+        onNotify(formatIpcError(err), "error");
+      } finally {
+        setHydratingHeadId(null);
+      }
+    },
+    [detail?.sessionId, currentRow?.sessionId, hydratingHeadId, onNotify, tr],
+  );
+
+  const openSynthesizeModal = () => {
+    const heads = detail?.heads ?? currentRow?.heads ?? [];
+    const activeIds = heads.filter((h) => h.status === "active").map((h) => h.headId);
+    const initialSelection =
+      activeIds.length >= 2 ? activeIds : heads.slice(0, 2).map((h) => h.headId);
+    setSynthHeadIds(initialSelection);
+    setSynthTargetHarness(activeHead?.harness ?? currentRow?.harness ?? "antigravity");
+    setSynthSummary("");
+    setSynthOpen(true);
+  };
+
+  const handleConfirmSynthesize = async () => {
+    const sid = detail?.sessionId ?? currentRow?.sessionId;
+    if (!sid || synthHeadIds.length < 2 || synthesizing) return;
+    setSynthesizing(true);
+    try {
+      const res = await humaApi.synthesizeHeads({
+        sessionId: sid,
+        sourceHeadIds: synthHeadIds,
+        summary: synthSummary.trim() || undefined,
+        targetHarness: synthTargetHarness,
+      });
+      setSynthOpen(false);
+      setSelectedHeadId(res.newHeadId);
+      setDetailReloadSeq((n) => n + 1);
+      onNotify(tr.sessions.synthesizedToast(res.newHeadId), "success");
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setSynthesizing(false);
     }
-    if (restoreMode === "cross") {
-      return `huma checkout ${row.slug} --to ${crossTarget}`;
-    }
-    return row.harness === "antigravity"
-      ? `huma checkout ${row.slug} --mode native`
-      : `huma checkout ${row.slug}`;
   };
 
   const handleRestore = async (row: UnifiedSessionRow) => {
@@ -353,8 +542,16 @@ export function SessionsView({
         target: row.slug,
         projectFingerprint: row.projectFingerprint,
         sessionSlug: row.slug,
+        sessionId: detail?.sessionId ?? row.sessionId,
+        headId: activeHead?.headId ?? undefined,
+        targetConversationId: activeHead?.sourceConversationId ?? row.conversationId ?? undefined,
         mode: restoreMode === "handoff" ? "handoff" : restoreMode === "native" ? "native" : "auto",
-        to: restoreMode === "cross" ? crossTarget : restoreMode === "handoff" ? "handoff" : undefined,
+        to:
+          restoreMode === "cross"
+            ? crossTarget
+            : restoreMode === "handoff"
+              ? "handoff"
+              : activeHead?.harness ?? row.harness,
       });
       setRestoreResult(res);
       onNotify(`${tr.sessions.restoreSuccess}: ${row.slug}`, "success");
@@ -374,9 +571,35 @@ export function SessionsView({
     }
   };
 
+  const handleExportSessionGitLayout = async (row: UnifiedSessionRow) => {
+    if (exportingGit) return;
+    setExportingGit(true);
+    try {
+      const picked = await humaApi.pickDirectory({ title: tr.migration.gitExportTitle });
+      if (!picked.path) return;
+      const res = await humaApi.exportGitLayout({
+        outDir: picked.path,
+        projectFingerprint: row.projectFingerprint,
+        sessionId: detail?.sessionId ?? row.sessionId,
+      });
+      onNotify(
+        tr.migration.gitExportSuccess(res.sessionsExported, res.turnsExported, res.outDir),
+        "success",
+      );
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setExportingGit(false);
+    }
+  };
+
+  const activeHeadLabel = activeHead
+    ? formatHeadLabel(activeHead, getHarnessMeta(activeHead.harness).displayName)
+    : null;
+
   return (
     <div className="sessions-layout">
-      {/* Calm Single-Row Filter Toolbar (Search + Custom AgentSelect + Sync State — ZERO horizontal scroll) */}
+      {/* Calm Single-Row Filter Toolbar (FTS5 Search + Custom AgentSelect + Sync State) */}
       <div className="sessions-toolbar">
         <div className="search-wrap sessions-search-wrap">
           <IconSearch size={13} />
@@ -413,6 +636,24 @@ export function SessionsView({
         </div>
       </div>
 
+      {/* Instant FTS5 Status Strip (shown cleanly when searching) */}
+      {search.trim().length > 0 && (
+        <div className="fts-search-strip tabular">
+          <IconSearch size={11} />
+          <span>
+            {ftsSearching
+              ? tr.sessions.ftsSearching
+              : ftsResult
+                ? tr.sessions.ftsSearchMeta(
+                    ftsResult.sessionHits.length,
+                    ftsResult.turnHits.length,
+                    ftsResult.durationMs,
+                  )
+                : tr.sessions.ftsSearchMeta(filtered.length, 0, 1)}
+          </span>
+        </div>
+      )}
+
       {/* Master-Detail Split */}
       <div className="sessions-split">
         <div className="sessions-list-pane">
@@ -427,6 +668,10 @@ export function SessionsView({
               const selected = currentRow?.key === row.key;
               const projectLabel = formatSessionProjectLabel(row.projectName);
               const projectTip = shortenHomePath(row.projectName);
+              const ftsSnippet =
+                (row.sessionId && ftsSnippetByKey.get(`id:${row.sessionId}`)) ||
+                ftsSnippetByKey.get(`key:${row.key}`) ||
+                null;
               return (
                 <button
                   key={row.key}
@@ -472,22 +717,36 @@ export function SessionsView({
                     <span
                       className="mono truncate"
                       title={projectTip !== projectLabel ? projectTip : undefined}
-                      style={{ color: "var(--muted)", maxWidth: 160 }}
+                      style={{ color: "var(--muted)", maxWidth: 150 }}
                     >
                       {projectLabel}
                     </span>
                     <span className="tabular" style={{ color: "var(--muted)" }}>
                       · {row.turnsCount} {tr.sessions.turnsUnit}
                     </span>
-                    {row.mergesCount > 0 && (
-                      <span
-                        className="tabular"
-                        style={{ color: "var(--accent)", fontWeight: 540 }}
-                      >
-                        · {row.mergesCount} {tr.sessions.mergesUnit}
+                    {row.headCount > 1 && (
+                      <span className="pill pill-accent tabular">
+                        <IconBranch size={10} />
+                        <span>{tr.sessions.headsCountBadge(row.headCount)}</span>
+                      </span>
+                    )}
+                    {row.dlpRedactionsCount > 0 && (
+                      <span className="pill pill-amber tabular">
+                        <IconShieldCheck size={10} />
+                        <span>{tr.sessions.dlpBadge(row.dlpRedactionsCount)}</span>
+                      </span>
+                    )}
+                    {row.hasUnhydratedMirror && (
+                      <span className="pill tabular" title={tr.sessions.headOnDemand}>
+                        <IconCloudDownload size={10} />
+                        <span>{tr.sessions.cloudLazyBadge}</span>
                       </span>
                     )}
                   </div>
+
+                  {ftsSnippet && search.trim().length > 0 && (
+                    <div className="session-fts-snippet truncate">{ftsSnippet}</div>
+                  )}
 
                   <div
                     style={{
@@ -539,8 +798,14 @@ export function SessionsView({
                     }}
                   >
                     <span className="tag-chip">
-                      <AgentIcon harness={currentRow.harness} variant="bare" size={14} />
-                      <span>{getHarnessMeta(currentRow.harness).displayName}</span>
+                      <AgentIcon
+                        harness={activeHead?.harness ?? currentRow.harness}
+                        variant="bare"
+                        size={14}
+                      />
+                      <span>
+                        {getHarnessMeta(activeHead?.harness ?? currentRow.harness).displayName}
+                      </span>
                     </span>
                     <span
                       className="mono selectable truncate"
@@ -550,6 +815,12 @@ export function SessionsView({
                       {formatSessionProjectLabel(currentRow.projectName)} / {currentRow.slug}
                     </span>
                     {renderStatePill(currentRow.state)}
+                    {headTreeNodes.length > 1 && (
+                      <span className="pill pill-accent tabular">
+                        <IconBranch size={10} />
+                        <span>{tr.sessions.headsCountBadge(headTreeNodes.length)}</span>
+                      </span>
+                    )}
                   </div>
                   <h2
                     style={{
@@ -563,18 +834,226 @@ export function SessionsView({
                   </h2>
                 </div>
 
-                <button
-                  type="button"
-                  className="btn btn-sm chrome"
-                  onClick={() => handleSnapshot(currentRow)}
-                  disabled={snapshotting}
-                >
-                  <IconCamera size={13} />
-                  <span>
-                    {snapshotting ? tr.sessions.snapshotting : tr.sessions.snapshotSingle}
-                  </span>
-                </button>
+                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  {!currentRow.isUntrackedLive && (
+                    <button
+                      type="button"
+                      className="btn btn-sm chrome"
+                      onClick={() => void handleExportSessionGitLayout(currentRow)}
+                      disabled={exportingGit}
+                    >
+                      <IconFolder size={12} />
+                      <span>
+                        {exportingGit
+                          ? tr.migration.gitExportingBtn
+                          : tr.sessions.exportSessionGitBtn}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm chrome"
+                    onClick={() => void handleSnapshot(currentRow)}
+                    disabled={snapshotting}
+                  >
+                    <IconCamera size={13} />
+                    <span>
+                      {snapshotting ? tr.sessions.snapshotting : tr.sessions.snapshotSingle}
+                    </span>
+                  </button>
+                </div>
               </div>
+
+              {/* Editorial Multi-Head Branch Switcher / Lineage Tree Bar */}
+              {!currentRow.isUntrackedLive && headTreeNodes.length > 0 && (
+                <div className="head-tree-panel">
+                  <div className="head-tree-header">
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                      <IconBranch size={13} />
+                      <span className="section-label" style={{ margin: 0 }}>
+                        {tr.sessions.headsPanelTitle}
+                      </span>
+                      <span className="pill tabular">
+                        {tr.sessions.headsCountBadge(headTreeNodes.length)}
+                      </span>
+                    </div>
+                    {headTreeNodes.length >= 2 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm chrome"
+                        onClick={openSynthesizeModal}
+                      >
+                        <IconSynthesize size={12} />
+                        <span>{tr.sessions.synthesizeBtn}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="head-tree-list" role="tablist" aria-label={tr.sessions.headsPanelTitle}>
+                    {headTreeNodes.map((node) => {
+                      const h = node.head;
+                      const isActive = activeHead?.headId === h.headId;
+                      const isHydrating = hydratingHeadId === h.headId;
+                      const needsHydration =
+                        h.hasNativeMirror && !h.nativeMirrorHydrated && !h.nativeMirrorRedacted;
+                      const vis = getHarnessMeta(h.harness);
+                      const statusLabel =
+                        h.status === "synthesized"
+                          ? tr.sessions.headSynthesized
+                          : h.status === "archived"
+                            ? tr.sessions.headArchived
+                            : tr.sessions.headActive;
+
+                      return (
+                        <div
+                          key={h.headId}
+                          className={`head-tree-row ${isActive ? "active" : ""}`}
+                          style={{ paddingLeft: 10 + Math.min(node.depth, 4) * 16 }}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive}
+                            className="head-tree-select"
+                            onClick={() => setSelectedHeadId(h.headId)}
+                          >
+                            {node.depth > 0 && (
+                              <span className="head-tree-connector mono" aria-hidden="true">
+                                └
+                              </span>
+                            )}
+                            <AgentIcon harness={h.harness} variant="bare" size={14} />
+                            <span className="head-tree-label truncate">
+                              {formatHeadLabel(h, vis.displayName)}
+                            </span>
+                            <span className="tabular head-tree-turns">
+                              {h.turnCount} {tr.sessions.turnsUnit}
+                            </span>
+                            {node.isCrossHarnessFork && (
+                              <span className="tag-chip">{tr.sessions.headCrossAgent}</span>
+                            )}
+                            {!node.isCrossHarnessFork && node.isCrossDeviceFork && (
+                              <span className="tag-chip">{tr.sessions.headCrossDevice}</span>
+                            )}
+                            {h.status !== "active" && (
+                              <span className="pill">{statusLabel}</span>
+                            )}
+                            {h.nativeMirrorRedacted ? (
+                              <span className="pill pill-amber">
+                                <IconShieldCheck size={10} />
+                                <span>{tr.sessions.headDlpStripped}</span>
+                              </span>
+                            ) : h.hasNativeMirror && h.nativeMirrorHydrated ? (
+                              <span className="pill pill-green">{tr.sessions.headHydrated}</span>
+                            ) : needsHydration ? (
+                              <span className="pill">{tr.sessions.headOnDemand}</span>
+                            ) : null}
+                          </button>
+
+                          {needsHydration && (
+                            <button
+                              type="button"
+                              className="btn btn-sm chrome"
+                              disabled={Boolean(hydratingHeadId)}
+                              onClick={() => void handleHydrateHead(h)}
+                            >
+                              {isHydrating ? (
+                                <IconSync size={11} className="spin" />
+                              ) : (
+                                <IconCloudDownload size={11} />
+                              )}
+                              <span>
+                                {isHydrating
+                                  ? tr.sessions.hydratingBtn
+                                  : tr.sessions.hydrateNowBtn}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Compact DLP Audit Disclosure Banner */}
+              {!currentRow.isUntrackedLive && dlpEvents.length > 0 && (
+                <div className="dlp-banner-card">
+                  <button
+                    type="button"
+                    className="dlp-banner-toggle chrome"
+                    aria-expanded={dlpExpanded}
+                    onClick={() => setDlpExpanded((v) => !v)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                      <span style={{ color: "var(--amber)", display: "inline-flex" }}>
+                        <IconShieldCheck size={14} />
+                      </span>
+                      <span className="truncate" style={{ fontWeight: 560 }}>
+                        {tr.sessions.dlpBannerTitle(dlpEvents.length)}
+                      </span>
+                    </span>
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        fontSize: 11.5,
+                        color: "var(--muted)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      <span>
+                        {dlpExpanded ? tr.sessions.dlpBannerHide : tr.sessions.dlpBannerShow}
+                      </span>
+                      {dlpExpanded ? (
+                        <IconChevronDown size={11} />
+                      ) : (
+                        <IconChevronRight size={11} />
+                      )}
+                    </span>
+                  </button>
+
+                  {dlpExpanded && (
+                    <div className="dlp-audit-list">
+                      {dlpEvents.map((evt) => (
+                        <div key={evt.id} className="dlp-audit-row">
+                          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <span className="pill pill-amber mono">{evt.ruleId}</span>
+                            <span className="tag-chip">
+                              {tr.sessions.dlpTargetLabels[evt.targetKind] ?? evt.targetKind}
+                            </span>
+                            <span
+                              className={`pill ${
+                                evt.actionTaken === "blocked"
+                                  ? "pill-red"
+                                  : evt.actionTaken === "stripped"
+                                    ? "pill-amber"
+                                    : ""
+                              }`}
+                            >
+                              {tr.sessions.dlpActionLabels[evt.actionTaken] ?? evt.actionTaken}
+                            </span>
+                            <span
+                              className="mono truncate"
+                              style={{ fontSize: 11.5, color: "var(--muted)", maxWidth: 240 }}
+                              title={evt.targetRef}
+                            >
+                              {evt.targetRef}
+                            </span>
+                          </div>
+                          <span
+                            className="tabular"
+                            style={{ fontSize: 11, color: "var(--muted)", flexShrink: 0 }}
+                          >
+                            ×{evt.matchCount} · {formatRelativeTime(evt.createdAt, locale)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* 3-Tab Segmented Switcher */}
               <div className="segmented chrome" style={{ alignSelf: "flex-start" }}>
@@ -616,7 +1095,7 @@ export function SessionsView({
                       type="button"
                       className="btn btn-primary btn-sm"
                       style={{ marginTop: 8 }}
-                      onClick={() => handleSnapshot(currentRow)}
+                      onClick={() => void handleSnapshot(currentRow)}
                       disabled={snapshotting}
                     >
                       <IconCamera size={13} />
@@ -638,7 +1117,7 @@ export function SessionsView({
                           type="button"
                           className="btn btn-primary btn-sm"
                           style={{ marginTop: 8 }}
-                          onClick={() => handleSnapshot(currentRow)}
+                          onClick={() => void handleSnapshot(currentRow)}
                           disabled={snapshotting}
                         >
                           {tr.sessions.snapshotSingle}
@@ -805,7 +1284,11 @@ export function SessionsView({
                                 {turn.role === "user"
                                   ? "User"
                                   : turn.role === "assistant"
-                                    ? getHarnessMeta(currentRow.harness).displayName
+                                    ? getHarnessMeta(
+                                        turn.sourceHarness ||
+                                          activeHead?.harness ||
+                                          currentRow.harness,
+                                      ).displayName
                                     : turn.role}
                               </span>
                               <span className="tabular" style={{ color: "var(--muted)" }}>
@@ -841,38 +1324,80 @@ export function SessionsView({
                       </div>
                     ) : (
                       <div className="list" style={{ background: "var(--bg)" }}>
-                        {detail.artifacts.map((art) => (
-                          <div
-                            key={art.relativeName}
-                            className="list-row"
-                            style={{ minHeight: 38, padding: "7px 14px" }}
-                          >
-                            <span className="mono selectable truncate" style={{ fontSize: 12 }}>
-                              {art.relativeName}
-                            </span>
+                        {detail.artifacts.map((art) => {
+                          const isDlpRedacted =
+                            Boolean(art.dlpRedacted) ||
+                            art.dlpStatus === "stripped_by_policy" ||
+                            art.dlpStatus === "redacted";
+                          const isNativeMirror =
+                            Boolean(art.isNativeMirror) ||
+                            art.artifactKind === "native_mirror";
+                          return (
                             <div
-                              className="tabular"
-                              style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}
+                              key={art.relativeName}
+                              className="list-row"
+                              style={{ minHeight: 38, padding: "7px 14px" }}
                             >
-                              {art.isBlobPointer && (
-                                <span className="tag-chip">{tr.sessions.blobPointer}</span>
-                              )}
-                              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                {formatBytes(art.sizeBytes)}
+                              <span className="mono selectable truncate" style={{ fontSize: 12 }}>
+                                {art.relativeName}
                               </span>
+                              <div
+                                className="tabular"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {isDlpRedacted && (
+                                  <span className="pill pill-amber">
+                                    {tr.sessions.headDlpStripped}
+                                  </span>
+                                )}
+                                {isNativeMirror && !isDlpRedacted && (
+                                  <span className={`pill ${art.hydrated === false ? "" : "pill-green"}`}>
+                                    {art.hydrated === false
+                                      ? tr.sessions.headOnDemand
+                                      : tr.sessions.headHydrated}
+                                  </span>
+                                )}
+                                {art.isBlobPointer && (
+                                  <span className="tag-chip">{tr.sessions.blobPointer}</span>
+                                )}
+                                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                  {formatBytes(art.sizeBytes)}
+                                </span>
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
                 </div>
               ) : (
-                /* Tab 3: Restore & Handoff */
+                /* Tab 3: Pure-Rust In-Process Restore & Handoff (Zero CLI chrome) */
                 <div className="list" style={{ background: "var(--bg)", padding: "14px 16px" }}>
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 580 }}>
-                      {tr.sessions.restoreTitle}
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 13.5, fontWeight: 580 }}>
+                        {tr.sessions.restoreTitle}
+                      </div>
+                      {activeHeadLabel && (
+                        <span className="tag-chip">
+                          <IconBranch size={11} />
+                          <span>{tr.sessions.restoreHeadContext(activeHeadLabel)}</span>
+                        </span>
+                      )}
                     </div>
 
                     <div className="form-grid">
@@ -909,45 +1434,72 @@ export function SessionsView({
                       )}
                     </div>
 
-                    {currentRow.harness === "antigravity" && restoreMode === "native" && (
+                    {activeHead?.nativeMirrorRedacted && restoreMode === "native" && (
                       <div className="notice-box notice-amber">
-                        <IconAlert size={14} />
-                        <span>{tr.sessions.restoreNativeNote}</span>
+                        <IconShieldCheck size={14} />
+                        <span>{tr.sessions.restoreRedactedMirrorHint}</span>
                       </div>
                     )}
+
+                    {activeHead &&
+                      activeHead.hasNativeMirror &&
+                      !activeHead.nativeMirrorHydrated &&
+                      !activeHead.nativeMirrorRedacted &&
+                      restoreMode === "native" && (
+                        <div className="notice-box notice-neutral">
+                          <IconCloudDownload size={14} />
+                          <span>{tr.sessions.restoreAutoHydrateHint}</span>
+                        </div>
+                      )}
+
+                    {(activeHead?.harness ?? currentRow.harness) === "antigravity" &&
+                      restoreMode === "native" && (
+                        <div className="notice-box notice-amber">
+                          <IconAlert size={14} />
+                          <span>{tr.sessions.restoreNativeNote}</span>
+                        </div>
+                      )}
 
                     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                       <button
                         type="button"
                         className="btn btn-primary chrome"
-                        onClick={() => handleRestore(currentRow)}
+                        onClick={() => void handleRestore(currentRow)}
                         disabled={restoring}
                       >
                         {restoring ? tr.sessions.restoring : tr.sessions.restoreBtn}
                       </button>
-                      <button
-                        type="button"
-                        className="btn chrome"
-                        onClick={() => onCopyText(buildCheckoutCommand(currentRow))}
-                      >
-                        <IconCopy size={13} />
-                        <span>{tr.sessions.copyCmd}</span>
-                      </button>
-                    </div>
-
-                    <div className="code-block-line selectable" style={{ background: "var(--card)" }}>
-                      {buildCheckoutCommand(currentRow)}
+                      {activeHead &&
+                        activeHead.hasNativeMirror &&
+                        !activeHead.nativeMirrorHydrated &&
+                        !activeHead.nativeMirrorRedacted && (
+                          <button
+                            type="button"
+                            className="btn chrome"
+                            disabled={Boolean(hydratingHeadId)}
+                            onClick={() => void handleHydrateHead(activeHead)}
+                          >
+                            <IconCloudDownload size={13} />
+                            <span>
+                              {hydratingHeadId === activeHead.headId
+                                ? tr.sessions.hydratingBtn
+                                : tr.sessions.hydrateNowBtn}
+                            </span>
+                          </button>
+                        )}
                     </div>
 
                     {restoreResult?.restore && (
                       <div className="notice-box notice-green">
                         <IconCheck size={14} />
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
+                        <div
+                          style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}
+                        >
                           <div style={{ fontWeight: 560 }}>{tr.sessions.restoreSuccess}</div>
                           {restoreResult.restore.instructions && (
                             <div>{restoreResult.restore.instructions}</div>
                           )}
-                          {restoreResult.restore.launchCommand && (
+                          {restoreResult.restore.handoffPath && (
                             <div
                               style={{
                                 display: "flex",
@@ -957,14 +1509,12 @@ export function SessionsView({
                               }}
                             >
                               <span className="mono selectable" style={{ fontSize: 11.5 }}>
-                                {restoreResult.restore.launchCommand}
+                                {restoreResult.restore.handoffPath}
                               </span>
                               <button
                                 type="button"
                                 className="btn-link"
-                                onClick={() =>
-                                  onCopyText(restoreResult.restore!.launchCommand!)
-                                }
+                                onClick={() => onCopyText(restoreResult.restore!.handoffPath!)}
                               >
                                 {tr.sessions.copyCmd}
                               </button>
@@ -980,6 +1530,149 @@ export function SessionsView({
           )}
         </div>
       </div>
+
+      {/* Explicit Synthesize Heads Modal */}
+      {synthOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !synthesizing) {
+              setSynthOpen(false);
+            }
+          }}
+        >
+          <div
+            className="uninstall-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="synthesize-modal-title"
+          >
+            <div className="update-modal-header">
+              <div className="update-modal-title-wrap">
+                <h2 id="synthesize-modal-title" className="update-modal-title">
+                  {tr.sessions.synthesizeModalTitle}
+                </h2>
+              </div>
+              <button
+                type="button"
+                className="icon-btn plain chrome"
+                aria-label={tr.remotes.wizardCancel}
+                disabled={synthesizing}
+                onClick={() => setSynthOpen(false)}
+              >
+                <IconX size={11} />
+              </button>
+            </div>
+
+            <div className="update-modal-body">
+              <p className="uninstall-modal-desc">{tr.sessions.synthesizeModalDesc}</p>
+
+              <div>
+                <div className="field-label" style={{ marginBottom: 6 }}>
+                  {tr.sessions.synthesizeSelectHeads}
+                </div>
+                <div className="onboard-section-list">
+                  {headTreeNodes.map(({ head }) => {
+                    const checked = synthHeadIds.includes(head.headId);
+                    const vis = getHarnessMeta(head.harness);
+                    return (
+                      <label
+                        key={head.headId}
+                        className="onboard-row"
+                        style={{ cursor: "pointer", padding: "9px 13px" }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                          <AgentIcon harness={head.harness} variant="bare" size={15} />
+                          <div style={{ minWidth: 0 }}>
+                            <div className="onboard-row-title truncate">
+                              {formatHeadLabel(head, vis.displayName)}
+                            </div>
+                            <div className="onboard-row-sub tabular">
+                              {head.turnCount} {tr.sessions.turnsUnit}
+                              {head.forkReason ? ` · ${head.forkReason}` : ""}
+                            </div>
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          className="toggle-check"
+                          checked={checked}
+                          disabled={synthesizing}
+                          onChange={(e) => {
+                            setSynthHeadIds((prev) =>
+                              e.target.checked
+                                ? [...prev, head.headId]
+                                : prev.filter((id) => id !== head.headId),
+                            );
+                          }}
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="field">
+                <span className="field-label">{tr.sessions.synthesizeTargetAgent}</span>
+                <select
+                  className="select"
+                  value={synthTargetHarness}
+                  disabled={synthesizing}
+                  onChange={(e) => setSynthTargetHarness(e.target.value as HarnessType)}
+                >
+                  {crossImportTargets.map((h) => (
+                    <option key={h} value={h}>
+                      {getHarnessMeta(h).displayName}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field">
+                <span className="field-label">{tr.sessions.synthesizeSummaryLabel}</span>
+                <textarea
+                  className="textarea"
+                  rows={3}
+                  value={synthSummary}
+                  disabled={synthesizing}
+                  onChange={(e) => setSynthSummary(e.target.value)}
+                  placeholder={tr.sessions.synthesizeSummaryPlaceholder}
+                />
+              </label>
+            </div>
+
+            <div className="update-modal-footer">
+              <span className="tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                {synthHeadIds.length} / {headTreeNodes.length}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn chrome"
+                  disabled={synthesizing}
+                  onClick={() => setSynthOpen(false)}
+                >
+                  {tr.remotes.wizardCancel}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary chrome"
+                  disabled={synthesizing || synthHeadIds.length < 2}
+                  onClick={() => void handleConfirmSynthesize()}
+                >
+                  <IconSynthesize size={12} />
+                  <span>
+                    {synthesizing
+                      ? tr.sessions.synthesizingBtn
+                      : tr.sessions.synthesizeConfirmBtn}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

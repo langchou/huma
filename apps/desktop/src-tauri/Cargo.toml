@@ -1,11 +1,11 @@
 [package]
 name = "huma-desktop"
-version = "0.3.4"
-description = "Huma Desktop — Git-native AI session version control & background sync"
-authors = ["Huma Contributors"]
-license = "MIT"
-edition = "2021"
-rust-version = "1.77"
+version.workspace = true
+description = "Huma Desktop — Pure-Rust AI session asset management & high-concurrency background sync"
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
 
 [lib]
 name = "huma_desktop_lib"
@@ -19,22 +19,29 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+huma-core.workspace = true
+huma-storage.workspace = true
+huma-adapters.workspace = true
+rusqlite.workspace = true
+notify = "6"
+base64.workspace = true
+chrono.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "json", "socks", "http2", "gzip"] }
 futures-util = "0.3"
 sha2 = "0.10"
 hex = "0.4"
 url = "2"
-chrono = { version = "0.4", features = ["serde", "clock"] }
 dirs = "6"
 plist = "1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+rand = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -45,12 +52,10 @@ tauri-plugin-single-instance = "2"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["net"] }
+huma-server = { path = "../../../crates/huma-server" }
+axum.workspace = true
 
 [features]
 # Used for production bundles via `tauri build`
 custom-protocol = ["tauri/custom-protocol"]
 
-# Prevent Cargo's default release `strip = "debuginfo"` from stripping proc-macro dylib
-# metadata on macOS LLVM 22 / Rust 1.96+ (avoids E0463 loading `phf_macros`).
-[profile.release.build-override]
-strip = "none"

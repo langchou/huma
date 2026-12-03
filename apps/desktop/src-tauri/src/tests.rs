@@ -1,11 +1,3 @@
-use crate::cli::{
-    compute_child_proxy_env, compute_gdrive_oauth_ready, format_cli_error,
-    install_bundled_cli_atomic, resolve_default_gdrive_client_id, resolve_writable_cwd,
-    resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, CliOutput,
-    DEFAULT_NO_PROXY,
-};
-#[cfg(unix)]
-use crate::cli::run_huma_json_with_env;
 use crate::commands::{
     build_navigate_event, canonicalize_reveal_target, status_response_from_value,
     validate_external_http_url,
@@ -18,18 +10,10 @@ use crate::config::{
     update_config, validate_resource_profile, write_json_atomic, CredentialsFile,
     HarnessProbeContext, StoredRemoteCredential, HARNESS_DETECTORS, VALID_HARNESSES,
 };
-use crate::daemon::{
-    get_daemon_status_sync, macos_taskpolicy_launch_prefix, macos_taskpolicy_pid_args,
-    parse_windows_tasklist_csv_contains_pid, windows_daemon_creation_flags,
-    WINDOWS_BELOW_NORMAL_PRIORITY_CLASS, WINDOWS_CREATE_NO_WINDOW,
-};
-use crate::error::IpcError;
-use crate::git::{
-    build_git_pull_args, build_git_push_args, git_list_refs_sync, git_log_sync,
-    parse_ahead_behind, parse_for_each_ref_checkpoints, parse_for_each_ref_local,
-    parse_for_each_ref_remote, parse_git_log_output,
-};
+use crate::engine::{IngestSessionsParams, V2Engine};
+use crate::error::{strip_ansi_escapes, IpcError};
 use crate::paths::{
+    check_tool_availability, compute_gdrive_oauth_ready, resolve_default_gdrive_client_id,
     validate_cli_value, validate_git_ref_arg, validate_remote_name, validate_safe_segment,
     HumaPaths,
 };
@@ -38,26 +22,23 @@ use crate::permissions::{
     is_protected_macos_folder, is_protected_or_symlink_to_protected, macos_fda_probe_paths,
     probe_fda_paths, should_auto_start_daemon,
 };
+use crate::remotes::{
+    compact_remote, gc_remote, get_remote_quota, infer_provider_hint, list_remotes_sync,
+    normalize_remote_url_for_provider, push_remote, rotate_remote, set_remote_quota_sync,
+    upsert_remote, upsert_remote_sync, validate_and_normalize_quota_policy, verify_remote,
+    UpsertRemoteParams,
+};
+use crate::sync_service::{
+    parse_macos_hid_idle_seconds, parse_windows_tasklist_csv_contains_pid,
+    stop_legacy_v1_daemon_if_present, SyncService,
+};
 use crate::tray::{
     compute_popover_position, extract_usable_tray_rect_physical, is_tray_sync_enabled,
     should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS, POPOVER_WINDOW_LABEL,
 };
-use crate::{decide_window_close_action, WindowCloseAction};
-use crate::remotes::{
-    build_mount_google_drive_command, build_remote_quota_args, build_remote_rotate_args,
-    infer_provider_hint, list_remotes_sync, normalize_remote_url_for_provider,
-    set_remote_quota_sync, upsert_remote, upsert_remote_sync, validate_and_normalize_quota_policy,
-    UpsertRemoteParams,
-};
-#[cfg(unix)]
-use crate::remotes::mount_google_drive_oauth;
-use crate::sessions::{
-    compare_turn_filenames, get_session_detail, get_status_repo_fast_sync, list_projects_sync,
-    list_sessions, list_sessions_repo_fast_sync,
-};
 use crate::types::{
-    ConfigPatch, DesktopPrefs, MountGoogleDriveOauthInput, NavigateEvent, PermissionGrantState,
-    PermissionPane, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult,
+    ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
+    RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult,
     UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse, UpdatePhase,
     UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
     GOOGLE_DRIVE_SAFE_CAP_BYTES,
@@ -76,7 +57,9 @@ use crate::updater::{
     parse_sha256_sums, send_safe_get, validate_manifest_asset_url, validate_updater_url,
     RecentReleaseEntry, RollingSpeedTracker, UpdaterManager,
 };
-use std::sync::LazyLock;
+use crate::{decide_window_close_action, WindowCloseAction};
+use huma_adapters::AdapterEnv;
+use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex as AsyncMutex;
 
 static UPDATER_ENV_LOCK: LazyLock<AsyncMutex<()>> = LazyLock::new(|| AsyncMutex::new(()));
@@ -268,7 +251,7 @@ fn config_update_preserves_unknown_top_level_and_nested_keys() {
 }
 
 #[test]
-fn harness_detection_and_bundled_cli_install() {
+fn harness_detection_finds_claude_and_codex_in_fake_home() {
     let (tmp, paths) = setup_temp_huma_home();
     write_sample_config(&paths);
     let fake_home = tmp.path().join("home");
@@ -291,19 +274,6 @@ fn harness_detection_and_bundled_cli_install() {
         .find(|h| h.harness == "kimi")
         .unwrap();
     assert!(!kimi.detected);
-
-    // Test atomic bundled CLI install with 0755 permissions
-    let src_cli = tmp.path().join("huma-src");
-    let dst_cli = tmp.path().join("bin").join("huma");
-    fs::write(&src_cli, "#!/bin/sh\necho 0.3.0\n").unwrap();
-    let res = install_bundled_cli_atomic(&src_cli, &dst_cli).expect("install bundled cli");
-    assert!(res.installed);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&dst_cli).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o755);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -578,209 +548,7 @@ fn sha256sums_parser_and_semver_comparison() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Git ref/log parsers + real temporary Git repo integration test
-// ---------------------------------------------------------------------------
-
-#[test]
-fn git_ref_and_log_parsers() {
-    assert_eq!(parse_ahead_behind("[ahead 3, behind 2]"), (Some(3), Some(2)));
-    assert_eq!(parse_ahead_behind("[ahead 1]"), (Some(1), None));
-    assert_eq!(parse_ahead_behind("[behind 4]"), (None, Some(4)));
-    assert_eq!(parse_ahead_behind("[gone]"), (None, None));
-    assert_eq!(parse_ahead_behind(""), (None, None));
-
-    let local_raw = "\x1e*\x1fmain\x1faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1faaaaaaa\x1fInitial commit\x1f2026-12-02T10:00:00Z\x1forigin/main\x1f[ahead 2]\n\x1e \x1fdevice/mac/main\x1fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1fbbbbbbb\x1fForked\x1f2026-12-02T11:00:00Z\x1f\x1f\n";
-    let locals = parse_for_each_ref_local(local_raw);
-    assert_eq!(locals.len(), 2);
-    assert!(locals[0].is_current);
-    assert_eq!(locals[0].ahead, Some(2));
-    assert!(!locals[0].is_device_branch);
-    assert!(locals[1].is_device_branch);
-
-    let remote_raw = "\x1eorigin/HEAD\x1faaaa\x1faaaa\x1fsubj\x1f2026-12-02T10:00:00Z\n\x1eorigin/device/linux/main\x1fcccc\x1fcccc\x1fsync\x1f2026-12-02T12:00:00Z\n";
-    let remotes = parse_for_each_ref_remote(remote_raw);
-    assert_eq!(remotes.len(), 1);
-    assert_eq!(remotes[0].remote, "origin");
-    assert_eq!(remotes[0].name, "device/linux/main");
-    assert!(remotes[0].is_device_branch);
-
-    let cp_raw = "\x1echeckpoint/v1-beta\x1fdddddddddddddddddddddddddddddddddddddddd\x1feeee\x1feeee\x1fMilestone 1\x1f2026-12-02T13:00:00Z\n";
-    let cps = parse_for_each_ref_checkpoints(cp_raw);
-    assert_eq!(cps.len(), 1);
-    assert_eq!(cps[0].name, "v1-beta");
-    assert_eq!(cps[0].tag_name, "checkpoint/v1-beta");
-    assert_eq!(cps[0].short_sha, "ddddddd");
-
-    let log_raw = "\x1e1111111111111111111111111111111111111111\x1f1111111\x1f0000000000000000000000000000000000000000\x1fHEAD -> main, tag: checkpoint/snap-1\x1fhuma\x1fhuma@local\x1f2026-12-02T14:00:00Z\x1fSnapshot session\x1fHuma-Device: macbook\nHuma-Project: proj-alpha\x1f\n12\t3\tprojects/proj-alpha/sessions/fix-auth/turns/0001_mac_abc123.json\n4\t0\tprojects/proj-alpha/sessions/fix-auth/context.md\n";
-    let entries = parse_git_log_output(log_raw);
-    assert_eq!(entries.len(), 1);
-    let e = &entries[0];
-    assert_eq!(e.short_sha, "1111111");
-    assert_eq!(e.branches, vec!["main"]);
-    assert_eq!(e.checkpoints, vec!["snap-1"]);
-    assert_eq!(e.trailers.get("Huma-Device").map(String::as_str), Some("macbook"));
-    assert_eq!(e.projects_touched, vec!["proj-alpha"]);
-    assert_eq!(e.sessions_touched, vec!["proj-alpha/fix-auth"]);
-    assert_eq!(e.files_count, 2);
-    assert_eq!(e.insertions, 16);
-    assert_eq!(e.deletions, 3);
-}
-
-#[tokio::test]
-async fn real_git_repo_refs_log_and_session_detail_with_commits() {
-    let (_tmp, paths) = setup_temp_huma_home();
-    write_sample_config(&paths);
-
-    // Initialize real temporary git repo
-    run_git_checked(&paths.repo_dir, &["init".to_string(), "-b".to_string(), "main".to_string()])
-        .expect("git init");
-    run_git_checked(&paths.repo_dir, &["config".to_string(), "user.name".to_string(), "huma".to_string()])
-        .unwrap();
-    run_git_checked(&paths.repo_dir, &["config".to_string(), "user.email".to_string(), "huma@local".to_string()])
-        .unwrap();
-
-    // Populate a realistic Huma project + session layout
-    let proj_dir = paths.projects_dir.join("fp-demo");
-    let sess_dir = proj_dir.join("sessions").join("auth-refactor");
-    fs::create_dir_all(sess_dir.join("turns")).unwrap();
-    fs::create_dir_all(sess_dir.join("artifacts")).unwrap();
-    fs::create_dir_all(sess_dir.join("merges")).unwrap();
-
-    fs::write(
-        proj_dir.join("project.yaml"),
-        "schemaVersion: 1\nfingerprint: fp-demo\nname: Demo Project\nkind: git\ncreatedAt: '2026-12-02T00:00:00Z'\nupdatedAt: '2026-12-02T00:00:00Z'\n",
-    )
-    .unwrap();
-    fs::write(
-        sess_dir.join("meta.yaml"),
-        "schemaVersion: 1\nid: sess-1\nslug: auth-refactor\ntitle: Auth Refactor\nsourceHarness: claude-code\nsourceDevice: mac-01\ncreatedAt: '2026-12-02T00:00:00Z'\nupdatedAt: '2026-12-02T00:00:00Z'\n",
-    )
-    .unwrap();
-    fs::write(
-        sess_dir.join("turns").join("0001_mac01_abcdef.json"),
-        serde_json::to_string_pretty(&json!({
-            "schemaVersion": 1,
-            "id": "abcdef12",
-            "sequence": 1,
-            "role": "user",
-            "type": "message",
-            "sourceHarness": "claude-code",
-            "sourceDevice": "mac-01",
-            "createdAt": "2026-12-02T00:00:01Z",
-            "content": "Refactor OAuth token refresh"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::write(sess_dir.join("context.md"), "# Auth Refactor\nDetails here.\n").unwrap();
-    fs::write(
-        sess_dir.join("artifacts").join("trace.bin.huma-blob.json"),
-        serde_json::to_string(&json!({
-            "schemaVersion": 1,
-            "type": "huma-blob-pointer",
-            "sha256": "a".repeat(64),
-            "sizeBytes": 2048000,
-            "originalFilename": "trace.bin",
-            "storageKey": "blobs/sha256/aa/..."
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        sess_dir.join("merges").join("merge-1.json"),
-        serde_json::to_string(&json!({
-            "schemaVersion": 1,
-            "id": "m-1",
-            "mergedAt": "2026-12-02T00:05:00Z",
-            "baseCommit": "0000000",
-            "oursBranch": "main",
-            "oursCommit": "1111111",
-            "theirsBranch": "device/linux/main",
-            "theirsCommit": "2222222",
-            "strategy": "structural",
-            "conflictsResolved": [],
-            "summary": "Auto-merged turns"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    run_git_checked(&paths.repo_dir, &["add".to_string(), ".".to_string()]).unwrap();
-    run_git_checked(
-        &paths.repo_dir,
-        &[
-            "commit".to_string(),
-            "-m".to_string(),
-            "huma: snapshot auth-refactor\n\nHuma-Device: mac-01".to_string(),
-        ],
-    )
-    .unwrap();
-    run_git_checked(
-        &paths.repo_dir,
-        &[
-            "tag".to_string(),
-            "-a".to_string(),
-            "checkpoint/before-deploy".to_string(),
-            "-m".to_string(),
-            "Before deploy".to_string(),
-        ],
-    )
-    .unwrap();
-
-    // Verify refs
-    let refs = git_list_refs_sync(&paths).expect("list refs");
-    assert_eq!(refs.head_branch.as_deref(), Some("main"));
-    assert!(refs.is_clean);
-    assert_eq!(refs.local_branches.len(), 1);
-    assert_eq!(refs.checkpoints.len(), 1);
-    assert_eq!(refs.checkpoints[0].name, "before-deploy");
-
-    // Verify log
-    let log = git_log_sync(&paths, 20, 0, true, None, None, None).expect("git log");
-    assert_eq!(log.entries.len(), 1);
-    assert!(!log.has_more);
-    assert_eq!(log.entries[0].projects_touched, vec!["fp-demo"]);
-    assert_eq!(log.entries[0].sessions_touched, vec!["fp-demo/auth-refactor"]);
-
-    // Verify projects list
-    let projects = list_projects_sync(&paths);
-    assert_eq!(projects.len(), 1);
-    assert_eq!(projects[0].session_count, 1);
-
-    // Verify get_session_detail (worktree + per-session commits!)
-    let detail = get_session_detail(
-        &paths,
-        "fp-demo".to_string(),
-        "auth-refactor".to_string(),
-        None,
-    )
-    .await
-    .expect("session detail");
-    assert_eq!(detail.meta["title"], "Auth Refactor");
-    assert_eq!(detail.turns.len(), 1);
-    assert_eq!(detail.artifacts.len(), 1);
-    assert!(detail.artifacts[0].is_blob_pointer);
-    assert_eq!(detail.artifacts[0].relative_name, "trace.bin");
-    assert_eq!(detail.artifacts[0].size_bytes, 2048000);
-    assert_eq!(detail.merges.len(), 1);
-    assert_eq!(detail.commits.len(), 1);
-    assert!(detail.commits[0].subject.contains("auth-refactor"));
-
-    // Verify get_session_detail at explicit git ref
-    let at_ref = get_session_detail(
-        &paths,
-        "fp-demo".to_string(),
-        "auth-refactor".to_string(),
-        Some("checkpoint/before-deploy".to_string()),
-    )
-    .await
-    .expect("session detail at ref");
-    assert_eq!(at_ref.turns.len(), 1);
-    assert_eq!(at_ref.artifacts[0].size_bytes, 2048000);
-}
-
-// ---------------------------------------------------------------------------
-// 7. Updater state transitions, speed tracker, URL/path safety & remote presets
+// 6. Updater state transitions, speed tracker, URL/path safety & remote presets
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -875,7 +643,7 @@ fn rolling_speed_tracker_remote_url_normalization_and_safety_guards() {
     assert!(validate_external_http_url("file:///etc/passwd").is_err());
     assert!(validate_external_http_url("javascript:alert(1)").is_err());
 
-    // Stale PID cleanup
+    // Stale legacy v1 PID cleanup
     let (_tmp, paths) = setup_temp_huma_home();
     fs::write(&paths.daemon_pid_path, "999999999\n").unwrap();
     write_json_atomic(
@@ -884,14 +652,9 @@ fn rolling_speed_tracker_remote_url_normalization_and_safety_guards() {
         0o644,
     )
     .unwrap();
-    let st = get_daemon_status_sync(&paths);
-    assert!(!st.running);
-    assert!(st.stale_pid_cleaned);
+    let stopped_live = stop_legacy_v1_daemon_if_present(&paths);
+    assert!(!stopped_live);
     assert!(!paths.daemon_pid_path.exists());
-    assert_eq!(
-        st.state.as_ref().and_then(|s| s.get("status")).and_then(Value::as_str),
-        Some("stopped")
-    );
 }
 
 #[cfg(target_os = "macos")]
@@ -966,6 +729,10 @@ async fn updater_check_transitions_idle_checking_available_with_loopback_manifes
         "assets": {
             "Huma-darwin-arm64.zip": {
                 "url": format!("{base}/Huma-darwin-arm64.zip"),
+                "size": 12345678
+            },
+            "Huma-darwin-x64.zip": {
+                "url": format!("{base}/Huma-darwin-x64.zip"),
                 "size": 12345678
             },
             "Huma-linux-x64.AppImage": {
@@ -1240,7 +1007,7 @@ fn option_injection_and_reveal_canonicalization_guards() {
         },
     )
     .expect("local-folder remote must still succeed");
-    assert_eq!(local_remote.kind, "git");
+    assert_eq!(local_remote.kind, "local");
     assert_eq!(local_remote.provider_hint, "local-folder");
 
     // Seed a legacy git remote directly in config.json and verify list_remotes_sync handles it gracefully
@@ -1259,42 +1026,6 @@ fn option_injection_and_reveal_canonicalization_guards() {
         .expect("legacy git remote still listed for removal");
     assert_eq!(legacy.kind, "git");
     assert_eq!(legacy.provider_hint, "git-remote");
-}
-
-#[test]
-fn git_pull_and_push_resolve_default_remote_when_branch_given_without_remote() {
-    let (_tmp, paths) = setup_temp_huma_home();
-    write_sample_config(&paths);
-    update_config(
-        &paths,
-        &ConfigPatch {
-            default_remote: Some(Some("r2-backup".to_string())),
-            ..Default::default()
-        },
-    )
-    .expect("set defaultRemote");
-
-    let pull_args = build_git_pull_args(&paths, None, Some("dev"), Some(false)).expect("pull args");
-    assert_eq!(pull_args, vec!["pull", "r2-backup", "dev", "--no-auto-merge"]);
-
-    let push_args =
-        build_git_push_args(&paths, None, Some("dev"), true, Some(false)).expect("push args");
-    assert_eq!(
-        push_args,
-        vec!["push", "r2-backup", "dev", "--force", "--no-fork"]
-    );
-
-    // Without defaultRemote, falls back to "origin"
-    update_config(
-        &paths,
-        &ConfigPatch {
-            default_remote: Some(None),
-            ..Default::default()
-        },
-    )
-    .expect("clear defaultRemote");
-    let fallback_pull = build_git_pull_args(&paths, None, Some("feature/x"), None).unwrap();
-    assert_eq!(fallback_pull, vec!["pull", "origin", "feature/x"]);
 }
 
 #[tokio::test]
@@ -1374,17 +1105,15 @@ fn windows_tasklist_csv_exact_pid_match_and_linux_relaunch_script() {
 }
 
 #[tokio::test]
-async fn local_folder_remote_refuses_bare_init_on_non_empty_dir() {
+async fn local_folder_remote_stores_v2_local_kind_without_git_bare_pollution() {
     let (tmp, paths) = setup_temp_huma_home();
     write_sample_config(&paths);
-    fs::create_dir_all(paths.repo_dir.join(".git")).unwrap();
     let non_empty_dir = tmp.path().join("existing-files");
     fs::create_dir_all(&non_empty_dir).unwrap();
     fs::write(non_empty_dir.join("notes.txt"), "do not pollute").unwrap();
 
-    let err = upsert_remote(
+    let created = upsert_remote(
         &paths,
-        None,
         UpsertRemoteParams {
             name: "local-backup".to_string(),
             mode: "add".to_string(),
@@ -1395,10 +1124,16 @@ async fn local_folder_remote_refuses_bare_init_on_non_empty_dir() {
         },
     )
     .await
-    .expect_err("non-empty directory must refuse git init --bare");
+    .expect("v2 local-folder remote uses LocalObjectStore without git init --bare");
 
-    assert_eq!(err.code, "INVALID_INPUT");
+    assert_eq!(created.kind, "local");
+    assert_eq!(created.provider_hint, "local-folder");
     assert!(!non_empty_dir.join("HEAD").exists());
+    assert!(!non_empty_dir.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(non_empty_dir.join("notes.txt")).unwrap(),
+        "do not pollute"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2001,76 +1736,7 @@ fn set_remote_quota_validates_bounds_persists_atomically_and_round_trips_in_list
 }
 
 #[test]
-fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
-    assert_eq!(
-        build_remote_quota_args(None).unwrap(),
-        vec!["remote", "quota"]
-    );
-    assert_eq!(
-        build_remote_quota_args(Some("r2-main")).unwrap(),
-        vec!["remote", "quota", "r2-main"]
-    );
-    assert!(build_remote_quota_args(Some("--upload-pack=id")).is_err());
-
-    assert_eq!(
-        build_remote_rotate_args(
-            Some("origin"),
-            Some(true),
-            Some(true),
-            Some(true),
-            Some(true),
-            Some(30),
-            Some(3),
-            Some(75),
-        )
-        .unwrap(),
-        vec![
-            "remote",
-            "rotate",
-            "origin",
-            "--dry-run",
-            "--compact-bundles",
-            "--prune-orphans",
-            "--evict-oldest-blobs",
-            "--max-age-days",
-            "30",
-            "--keep-bundles",
-            "3",
-            "--target-percent",
-            "75",
-        ]
-    );
-    // P0 #2: Explicit Some(false) MUST emit --no-* flags; None MUST omit flags!
-    assert_eq!(
-        build_remote_rotate_args(
-            Some("origin"),
-            Some(false),
-            Some(false),
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-        )
-        .unwrap(),
-        vec![
-            "remote",
-            "rotate",
-            "origin",
-            "--no-compact-bundles",
-            "--no-prune-orphans",
-            "--no-evict-oldest-blobs",
-        ]
-    );
-    assert_eq!(
-        build_remote_rotate_args(None, None, None, None, None, None, None, None).unwrap(),
-        vec!["remote", "rotate"]
-    );
-    assert!(build_remote_rotate_args(Some("-origin"), None, None, None, None, None, None, None).is_err());
-    assert!(build_remote_rotate_args(None, None, None, None, None, Some(0), None, None).is_err());
-    assert!(build_remote_rotate_args(None, None, None, None, None, None, Some(51), None).is_err());
-    assert!(build_remote_rotate_args(None, None, None, None, None, None, None, Some(10)).is_err());
-
+fn remote_quota_and_rotate_json_contract_round_trip() {
     // P1 #1: Backward-compatible float -> rounded u64 deserialization on warnPercent / targetPercent
     let float_policy: RemoteQuotaPolicy = serde_json::from_value(json!({
         "preset": "custom",
@@ -2242,66 +1908,7 @@ fn strip_ansi_escapes_removes_csi_osc_and_sanitizes_ipc_errors() {
 }
 
 #[test]
-fn resolve_writable_cwd_creates_huma_home_and_never_returns_root() {
-    let tmp = TempDir::new().unwrap();
-    let new_huma_home = tmp.path().join("fresh-huma-home");
-    assert!(!new_huma_home.exists());
-
-    // Normal writable huma_home: created on demand and selected
-    let paths = HumaPaths::from_home(new_huma_home.clone());
-    let resolved = resolve_writable_cwd(&paths);
-    assert_eq!(resolved, new_huma_home);
-    assert!(new_huma_home.is_dir());
-    assert_ne!(resolved, std::path::Path::new("/"));
-
-    // Root "/" huma_home MUST fall back to user_home, NEVER "/"
-    let fake_home = tmp.path().join("user-home");
-    let fake_tmp = tmp.path().join("tmp-dir");
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&fake_tmp).unwrap();
-
-    let from_root = resolve_writable_cwd_with_fallbacks(
-        std::path::Path::new("/"),
-        Some(&fake_home),
-        &fake_tmp,
-    );
-    assert_eq!(from_root, fake_home);
-    assert_ne!(from_root, std::path::Path::new("/"));
-
-    // When both huma_home and user_home are "/" or invalid, fall back to temp_dir, NEVER "/"
-    let from_double_root = resolve_writable_cwd_with_fallbacks(
-        std::path::Path::new("/"),
-        Some(std::path::Path::new("/")),
-        &fake_tmp,
-    );
-    assert_eq!(from_double_root, fake_tmp);
-    assert_ne!(from_double_root, std::path::Path::new("/"));
-
-    // Even public resolve_writable_cwd with "/" NEVER returns "/"
-    let root_paths = HumaPaths::from_home(std::path::PathBuf::from("/"));
-    let safe_cwd = resolve_writable_cwd(&root_paths);
-    assert_ne!(safe_cwd, std::path::Path::new("/"));
-    assert!(safe_cwd.is_dir());
-
-    // Non-root Unix: read-only huma_home falls back to user_home
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // SAFETY: `geteuid()` is always safe to call.
-        if unsafe { libc::geteuid() } != 0 {
-            let ro_dir = tmp.path().join("readonly-home");
-            fs::create_dir_all(&ro_dir).unwrap();
-            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let ro_resolved =
-                resolve_writable_cwd_with_fallbacks(&ro_dir, Some(&fake_home), &fake_tmp);
-            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
-            assert_eq!(ro_resolved, fake_home);
-        }
-    }
-}
-
-#[test]
-fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
+fn macos_scutil_proxy_parser_and_proxy_url_sanitization() {
     // 1. macOS `scutil --proxy` parser: HTTPS > HTTP > SOCKS5
     let scutil_clash = r#"<dictionary> {
   ExceptionsList : <array> {
@@ -2338,74 +1945,7 @@ fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
     let scutil_disabled = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}";
     assert_eq!(parse_macos_scutil_proxy(scutil_disabled), None);
 
-    // 2. No existing proxy env -> config.update.proxy wins over system proxy
-    let injected_cfg = compute_child_proxy_env(
-        &[],
-        Some("http://127.0.0.1:8888"),
-        Some("http://127.0.0.1:7890"),
-    );
-    let map_cfg: HashMap<String, String> = injected_cfg.into_iter().collect();
-    assert_eq!(map_cfg.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:8888"));
-    assert_eq!(map_cfg.get("HTTPS_PROXY").map(String::as_str), Some("http://127.0.0.1:8888"));
-    assert_eq!(map_cfg.get("http_proxy").map(String::as_str), Some("http://127.0.0.1:8888"));
-    assert_eq!(map_cfg.get("https_proxy").map(String::as_str), Some("http://127.0.0.1:8888"));
-    assert_eq!(map_cfg.get("NO_PROXY").map(String::as_str), Some(DEFAULT_NO_PROXY));
-    assert_eq!(map_cfg.get("no_proxy").map(String::as_str), Some(DEFAULT_NO_PROXY));
-
-    // 3. No config proxy -> falls back to macOS system proxy (SOCKS injects ONLY ALL_PROXY/all_proxy)
-    let injected_socks = compute_child_proxy_env(&[], None, Some("socks5h://127.0.0.1:1080"));
-    let map_socks: HashMap<String, String> = injected_socks.into_iter().collect();
-    assert!(!map_socks.contains_key("HTTP_PROXY"));
-    assert!(!map_socks.contains_key("HTTPS_PROXY"));
-    assert!(!map_socks.contains_key("http_proxy"));
-    assert!(!map_socks.contains_key("https_proxy"));
-    assert_eq!(
-        map_socks.get("ALL_PROXY").map(String::as_str),
-        Some("socks5h://127.0.0.1:1080")
-    );
-    assert_eq!(
-        map_socks.get("all_proxy").map(String::as_str),
-        Some("socks5h://127.0.0.1:1080")
-    );
-    assert_eq!(
-        map_socks.get("NO_PROXY").map(String::as_str),
-        Some(DEFAULT_NO_PROXY)
-    );
-
-    // 4. Existing NO_PROXY is preserved (case-insensitively for Windows compatibility)
-    let existing_no_proxy = vec![("No_Proxy".to_string(), "corp.internal".to_string())];
-    let injected_preserve_np =
-        compute_child_proxy_env(&existing_no_proxy, None, Some("http://127.0.0.1:7890"));
-    let map_np: HashMap<String, String> = injected_preserve_np.into_iter().collect();
-    assert_eq!(map_np.get("HTTPS_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
-    assert!(!map_np.contains_key("NO_PROXY"));
-    assert!(!map_np.contains_key("no_proxy"));
-
-    // 5. Existing process proxy env MUST NOT be overwritten (including mixed-case Windows keys)
-    for key in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "Https_Proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "Http_Proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "All_Proxy",
-    ] {
-        let existing = vec![(key.to_string(), "http://10.0.0.1:3128".to_string())];
-        let result = compute_child_proxy_env(
-            &existing,
-            Some("http://127.0.0.1:8888"),
-            Some("http://127.0.0.1:7890"),
-        );
-        assert!(
-            result.is_empty(),
-            "existing {key} must suppress automatic proxy injection"
-        );
-    }
-
-    // 6. Strict proxy URL sanitization: reject NUL, CR/LF, control chars, whitespace, disallowed schemes
+    // 2. Strict proxy URL sanitization: reject NUL, CR/LF, control chars, whitespace, disallowed schemes
     for bad in [
         "http://127.0.0.1:7890\0evil",
         "http://127.0.0.1:7890\r\nX-Injected: 1",
@@ -2421,25 +1961,9 @@ fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
             None,
             "malformed proxy URL must be rejected: {bad:?}"
         );
-        assert!(
-            compute_child_proxy_env(&[], Some(bad), None).is_empty(),
-            "compute_child_proxy_env must reject invalid config proxy: {bad:?}"
-        );
     }
-    // Invalid config_proxy falls back cleanly to valid system_proxy
-    let fallback_map: HashMap<String, String> = compute_child_proxy_env(
-        &[],
-        Some("http://127.0.0.1:7890\0bad"),
-        Some("http://127.0.0.1:7891"),
-    )
-    .into_iter()
-    .collect();
-    assert_eq!(
-        fallback_map.get("HTTPS_PROXY").map(String::as_str),
-        Some("http://127.0.0.1:7891")
-    );
 
-    // 7. IPv6 bare host bracketing and strict validation when scutil host contains "://"
+    // 3. IPv6 bare host bracketing and strict validation when scutil host contains "://"
     let scutil_ipv6 = r#"<dictionary> {
   HTTPSEnable : 1
   HTTPSPort : 7891
@@ -3055,6 +2579,53 @@ fn macos_bundle_icon_cache_refresh_touches_bundle_and_runs_lsregister() {
         !sym_log.exists(),
         "symlink app bundle must be refused by icon cache refresh"
     );
+
+    // 4. Fingerprint-gated startup icon refresh runs once on first boot, skips when unchanged,
+    //    and triggers again if `Contents/Resources/icon.icns` bytes change.
+    let contents_res = app_bundle.join("Contents").join("Resources");
+    fs::create_dir_all(&contents_res).unwrap();
+    fs::write(app_bundle.join("Contents").join("Info.plist"), "<plist/>").unwrap();
+    fs::write(contents_res.join("icon.icns"), b"dark-icon-v1").unwrap();
+
+    let marker_dir = tmp.path().join("huma-home");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let marker = marker_dir.join(".macos-icon-fingerprint");
+    let fp_log = tmp.path().join("fp-lsregister.log");
+    let fp_lsregister = tmp.path().join("fp-lsregister");
+    fs::write(
+        &fp_lsregister,
+        format!("#!/bin/sh\nprintf 'run\\n' >> \"{}\"\n", fp_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fp_lsregister, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        crate::updater::ensure_macos_bundle_icon_cache_fresh_for_bundle(
+            &app_bundle,
+            &marker,
+            &fp_lsregister
+        ),
+        "first boot should refresh icon cache and write fingerprint"
+    );
+    assert!(
+        !crate::updater::ensure_macos_bundle_icon_cache_fresh_for_bundle(
+            &app_bundle,
+            &marker,
+            &fp_lsregister
+        ),
+        "subsequent boot with identical icon.icns must skip refresh"
+    );
+    fs::write(contents_res.join("icon.icns"), b"white-bg-black-huma-v2").unwrap();
+    assert!(
+        crate::updater::ensure_macos_bundle_icon_cache_fresh_for_bundle(
+            &app_bundle,
+            &marker,
+            &fp_lsregister
+        ),
+        "updated icon.icns must trigger a fresh LaunchServices registration"
+    );
+    let runs = fs::read_to_string(&fp_log).unwrap();
+    assert_eq!(runs.lines().count(), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -3535,490 +3106,60 @@ fn gdrive_free_quota_preset_and_report_deserialization_without_r2_class_ops() {
     let reserialized = serde_json::to_value(&report).unwrap();
     assert!(reserialized["freeTier"].get("classALimitMonthly").is_none());
     assert!(reserialized["freeTier"].get("classBLimitMonthly").is_none());
-}
 
-#[test]
-fn gdrive_oauth_command_builder_enforces_env_only_secrets_and_validation() {
-    // 1. Default folder & remote name, secrets strictly in env (NEVER argv)
-    let spec = build_mount_google_drive_command(&MountGoogleDriveOauthInput {
-        remote_name: None,
-        folder: None,
-        app_data: Some(false),
-        client_id: Some("cid-123.apps.googleusercontent.com".to_string()),
-        client_secret: Some("GOCSPX-top-secret".to_string()),
-        relogin: Some(true),
-        passphrase: Some("my-e2ee-passphrase".to_string()),
-        apply_free_tier_cap: Some(true),
-    })
-    .expect("build default gdrive mount command");
-
-    assert_eq!(spec.remote_name, "origin");
-    assert_eq!(spec.folder, "HumaSync");
+    // Deserialize a 30 TB paid Google Drive RemoteQuotaReport with live providerQuota fields
+    let paid_30tb_json = json!({
+        "remoteName": "gdrive-30tb",
+        "remoteUrl": "rclone://huma-gdrive/HumaSync",
+        "kind": "rclone",
+        "supported": true,
+        "measuredAt": "2026-12-03T14:05:00.000Z",
+        "manifestGeneration": 4,
+        "totalUsedBytes": 250_000_000u64,
+        "freeTier": null,
+        "providerTotalBytes": 30_000_000_000_000u64,
+        "providerUsedBytes": 1_200_000_000_000u64,
+        "providerFreeBytes": 28_800_000_000_000u64,
+        "providerUnlimited": false,
+        "providerQuota": {
+            "provider": "google-drive",
+            "totalBytes": 30_000_000_000_000u64,
+            "usedBytes": 1_200_000_000_000u64,
+            "freeBytes": 28_800_000_000_000u64,
+            "unlimited": false,
+            "source": "rclone-about"
+        },
+        "policy": {
+            "preset": "custom",
+            "maxBytes": 30_000_000_000_000u64,
+            "warnPercent": 80,
+            "onExceed": "rotate"
+        },
+        "capUsagePercent": 0.00083,
+        "overWarning": false,
+        "overCap": false,
+        "unfetchedRefs": []
+    });
+    let paid_report: RemoteQuotaReport = serde_json::from_value(paid_30tb_json)
+        .expect("30 TB Google Drive RemoteQuotaReport with providerQuota MUST deserialize");
+    assert_eq!(paid_report.free_tier, None);
+    assert_eq!(paid_report.provider_total_bytes, Some(30_000_000_000_000));
+    assert_eq!(paid_report.provider_used_bytes, Some(1_200_000_000_000));
+    assert_eq!(paid_report.provider_free_bytes, Some(28_800_000_000_000));
+    assert_eq!(paid_report.provider_unlimited, Some(false));
     assert_eq!(
-        spec.args,
-        vec![
-            "remote",
-            "mount-gdrive",
-            "HumaSync",
-            "--name",
-            "origin",
-            "--client-id",
-            "cid-123.apps.googleusercontent.com",
-            "--relogin",
-            "--preset",
-            "gdrive-free",
-        ]
+        paid_report.provider_quota.as_ref().and_then(|q| q.total_bytes),
+        Some(30_000_000_000_000)
     );
-    assert!(
-        !spec.args.iter().any(|a| a.contains("GOCSPX-top-secret")),
-        "client_secret MUST NEVER appear in CLI argv"
-    );
-    assert!(
-        !spec.args.iter().any(|a| a.contains("my-e2ee-passphrase")),
-        "passphrase MUST NEVER appear in CLI argv"
-    );
-    assert_eq!(
-        spec.env,
-        vec![
-            (
-                "HUMA_GDRIVE_CLIENT_SECRET".to_string(),
-                "GOCSPX-top-secret".to_string()
-            ),
-            (
-                "HUMA_REMOTE_PASSPHRASE".to_string(),
-                "my-e2ee-passphrase".to_string()
-            ),
-        ]
-    );
-
-    // 2. appDataFolder mode omits positional folder and passes --app-data
-    let app_data_spec = build_mount_google_drive_command(&MountGoogleDriveOauthInput {
-        remote_name: Some("backup".to_string()),
-        folder: None,
-        app_data: Some(true),
-        ..Default::default()
-    })
-    .expect("build appDataFolder command");
-    assert_eq!(app_data_spec.remote_name, "backup");
-    assert_eq!(app_data_spec.folder, "appDataFolder");
-    assert_eq!(
-        app_data_spec.args,
-        vec!["remote", "mount-gdrive", "--name", "backup", "--app-data"]
-    );
-    assert!(app_data_spec.env.is_empty());
-
-    // 3. Reject control chars / flag injection in remote_name, folder, client_id, client_secret, passphrase
-    for bad in [
-        MountGoogleDriveOauthInput {
-            remote_name: Some("--evil".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            folder: Some("HumaSync/../escape".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            folder: Some("HumaSync\n".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            client_id: Some("--flag".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            client_id: Some("cid\nnewline".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            client_secret: Some("sec\r\n".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            client_secret: Some("sec\0nul".to_string()),
-            ..Default::default()
-        },
-        MountGoogleDriveOauthInput {
-            passphrase: Some("pass\nword".to_string()),
-            ..Default::default()
-        },
-    ] {
-        let err = build_mount_google_drive_command(&bad)
-            .expect_err("invalid mount_google_drive_oauth input MUST be rejected");
-        assert_eq!(err.code, "INVALID_INPUT");
-    }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn mount_google_drive_oauth_passes_secrets_via_env_strips_ansi_and_enforces_timeout() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (tmp, paths) = setup_temp_huma_home();
-    write_sample_config(&paths);
-
-    // Pre-register the gdrive remote in config.json (simulating what `huma remote mount-gdrive` writes)
-    let _ = upsert_remote_sync(
-        &paths,
-        UpsertRemoteInput {
-            name: "gdrive-oauth".to_string(),
-            mode: "add".to_string(),
-            provider: "gdrive".to_string(),
-            url: "gdrive://HumaSync".to_string(),
-            ..Default::default()
-        },
-    )
-    .expect("seed gdrive remote");
-
-    // Create a fake bundled CLI under resource_dir/bin/huma (100% isolated, no env var mutation)
-    let res_dir = tmp.path().join("resources");
-    let bin_dir = res_dir.join("bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let argv_log = tmp.path().join("argv.log");
-    let env_log = tmp.path().join("env.log");
-    let fake_huma = bin_dir.join("huma");
-
-    let script = format!(
-        r#"#!/bin/sh
-printf '%s\n' "$@" > "{argv}"
-printf 'SECRET=%s\nPASS=%s\n' "$HUMA_GDRIVE_CLIENT_SECRET" "$HUMA_REMOTE_PASSPHRASE" > "{env}"
-printf '{{"folder":"HumaSync","accountEmail":"tester@gmail.com","authenticatedViaBrowser":true,"message":"\\u001b[32mMounted Google Drive\\u001b[0m"}}\n'
-"#,
-        argv = argv_log.display(),
-        env = env_log.display()
-    );
-    fs::write(&fake_huma, script).unwrap();
-    fs::set_permissions(&fake_huma, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let resp = mount_google_drive_oauth(
-        &paths,
-        Some(res_dir.clone()),
-        MountGoogleDriveOauthInput {
-            remote_name: Some("gdrive-oauth".to_string()),
-            folder: Some("HumaSync".to_string()),
-            app_data: Some(false),
-            client_id: Some("cid-test.apps.googleusercontent.com".to_string()),
-            client_secret: Some("GOCSPX-env-only-secret".to_string()),
-            relogin: Some(false),
-            passphrase: Some("env-only-passphrase".to_string()),
-            apply_free_tier_cap: Some(true),
-        },
-    )
-    .await
-    .expect("mount_google_drive_oauth succeeds");
-
-    assert_eq!(resp.remote.name, "gdrive-oauth");
-    assert_eq!(resp.remote.kind, "gdrive");
-    assert_eq!(resp.remote.provider_hint, "gdrive");
-    assert!(resp.remote.has_encryption_passphrase);
-    assert_eq!(
-        resp.remote.quota.as_ref().and_then(|q| q.preset.as_deref()),
-        Some("gdrive-free")
-    );
-    assert_eq!(resp.folder, "HumaSync");
-    assert_eq!(resp.account_email.as_deref(), Some("tester@gmail.com"));
-    assert!(resp.authenticated_via_browser);
-    assert_eq!(resp.message, "Mounted Google Drive");
-    assert!(!resp.message.contains('\x1b'));
-
-    // Verify argv NEVER contained either secret, while child env received BOTH!
-    let logged_argv = fs::read_to_string(&argv_log).expect("read argv log");
-    assert!(!logged_argv.contains("GOCSPX-env-only-secret"));
-    assert!(!logged_argv.contains("env-only-passphrase"));
-    assert!(logged_argv.contains("mount-gdrive"));
-    assert!(logged_argv.contains("--preset"));
-    assert!(logged_argv.contains("gdrive-free"));
-
-    let logged_env = fs::read_to_string(&env_log).expect("read env log");
-    assert!(logged_env.contains("SECRET=GOCSPX-env-only-secret"));
-    assert!(logged_env.contains("PASS=env-only-passphrase"));
-
-    // Verify run_huma_json_with_env enforces timeout cleanly without hanging
-    let slow_res = tmp.path().join("slow-resources");
-    let slow_bin_dir = slow_res.join("bin");
-    fs::create_dir_all(&slow_bin_dir).unwrap();
-    let slow_huma = slow_bin_dir.join("huma");
-    fs::write(&slow_huma, "#!/bin/sh\nsleep 10\n").unwrap();
-    fs::set_permissions(&slow_huma, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let timeout_err = run_huma_json_with_env(
-        paths.clone(),
-        Some(slow_res),
-        vec!["remote".to_string(), "mount-gdrive".to_string()],
-        vec![],
-        Duration::from_millis(150),
-    )
-    .await
-    .expect_err("slow CLI must time out");
-    assert_eq!(timeout_err.code, "CLI_TIMEOUT");
+    assert_eq!(paid_report.policy.max_bytes, Some(30_000_000_000_000));
 }
 
 // ---------------------------------------------------------------------------
-// 11. v0.3.4 — Sub-20ms Pure-Rust Repo Reader, Resource Profile QoS & Zero-Form Google Drive
+// 11. Resource Profile Config, Zero-Form Google Drive Readiness & v2 Bundle Config
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn list_sessions_and_get_status_repo_fast_sync_read_metadata_counts_and_filters() {
-    let (_tmp, paths) = setup_temp_huma_home();
-    write_sample_config(&paths);
-
-    // Initialize a real git repo in paths.repo_dir so `.git/HEAD` resolves cleanly
-    run_git_checked(&paths.repo_dir, &["init".to_string(), "-b".to_string(), "main".to_string()])
-        .expect("git init");
-    run_git_checked(
-        &paths.repo_dir,
-        &[
-            "config".to_string(),
-            "user.email".to_string(),
-            "test@huma.local".to_string(),
-        ],
-    )
-    .expect("git config email");
-    run_git_checked(
-        &paths.repo_dir,
-        &[
-            "config".to_string(),
-            "user.name".to_string(),
-            "Huma Test".to_string(),
-        ],
-    )
-    .expect("git config name");
-
-    // Device paths mapping
-    write_json_atomic(
-        &paths.device_paths_path,
-        &json!({
-            "projects": {
-                "fp-alpha": { "paths": ["/Users/dev/alpha"] },
-                "fp-beta": { "paths": ["/Users/dev/beta"] }
-            }
-        }),
-        0o644,
-    )
-    .unwrap();
-
-    // Project 1: fp-alpha (2 sessions: claude-code & codex + 1 empty stray dir ignored)
-    let proj_alpha = paths.projects_dir.join("fp-alpha");
-    fs::create_dir_all(proj_alpha.join("sessions").join("stray-empty")).unwrap();
-    fs::write(
-        proj_alpha.join("project.yaml"),
-        "schemaVersion: 1\nfingerprint: fp-alpha\nname: Alpha App\nkind: git\ncreatedAt: '2026-12-01T00:00:00Z'\nupdatedAt: '2026-12-02T00:00:00Z'\n",
-    )
-    .unwrap();
-
-    // Session A (newest): 3 turns where turn 0001 is intentionally corrupt JSON to PROVE fast-path
-    // only parses the single last sorted `.json` file! Plus nested artifacts & 2 merges (json + yaml).
-    let sess_a = proj_alpha.join("sessions").join("claude-feat");
-    fs::create_dir_all(sess_a.join("turns")).unwrap();
-    fs::create_dir_all(sess_a.join("artifacts").join("nested")).unwrap();
-    fs::create_dir_all(sess_a.join("merges")).unwrap();
-    fs::write(
-        sess_a.join("meta.yaml"),
-        "schemaVersion: 1\nid: s-a\nslug: claude-feat\ntitle: Claude Feature\nsourceHarness: claude-code\nsourceDevice: dev-mac-01\ntags: []\ncreatedAt: '2026-12-01T10:00:00Z'\nupdatedAt: '2026-12-03T12:00:00Z'\n",
-    )
-    .unwrap();
-    fs::write(sess_a.join("turns").join("0001_mac_aaa.json"), "{corrupt-not-read").unwrap();
-    fs::write(sess_a.join("turns").join("0002_mac_bbb.json"), "{also-corrupt-not-read").unwrap();
-    fs::write(
-        sess_a.join("turns").join("0003_mac_ccc.json"),
-        serde_json::to_string(&json!({
-            "id": "t3",
-            "sequence": 3,
-            "createdAt": "2026-12-03T11:59:59Z",
-            "content": "Final turn"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::write(sess_a.join("turns").join("notes.txt"), "ignored non-json").unwrap();
-    fs::write(sess_a.join("artifacts").join("top.md"), "artifact 1").unwrap();
-    fs::write(
-        sess_a.join("artifacts").join("nested").join("deep.bin.huma-blob.json"),
-        "{}",
-    )
-    .unwrap();
-    fs::write(sess_a.join("merges").join("m1.json"), "{}").unwrap();
-    fs::write(sess_a.join("merges").join("m2.yaml"), "id: m2\n").unwrap();
-    fs::write(sess_a.join("merges").join("README.txt"), "ignored").unwrap();
-
-    // Session B (middle): last sorted turn is corrupt -> must fall back cleanly to meta.updatedAt!
-    let sess_b = proj_alpha.join("sessions").join("codex-fix");
-    fs::create_dir_all(sess_b.join("turns")).unwrap();
-    fs::write(
-        sess_b.join("meta.yaml"),
-        "schemaVersion: 1\nid: s-b\nslug: codex-fix\ntitle: Codex Fix\nsourceHarness: codex\nsourceDevice: dev-mac-01\ntags: []\ncreatedAt: '2026-12-01T08:00:00Z'\nupdatedAt: '2026-12-02T09:30:00Z'\n",
-    )
-    .unwrap();
-    fs::write(sess_b.join("turns").join("0001_mac_zzz.json"), "not valid json").unwrap();
-
-    // Project 2: fp-beta (1 session with 0 turns, 0 artifacts, 0 merges)
-    let proj_beta = paths.projects_dir.join("fp-beta");
-    let sess_c = proj_beta.join("sessions").join("agy-empty");
-    fs::create_dir_all(&sess_c).unwrap();
-    fs::write(
-        proj_beta.join("project.yaml"),
-        "schemaVersion: 1\nfingerprint: fp-beta\nname: Beta Lib\nkind: directory\ncreatedAt: '2026-12-01T00:00:00Z'\nupdatedAt: '2026-12-01T01:00:00Z'\n",
-    )
-    .unwrap();
-    fs::write(
-        sess_c.join("meta.yaml"),
-        "schemaVersion: 1\nid: s-c\nslug: agy-empty\ntitle: Empty Session\nsourceHarness: antigravity\nsourceDevice: dev-mac-01\ntags: []\ncreatedAt: '2026-12-01T01:00:00Z'\nupdatedAt: '2026-12-01T02:00:00Z'\n",
-    )
-    .unwrap();
-
-    run_git_checked(&paths.repo_dir, &["add".to_string(), ".".to_string()]).unwrap();
-    run_git_checked(
-        &paths.repo_dir,
-        &["commit".to_string(), "-m".to_string(), "seed fast reader test".to_string()],
-    )
-    .unwrap();
-    let expected_head = run_git_checked(
-        &paths.repo_dir,
-        &["rev-parse".to_string(), "HEAD".to_string()],
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    // 1. Full fast-path listing
-    let all = list_sessions_repo_fast_sync(&paths, None, None).expect("fast list all");
-    assert_eq!(all.projects.len(), 2);
-    assert_eq!(all.projects[0].meta["fingerprint"], "fp-alpha");
-    assert_eq!(all.projects[0].session_count, 2);
-    assert_eq!(all.projects[0].local_paths, vec!["/Users/dev/alpha"]);
-    assert_eq!(all.projects[1].meta["fingerprint"], "fp-beta");
-    assert_eq!(all.projects[1].session_count, 1);
-    assert!(all.live_sessions.is_empty());
-    assert!(all.untracked_live_sessions.is_empty());
-
-    // Sorted strictly by meta.updatedAt descending
-    assert_eq!(all.sessions.len(), 3);
-    assert_eq!(all.sessions[0]["projectFingerprint"], "fp-alpha");
-    assert_eq!(all.sessions[0]["projectName"], "Alpha App");
-    assert_eq!(all.sessions[0]["meta"]["slug"], "claude-feat");
-    assert_eq!(all.sessions[0]["turnCount"], 3);
-    assert_eq!(all.sessions[0]["artifactCount"], 2);
-    assert_eq!(all.sessions[0]["mergeCount"], 2);
-    assert_eq!(all.sessions[0]["lastTurnAt"], "2026-12-03T11:59:59Z");
-
-    assert_eq!(all.sessions[1]["meta"]["slug"], "codex-fix");
-    assert_eq!(all.sessions[1]["turnCount"], 1);
-    assert_eq!(all.sessions[1]["lastTurnAt"], "2026-12-02T09:30:00Z"); // fallback to meta.updatedAt
-
-    assert_eq!(all.sessions[2]["projectFingerprint"], "fp-beta");
-    assert_eq!(all.sessions[2]["projectName"], "Beta Lib");
-    assert_eq!(all.sessions[2]["meta"]["slug"], "agy-empty");
-    assert_eq!(all.sessions[2]["turnCount"], 0);
-    assert_eq!(all.sessions[2]["artifactCount"], 0);
-    assert_eq!(all.sessions[2]["mergeCount"], 0);
-    assert!(all.sessions[2]["lastTurnAt"].is_null());
-
-    // 2. Project filter & harness filter
-    let only_alpha = list_sessions_repo_fast_sync(&paths, Some("fp-alpha"), None).unwrap();
-    assert_eq!(only_alpha.projects.len(), 2);
-    assert_eq!(only_alpha.sessions.len(), 2);
-
-    let only_codex = list_sessions_repo_fast_sync(&paths, None, Some("codex")).unwrap();
-    assert_eq!(only_codex.sessions.len(), 1);
-    assert_eq!(only_codex.sessions[0]["meta"]["slug"], "codex-fix");
-
-    let combined = list_sessions_repo_fast_sync(&paths, Some("fp-beta"), Some("codex")).unwrap();
-    assert!(combined.sessions.is_empty());
-
-    // Reject path traversal / flag injection
-    assert_eq!(
-        list_sessions_repo_fast_sync(&paths, Some("../escape"), None)
-            .expect_err("reject bad fp")
-            .code,
-        "INVALID_INPUT"
-    );
-    assert_eq!(
-        list_sessions_repo_fast_sync(&paths, None, Some("--evil"))
-            .expect_err("reject bad harness")
-            .code,
-        "INVALID_INPUT"
-    );
-
-    // 3. Async list_sessions with include_live == Some(false) uses pure-Rust fast-path (no CLI needed)
-    let via_async = list_sessions(&paths, None, None, None, Some(false), None)
-        .await
-        .expect("async fast list_sessions");
-    assert_eq!(via_async.sessions.len(), 3);
-    assert_eq!(via_async.projects.len(), 2);
-
-    // 4. get_status_repo_fast_sync matches HumaStatusReport + StatusResponse keys 100%
-    let status_val = get_status_repo_fast_sync(&paths).expect("fast status");
-    assert_eq!(status_val["initialized"], true);
-    assert_eq!(status_val["deviceId"], "dev-mac-01");
-    assert_eq!(status_val["deviceName"], "Jonty's Mac");
-    assert_eq!(status_val["branch"], "main");
-    assert_eq!(status_val["currentBranch"], "main");
-    assert_eq!(status_val["defaultBranch"], "main");
-    assert_eq!(status_val["defaultRemote"], "origin");
-    assert_eq!(status_val["autoSync"], false);
-    assert_eq!(status_val["headCommit"], expected_head);
-    assert_eq!(status_val["headShortSha"], &expected_head[..7]);
-    assert_eq!(status_val["totalProjects"], 2);
-    assert_eq!(status_val["totalSessions"], 3);
-    assert_eq!(status_val["projectsCount"], 2);
-    assert_eq!(status_val["sessionsCount"], 3);
-    assert_eq!(status_val["isClean"], true);
-    assert_eq!(status_val["pending"]["totalFiles"], 0);
-    assert_eq!(status_val["liveSessions"], json!([]));
-    assert_eq!(status_val["untrackedLiveSessions"], json!([]));
-    assert!(status_val["detectedHarnesses"].is_object());
-    assert!(status_val["harnesses"].is_object());
-    assert!(status_val["remotes"].is_object());
-
-    let typed = status_response_from_value(&paths, &status_val);
-    assert_eq!(typed.branch.as_deref(), Some("main"));
-    assert_eq!(typed.head_commit.as_deref(), Some(expected_head.as_str()));
-    assert_eq!(typed.head_short_sha.as_deref(), Some(&expected_head[..7]));
-    assert_eq!(typed.total_projects, 2);
-    assert_eq!(typed.total_sessions, 3);
-    assert_eq!(typed.live_sessions_count, 0);
-
-    // 5. Detached HEAD resolves headCommit cleanly with branch = null
-    run_git_checked(
-        &paths.repo_dir,
-        &["checkout".to_string(), "--detach".to_string(), "HEAD".to_string()],
-    )
-    .unwrap();
-    let detached = get_status_repo_fast_sync(&paths).expect("detached fast status");
-    assert!(detached["branch"].is_null());
-    assert!(detached["currentBranch"].is_null());
-    assert_eq!(detached["headCommit"], expected_head);
-    assert_eq!(detached["headShortSha"], &expected_head[..7]);
-
-    // 6. Numeric turn filename comparison past 9,999 turns matches repository.ts
-    assert!(compare_turn_filenames("10000_turn.json", "9999_turn.json").is_gt());
-    assert!(compare_turn_filenames("0009_turn.json", "0010_turn.json").is_lt());
-    assert!(compare_turn_filenames("0001_b.json", "0001_a.json").is_gt());
-
-    let s1_turns = paths
-        .projects_dir
-        .join("fp-alpha/sessions/claude-feat/turns");
-    fs::write(
-        s1_turns.join("9999_turn.json"),
-        r#"{"id":"t9999","createdAt":"2026-12-03T12:00:00Z"}"#,
-    )
-    .unwrap();
-    fs::write(
-        s1_turns.join("10000_turn.json"),
-        r#"{"id":"t10000","createdAt":"2026-12-03T13:00:00Z"}"#,
-    )
-    .unwrap();
-    let after_10k = list_sessions_repo_fast_sync(&paths, Some("fp-alpha"), None).unwrap();
-    let claude_sess = after_10k
-        .sessions
-        .iter()
-        .find(|s| s["meta"]["slug"] == "claude-feat")
-        .expect("claude-feat session");
-    assert_eq!(claude_sess["turnCount"], 5);
-    assert_eq!(claude_sess["lastTurnAt"], "2026-12-03T13:00:00Z");
-}
-
 #[test]
-fn resource_profile_config_validation_persistence_and_os_qos_flags() {
+fn resource_profile_config_validation_and_persistence() {
     let (_tmp, paths) = setup_temp_huma_home();
     write_sample_config(&paths);
 
@@ -4055,63 +3196,10 @@ fn resource_profile_config_validation_persistence_and_os_qos_flags() {
         assert!(validate_resource_profile(bad).is_err());
     }
     assert_eq!(read_resource_profile(&paths), "balanced");
-
-    // macOS taskpolicy launch prefix & PID QoS helpers
-    assert_eq!(
-        macos_taskpolicy_launch_prefix("eco"),
-        Some(&["-c", "background", "-d", "throttle"][..])
-    );
-    assert_eq!(
-        macos_taskpolicy_launch_prefix("balanced"),
-        Some(&["-c", "utility", "-d", "throttle"][..])
-    );
-    assert_eq!(macos_taskpolicy_launch_prefix("fast"), None);
-
-    assert_eq!(macos_taskpolicy_pid_args(0, "eco", false), None);
-    assert_eq!(
-        macos_taskpolicy_pid_args(4242, "eco", false),
-        Some(vec!["-b".to_string(), "-p".to_string(), "4242".to_string()])
-    );
-    assert_eq!(
-        macos_taskpolicy_pid_args(4242, "balanced", false),
-        Some(vec![
-            "-B".to_string(),
-            "-t".to_string(),
-            "3".to_string(),
-            "-l".to_string(),
-            "3".to_string(),
-            "-p".to_string(),
-            "4242".to_string()
-        ])
-    );
-    assert_eq!(macos_taskpolicy_pid_args(4242, "fast", false), None);
-    assert_eq!(
-        macos_taskpolicy_pid_args(4242, "fast", true),
-        Some(vec![
-            "-B".to_string(),
-            "-t".to_string(),
-            "0".to_string(),
-            "-l".to_string(),
-            "0".to_string(),
-            "-p".to_string(),
-            "4242".to_string()
-        ])
-    );
-
-    // Windows creation_flags: BELOW_NORMAL_PRIORITY_CLASS only for non-"fast" profiles
-    assert_eq!(
-        windows_daemon_creation_flags("eco"),
-        WINDOWS_CREATE_NO_WINDOW | WINDOWS_BELOW_NORMAL_PRIORITY_CLASS
-    );
-    assert_eq!(
-        windows_daemon_creation_flags("balanced"),
-        WINDOWS_CREATE_NO_WINDOW | WINDOWS_BELOW_NORMAL_PRIORITY_CLASS
-    );
-    assert_eq!(windows_daemon_creation_flags("fast"), WINDOWS_CREATE_NO_WINDOW);
 }
 
 #[test]
-fn rclone_gdrive_provider_hint_zero_form_oauth_error_dedup_and_tool_readiness() {
+fn rclone_gdrive_provider_hint_error_dedup_tool_readiness_and_v2_bundle_config() {
     // 1. infer_provider_hint recognizes rclone://huma-gdrive variants as "gdrive"
     assert_eq!(
         infer_provider_hint("rclone", "rclone://huma-gdrive", None),
@@ -4176,74 +3264,12 @@ fn rclone_gdrive_provider_hint_zero_form_oauth_error_dedup_and_tool_readiness() 
     assert_eq!(r2.kind, "rclone");
     assert_eq!(r2.provider_hint, "gdrive");
 
-    // 3. Zero-form mount_google_drive_oauth command builder accepts client_id: None / "" / whitespace
-    for cid in [None, Some(String::new()), Some("   ".to_string())] {
-        let spec = build_mount_google_drive_command(&MountGoogleDriveOauthInput {
-            remote_name: Some("origin".to_string()),
-            folder: Some("HumaSync".to_string()),
-            app_data: Some(false),
-            client_id: cid,
-            client_secret: None,
-            relogin: Some(false),
-            passphrase: None,
-            apply_free_tier_cap: Some(true),
-        })
-        .expect("zero-form Google Drive command must succeed without client_id");
-        assert_eq!(
-            spec.args,
-            vec![
-                "remote",
-                "mount-gdrive",
-                "HumaSync",
-                "--name",
-                "origin",
-                "--preset",
-                "gdrive-free",
-            ]
-        );
-        assert!(!spec.args.iter().any(|a| a == "--client-id"));
-        assert!(spec.env.is_empty());
-    }
-
-    // 4. Error deduplication in format_cli_error & IpcError::with_detail
-    let single_line = format_cli_error(
-        &["remote".to_string(), "mount-gdrive".to_string()],
-        &CliOutput {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "\x1b[31m错误: 未检测到 rclone，请运行 brew install rclone\x1b[0m\n".to_string(),
-        },
-    );
-    assert_eq!(single_line.code, "CLI_ERROR");
-    assert_eq!(
-        single_line.message,
-        "错误: 未检测到 rclone，请运行 brew install rclone"
-    );
-    assert_eq!(
-        single_line.detail, None,
-        "Single-line CLI error MUST NOT duplicate message into detail"
-    );
-
-    let multi_line = format_cli_error(
-        &["remote".to_string(), "mount-gdrive".to_string()],
-        &CliOutput {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: "错误: 无法完成授权\n错误: 无法完成授权\n提示: 请安装 rclone 或展开高级设置\n"
-                .to_string(),
-        },
-    );
-    assert_eq!(multi_line.message, "错误: 无法完成授权");
-    assert_eq!(
-        multi_line.detail.as_deref(),
-        Some("提示: 请安装 rclone 或展开高级设置")
-    );
-
+    // 3. Error deduplication in IpcError::with_detail
     let dup_direct = IpcError::with_detail("CLI_ERROR", "same error", "same error");
     assert_eq!(dup_direct.message, "same error");
     assert_eq!(dup_direct.detail, None);
 
-    // 5. gdrive_oauth_ready readiness computation + compile-time option_env fallback
+    // 4. gdrive_oauth_ready readiness computation + compile-time option_env fallback
     assert_eq!(
         resolve_default_gdrive_client_id(Some("runtime-cid"), Some("compiled-cid")).as_deref(),
         Some("runtime-cid")
@@ -4263,9 +3289,16 @@ fn rclone_gdrive_provider_hint_zero_form_oauth_error_dedup_and_tool_readiness() 
     assert!(!compute_gdrive_oauth_ready(false, None, None));
     assert!(!compute_gdrive_oauth_ready(false, Some("   "), Some("")));
 
-    // 6. Verify macOS trafficLightPosition y = 20 alignment in tauri.conf.json
+    // 5. Verify tauri.conf.json: trafficLightPosition, preserved bundle ID/productName, NO bundled CLI resources
     let tauri_conf: Value = serde_json::from_str(include_str!("../tauri.conf.json"))
         .expect("parse tauri.conf.json");
+    assert_eq!(tauri_conf["identifier"], "dev.huma.menubar");
+    assert_eq!(tauri_conf["productName"], "Huma");
+    assert_eq!(tauri_conf["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        tauri_conf["bundle"].get("resources").is_none(),
+        "ADR-3: tauri.conf.json MUST NOT bundle legacy Bun CLI resources"
+    );
     let main_win = tauri_conf["app"]["windows"]
         .as_array()
         .unwrap()
@@ -4274,73 +3307,6 @@ fn rclone_gdrive_provider_hint_zero_form_oauth_error_dedup_and_tool_readiness() 
         .expect("main window");
     assert_eq!(main_win["trafficLightPosition"]["x"], 16);
     assert_eq!(main_win["trafficLightPosition"]["y"], 20);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn mount_google_drive_oauth_zero_form_rclone_fallback_returns_gdrive_provider_hint() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (tmp, paths) = setup_temp_huma_home();
-    write_sample_config(&paths);
-
-    // Simulate what `huma remote mount-gdrive` writes in zero-form rclone fallback mode
-    let _ = upsert_remote_sync(
-        &paths,
-        UpsertRemoteInput {
-            name: "origin".to_string(),
-            mode: "edit".to_string(),
-            provider: "rclone".to_string(),
-            url: "rclone://huma-gdrive/HumaSync".to_string(),
-            quota: Some(RemoteQuotaPolicy {
-                preset: Some("gdrive-free".to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .expect("seed zero-form rclone gdrive remote");
-
-    let res_dir = tmp.path().join("resources");
-    let bin_dir = res_dir.join("bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let argv_log = tmp.path().join("zero-form-argv.log");
-    let fake_huma = bin_dir.join("huma");
-
-    let script = format!(
-        r#"#!/bin/sh
-printf '%s\n' "$@" > "{argv}"
-printf '{{"folder":"HumaSync","authMethod":"rclone-oauth","authenticatedViaBrowser":true,"message":"Mounted Google Drive via rclone"}}\n'
-"#,
-        argv = argv_log.display()
-    );
-    fs::write(&fake_huma, script).unwrap();
-    fs::set_permissions(&fake_huma, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let resp = mount_google_drive_oauth(
-        &paths,
-        Some(res_dir),
-        MountGoogleDriveOauthInput {
-            remote_name: Some("origin".to_string()),
-            folder: Some("HumaSync".to_string()),
-            app_data: Some(false),
-            client_id: None,
-            client_secret: None,
-            relogin: Some(false),
-            passphrase: None,
-            apply_free_tier_cap: Some(true),
-        },
-    )
-    .await
-    .expect("zero-form mount_google_drive_oauth succeeds");
-
-    assert_eq!(resp.remote.name, "origin");
-    assert_eq!(resp.remote.kind, "rclone");
-    assert_eq!(resp.remote.provider_hint, "gdrive");
-    assert!(resp.authenticated_via_browser);
-    let logged_argv = fs::read_to_string(&argv_log).unwrap();
-    assert!(!logged_argv.contains("--client-id"));
-    assert!(logged_argv.contains("mount-gdrive"));
 }
 
 // ---------------------------------------------------------------------------
@@ -4790,4 +3756,2716 @@ fn uninstall_execute_files_and_detached_helper_generation_are_safe_and_injection
             "shell metacharacters in path MUST NEVER be evaluated"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Huma v2 Phase 3 — In-Process Pure-Rust Engine, Multi-Head DAG, FTS5,
+//     DLP Audit, V1 Migration, Git Layout Export, Mode A Lazy Hydration /
+//     Compact / GC & In-Process Tokio SyncService Lifecycle
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn v2_engine_end_to_end_init_ingest_dlp_multihead_search_synthesize_restore_export() {
+    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
+    use huma_adapters::tier1::claude_code::encode_claude_project_path;
+    use huma_adapters::tier1::pi::{encode_pi_project_path, list_pi_tree_leaf_ids};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("user-home");
+    let huma_home = fake_home.join(".huma");
+    let project_dir = fake_home.join("workspace").join("payment-engine");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let paths = HumaPaths::from_home(huma_home);
+    let engine = V2Engine::with_adapter_env(paths.clone(), env.clone());
+
+    // 1. Seed a realistic Claude Code JSONL transcript (EN + CJK + secret for DLP!)
+    let conv_id = "11111111-2222-4333-8444-555555555555";
+    let encoded_proj = encode_claude_project_path(&env, &project_dir);
+    let claude_jsonl = fake_home
+        .join(".claude")
+        .join("projects")
+        .join(&encoded_proj)
+        .join(format!("{conv_id}.jsonl"));
+    let leaked_secret = ["ghp", "_0123456789abcdefghijklmnopqrstuvwxyzABCD"].concat();
+    write_jsonl_records(
+        &claude_jsonl,
+        &[
+            json!({
+                "type": "summary",
+                "summary": "FastCDC Payment Refactor 重构支付模块",
+                "sessionId": conv_id,
+                "cwd": project_dir.to_string_lossy()
+            }),
+            json!({
+                "type": "user",
+                "uuid": "turn-1",
+                "parentUuid": null,
+                "sessionId": conv_id,
+                "cwd": project_dir.to_string_lossy(),
+                "timestamp": "2026-12-01T10:00:00.000Z",
+                "message": {
+                    "role": "user",
+                    "content": format!("请协助重构支付模块，验证 FastCDC chunk deduplication，临时凭证 {leaked_secret}")
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "turn-2",
+                "parentUuid": "turn-1",
+                "sessionId": conv_id,
+                "cwd": project_dir.to_string_lossy(),
+                "timestamp": "2026-12-01T10:00:05.000Z",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-20250514",
+                    "usage": { "input_tokens": 120, "output_tokens": 60 },
+                    "content": [
+                        { "type": "text", "text": "已完成重构支付模块设计，采用 FastCDC 内容分块与零知识加密。" }
+                    ]
+                }
+            }),
+        ],
+    )
+    .expect("seed claude code transcript");
+
+    // 2. Init v2 store in-process (zero CLI / zero git)
+    let init = engine
+        .init_huma(
+            Some("main"),
+            Some("dev-mac-e2e"),
+            Some("Mac Studio E2E"),
+        )
+        .await
+        .expect("init_huma");
+    assert!(!init.already_initialized);
+    assert!(paths.is_initialized());
+    assert!(paths.v2_db_path.is_file());
+    assert_eq!(init.config["deviceId"], "dev-mac-e2e");
+
+    // Second init reports already_initialized = true
+    let init2 = engine
+        .init_huma(None, None, None)
+        .await
+        .expect("second init_huma");
+    assert!(init2.already_initialized);
+
+    // 3. Detect harnesses + live sessions via AdapterRegistry::with_all_defaults
+    let harnesses = engine.detect_harnesses().await;
+    assert!(harnesses.harnesses.len() >= 30);
+    let claude_item = harnesses
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "claude-code")
+        .expect("claude-code item");
+    assert!(claude_item.detected);
+
+    let live = engine.list_live_sessions(None, true).await;
+    assert_eq!(live.len(), 1);
+
+    // 4. Ingest sessions in-process (triggers DLP redaction + FastCDC CAS + FTS5 indexing)
+    let ingest = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest_sessions");
+    assert_eq!(ingest.created, 1);
+    assert!(ingest.total_turns_added >= 2);
+    assert!(
+        ingest.dlp_findings_count >= 1,
+        "DLP scanner MUST detect and redact embedded GitHub PAT"
+    );
+
+    // 5. Status & Projects & Sessions list with v2 multi-head + DLP summary fields
+    let status = engine.get_status(true).await.expect("get_status");
+    assert_eq!(status.device_id, "dev-mac-e2e");
+    assert_eq!(status.total_projects, 1);
+    assert_eq!(status.total_sessions, 1);
+    assert_eq!(status.live_sessions_count, 1);
+    // status_response_from_value compatibility check
+    let status_val = serde_json::to_value(&status).unwrap();
+    let _roundtrip = status_response_from_value(&paths, &status_val);
+
+    let projects = engine.list_projects_sync().expect("list_projects_sync");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].session_count, 1);
+
+    let listed = engine
+        .list_sessions(None, None, false, true)
+        .await
+        .expect("list_sessions");
+    assert_eq!(listed.sessions.len(), 1);
+    let s0 = &listed.sessions[0];
+    let session_id = s0["sessionId"]
+        .as_str()
+        .expect("sessionId string")
+        .to_string();
+    let project_fp = s0["projectFingerprint"]
+        .as_str()
+        .expect("projectFingerprint")
+        .to_string();
+    let session_slug = s0["meta"]["slug"].as_str().expect("slug").to_string();
+    assert_eq!(s0["headCount"], 1);
+    assert!(s0["dlpRedactionsCount"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(s0["hasUnhydratedMirror"], false);
+    let heads_arr = s0["heads"].as_array().expect("heads array");
+    assert_eq!(heads_arr.len(), 1);
+    let head1_id = heads_arr[0]["headId"]
+        .as_str()
+        .expect("head1 id")
+        .to_string();
+
+    // 6. Verify DLP Audit Events contain redaction metadata and NEVER leak raw secret
+    let audit = engine
+        .get_dlp_audit(Some(&session_id), None, 50)
+        .expect("get_dlp_audit");
+    assert!(
+        !audit.is_empty(),
+        "DLP audit log must record redaction event"
+    );
+    let audit_json = serde_json::to_string(&audit).unwrap();
+    assert!(
+        !audit_json.contains(&leaked_secret),
+        "raw secret MUST NEVER appear in DLP audit DTO"
+    );
+
+    // 7. FTS5 search: both English ("FastCDC") and Chinese ("重构支付") queries hit cleanly!
+    let search_en = engine
+        .search_sessions("FastCDC", None, None, 20)
+        .expect("search EN");
+    assert_eq!(search_en.query, "FastCDC");
+    assert!(
+        !search_en.session_hits.is_empty() || !search_en.turn_hits.is_empty(),
+        "FTS5 English query must find ingested session/turns"
+    );
+    assert!(
+        !serde_json::to_string(&search_en)
+            .unwrap()
+            .contains(&leaked_secret),
+        "FTS5 index MUST NOT contain unredacted secret"
+    );
+
+    let search_zh = engine
+        .search_sessions("重构支付", None, None, 20)
+        .expect("search ZH");
+    assert!(
+        !search_zh.session_hits.is_empty() || !search_zh.turn_hits.is_empty(),
+        "FTS5 Chinese query must find ingested session/turns"
+    );
+
+    // 8. Fork a second head via create_branch -> verify headCount == 2 & explicit headId detail
+    let forked = engine
+        .create_branch("experiment-v2", Some(&head1_id), false)
+        .expect("create_branch fork");
+    let head2_id = forked["name"].as_str().expect("fork head id").to_string();
+    assert_ne!(head1_id, head2_id);
+
+    let detail_h2 = engine
+        .get_session_detail(
+            &project_fp,
+            &session_slug,
+            Some(&session_id),
+            Some(&head2_id),
+            None,
+        )
+        .expect("get_session_detail with explicit headId");
+    assert_eq!(detail_h2.session_id.as_deref(), Some(session_id.as_str()));
+    assert_eq!(detail_h2.active_head_id.as_deref(), Some(head2_id.as_str()));
+    assert_eq!(detail_h2.heads.len(), 2);
+    assert!(!detail_h2.dlp_audit_events.is_empty());
+    let detail_turns_json = serde_json::to_string(&detail_h2.turns).unwrap();
+    assert!(
+        !detail_turns_json.contains(&leaked_secret),
+        "hydrated turns MUST have secret redacted"
+    );
+
+    // 9. Explicit multi-head synthesis (ADR-4) -> creates continuation head with 2 parent refs
+    let synth = engine
+        .synthesize_heads(
+            &session_id,
+            vec![head1_id.clone(), head2_id.clone()],
+            Some("Synthesized Payment Plan".to_string()),
+            Some("Combined main and experiment-v2 heads".to_string()),
+            Some("claude-code".to_string()),
+        )
+        .expect("synthesize_heads");
+    assert_eq!(synth.session_id, session_id);
+    assert!(!synth.turn_hash.is_empty());
+    assert!(!synth.snapshot_hash.is_empty());
+    assert_ne!(synth.new_head_id, head1_id);
+    assert_ne!(synth.new_head_id, head2_id);
+
+    let after_synth = engine
+        .list_sessions(Some(&project_fp), None, false, true)
+        .await
+        .expect("list_sessions after synthesize");
+    assert_eq!(after_synth.sessions[0]["headCount"], 3);
+
+    // 10. Pure-Rust checkpoint, refs, log, and diff (ZERO git subprocess!)
+    let cp = engine
+        .create_checkpoint(
+            Some("before-launch"),
+            Some("Pre-launch snapshot"),
+            Some(&project_fp),
+            Some(&session_slug),
+        )
+        .await
+        .expect("create_checkpoint");
+    assert_eq!(cp["name"], "before-launch");
+    assert_eq!(cp["tagName"], "checkpoint/before-launch");
+
+    let refs = engine.list_refs().expect("list_refs");
+    assert!(!refs.local_branches.is_empty());
+    assert!(refs
+        .checkpoints
+        .iter()
+        .any(|c| c.name == "before-launch"));
+
+    let log = engine
+        .list_log(50, 0, None, Some(&project_fp), None)
+        .expect("list_log");
+    assert!(!log.entries.is_empty());
+
+    let diff = engine
+        .diff(Some(&head1_id), Some(&synth.new_head_id), None)
+        .expect("diff between heads");
+    assert!(diff.is_object());
+
+    // 11. Restore head via checkout_session (both Claude Code anti-overwrite & Pi multi-head tree!)
+    let restore_claude = engine
+        .checkout_session(
+            &session_slug,
+            Some(&project_fp),
+            Some(&session_slug),
+            Some(&session_id),
+            Some(&synth.new_head_id),
+            None,
+            Some("claude-code"),
+            Some("native"),
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("checkout_session to claude-code");
+    assert_eq!(restore_claude["kind"], "session_restored");
+    assert_eq!(restore_claude["restore"]["harness"], "claude-code");
+    let restored_conv_id = restore_claude["restore"]["conversationId"]
+        .as_str()
+        .expect("conversationId");
+    assert_ne!(
+        restored_conv_id, conv_id,
+        "Restoring a different head MUST use collision-free conversation ID (never overwrite original!)"
+    );
+
+    // Create a second divergent head off the shared prefix so Pi multi-head restore has 2 distinct leaves
+    let synth_alt = engine
+        .synthesize_heads(
+            &session_id,
+            vec![head1_id.clone(), head2_id.clone()],
+            Some("Alternative Branch B".to_string()),
+            Some("Parallel branch with distinct tip turn for Pi multi-head tree test".to_string()),
+            Some("pi".to_string()),
+        )
+        .expect("synthesize alternative branch");
+    assert_ne!(synth_alt.new_head_id, synth.new_head_id);
+
+    // Restore to Pi (multi-head tree coexistence with sibling heads!)
+    let restore_pi = engine
+        .checkout_session(
+            &session_slug,
+            Some(&project_fp),
+            Some(&session_slug),
+            Some(&session_id),
+            Some(&synth.new_head_id),
+            None,
+            Some("pi"),
+            Some("native"),
+            false,
+            false,
+            None,
+        )
+        .await
+        .expect("checkout_session to pi");
+    assert_eq!(restore_pi["kind"], "session_restored");
+    assert_eq!(restore_pi["restore"]["harness"], "pi");
+    let pi_native_path = restore_pi["restore"]["nativePath"]
+        .as_str()
+        .expect("Pi nativePath");
+    let leaves = list_pi_tree_leaf_ids(std::path::Path::new(pi_native_path))
+        .expect("list Pi tree leaf IDs");
+    assert!(
+        leaves.len() >= 2,
+        "Pi multi-head restore should preserve sibling branches in native JSONL tree (got {} leaves)",
+        leaves.len()
+    );
+    let _pi_encoded = encode_pi_project_path(&env, &project_dir);
+
+    // 12. Human-readable Git layout export (`export_git_layout`)
+    let export_dir = tmp.path().join("git-export");
+    let exported = engine
+        .export_git_layout(
+            &export_dir.to_string_lossy(),
+            Some(&project_fp),
+            Some(&session_id),
+            None,
+            false,
+        )
+        .expect("export_git_layout");
+    assert_eq!(exported.projects_exported, 1);
+    assert_eq!(exported.sessions_exported, 1);
+    assert!(exported.heads_exported >= 3);
+    assert!(exported.turns_exported >= 2);
+    assert!(export_dir.join(&project_fp).join("project.yaml").is_file());
+    assert!(export_dir.join(&project_fp).join("sessions").is_dir());
+}
+
+#[tokio::test]
+async fn v2_v1_migration_status_and_non_destructive_run() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("user-home");
+    let huma_home = fake_home.join(".huma");
+    let paths = HumaPaths::from_home(huma_home);
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let engine = V2Engine::with_adapter_env(paths.clone(), env);
+
+    // Before v1 repo exists -> migration not needed
+    let initial_status = engine.get_v1_migration_status();
+    assert!(!initial_status.v1_repo_exists);
+    assert!(!initial_status.migrated);
+    assert!(!paths.migration_prompt_needed());
+
+    // Seed synthetic v1 `~/.huma/repo/` layout
+    let proj_dir = paths.projects_dir.join("fp-legacy-v1");
+    let sess_dir = proj_dir.join("sessions").join("legacy-migration-chat");
+    fs::create_dir_all(sess_dir.join("turns")).unwrap();
+    fs::write(
+        proj_dir.join("project.yaml"),
+        "schemaVersion: 1\nfingerprint: fp-legacy-v1\nname: Legacy App\nkind: git\ncreatedAt: '2026-11-01T00:00:00Z'\nupdatedAt: '2026-11-01T00:00:00Z'\n",
+    )
+    .unwrap();
+    fs::write(
+        sess_dir.join("meta.yaml"),
+        "schemaVersion: 1\nid: legacy-s1\nslug: legacy-migration-chat\ntitle: Legacy V1 Chat\nsourceHarness: codex\nsourceDevice: old-mac\ncreatedAt: '2026-11-01T01:00:00Z'\nupdatedAt: '2026-11-01T02:00:00Z'\n",
+    )
+    .unwrap();
+    let original_turn = serde_json::to_string_pretty(&json!({
+        "schemaVersion": 1,
+        "id": "turn-v1-001",
+        "sequence": 1,
+        "role": "user",
+        "type": "message",
+        "sourceHarness": "codex",
+        "sourceDevice": "old-mac",
+        "createdAt": "2026-11-01T01:05:00Z",
+        "content": "Migrate this legacy v1 conversation into v2 SQLite + CAS."
+    }))
+    .unwrap();
+    let v1_turn_path = sess_dir.join("turns").join("0001_oldmac_t1.json");
+    fs::write(&v1_turn_path, &original_turn).unwrap();
+    fs::write(sess_dir.join("context.md"), "# Legacy Context\nNotes.\n").unwrap();
+
+    // Now migrationPromptNeeded == true!
+    let pending_status = engine.get_v1_migration_status();
+    assert!(pending_status.v1_repo_exists);
+    assert!(!pending_status.migrated);
+    assert!(paths.migration_prompt_needed());
+
+    // Initialize v2 store and run non-destructive migration
+    engine
+        .init_huma(None, Some("dev-migrator"), Some("Migrator Mac"))
+        .await
+        .expect("init_huma");
+    let report = engine
+        .run_v1_migration(None, false)
+        .expect("run_v1_migration");
+    assert!(report.v1_untouched);
+    assert_eq!(report.projects_migrated, 1);
+    assert_eq!(report.sessions_migrated, 1);
+    assert!(report.turns_migrated >= 1);
+    assert!(paths.v2_migration_report_path.is_file());
+
+    // Original v1 repo file is completely untouched on disk
+    assert_eq!(fs::read_to_string(&v1_turn_path).unwrap(), original_turn);
+
+    // Status flips to migrated = true, migrationPromptNeeded = false
+    let done_status = engine.get_v1_migration_status();
+    assert!(done_status.v1_repo_exists);
+    assert!(done_status.migrated);
+    assert!(!paths.migration_prompt_needed());
+
+    // Migrated session is immediately queryable in v2 list_sessions
+    let listed = engine
+        .list_sessions(None, None, false, true)
+        .await
+        .expect("list_sessions after migration");
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0]["meta"]["title"], "Legacy V1 Chat");
+}
+
+#[tokio::test]
+async fn v2_mode_a_remote_push_hydrate_quota_compact_gc_and_new_providers() {
+    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
+    use huma_adapters::tier1::claude_code::encode_claude_project_path;
+    use huma_core::ids::{HeadId, SessionId};
+    use std::str::FromStr;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("user-home");
+    let huma_home = fake_home.join(".huma");
+    let project_dir = fake_home.join("repo-sync-demo");
+    let remote_dir = tmp.path().join("remote-object-store");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let paths = HumaPaths::from_home(huma_home);
+    let engine = V2Engine::with_adapter_env(paths.clone(), env.clone());
+
+    engine
+        .init_huma(None, Some("dev-sync-a"), Some("Sync Mac A"))
+        .await
+        .expect("init_huma");
+
+    // 1. Verify v2 providers: "oss" & "huma-server" persist credentials strictly in 0600 credentials.json
+    let oss = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "aliyun-oss".to_string(),
+            mode: "add".to_string(),
+            provider: "oss".to_string(),
+            url: "oss://my-oss-bucket/huma".to_string(),
+            endpoint: Some("https://oss-cn-hangzhou.aliyuncs.com".to_string()),
+            region: Some("oss-cn-hangzhou".to_string()),
+            access_key_id: Some("LTAI5tTestKeyId".to_string()),
+            secret_access_key: Some("OssSuperSecretKey123".to_string()),
+            hydration_mode: Some("on-demand".to_string()),
+            enc_tier: Some("e2ee-passphrase".to_string()),
+            encryption_passphrase: Some("oss-vault-pass".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("upsert oss remote");
+    assert_eq!(oss.kind, "oss");
+    assert_eq!(oss.provider_hint, "oss");
+    assert_eq!(oss.hydration_mode.as_deref(), Some("on-demand"));
+    assert_eq!(oss.enc_tier.as_deref(), Some("e2ee-passphrase"));
+    assert!(oss.has_stored_credentials);
+    assert!(oss.has_encryption_passphrase);
+
+    let enterprise = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "corp-server".to_string(),
+            mode: "add".to_string(),
+            provider: "huma-server".to_string(),
+            url: "https://sync.corp.example.com".to_string(),
+            bearer_token: Some("huma_ent_tok_secret_999".to_string()),
+            enc_tier: Some("enterprise-kms".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("upsert huma-server remote");
+    assert_eq!(enterprise.kind, "huma-server");
+    assert_eq!(enterprise.provider_hint, "huma-server");
+    assert_eq!(enterprise.enc_tier.as_deref(), Some("enterprise-kms"));
+    assert!(enterprise.has_stored_credentials);
+    let raw_cfg = fs::read_to_string(&paths.config_path).unwrap();
+    assert!(!raw_cfg.contains("OssSuperSecretKey123"));
+    assert!(!raw_cfg.contains("huma_ent_tok_secret_999"));
+    assert!(!raw_cfg.contains("oss-vault-pass"));
+
+    // 2. Configure local Mode A object store remote with on-demand hydration + E2EE passphrase
+    let local_remote = upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "local-store".to_string(),
+            mode: "add".to_string(),
+            provider: "local".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            hydration_mode: Some("on-demand".to_string()),
+            enc_tier: Some("e2ee-passphrase".to_string()),
+            encryption_passphrase: Some("e2ee-local-test-pass".to_string()),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("upsert local Mode A remote");
+    assert_eq!(local_remote.kind, "local");
+    assert!(local_remote.is_default);
+
+    // 3. Seed and ingest a session with enough payload to create chunks
+    let conv_id = "22222222-3333-4444-8555-666666666666";
+    let encoded_proj = encode_claude_project_path(&env, &project_dir);
+    let claude_jsonl = fake_home
+        .join(".claude")
+        .join("projects")
+        .join(&encoded_proj)
+        .join(format!("{conv_id}.jsonl"));
+    write_jsonl_records(
+        &claude_jsonl,
+        &[
+            json!({
+                "type": "summary",
+                "summary": "Mode A Sync & Lazy Hydration Test",
+                "sessionId": conv_id,
+                "cwd": project_dir.to_string_lossy()
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-1",
+                "parentUuid": null,
+                "sessionId": conv_id,
+                "cwd": project_dir.to_string_lossy(),
+                "timestamp": "2026-12-02T10:00:00.000Z",
+                "message": {
+                    "role": "user",
+                    "content": "Verify Mode A push, on-demand hydration, quota, compact, and GC."
+                }
+            }),
+        ],
+    )
+    .unwrap();
+
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest session");
+
+    let listed = engine
+        .list_sessions(None, None, false, true)
+        .await
+        .expect("list_sessions");
+    let session_id = listed.sessions[0]["sessionId"].as_str().unwrap().to_string();
+    let head_id = listed.sessions[0]["heads"][0]["headId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 4. Verify remote & Push pending outbox events to local Mode A store
+    let verify = verify_remote(&paths, Some("local-store".to_string()))
+        .await
+        .expect("verify_remote");
+    assert!(verify.ok);
+
+    let (pushed_name, push_report) = push_remote(&paths, &engine, Some("local-store"))
+        .await
+        .expect("push_remote");
+    assert_eq!(pushed_name, "local-store");
+    assert!(push_report.events_pushed >= 1);
+    assert!(push_report.chunks_uploaded >= 1);
+
+    // 5. Probe v2 remote quota
+    let quota = get_remote_quota(&paths, Some("local-store".to_string()))
+        .await
+        .expect("get_remote_quota");
+    assert!(quota.supported);
+    assert!(quota.total_used_bytes > 0);
+    assert!(quota.wal_count.unwrap_or(0) >= 1);
+
+    // 6. Simulate missing local CAS chunk -> verify on-demand hydrate_head downloads missing chunks!
+    let (db, cas, _clock) = engine.open_store().expect("open_store");
+    let sid = SessionId::from_str(&session_id).unwrap();
+    let hid = HeadId::parse(&head_id).unwrap();
+    let head = db.get_head(sid, &hid).unwrap().expect("head");
+    let snap_hash = head.head_snapshot_hash.as_ref().expect("head snapshot hash");
+    let snap = db.get_snapshot(snap_hash).unwrap().expect("snapshot");
+    let mut removed_any = false;
+    for art in &snap.artifacts {
+        for chunk_hash in &art.chunk_hashes {
+            let chunk_path = cas.chunk_path(chunk_hash.as_str()).expect("chunk path");
+            if chunk_path.is_file() {
+                fs::remove_file(&chunk_path).expect("evict local CAS chunk");
+                removed_any = true;
+            }
+        }
+    }
+    assert!(removed_any, "must have at least one local CAS chunk to evict");
+
+    let hydrated = engine
+        .hydrate_head(&session_id, &head_id, Some("local-store"))
+        .await
+        .expect("hydrate_head downloads missing chunks");
+    assert_eq!(hydrated.session_id, session_id);
+    assert_eq!(hydrated.head_id, head_id);
+    assert!(hydrated.chunks_downloaded >= 1);
+    assert!(hydrated.bytes_downloaded > 0);
+    assert!(hydrated.hydrated);
+
+    // 7. Explicit Compact & GC (both dry_run=true and dry_run=false) + rotate_remote delegation
+    let compact_dry = compact_remote(&paths, Some("local-store"), true, 1)
+        .await
+        .expect("compact_remote dry_run");
+    assert!(compact_dry.dry_run);
+    assert!(compact_dry.wal_segments_compacted >= 1);
+
+    let compact_real = compact_remote(&paths, Some("local-store"), false, 1)
+        .await
+        .expect("compact_remote real");
+    assert!(!compact_real.dry_run);
+    assert!(compact_real.epoch_id.is_some());
+    assert!(compact_real.bytes_written > 0);
+
+    let gc_dry = gc_remote(&paths, Some("local-store"), true, 7, true, true)
+        .await
+        .expect("gc_remote dry_run");
+    assert!(gc_dry.dry_run);
+
+    let gc_real = gc_remote(&paths, Some("local-store"), false, 0, true, true)
+        .await
+        .expect("gc_remote real");
+    assert!(!gc_real.dry_run);
+
+    let rotate = rotate_remote(
+        &paths,
+        Some("local-store".to_string()),
+        Some(true),
+        Some(true),
+        Some(true),
+        None,
+        Some(7),
+        None,
+        None,
+    )
+    .await
+    .expect("rotate_remote delegates to v2 compact+gc");
+    assert!(rotate.dry_run);
+    assert_eq!(rotate.remote_name, "local-store");
+}
+
+#[tokio::test]
+async fn v2_sync_service_lifecycle_idle_parser_and_tool_availability() {
+    // 1. Tool availability reports pure in-process engine (zero external huma/git/wrangler required)
+    let tools = check_tool_availability();
+    assert!(tools.huma_cli);
+    assert_eq!(tools.huma_cli_path.as_deref(), Some("in-process"));
+    assert!(!tools.git);
+    assert!(!tools.wrangler);
+
+    // 2. macOS IOHIDSystem HIDIdleTime parser (nanoseconds -> seconds)
+    let ioreg_sample = r#"
+    +-o IOHIDSystem  <class IOHIDSystem, id 0x100000412, registered, matched, active, busy 0 (0 ms), retain 15>
+        {
+          "HIDIdleTime" = 42500000000
+        }
+    "#;
+    assert_eq!(parse_macos_hid_idle_seconds(ioreg_sample), Some(42));
+    assert_eq!(parse_macos_hid_idle_seconds("no idle time here"), None);
+
+    // 3. Full in-process Tokio SyncService lifecycle: start -> pause -> resume -> sync_now -> logs -> stop
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("user-home");
+    let huma_home = fake_home.join(".huma");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let paths = HumaPaths::from_home(huma_home);
+    let engine = Arc::new(V2Engine::with_adapter_env(paths.clone(), env));
+    engine
+        .init_huma(None, Some("dev-sync-svc"), Some("SyncService Host"))
+        .await
+        .expect("init_huma");
+
+    let svc = Arc::new(SyncService::new(paths.clone(), engine.clone()));
+    let state_events = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let state_events_cb = state_events.clone();
+    svc.set_state_change_callback(Arc::new(move |report| {
+        if let Ok(mut guard) = state_events_cb.lock() {
+            guard.push(report.running);
+        }
+    }));
+
+    // Start in-process background sync task
+    let started = svc
+        .start(Some(60.0), Some(30.0), None, Some(false))
+        .await
+        .expect("start sync service");
+    assert!(started.running);
+    assert_eq!(started.pid, Some(std::process::id()));
+
+    // Pause
+    let paused = svc.pause().await.expect("pause sync service");
+    assert!(paused.running);
+    assert!(paused.paused);
+    assert_eq!(
+        paused
+            .state
+            .as_ref()
+            .and_then(|s| s.get("phase"))
+            .and_then(Value::as_str),
+        Some("paused")
+    );
+
+    // Resume
+    let resumed = svc.resume().await.expect("resume sync service");
+    assert!(resumed.running);
+    assert!(!resumed.paused);
+
+    // Trigger immediate in-process sync_now
+    let synced = svc
+        .sync_now(None, Some(false))
+        .await
+        .expect("sync_now");
+    assert!(synced.completed);
+    assert!(synced.triggered);
+
+    // Logs written to ~/.huma/v2/sync.log
+    assert!(paths.v2_sync_log_path.is_file());
+    let logs = svc.read_logs_sync(50);
+    assert!(!logs.lines.is_empty());
+
+    // Stop cleanly
+    let stopped = svc.stop(false).await.expect("stop sync service");
+    assert!(stopped.was_running);
+    assert!(stopped.stopped);
+    assert!(!svc.status().await.running);
+    assert!(
+        !state_events.lock().unwrap().is_empty(),
+        "SyncService MUST push state-change notifications"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14. Huma v2 Mode B Enterprise Integration — Desktop `upsert_remote` ->
+//     `verify_remote` -> `sync_remote_bidirectional` -> `hydrate_head`,
+//     Enterprise KMS + Server Search, Server-Managed Compact/GC, and
+//     `SyncService` Real-Time SSE Debounced Pull + Clean Cancellation
+// ---------------------------------------------------------------------------
+
+mod mode_b_desktop_e2e {
+    use super::*;
+    use crate::remotes::{pull_remote, sync_remote_bidirectional};
+    use axum::body::Bytes;
+    use axum::extract::{Path, Query, State};
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
+    use huma_adapters::tier1::claude_code::encode_claude_project_path;
+    use huma_core::cas::CasStore;
+    use huma_core::crypto::envelope::has_humaenc2_magic;
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, OrgId, ProjectId};
+    use huma_core::ingest::{
+        hydrate_head_snapshot, ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn,
+    };
+    use huma_core::model::{
+        ArtifactKind, EncTier, ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType,
+    };
+    use huma_core::traits::DlpPolicy;
+    use huma_server::{
+        build_router, AdminProjectRequest, KmsRotateRequest, PresignSigner, Role, S3PresignConfig,
+        ServerState, SqliteCatalogStore, ALL_PROJECTS_WILDCARD,
+    };
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::RwLock;
+    use tokio::net::TcpListener;
+
+    #[derive(Clone, Default)]
+    struct MockS3State {
+        objects: Arc<RwLock<HashMap<String, Vec<u8>>>>,
+        put_count: Arc<AtomicUsize>,
+        get_count: Arc<AtomicUsize>,
+    }
+
+    impl MockS3State {
+        fn put_count(&self) -> usize {
+            self.put_count.load(AtomicOrdering::SeqCst)
+        }
+
+        fn snapshot_objects(&self) -> HashMap<String, Vec<u8>> {
+            self.objects.read().expect("mock S3 read lock").clone()
+        }
+    }
+
+    fn verify_sigv4_presigned_request(
+        headers: &HeaderMap,
+        query: &HashMap<String, String>,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        if headers.contains_key(header::AUTHORIZATION) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "unexpected Authorization header on SigV4 presigned URL",
+            ));
+        }
+        if query.get("X-Amz-Algorithm").map(String::as_str) != Some("AWS4-HMAC-SHA256") {
+            return Err((StatusCode::FORBIDDEN, "missing X-Amz-Algorithm"));
+        }
+        if query
+            .get("X-Amz-Credential")
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            return Err((StatusCode::FORBIDDEN, "missing X-Amz-Credential"));
+        }
+        let sig = query
+            .get("X-Amz-Signature")
+            .map(String::as_str)
+            .unwrap_or("");
+        if sig.len() != 64 || !sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err((StatusCode::FORBIDDEN, "invalid X-Amz-Signature"));
+        }
+        Ok(())
+    }
+
+    async fn mock_s3_put(
+        State(state): State<MockS3State>,
+        Path(key): Path<String>,
+        Query(query): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> impl IntoResponse {
+        if let Err(err) = verify_sigv4_presigned_request(&headers, &query) {
+            return err.into_response();
+        }
+        state.put_count.fetch_add(1, AtomicOrdering::SeqCst);
+        state
+            .objects
+            .write()
+            .expect("mock S3 write lock")
+            .insert(key, body.to_vec());
+        (StatusCode::OK, [(header::ETAG, "\"mock-etag\"")]).into_response()
+    }
+
+    async fn mock_s3_get(
+        State(state): State<MockS3State>,
+        Path(key): Path<String>,
+        Query(query): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+    ) -> impl IntoResponse {
+        if let Err(err) = verify_sigv4_presigned_request(&headers, &query) {
+            return err.into_response();
+        }
+        state.get_count.fetch_add(1, AtomicOrdering::SeqCst);
+        let found = state
+            .objects
+            .read()
+            .expect("mock S3 read lock")
+            .get(&key)
+            .cloned();
+        match found {
+            Some(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                bytes,
+            )
+                .into_response(),
+            None => (StatusCode::NOT_FOUND, "NoSuchKey").into_response(),
+        }
+    }
+
+    struct DesktopModeBHarness {
+        server_url: String,
+        state: ServerState,
+        s3: MockS3State,
+        admin_http: reqwest::Client,
+        _tempdir: TempDir,
+        _server_handle: tokio::task::JoinHandle<()>,
+        _s3_handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl DesktopModeBHarness {
+        async fn start() -> Self {
+            let tempdir = TempDir::new().expect("create harness tempdir");
+
+            let s3_state = MockS3State::default();
+            let s3_router = Router::new()
+                .route("/*key", get(mock_s3_get).put(mock_s3_put))
+                .with_state(s3_state.clone());
+            let s3_listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .await
+                .expect("bind mock S3");
+            let s3_addr = s3_listener.local_addr().expect("mock S3 local_addr");
+            let s3_handle = tokio::spawn(async move {
+                let _ = axum::serve(s3_listener, s3_router).await;
+            });
+
+            let db_path = tempdir.path().join("catalog.db");
+            let store = Arc::new(
+                SqliteCatalogStore::open(&db_path, 4, 64).expect("open SqliteCatalogStore"),
+            );
+            let presigner = PresignSigner::new(S3PresignConfig {
+                bucket: "huma-desktop-e2e".to_string(),
+                region: "us-east-1".to_string(),
+                endpoint: Some(format!("http://{s3_addr}")),
+                prefix: "corp".to_string(),
+                path_style: true,
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                session_token: None,
+                default_ttl_secs: 900,
+            })
+            .expect("build PresignSigner");
+
+            let state = ServerState::new(store, presigner, "corp".to_string(), 1024);
+            let router = build_router(state.clone());
+            let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+                .await
+                .expect("bind huma-server");
+            let addr = listener.local_addr().expect("huma-server local_addr");
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let admin_http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("build admin reqwest client");
+
+            Self {
+                server_url: format!("http://{addr}"),
+                state,
+                s3: s3_state,
+                admin_http,
+                _tempdir: tempdir,
+                _server_handle: server_handle,
+                _s3_handle: s3_handle,
+            }
+        }
+    }
+
+    fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15u64;
+        for chunk in buf.chunks_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let b = s.to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&b[..n]);
+        }
+        buf
+    }
+
+    fn make_desktop_node(
+        tmp_root: &std::path::Path,
+        label: &str,
+    ) -> (std::path::PathBuf, HumaPaths, AdapterEnv, Arc<V2Engine>) {
+        let fake_home = tmp_root.join(label);
+        let huma_home = fake_home.join(".huma");
+        fs::create_dir_all(&fake_home).unwrap();
+        let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+        let paths = HumaPaths::from_home(huma_home);
+        let engine = Arc::new(V2Engine::with_adapter_env(paths.clone(), env.clone()));
+        (fake_home, paths, env, engine)
+    }
+
+    #[tokio::test]
+    async fn v2_desktop_mode_b_e2e_upsert_verify_sync_hydrate_compact_gc_and_kms_search() {
+        let h = DesktopModeBHarness::start().await;
+        let org = OrgId::new("acme-desktop-e2e").unwrap();
+
+        h.state
+            .seed_principal(
+                "tok-admin",
+                "org-admin",
+                org.clone(),
+                vec![Role::OrgAdmin],
+                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::OrgAdmin)],
+            )
+            .await
+            .unwrap();
+        h.state
+            .seed_principal(
+                "tok-dev-a",
+                "alice-desktop",
+                org.clone(),
+                vec![Role::ProjectWriter],
+                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::ProjectWriter)],
+            )
+            .await
+            .unwrap();
+        h.state
+            .seed_principal(
+                "tok-dev-b",
+                "bob-desktop",
+                org.clone(),
+                vec![Role::ProjectWriter],
+                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::ProjectWriter)],
+            )
+            .await
+            .unwrap();
+
+        let tmp = TempDir::new().expect("desktop e2e tempdir");
+        let (home_a, paths_a, env_a, engine_a) = make_desktop_node(tmp.path(), "device-a");
+        let (_home_b, paths_b, _env_b, engine_b) = make_desktop_node(tmp.path(), "device-b");
+
+        engine_a
+            .init_huma(None, Some("macbook-a"), Some("Alice MacBook"))
+            .await
+            .expect("init device A");
+        engine_b
+            .init_huma(None, Some("linux-b"), Some("Bob Workstation"))
+            .await
+            .expect("init device B");
+
+        // 1. Configure "huma-server" remotes via Desktop's `upsert_remote`
+        let remote_a = upsert_remote(
+            &paths_a,
+            UpsertRemoteInput {
+                name: "corp".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-dev-a".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("none".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert remote A");
+        assert_eq!(remote_a.kind, "huma-server");
+        assert!(remote_a.has_stored_credentials);
+        assert!(remote_a.is_default);
+
+        // Configure an invalid-token remote to confirm `verify_remote` catches 401!
+        upsert_remote(
+            &paths_a,
+            UpsertRemoteInput {
+                name: "corp-bad-auth".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-invalid-revoked".to_string()),
+                set_as_default: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert bad-auth remote");
+
+        let verify_ok = verify_remote(&paths_a, Some("corp".to_string()))
+            .await
+            .expect("verify valid Mode B remote");
+        assert!(
+            verify_ok.ok,
+            "valid huma-server remote must verify ok: {:?}",
+            verify_ok.message
+        );
+        assert_eq!(verify_ok.kind, "huma-server");
+
+        let verify_bad = verify_remote(&paths_a, Some("corp-bad-auth".to_string()))
+            .await
+            .expect("verify bad-auth Mode B remote");
+        assert!(
+            !verify_bad.ok,
+            "invalid Bearer token MUST fail verify_remote"
+        );
+
+        // 2. Device A ingests a real Claude Code transcript via `engine_a.ingest_sessions`
+        //    (initially created with local org_id="local" -> tests automatic org normalization!)
+        let proj_dir_a = home_a.join("src").join("billing-service");
+        fs::create_dir_all(&proj_dir_a).unwrap();
+        let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let encoded_proj = encode_claude_project_path(&env_a, &proj_dir_a);
+        let claude_jsonl = home_a
+            .join(".claude")
+            .join("projects")
+            .join(&encoded_proj)
+            .join(format!("{conv_id}.jsonl"));
+        write_jsonl_records(
+            &claude_jsonl,
+            &[
+                json!({
+                    "type": "summary",
+                    "summary": "Desktop Mode B Billing Migration",
+                    "sessionId": conv_id,
+                    "cwd": proj_dir_a.to_string_lossy()
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": "t-1",
+                    "parentUuid": null,
+                    "sessionId": conv_id,
+                    "cwd": proj_dir_a.to_string_lossy(),
+                    "timestamp": "2026-12-03T10:00:00.000Z",
+                    "message": {
+                        "role": "user",
+                        "content": "Sync this Desktop session through Mode B presigned S3 storage."
+                    }
+                }),
+            ],
+        )
+        .unwrap();
+
+        let ingest_summary = engine_a
+            .ingest_sessions(IngestSessionsParams {
+                all: true,
+                ..Default::default()
+            })
+            .await
+            .expect("ingest Claude Code session on Device A");
+        assert_eq!(ingest_summary.created, 1);
+
+        // Also ingest a session carrying a 1.25 MiB multi-chunk NativeMirror to exercise
+        // lazy `OnDemand` hydration over presigned GET!
+        let mirror_bytes = deterministic_bytes(1280 * 1024, 0xCAFE_1234_5678_ABCD);
+        let mirror_proj_id = "git-desktopmodeb0001";
+        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
+        let mirror_ingest = ingest_exported_session(
+            &IngestRequest {
+                org_id: OrgId::local(),
+                device_id: engine_a.resolve_device_id(),
+                harness: HarnessId::Codex,
+                conversation_id: Some("conv-desktop-mirror-01".to_string()),
+                title: "Multi-Chunk Mirror Hydration Session".to_string(),
+                project_identity_override: Some(ProjectIdentity {
+                    project_id: ProjectId::new(mirror_proj_id).unwrap(),
+                    name: "desktop-mirror-repo".to_string(),
+                    kind: ProjectKind::Git,
+                    root_path: None,
+                    git_root_commit: Some("1111111111111111111111111111111111111111".to_string()),
+                    git_remote_url: Some("github.com/acme/desktop-mirror-repo".to_string()),
+                    raw_git_remote_url: None,
+                    code_commit_sha: None,
+                    code_branch: None,
+                }),
+                created_at: "2026-12-03T10:05:00Z".to_string(),
+                updated_at: "2026-12-03T10:05:30Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Verify Mode B OnDemand lazy hydration via Desktop hydrate_head."
+                        .to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("gpt-5".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T10:05:05Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: vec![IngestArtifact {
+                    relative_path: "native/mirror.db".to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: mirror_bytes.clone(),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_a,
+            cas_a.as_ref(),
+            &clock_a,
+            &DefaultDlpScanner::new(),
+            &DlpPolicy::enterprise_default(),
+        )
+        .expect("ingest multi-chunk mirror on Device A");
+
+        let snap_a = db_a
+            .get_snapshot(&mirror_ingest.snapshot_hash)
+            .unwrap()
+            .expect("mirror snapshot on Device A");
+        let mirror_chunk_hashes = snap_a.artifacts[0].chunk_hashes.clone();
+        assert!(
+            mirror_chunk_hashes.len() >= 2,
+            "1.25 MiB mirror must split into multiple FastCDC chunks"
+        );
+
+        // 3. Device A syncs bidirectionally to Mode B huma-server (uploads packs + chunks directly to Mock S3)
+        let sync_a = sync_remote_bidirectional(&paths_a, &engine_a, Some("corp"))
+            .await
+            .expect("Device A Mode B sync_remote_bidirectional");
+        assert!(sync_a.push.events_pushed >= 6);
+        assert!(sync_a.push.packs_uploaded + sync_a.push.chunks_uploaded >= 3);
+        assert!(h.s3.put_count() >= 3);
+
+        // Verify compact_remote / gc_remote / rotate_remote return clear SERVER_MANAGED messages
+        let compact_err = compact_remote(&paths_a, Some("corp"), true, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(compact_err.code, "SERVER_MANAGED");
+        assert!(compact_err.message.contains("server-side"));
+
+        let gc_err = gc_remote(&paths_a, Some("corp"), true, 7, true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(gc_err.code, "SERVER_MANAGED");
+        assert!(gc_err.message.contains("server-side"));
+
+        let rotate_err = rotate_remote(
+            &paths_a,
+            Some("corp".to_string()),
+            Some(true),
+            Some(true),
+            Some(true),
+            None,
+            Some(7),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(rotate_err.code, "SERVER_MANAGED");
+
+        // 4. Device B configures the same "huma-server" remote (`on-demand`), verifies, and syncs
+        upsert_remote(
+            &paths_b,
+            UpsertRemoteInput {
+                name: "corp".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-dev-b".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("none".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert remote B");
+
+        let verify_b = verify_remote(&paths_b, None)
+            .await
+            .expect("verify default remote B");
+        assert!(verify_b.ok);
+
+        let sync_b = sync_remote_bidirectional(&paths_b, &engine_b, None)
+            .await
+            .expect("Device B Mode B sync_remote_bidirectional");
+        assert_eq!(sync_b.pull.events_pulled, sync_a.push.events_pushed);
+        assert!(sync_b.pull.turns_indexed >= 2);
+        assert_eq!(sync_b.push.events_pushed, 0);
+
+        // Both sessions are immediately listed and searchable via local FTS5 on Device B!
+        let sessions_b = engine_b
+            .list_sessions(None, None, false, true)
+            .await
+            .expect("list_sessions on Device B");
+        assert_eq!(sessions_b.sessions.len(), 2);
+
+        let search_b = engine_b
+            .search_sessions("presigned S3 storage", None, None, 20)
+            .expect("search_sessions on Device B");
+        assert!(!search_b.turn_hits.is_empty());
+
+        // OnDemand pull MUST leave the large native mirror unhydrated until `hydrate_head`!
+        let (db_b, cas_b, _) = engine_b.open_store().unwrap();
+        let head_b_before = db_b
+            .get_head(mirror_ingest.session_id, &mirror_ingest.head_id)
+            .unwrap()
+            .expect("mirror head on Device B");
+        assert!(head_b_before.has_native_mirror);
+        assert!(!head_b_before.native_mirror_hydrated);
+        for ch in &mirror_chunk_hashes {
+            assert!(!cas_b.has_chunk(ch.as_str()));
+        }
+
+        // 5. Device B calls Desktop's `engine_b.hydrate_head` -> presigned GET fetches exact mirror chunks!
+        let hydrated = engine_b
+            .hydrate_head(
+                &mirror_ingest.session_id.to_string(),
+                mirror_ingest.head_id.as_str(),
+                Some("corp"),
+            )
+            .await
+            .expect("Desktop hydrate_head via Mode B presigned GET");
+        assert_eq!(hydrated.chunks_downloaded, mirror_chunk_hashes.len());
+        assert!(hydrated.bytes_downloaded > 0);
+        assert!(hydrated.hydrated);
+
+        let materialized = hydrate_head_snapshot(
+            &db_b,
+            cas_b.as_ref(),
+            mirror_ingest.session_id,
+            &mirror_ingest.head_id,
+        )
+        .expect("materialize hydrated mirror");
+        assert_eq!(materialized.artifacts[0].bytes, mirror_bytes);
+
+        // 6. Enterprise KMS (`encTier: "enterprise-kms"`) + `Eager` hydration + server-side search!
+        let kms_proj_id = ProjectId::new("git-desktopkms000001").unwrap();
+        let cfg_resp = h
+            .admin_http
+            .post(format!("{}/v2/admin/projects", h.server_url))
+            .header("Authorization", "Bearer tok-admin")
+            .json(&AdminProjectRequest {
+                project_id: kms_proj_id.clone(),
+                name: Some("Desktop KMS Core".to_string()),
+                enc_tier: EncTier::EnterpriseKms,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), reqwest::StatusCode::OK);
+
+        let rot_resp = h
+            .admin_http
+            .post(format!("{}/v2/admin/kms/rotate", h.server_url))
+            .header("Authorization", "Bearer tok-admin")
+            .json(&KmsRotateRequest {
+                project_id: Some(kms_proj_id.clone()),
+                scope: None,
+                kek_ref: Some("kms://acme/desktop-master".to_string()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rot_resp.status(), reqwest::StatusCode::OK);
+
+        upsert_remote(
+            &paths_a,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-dev-a".to_string()),
+                hydration_mode: Some("eager".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert corp-kms on Device A");
+
+        let (_home_c, paths_c, _env_c, engine_c) = make_desktop_node(tmp.path(), "device-c");
+        engine_c
+            .init_huma(None, Some("laptop-c"), Some("Carol Laptop"))
+            .await
+            .expect("init device C");
+        upsert_remote(
+            &paths_c,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-dev-b".to_string()),
+                hydration_mode: Some("eager".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert corp-kms on Device C");
+
+        let kms_phrase = "DESKTOP_KMS_TOP_SECRET_SEARCH_MARKER";
+        let kms_mirror = deterministic_bytes(160 * 1024, 0xFACE_B00C_9999);
+        let (_home_kms, paths_kms_src, _env_kms, engine_kms_src) =
+            make_desktop_node(tmp.path(), "device-kms-src");
+        engine_kms_src
+            .init_huma(None, Some("mac-kms"), Some("KMS Mac"))
+            .await
+            .expect("init kms src");
+        upsert_remote(
+            &paths_kms_src,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-dev-a".to_string()),
+                hydration_mode: Some("eager".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert corp-kms on kms src");
+
+        let (db_ks, cas_ks, clock_ks) = engine_kms_src.open_store().unwrap();
+        let kms_ingest = ingest_exported_session(
+            &IngestRequest {
+                org_id: org.clone(),
+                device_id: engine_kms_src.resolve_device_id(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some("conv-desktop-kms-01".to_string()),
+                title: "Enterprise KMS Desktop Session".to_string(),
+                project_identity_override: Some(ProjectIdentity {
+                    project_id: kms_proj_id.clone(),
+                    name: "desktop-kms-core".to_string(),
+                    kind: ProjectKind::Git,
+                    root_path: None,
+                    git_root_commit: Some("2222222222222222222222222222222222222222".to_string()),
+                    git_remote_url: Some("github.com/acme/desktop-kms-core".to_string()),
+                    raw_git_remote_url: None,
+                    code_commit_sha: None,
+                    code_branch: None,
+                }),
+                created_at: "2026-12-03T11:00:00Z".to_string(),
+                updated_at: "2026-12-03T11:00:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: format!("Rotate keys cleanly for {kms_phrase}."),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("claude-sonnet-4".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T11:00:05Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: vec![IngestArtifact {
+                    relative_path: "native/kms.db".to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: kms_mirror.clone(),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_ks,
+            cas_ks.as_ref(),
+            &clock_ks,
+            &DefaultDlpScanner::new(),
+            &DlpPolicy::enterprise_default(),
+        )
+        .unwrap();
+
+        let keys_before_kms: std::collections::HashSet<String> =
+            h.s3.snapshot_objects().into_keys().collect();
+        let (_pushed_kms_name, kms_push_rep) =
+            push_remote(&paths_kms_src, &engine_kms_src, Some("corp-kms"))
+                .await
+                .expect("push Enterprise KMS session");
+        assert!(kms_push_rep.events_pushed >= 3);
+
+        // Every newly uploaded KMS object in S3 MUST be HUMAENC2 ciphertext
+        let objects_after_kms = h.s3.snapshot_objects();
+        let mut kms_obj_count = 0usize;
+        for (k, v) in &objects_after_kms {
+            if !keys_before_kms.contains(k) {
+                kms_obj_count += 1;
+                assert!(
+                    has_humaenc2_magic(v),
+                    "KMS object '{k}' MUST have HUMAENC2 envelope magic"
+                );
+                assert!(
+                    !String::from_utf8_lossy(v).contains(kms_phrase),
+                    "KMS ciphertext '{k}' MUST NOT leak plaintext"
+                );
+            }
+        }
+        assert!(kms_obj_count >= 2);
+
+        // Device C can find the KMS turn via `search_sessions_with_enterprise` BEFORE pulling!
+        let ent_search = engine_c
+            .search_sessions_with_enterprise(
+                kms_phrase,
+                Some(kms_proj_id.as_str()),
+                None,
+                20,
+                Some("corp-kms"),
+            )
+            .await
+            .expect("enterprise KMS search");
+        assert!(
+            !ent_search.turn_hits.is_empty(),
+            "Enterprise KMS search must surface server-indexed turns"
+        );
+
+        // Verify Device C (with `hydration_mode: "eager"` and `enc_tier: "enterprise-kms"`)
+        // decrypts via `/v2/kms/unwrap` and eagerly hydrates the KMS mirror chunks!
+        // Note: restrict Device C token to `kms_proj_id` so it pulls ONLY the KMS-encrypted project.
+        h.state
+            .seed_principal(
+                "tok-dev-c-kms",
+                "carol-kms",
+                org.clone(),
+                vec![Role::ProjectReader],
+                vec![(kms_proj_id.to_string(), Role::ProjectReader)],
+            )
+            .await
+            .unwrap();
+        upsert_remote(
+            &paths_c,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "edit".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-dev-c-kms".to_string()),
+                hydration_mode: Some("eager".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update corp-kms token on Device C");
+
+        let (_pulled_name, pull_c) = pull_remote(&paths_c, &engine_c, Some("corp-kms"))
+            .await
+            .expect("pull Enterprise KMS with Eager hydration");
+        assert!(pull_c.events_pulled >= 3);
+        assert!(pull_c.packs_downloaded >= 1);
+        assert!(
+            pull_c.chunks_downloaded >= 1,
+            "Eager hydration MUST download mirror chunks during pull"
+        );
+
+        let (db_c, cas_c, _) = engine_c.open_store().unwrap();
+        let mat_c = hydrate_head_snapshot(
+            &db_c,
+            cas_c.as_ref(),
+            kms_ingest.session_id,
+            &kms_ingest.head_id,
+        )
+        .expect("materialize eagerly hydrated KMS mirror on Device C");
+        assert_eq!(mat_c.artifacts[0].bytes, kms_mirror);
+    }
+
+    #[tokio::test]
+    async fn v2_desktop_mode_b_sync_service_sse_realtime_pull_and_clean_cancel() {
+        let h = DesktopModeBHarness::start().await;
+        let org = OrgId::new("acme-desktop-sse").unwrap();
+        let proj_id = "git-desktopsse000001";
+
+        h.state
+            .seed_principal(
+                "tok-sse-writer",
+                "alice-sse",
+                org.clone(),
+                vec![Role::ProjectWriter],
+                vec![(proj_id.to_string(), Role::ProjectWriter)],
+            )
+            .await
+            .unwrap();
+        h.state
+            .seed_principal(
+                "tok-sse-reader",
+                "bob-sse",
+                org.clone(),
+                vec![Role::ProjectReader],
+                vec![(proj_id.to_string(), Role::ProjectReader)],
+            )
+            .await
+            .unwrap();
+
+        let tmp = TempDir::new().expect("sse e2e tempdir");
+        let (_home_a, paths_a, _env_a, engine_a) = make_desktop_node(tmp.path(), "sse-dev-a");
+        let (_home_b, paths_b, _env_b, engine_b) = make_desktop_node(tmp.path(), "sse-dev-b");
+
+        engine_a
+            .init_huma(None, Some("sse-mac-a"), Some("SSE Mac A"))
+            .await
+            .unwrap();
+        engine_b
+            .init_huma(None, Some("sse-mac-b"), Some("SSE Mac B"))
+            .await
+            .unwrap();
+
+        upsert_remote(
+            &paths_a,
+            UpsertRemoteInput {
+                name: "corp".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-sse-writer".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("none".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        upsert_remote(
+            &paths_b,
+            UpsertRemoteInput {
+                name: "corp".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-sse-reader".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("none".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Start SyncService on Device B with a very long poll interval (3600s) so ONLY live SSE
+        // can trigger the immediate debounced pull!
+        let svc_b = Arc::new(SyncService::new(paths_b.clone(), Arc::clone(&engine_b)));
+        let sse_state_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let events_cb = Arc::clone(&sse_state_events);
+        svc_b.set_state_change_callback(Arc::new(move |report| {
+            if let Some(st) = report.state {
+                if let Ok(mut guard) = events_cb.lock() {
+                    guard.push(st);
+                }
+            }
+        }));
+
+        svc_b
+            .start(Some(3600.0), Some(300.0), Some("corp".to_string()), Some(true))
+            .await
+            .expect("start SyncService on Device B");
+
+        // Wait up to 2s for SSE listener to connect cleanly
+        let connect_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < connect_deadline {
+            let logs = svc_b.read_logs_sync(50);
+            if svc_b.is_sse_active().await
+                && logs
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("[sse] connected to Mode B stream"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            svc_b.is_sse_active().await,
+            "SyncService MUST activate SSE listener for huma-server default remote"
+        );
+
+        // Device A ingests and pushes a brand-new session -> triggers live ModeBSseEvent!
+        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
+        let pushed_sess = ingest_exported_session(
+            &IngestRequest {
+                org_id: org.clone(),
+                device_id: engine_a.resolve_device_id(),
+                harness: HarnessId::Antigravity,
+                conversation_id: Some("conv-sse-desktop-live".to_string()),
+                title: "Live Desktop SSE Notification Session".to_string(),
+                project_identity_override: Some(ProjectIdentity {
+                    project_id: ProjectId::new(proj_id).unwrap(),
+                    name: "sse-desktop-repo".to_string(),
+                    kind: ProjectKind::Git,
+                    root_path: None,
+                    git_root_commit: Some("3333333333333333333333333333333333333333".to_string()),
+                    git_remote_url: Some("github.com/acme/sse-desktop-repo".to_string()),
+                    raw_git_remote_url: None,
+                    code_commit_sha: None,
+                    code_branch: None,
+                }),
+                created_at: "2026-12-03T12:00:00Z".to_string(),
+                updated_at: "2026-12-03T12:00:05Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Deliver live SSE event to Desktop SyncService.".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("gemini-2.5-pro".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T12:00:01Z".to_string(),
+                    metadata: None,
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_a,
+            cas_a.as_ref(),
+            &clock_a,
+            &DefaultDlpScanner::new(),
+            &DlpPolicy::enterprise_default(),
+        )
+        .unwrap();
+
+        let (_rname, push_rep) = push_remote(&paths_a, &engine_a, Some("corp"))
+            .await
+            .expect("Device A push to huma-server");
+        assert!(push_rep.events_pushed >= 3);
+
+        // Wait up to 3s for Device B's SSE listener to debounce-pull and emit daemon:state-changed!
+        let pull_deadline = Instant::now() + Duration::from_secs(3);
+        let mut arrived_sse_state: Option<Value> = None;
+        while Instant::now() < pull_deadline {
+            let (db_b, _, _) = engine_b.open_store().unwrap();
+            if db_b.get_session(pushed_sess.session_id).unwrap().is_some() {
+                let matched = sse_state_events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|st| {
+                        st.get("lastSync")
+                            .and_then(|ls| ls.get("trigger"))
+                            .and_then(Value::as_str)
+                            == Some("sse")
+                            && st
+                                .get("lastSync")
+                                .and_then(|ls| ls.get("pulled"))
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                    })
+                    .cloned();
+                if let Some(st) = matched {
+                    arrived_sse_state = Some(st);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let sse_state = arrived_sse_state.expect(
+            "Device B SyncService SSE listener MUST trigger debounced pull_remote and emit daemon:state-changed",
+        );
+        // P2-1: Assert DaemonState.sseActive and full DaemonSyncSummary fields in SSE lastSync
+        assert_eq!(sse_state.get("sseActive").and_then(Value::as_bool), Some(true));
+        let last_sync = sse_state.get("lastSync").expect("lastSync payload");
+        assert_eq!(last_sync.get("trigger").and_then(Value::as_str), Some("sse"));
+        assert_eq!(last_sync.get("pulled").and_then(Value::as_bool), Some(true));
+        assert_eq!(last_sync.get("pushed").and_then(Value::as_bool), Some(false));
+        assert_eq!(last_sync.get("ok").and_then(Value::as_bool), Some(true));
+        assert!(last_sync.get("at").and_then(Value::as_str).is_some());
+        assert!(last_sync.get("timestamp").and_then(Value::as_str).is_some());
+        assert_eq!(last_sync.get("ingestedCreated").and_then(Value::as_u64), Some(0));
+        assert_eq!(last_sync.get("ingestedUpdated").and_then(Value::as_u64), Some(0));
+        assert_eq!(last_sync.get("turnsAdded").and_then(Value::as_u64), Some(0));
+        assert_eq!(last_sync.get("artifactsWritten").and_then(Value::as_u64), Some(0));
+        assert_eq!(last_sync.get("committed").and_then(Value::as_bool), Some(false));
+        assert!(last_sync.get("commitSha").is_some_and(Value::is_null));
+        assert_eq!(last_sync.get("diverged").and_then(Value::as_bool), Some(false));
+
+        // Verify clean cancellation on pause -> restart on resume -> cancel on remote-change -> stop
+        svc_b.pause().await.expect("pause SyncService");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !svc_b.is_sse_active().await,
+            "SSE listener MUST cancel cleanly on pause"
+        );
+
+        svc_b.resume().await.expect("resume SyncService");
+        let resume_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < resume_deadline && !svc_b.is_sse_active().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            svc_b.is_sse_active().await,
+            "SSE listener MUST re-activate on resume"
+        );
+
+        // Switching default remote away from huma-server to a Mode A local remote cancels SSE cleanly!
+        let local_remote_dir = tmp.path().join("local-fallback");
+        fs::create_dir_all(&local_remote_dir).unwrap();
+        upsert_remote(
+            &paths_b,
+            UpsertRemoteInput {
+                name: "local-only".to_string(),
+                mode: "add".to_string(),
+                provider: "local".to_string(),
+                url: local_remote_dir.to_string_lossy().into_owned(),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        svc_b.reload_config_from_disk().await;
+        let switch_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < switch_deadline && svc_b.is_sse_active().await {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !svc_b.is_sse_active().await,
+            "SSE listener MUST cancel cleanly when default remote switches away from huma-server"
+        );
+
+        let stopped = svc_b.stop(false).await.expect("stop SyncService");
+        assert!(stopped.stopped);
+        assert!(!svc_b.is_sse_active().await);
+    }
+
+    #[tokio::test]
+    async fn v2_desktop_mode_b_e2ee_passphrase_roundtrip_and_zero_knowledge_guard() {
+        let h = DesktopModeBHarness::start().await;
+        let org = OrgId::new("acme-desktop-e2ee").unwrap();
+        let proj_id = ProjectId::new("git-desktope2ee00001").unwrap();
+
+        h.state
+            .seed_principal(
+                "tok-e2ee-user",
+                "dave-e2ee",
+                org.clone(),
+                vec![Role::ProjectWriter],
+                vec![(proj_id.to_string(), Role::ProjectWriter)],
+            )
+            .await
+            .unwrap();
+
+        let tmp = TempDir::new().expect("e2ee tempdir");
+        let (_home, paths, _env, engine) = make_desktop_node(tmp.path(), "e2ee-dev");
+        engine
+            .init_huma(None, Some("e2ee-mac"), Some("Dave E2EE Mac"))
+            .await
+            .unwrap();
+
+        upsert_remote(
+            &paths,
+            UpsertRemoteInput {
+                name: "zk-corp".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-e2ee-user".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("e2ee-passphrase".to_string()),
+                encryption_passphrase: Some("my-ultra-secret-passphrase".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let zk_marker = "ZERO_KNOWLEDGE_DESKTOP_PASSPHRASE_ONLY_SECRET";
+        let mirror_bytes = deterministic_bytes(180 * 1024, 0xABCD_1111_2222_3333);
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let ingested = ingest_exported_session(
+            &IngestRequest {
+                org_id: org.clone(),
+                device_id: engine.resolve_device_id(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some("conv-desktop-e2ee-01".to_string()),
+                title: "Desktop E2EE Vault Session".to_string(),
+                project_identity_override: Some(ProjectIdentity {
+                    project_id: proj_id.clone(),
+                    name: "desktop-zk-vault".to_string(),
+                    kind: ProjectKind::Git,
+                    root_path: None,
+                    git_root_commit: Some("4444444444444444444444444444444444444444".to_string()),
+                    git_remote_url: Some("github.com/acme/desktop-zk-vault".to_string()),
+                    raw_git_remote_url: None,
+                    code_commit_sha: None,
+                    code_branch: None,
+                }),
+                created_at: "2026-12-03T12:15:00Z".to_string(),
+                updated_at: "2026-12-03T12:15:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: format!("Keep {zk_marker} strictly zero-knowledge."),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("claude-sonnet-4".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T12:15:05Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: vec![IngestArtifact {
+                    relative_path: "native/zk.db".to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: mirror_bytes.clone(),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &DefaultDlpScanner::new(),
+            &DlpPolicy::enterprise_default(),
+        )
+        .unwrap();
+
+        let (_rname, push_rep) = push_remote(&paths, &engine, Some("zk-corp"))
+            .await
+            .expect("push E2EE session to huma-server");
+        assert!(push_rep.events_pushed >= 3);
+
+        // Verify EVERY uploaded S3 blob is HUMAENC2 ciphertext with zero plaintext leakage
+        let stored = h.s3.snapshot_objects();
+        assert!(stored.len() >= 2);
+        for (k, bytes) in &stored {
+            assert!(has_humaenc2_magic(bytes), "E2EE object '{k}' must be HUMAENC2");
+            assert!(
+                !String::from_utf8_lossy(bytes).contains(zk_marker),
+                "E2EE ciphertext '{k}' must not contain plaintext"
+            );
+        }
+
+        // Evict local mirror chunks and verify Desktop `hydrate_head` downloads & decrypts using
+        // persisted `vault_keys` + stored E2EE passphrase!
+        let snap = db.get_snapshot(&ingested.snapshot_hash).unwrap().unwrap();
+        let mut evicted = 0usize;
+        for art in &snap.artifacts {
+            for ch in &art.chunk_hashes {
+                let path = cas.chunk_path(ch.as_str()).unwrap();
+                if path.is_file() {
+                    fs::remove_file(&path).unwrap();
+                    evicted += 1;
+                }
+            }
+        }
+        assert!(evicted >= 1);
+
+        let hydrated = engine
+            .hydrate_head(
+                &ingested.session_id.to_string(),
+                ingested.head_id.as_str(),
+                Some("zk-corp"),
+            )
+            .await
+            .expect("hydrate_head E2EE chunk via presigned GET");
+        assert_eq!(hydrated.chunks_downloaded, evicted);
+        assert!(hydrated.hydrated);
+
+        let materialized =
+            hydrate_head_snapshot(&db, cas.as_ref(), ingested.session_id, &ingested.head_id)
+                .unwrap();
+        assert_eq!(materialized.artifacts[0].bytes, mirror_bytes);
+    }
+
+    #[tokio::test]
+    async fn v2_commands_search_sessions_enterprise_kms_offline_fallback_and_e2ee_guard() {
+        let h = DesktopModeBHarness::start().await;
+        let org = OrgId::new("acme-cmd-search").unwrap();
+        let kms_proj_id = ProjectId::new("git-cmdsearchkms0001").unwrap();
+
+        h.state
+            .seed_principal(
+                "tok-cmd-admin",
+                "admin-cmd-search",
+                org.clone(),
+                vec![Role::OrgAdmin],
+                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::OrgAdmin)],
+            )
+            .await
+            .unwrap();
+        h.state
+            .seed_principal(
+                "tok-cmd-reader",
+                "reader-cmd-search",
+                org.clone(),
+                vec![Role::ProjectReader],
+                vec![(kms_proj_id.to_string(), Role::ProjectReader)],
+            )
+            .await
+            .unwrap();
+
+        let cfg_resp = h
+            .admin_http
+            .post(format!("{}/v2/admin/projects", h.server_url))
+            .header("Authorization", "Bearer tok-cmd-admin")
+            .json(&AdminProjectRequest {
+                project_id: kms_proj_id.clone(),
+                name: Some("cmd-search-kms".to_string()),
+                enc_tier: EncTier::EnterpriseKms,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cfg_resp.status(), reqwest::StatusCode::OK);
+
+        let rot_resp = h
+            .admin_http
+            .post(format!("{}/v2/admin/kms/rotate", h.server_url))
+            .header("Authorization", "Bearer tok-cmd-admin")
+            .json(&KmsRotateRequest {
+                project_id: Some(kms_proj_id.clone()),
+                scope: None,
+                kek_ref: Some("kms://acme/cmd-search-master".to_string()),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rot_resp.status(), reqwest::StatusCode::OK);
+
+        let tmp = TempDir::new().expect("cmd search tempdir");
+        let (_home_a, paths_a, _env_a, engine_a) = make_desktop_node(tmp.path(), "cmd-search-a");
+        let (_home_b, paths_b, _env_b, engine_b) = make_desktop_node(tmp.path(), "cmd-search-b");
+        let (_home_zk, paths_zk, _env_zk, engine_zk) =
+            make_desktop_node(tmp.path(), "cmd-search-zk");
+
+        engine_a
+            .init_huma(None, Some("cmd-mac-a"), Some("Cmd Mac A"))
+            .await
+            .unwrap();
+        engine_b
+            .init_huma(None, Some("cmd-mac-b"), Some("Cmd Mac B"))
+            .await
+            .unwrap();
+        engine_zk
+            .init_huma(None, Some("cmd-mac-zk"), Some("Cmd Mac ZK"))
+            .await
+            .unwrap();
+
+        upsert_remote(
+            &paths_a,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-cmd-admin".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        upsert_remote(
+            &paths_b,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-cmd-reader".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Zero-Knowledge E2EE remote pointing at the SAME server with the SAME readable token
+        upsert_remote(
+            &paths_zk,
+            UpsertRemoteInput {
+                name: "corp-zk".to_string(),
+                mode: "add".to_string(),
+                provider: "huma-server".to_string(),
+                url: h.server_url.clone(),
+                bearer_token: Some("tok-cmd-reader".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("e2ee-passphrase".to_string()),
+                encryption_passphrase: Some("zk-guard-passphrase".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // 1. Device A ingests & pushes a unique KMS turn to huma-server
+        let remote_marker = "QUANTUM_LEDGER_COMMAND_KMS_MARKER_991";
+        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
+        ingest_exported_session(
+            &IngestRequest {
+                org_id: org.clone(),
+                device_id: engine_a.resolve_device_id(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some("conv-cmd-search-kms".to_string()),
+                title: "Enterprise Global Search Command Test".to_string(),
+                project_identity_override: Some(ProjectIdentity {
+                    project_id: kms_proj_id.clone(),
+                    name: "cmd-search-kms".to_string(),
+                    kind: ProjectKind::Git,
+                    root_path: None,
+                    git_root_commit: Some("5555555555555555555555555555555555555555".to_string()),
+                    git_remote_url: Some("github.com/acme/cmd-search-kms".to_string()),
+                    raw_git_remote_url: None,
+                    code_commit_sha: None,
+                    code_branch: None,
+                }),
+                created_at: "2026-12-03T13:00:00Z".to_string(),
+                updated_at: "2026-12-03T13:00:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: format!("Investigate {remote_marker} across clusters."),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("claude-sonnet-4".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T13:00:05Z".to_string(),
+                    metadata: None,
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_a,
+            cas_a.as_ref(),
+            &clock_a,
+            &DefaultDlpScanner::new(),
+            &DlpPolicy::enterprise_default(),
+        )
+        .unwrap();
+
+        push_remote(&paths_a, &engine_a, Some("corp-kms"))
+            .await
+            .expect("push KMS session from Device A");
+
+        // 2. Device B calls `commands::search_sessions_impl` BEFORE pulling -> gets server hit!
+        let via_cmd = crate::commands::search_sessions_impl(
+            &engine_b,
+            remote_marker.to_string(),
+            Some(kms_proj_id.as_str().to_string()),
+            Some("claude-code".to_string()),
+            Some(20),
+        )
+        .await
+        .expect("commands::search_sessions_impl enterprise KMS");
+        assert!(
+            !via_cmd.turn_hits.is_empty(),
+            "commands::search_sessions MUST query Enterprise KMS GET /v2/search"
+        );
+        assert!(via_cmd.turn_hits[0].snippet.contains(remote_marker));
+
+        // 3. Zero-Knowledge E2EE guard: Device ZK MUST NEVER send search query to huma-server!
+        let zk_res = crate::commands::search_sessions_impl(
+            &engine_zk,
+            remote_marker.to_string(),
+            Some(kms_proj_id.as_str().to_string()),
+            None,
+            Some(20),
+        )
+        .await
+        .expect("commands::search_sessions_impl e2ee guard");
+        assert!(
+            zk_res.turn_hits.is_empty() && zk_res.session_hits.is_empty(),
+            "e2ee-passphrase remote MUST NEVER transmit search queries to server"
+        );
+
+        // 4. Offline graceful fallback: ingest a local session on Device B, point default remote
+        //    to an unreachable address, and verify `commands::search_sessions_impl` returns local FTS5!
+        let local_marker = "LOCAL_OFFLINE_FALLBACK_FTS5_TOKEN_772";
+        let (db_b, cas_b, clock_b) = engine_b.open_store().unwrap();
+        ingest_exported_session(
+            &IngestRequest {
+                org_id: org.clone(),
+                device_id: engine_b.resolve_device_id(),
+                harness: HarnessId::Codex,
+                conversation_id: Some("conv-local-offline".to_string()),
+                title: "Local Offline Session".to_string(),
+                project_identity_override: Some(ProjectIdentity {
+                    project_id: kms_proj_id.clone(),
+                    name: "cmd-search-kms".to_string(),
+                    kind: ProjectKind::Git,
+                    root_path: None,
+                    git_root_commit: Some("5555555555555555555555555555555555555555".to_string()),
+                    git_remote_url: Some("github.com/acme/cmd-search-kms".to_string()),
+                    raw_git_remote_url: None,
+                    code_commit_sha: None,
+                    code_branch: None,
+                }),
+                created_at: "2026-12-03T13:05:00Z".to_string(),
+                updated_at: "2026-12-03T13:05:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: format!("Verify {local_marker} still works offline."),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("o4-mini".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T13:05:05Z".to_string(),
+                    metadata: None,
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_b,
+            cas_b.as_ref(),
+            &clock_b,
+            &DefaultDlpScanner::new(),
+            &DlpPolicy::enterprise_default(),
+        )
+        .unwrap();
+
+        upsert_remote(
+            &paths_b,
+            UpsertRemoteInput {
+                name: "corp-kms".to_string(),
+                mode: "edit".to_string(),
+                provider: "huma-server".to_string(),
+                url: "http://127.0.0.1:1".to_string(),
+                bearer_token: Some("tok-cmd-reader".to_string()),
+                hydration_mode: Some("on-demand".to_string()),
+                enc_tier: Some("enterprise-kms".to_string()),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let offline_res = crate::commands::search_sessions_impl(
+            &engine_b,
+            local_marker.to_string(),
+            Some(kms_proj_id.as_str().to_string()),
+            None,
+            Some(20),
+        )
+        .await
+        .expect("commands::search_sessions_impl offline fallback");
+        assert!(
+            !offline_res.turn_hits.is_empty(),
+            "Offline Enterprise KMS remote MUST fall back gracefully to local SQLite FTS5"
+        );
+        assert!(offline_res.turn_hits[0].snippet.contains(local_marker));
+    }
+}
+
+#[tokio::test]
+async fn v2_ipc_dto_session_artifact_entry_and_dlp_audit_id_serialization() {
+    use crate::types::{DlpAuditEventItem, SessionArtifactEntry};
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, OrgId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn};
+    use huma_core::model::{
+        ArtifactKind, ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType,
+    };
+    use huma_core::traits::DlpPolicy;
+
+    // 1. Direct JSON serialization contract assertion for SessionArtifactEntry
+    let mirror_entry = SessionArtifactEntry {
+        relative_name: "native/conversation.db".to_string(),
+        is_blob_pointer: true,
+        size_bytes: 4096,
+        artifact_kind: Some("native_mirror".to_string()),
+        hydrated: Some(false),
+        dlp_status: Some("stripped_by_policy".to_string()),
+        is_native_mirror: true,
+        dlp_redacted: true,
+    };
+    let serialized = serde_json::to_value(&mirror_entry).expect("serialize SessionArtifactEntry");
+    assert_eq!(serialized["relativeName"], "native/conversation.db");
+    assert_eq!(serialized["isBlobPointer"], true);
+    assert_eq!(serialized["sizeBytes"], 4096);
+    assert_eq!(serialized["artifactKind"], "native_mirror");
+    assert_eq!(serialized["hydrated"], false);
+    assert_eq!(serialized["dlpStatus"], "stripped_by_policy");
+    assert_eq!(serialized["isNativeMirror"], true);
+    assert_eq!(serialized["dlpRedacted"], true);
+
+    // 2. End-to-end `get_session_detail` & `get_dlp_audit` DTO serialization from real V2Engine
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let huma_home = fake_home.join(".huma");
+    fs::create_dir_all(&fake_home).unwrap();
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let paths = HumaPaths::from_home(huma_home);
+    let engine = V2Engine::with_adapter_env(paths, env);
+    engine
+        .init_huma(None, Some("dev-dto-check"), Some("DTO Check Mac"))
+        .await
+        .expect("init_huma");
+
+    let proj_id = ProjectId::new("git-dtocheck00000001").unwrap();
+    let (db, cas, clock) = engine.open_store().unwrap();
+
+    // Session 1: clean hydrated native mirror + user artifact
+    let clean_ingested = ingest_exported_session(
+        &IngestRequest {
+            org_id: OrgId::new("local").unwrap(),
+            device_id: engine.resolve_device_id(),
+            harness: HarnessId::Antigravity,
+            conversation_id: Some("conv-dto-clean".to_string()),
+            title: "Clean Native Mirror Session".to_string(),
+            project_identity_override: Some(ProjectIdentity {
+                project_id: proj_id.clone(),
+                name: "dto-repo".to_string(),
+                kind: ProjectKind::Git,
+                root_path: None,
+                git_root_commit: Some("6666666666666666666666666666666666666666".to_string()),
+                git_remote_url: None,
+                raw_git_remote_url: None,
+                code_commit_sha: None,
+                code_branch: None,
+            }),
+            created_at: "2026-12-03T14:00:00Z".to_string(),
+            updated_at: "2026-12-03T14:00:05Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Clean session with hydrated native mirror".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-03T14:00:01Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: vec![
+                IngestArtifact {
+                    relative_path: "native/clean.pb".to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: b"clean-native-mirror-payload".to_vec(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                },
+                IngestArtifact {
+                    relative_path: "notes.md".to_string(),
+                    artifact_kind: ArtifactKind::User,
+                    bytes: b"User notes with secret AWS key AKIAIOSFODNN7EXAMPLE".to_vec(),
+                    mime_type: Some("text/markdown".to_string()),
+                },
+            ],
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .expect("ingest clean mirror + redacted user artifact");
+
+    // Session 2: DLP-stripped native mirror (contains secret in binary mirror -> StrippedByPolicy)
+    let stripped_ingested = ingest_exported_session(
+        &IngestRequest {
+            org_id: OrgId::new("local").unwrap(),
+            device_id: engine.resolve_device_id(),
+            harness: HarnessId::Antigravity,
+            conversation_id: Some("conv-dto-stripped".to_string()),
+            title: "Stripped Native Mirror Session".to_string(),
+            project_identity_override: Some(ProjectIdentity {
+                project_id: proj_id.clone(),
+                name: "dto-repo".to_string(),
+                kind: ProjectKind::Git,
+                root_path: None,
+                git_root_commit: Some("6666666666666666666666666666666666666666".to_string()),
+                git_remote_url: None,
+                raw_git_remote_url: None,
+                code_commit_sha: None,
+                code_branch: None,
+            }),
+            created_at: "2026-12-03T14:01:00Z".to_string(),
+            updated_at: "2026-12-03T14:01:05Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Mirror contains secret token".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-03T14:01:01Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: vec![IngestArtifact {
+                relative_path: "native/secret.pb".to_string(),
+                artifact_kind: ArtifactKind::NativeMirror,
+                bytes: [
+                    "binary-blob-containing-ghp",
+                    "_1234567890abcdefghijklmnopqrstuvwxyz1234",
+                ]
+                .concat()
+                .into_bytes(),
+                mime_type: Some("application/octet-stream".to_string()),
+            }],
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .expect("ingest stripped mirror");
+
+    // Verify clean session detail JSON
+    let detail_clean = engine
+        .get_session_detail(
+            proj_id.as_str(),
+            "",
+            Some(&clean_ingested.session_id.to_string()),
+            None,
+            None,
+        )
+        .expect("get_session_detail clean");
+    let clean_json = serde_json::to_value(&detail_clean).unwrap();
+    let clean_arts = clean_json["artifacts"].as_array().unwrap();
+    let native_clean = clean_arts
+        .iter()
+        .find(|a| a["relativeName"] == "native/clean.pb")
+        .expect("clean native mirror entry");
+    assert_eq!(native_clean["isNativeMirror"], true);
+    assert_eq!(native_clean["dlpRedacted"], false);
+    assert_eq!(native_clean["artifactKind"], "native_mirror");
+    assert_eq!(native_clean["dlpStatus"], "clean");
+    assert_eq!(native_clean["hydrated"], true);
+
+    let redacted_notes = clean_arts
+        .iter()
+        .find(|a| a["relativeName"] == "notes.md")
+        .expect("redacted user artifact entry");
+    assert_eq!(redacted_notes["isNativeMirror"], false);
+    assert_eq!(redacted_notes["dlpRedacted"], true);
+    assert_eq!(redacted_notes["artifactKind"], "user");
+    assert_eq!(redacted_notes["dlpStatus"], "redacted");
+    assert_eq!(redacted_notes["hydrated"], true);
+
+    // Verify stripped mirror detail JSON
+    let detail_stripped = engine
+        .get_session_detail(
+            proj_id.as_str(),
+            "",
+            Some(&stripped_ingested.session_id.to_string()),
+            None,
+            None,
+        )
+        .expect("get_session_detail stripped");
+    let stripped_json = serde_json::to_value(&detail_stripped).unwrap();
+    let stripped_mirror = stripped_json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["relativeName"] == "native/secret.pb")
+        .expect("stripped native mirror entry");
+    assert_eq!(stripped_mirror["isNativeMirror"], true);
+    assert_eq!(stripped_mirror["dlpRedacted"], true);
+    assert_eq!(stripped_mirror["artifactKind"], "native_mirror");
+    assert_eq!(stripped_mirror["dlpStatus"], "stripped_by_policy");
+
+    // Verify P2-1: DlpAuditEventItem.id serializes as JSON string across BOTH query paths
+    let dlp_for_session: Vec<DlpAuditEventItem> = engine
+        .get_dlp_audit(Some(&stripped_ingested.session_id.to_string()), None, 20)
+        .expect("get_dlp_audit session");
+    assert!(!dlp_for_session.is_empty());
+    let dlp_session_json = serde_json::to_value(&dlp_for_session[0]).unwrap();
+    assert!(
+        dlp_session_json["id"].is_string(),
+        "DlpAuditEventItem.id must serialize as string, got: {dlp_session_json}"
+    );
+
+    let dlp_global: Vec<DlpAuditEventItem> = engine
+        .get_dlp_audit(None, None, 20)
+        .expect("get_dlp_audit global");
+    assert!(!dlp_global.is_empty());
+    let dlp_global_json = serde_json::to_value(&dlp_global[0]).unwrap();
+    assert!(
+        dlp_global_json["id"].is_string(),
+        "Global DlpAuditEventItem.id must serialize as string, got: {dlp_global_json}"
+    );
+}
+
+#[tokio::test]
+async fn v2_manual_checkpoint_enqueues_head_advance_outbox_and_switch_branch_persists_config() {
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, OrgId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn};
+    use huma_core::model::{
+        ArtifactKind, HwalEventPayload, ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType,
+    };
+    use huma_core::traits::DlpPolicy;
+    use huma_core::wal::outbox_record_to_hwal_event;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let huma_home = fake_home.join(".huma");
+    let remote_dir = tmp.path().join("mode-a-remote");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let paths = HumaPaths::from_home(huma_home);
+    let engine = V2Engine::with_adapter_env(paths.clone(), env);
+    engine
+        .init_huma(None, Some("dev-cp-branch"), Some("Checkpoint Branch Mac"))
+        .await
+        .expect("init_huma");
+
+    // Configure a local Mode A remote so we can verify end-to-end push of manual checkpoint outbox
+    upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "local-cp".to_string(),
+            mode: "add".to_string(),
+            provider: "local".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("upsert local Mode A remote");
+
+    let proj_id = ProjectId::new("git-cpbranch00000001").unwrap();
+    let (db, cas, clock) = engine.open_store().unwrap();
+    let ingested = ingest_exported_session(
+        &IngestRequest {
+            org_id: OrgId::new("local").unwrap(),
+            device_id: engine.resolve_device_id(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-cp-manual".to_string()),
+            title: "Manual Checkpoint Outbox Test".to_string(),
+            project_identity_override: Some(ProjectIdentity {
+                project_id: proj_id.clone(),
+                name: "cp-repo".to_string(),
+                kind: ProjectKind::Git,
+                root_path: None,
+                git_root_commit: Some("7777777777777777777777777777777777777777".to_string()),
+                git_remote_url: None,
+                raw_git_remote_url: None,
+                code_commit_sha: None,
+                code_branch: None,
+            }),
+            created_at: "2026-12-03T14:10:00Z".to_string(),
+            updated_at: "2026-12-03T14:10:05Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Seed turn before manual checkpoint".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-03T14:10:01Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: vec![IngestArtifact {
+                relative_path: "design.md".to_string(),
+                artifact_kind: ArtifactKind::User,
+                bytes: b"# Checkpoint design artifact".to_vec(),
+                mime_type: Some("text/markdown".to_string()),
+            }],
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .expect("ingest seed session");
+
+    // Push initial events so outbox for "local-cp" is completely drained before manual checkpoint
+    let (_, initial_push) = push_remote(&paths, &engine, Some("local-cp"))
+        .await
+        .expect("initial push");
+    assert!(initial_push.events_pushed >= 3);
+    assert!(
+        db.list_pending_outbox_events("local-cp", false, 100)
+            .unwrap()
+            .is_empty(),
+        "outbox should be empty after initial push"
+    );
+
+    // 1. Trigger manual checkpoint (no live harness files exist -> runs `create_checkpoint_on_latest_head`)
+    let cp = engine
+        .create_checkpoint(
+            Some("rc1-release"),
+            Some("Manual RC1 checkpoint"),
+            Some(proj_id.as_str()),
+            Some(&ingested.session_id.to_string()),
+        )
+        .await
+        .expect("create_checkpoint");
+    let cp_sha = cp["commitSha"]
+        .as_str()
+        .expect("checkpoint commitSha")
+        .to_string();
+
+    // Assert a new pending `head_advance` outbox row was enqueued atomically with the checkpoint!
+    let pending_after_cp = db
+        .list_pending_outbox_events("local-cp", false, 100)
+        .expect("list pending outbox after checkpoint");
+    assert_eq!(
+        pending_after_cp.len(),
+        1,
+        "manual checkpoint MUST enqueue exactly 1 HeadAdvance outbox row"
+    );
+    let hwal_ev = outbox_record_to_hwal_event(&pending_after_cp[0])
+        .expect("decode outbox event")
+        .expect("remote HWAL event");
+    match hwal_ev.payload {
+        HwalEventPayload::HeadAdvance {
+            project_id,
+            session_id,
+            head_id,
+            snapshot_hash,
+            pack_hash,
+            required_chunks,
+            ..
+        } => {
+            assert_eq!(project_id, proj_id);
+            assert_eq!(session_id, ingested.session_id);
+            assert_eq!(head_id, ingested.head_id);
+            assert_eq!(snapshot_hash.as_str(), cp_sha);
+            assert!(
+                cas.has_pack(pack_hash.as_str()),
+                "checkpoint pack must exist in local CAS"
+            );
+            assert!(
+                !required_chunks.is_empty(),
+                "checkpoint HeadAdvance must preserve artifact required_chunks"
+            );
+        }
+        other => panic!("expected HeadAdvance outbox event, got {other:?}"),
+    }
+
+    // Verify the enqueued checkpoint immediately syncs to the Mode A remote
+    let (_, cp_push) = push_remote(&paths, &engine, Some("local-cp"))
+        .await
+        .expect("push manual checkpoint");
+    assert_eq!(cp_push.events_pushed, 1);
+    assert!(cp_push.packs_uploaded >= 1);
+
+    // 2. Verify `switch_branch` persists `defaultBranch` in config.json and updates `list_refs`
+    let switched = engine
+        .switch_branch("release/v2-branch")
+        .expect("switch_branch custom name");
+    assert_eq!(switched["name"], "release/v2-branch");
+    assert_eq!(switched["isCurrent"], true);
+    assert_eq!(switched["commitSha"], cp_sha);
+
+    let cfg_after_switch = crate::config::load_config(&paths).expect("load_config");
+    assert_eq!(cfg_after_switch["defaultBranch"], "release/v2-branch");
+
+    let refs = engine.list_refs().expect("list_refs after switch_branch");
+    assert_eq!(refs.head_branch.as_deref(), Some("release/v2-branch"));
+    assert!(refs
+        .local_branches
+        .iter()
+        .any(|b| b.name == "release/v2-branch" && b.is_current));
+
+    // Also verify switching directly to an existing head ID persists & produces zero duplicate refs
+    let head_name = ingested.head_id.as_str();
+    let switched_head = engine
+        .switch_branch(head_name)
+        .expect("switch_branch to head id");
+    assert_eq!(switched_head["name"], head_name);
+    assert_eq!(switched_head["commitSha"], cp_sha);
+    let cfg_head = crate::config::load_config(&paths).expect("load_config after head switch");
+    assert_eq!(cfg_head["defaultBranch"], head_name);
+    let refs_head = engine.list_refs().expect("list_refs after head switch");
+    let matching_refs: Vec<_> = refs_head
+        .local_branches
+        .iter()
+        .filter(|b| b.name == head_name)
+        .collect();
+    assert_eq!(matching_refs.len(), 1, "head branch must not be duplicated");
+    assert!(matching_refs[0].is_current);
 }

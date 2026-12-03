@@ -2,6 +2,52 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.0.0] - 2026-12-03
+
+<!-- lang:en -->
+### Features
+
+- **Pure-Rust In-Process Desktop Engine & Seamless `v0.3.4 -> v2.0.0` Auto-Update**: Replaced all external `huma` CLI, `git`, `wrangler`, and `rclone` subprocess dependencies with a single native pure-Rust engine (`huma-core`, `huma-storage`, `huma-adapters`) running directly inside Huma Desktop alongside an in-process Tokio tray sync service with TCC-safe `notify` filesystem watching, `eco / balanced / fast` pacing, and seamless in-app GUI auto-updating from `v0.3.4` (`schemaVersion: 1` manifest compatibility preserved).
+- **Multi-Head Fork-First DAG & Explicit Synthesize**: Eliminated multi-device sync conflicts via deterministic `SessionHead` forks (`device_id:harness:branch`), an interactive Desktop branch tree switcher, explicit non-destructive **Synthesize** merging, deterministic UUIDv5 anti-overwrite native restores across machines, and single-file multi-head JSONL tree restoration for Pi-family sessions.
+- **SQLite WAL + Trigram FTS5, FastCDC Chunking & On-Demand Lazy Hydration**: Upgraded local session indexing to bundled SQLite WAL with Trigram FTS5 for sub-millisecond session listing and instant English/CJK full-text search; paired with FastCDC content-addressed chunking (`HPACK1` / `HWAL1`) delivering >92% cloud transfer savings on incremental `.db` / native binary mirrors and one-click On-Demand Lazy Hydration for remote artifacts.
+- **Pure-Rust Mode A Multi-Cloud Storage, Per-Writer Partitioned WAL & Explicit Compact/GC**: Implemented zero-binary native Rust object stores for `s3://`, `cf-r2://`, `oss://`, `webdav://`, `gdrive://` (Google Drive REST API v3 with loopback PKCE OAuth and live 30 TB / Unlimited quota probing), `local://`, and optional `rclone://`, backed by conflict-free Per-Writer Partitioned WAL logs (`wal/<device_id>/`) plus explicit remote **Compact** and 7-day grace-period **Garbage Collection**.
+- **33/33 Pure-Rust AI Coding Harness Adapters**: Ported all 33 AI coding tool adapters (Antigravity, Antigravity CLI, Claude Code, Claude Desktop, Codex CLI, Gemini CLI, OpenCode, Cursor, Kimi CLI, Pi, Pi Desktop, Oh My Pi, ZCode, WorkBuddy, WorkBuddy AI, CodeBuddy, Cline, Droid, Grok Build, Qoder, Qoder CN, DeepSeek Harness, Hermes Agent, Devin CLI, MiniMax Code, StepCode, Raft, Cindy, CatPaw, LiveAgent, Alma, OpenMausBot, and Dim) to pure Rust with permanent, pure-lexical zero-syscall macOS TCC protection across `~/Desktop`, `~/Documents`, `~/Downloads`, and `~/Library/Mobile Documents`.
+- **Self-Hosted Single-Binary Enterprise `huma-server` (Mode B)**: Shipped standalone cross-platform `huma-server` binaries (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`) offering SQLite and PostgreSQL MVCC catalog storage, SigV4 presigned direct object transfer (zero data-plane proxying), project-scoped RBAC with strict grant revocation checks, enterprise KMS key rotation and offboarding revocation, real-time Server-Sent Events (SSE) push sync, server-side Enterprise KMS search, and an immutable cryptographic audit hash chain.
+- **Non-Destructive `v1 -> v2` Migration Wizard & Git Layout Export**: Added a guided Desktop migration wizard that imports legacy `~/.huma/repo/` v1 Git repositories directly into `~/.huma/v2/index.db` + CAS without requiring `git` or deleting `~/.huma/repo/`, alongside one-click **Export Git Layout** for portable Markdown/JSON archives.
+
+### Security & Encryption
+
+- **Layered DLP & `HUMAENC2` Dual-Tier Encryption**: Added built-in multi-layer Data Loss Prevention (Aho-Corasick + regex + Shannon entropy redaction with persistent DLP audit log and policy stripping for sensitive binary mirrors) and `HUMAENC2` authenticated encryption supporting both **Zero-Knowledge E2EE** (Argon2id + X25519/AES-256-GCM with cross-device passphrase vault sync and zero plaintext search leakage) and **Enterprise KMS** envelope encryption.
+
+### Visual & Storage Fixes
+
+- **Locked High-Contrast Huma Brand Mark & macOS Icon Cache Auto-Refresh**: Locked the Huma application logo to a crisp white-background / black-Huma mark across both Light and Dark modes, and added fingerprint-gated macOS LaunchServices (`lsregister`) and Dock/Finder icon cache auto-refresh on upgrade.
+- **Live Google Drive Quota Probing (30 TB / Unlimited)**: Fixed Google Drive storage quota reporting to probe actual Drive `about.storageQuota` (and `rclone about` when using `rclone://huma-gdrive`), accurately displaying 30 TB / paid Workspace / Unlimited plans instead of falling back to the 15 GB free-tier default.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 新功能
+
+- **纯 Rust 进程内桌面引擎与 `v0.3.4 -> v2.0.0` 无缝自动更新**：彻底移除对外部 `huma` CLI、`git`、`wrangler` 与 `rclone` 子进程的强依赖，将全部核心引擎（`huma-core`、`huma-storage`、`huma-adapters`）与进程内 Tokio 托盘后台同步服务直接内嵌至 Huma Desktop；配备 TCC 安全的 `notify` 文件系统监听与 `eco / balanced / fast` 资源节流调度，并完整保留 `schemaVersion: 1` 更新清单格式，支持从 `v0.3.4` 一键平滑自动升级至 `v2.0.0`。
+- **多头分叉优先 DAG 与显式 Synthesize 合并**：引入基于 `device_id:harness:branch` 的确定性 `SessionHead` 多头分叉模型，彻底消除多设备并发同步冲突；桌面端新增分支树切换器与显式无损 **Synthesize** 合并，支持跨机 UUIDv5 防覆盖原生会话恢复以及 Pi 系列单文件多头 JSONL 树状恢复。
+- **SQLite WAL + Trigram FTS5 全文检索、FastCDC 内容寻址分块与按需懒加载**：本地索引全面升级为内置 SQLite WAL + Trigram FTS5，实现亚毫秒级会话列表与中英文高速全文搜索；搭配 FastCDC 内容寻址分块（`HPACK1` / `HWAL1`）对增量 `.db` 与原生二进制镜像实现超过 92% 的云端传输节省，并提供远端产物一键 **按需懒加载（Lazy Hydration）**。
+- **纯 Rust Mode A 多云存储、按写入端分片 WAL 与显式 Compact / 7 天 GC**：内置零外部二进制依赖的纯 Rust 对象存储后端，全面覆盖 `s3://`、`cf-r2://`、`oss://`、`webdav://`、`gdrive://`（Google Drive REST API v3，支持本地回环 PKCE OAuth 与真实 30 TB / 无上限配额探测）、`local://` 及可选 `rclone://`；采用无冲突的按设备分片 WAL 日志（`wal/<device_id>/`）并提供显式远端 **压缩（Compact）** 与 7 天宽限期 **垃圾回收（GC）**。
+- **33/33 纯 Rust AI 编程工具适配器全覆盖**：将全部 33 款主流 AI 编程工具适配器（Antigravity、Antigravity CLI、Claude Code、Claude Desktop、Codex CLI、Gemini CLI、OpenCode、Cursor、Kimi CLI、Pi、Pi Desktop、Oh My Pi、ZCode、WorkBuddy、WorkBuddy AI、CodeBuddy、Cline、Droid、Grok Build、Qoder、Qoder CN、DeepSeek Harness、Hermes Agent、Devin CLI、MiniMax Code、StepCode、Raft、Cindy、CatPaw、LiveAgent、Alma、OpenMausBot 与 Dim）全量重写为纯 Rust，并在全部路径解析入口强制实施零系统调用的永久 macOS TCC 词法防护（绝不触碰 `~/Desktop`、`~/Documents`、`~/Downloads` 与 `~/Library/Mobile Documents`）。
+- **自托管单二进制企业级同步服务 `huma-server`（Mode B）**：随版本发布全平台单二进制 `huma-server`（`linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`），支持 SQLite / PostgreSQL MVCC 元数据目录、SigV4 预签名对象直传（数据面零中转）、项目级 RBAC 与撤销权限拦截、企业 KMS 密钥轮换与员工离职吊销、SSE 实时推送同步、企业 KMS 全局搜索以及防篡改加密审计哈希链。
+- **无损 `v1 -> v2` 迁移向导与 Git 目录布局导出**：内置可视化桌面迁移向导，无需 `git` 即可将旧版 `~/.huma/repo/` 仓库无损导入 `~/.huma/v2/index.db` 与 CAS 存储（默认完整保留原 v1 目录），同时提供一键 **导出 Git 布局** 生成便携的 Markdown / JSON 归档。
+
+### 安全与加密
+
+- **分层 DLP 防泄漏与 `HUMAENC2` 双轨加密体系**：内置多层敏感信息防泄漏引擎（Aho-Corasick + 正则 + 香农熵检测，含持久化 DLP 审计日志及敏感二进制镜像策略剥离），并升级至 `HUMAENC2` 认证加密信封，同时支持 **零知识端到端加密（Zero-Knowledge E2EE）**（Argon2id + X25519 / AES-256-GCM，支持跨设备口令同步且绝不向服务端泄露检索明文）与 **企业托管 KMS** 信封加密。
+
+### 视觉与存储修复
+
+- **锁定白底黑鸟高对比度 Huma 图标与 macOS 图标缓存自动刷新**：将应用内外 Huma 标识统一锁定为浅色与深色模式下均清晰锐利的白底黑鸟形态，并新增基于图标指纹的 macOS LaunchServices（`lsregister`）与 Dock / 访达图标缓存升级自动刷新机制。
+- **Google Drive 真实存储配额实时探测（30 TB / 无上限）**：修复 Google Drive 存储空间展示，改为实时探测 Drive `about.storageQuota`（及 `rclone://huma-gdrive` 下的 `rclone about`），准确显示 30 TB、企业付费 Workspace 与无上限配额方案，不再错误回退至 15 GB 免费版默认值。
+<!-- /lang:zh-CN -->
+
 ## [v0.3.4] - 2026-12-03
 
 <!-- lang:en -->

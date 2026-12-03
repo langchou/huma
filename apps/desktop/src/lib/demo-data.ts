@@ -5,6 +5,7 @@ import type {
   DaemonStatusReport,
   DesktopUpdateState,
   DetectedHarnessInfo,
+  DlpAuditEvent,
   GitCommitDetail,
   GitLogEntry,
   GitRefsResult,
@@ -15,8 +16,10 @@ import type {
   RecentReleaseEntry,
   RemoteQuotaReport,
   SessionDetail,
+  SessionHeadSummary,
   StatusReport,
   ToolAvailability,
+  V1MigrationStatus,
 } from "./types.ts";
 
 const now = Date.now();
@@ -125,6 +128,8 @@ export interface DemoStore {
   permissions: PermissionsStatusReport;
   sessionsData: ListSessionsResult;
   sessionDetails: Record<string, SessionDetail>;
+  dlpAuditEvents: DlpAuditEvent[];
+  migrationStatus: V1MigrationStatus;
   gitRefs: GitRefsResult;
   commits: GitLogEntry[];
   commitDetails: Record<string, GitCommitDetail>;
@@ -152,6 +157,10 @@ export function createDemoStore(): DemoStore {
     typeof window !== "undefined" &&
     typeof window.location?.search === "string" &&
     new URLSearchParams(window.location.search).get("onboarding") === "1";
+  const forceMigratePrompt =
+    typeof window !== "undefined" &&
+    typeof window.location?.search === "string" &&
+    new URLSearchParams(window.location.search).get("migrate") === "1";
 
   const harnesses: DetectedHarnessInfo[] = [
     { harness: "antigravity", displayName: "Antigravity", detected: true, enabled: true, dataDir: "~/.gemini/antigravity" },
@@ -175,6 +184,8 @@ export function createDemoStore(): DemoStore {
       providerHint: "r2",
       endpoint: "https://8a4f...e1c2.r2.cloudflarestorage.com",
       accountId: "8a4f9d0e1c2b3a4f5e6d7c8b9a0f1e2d",
+      hydrationMode: "on-demand",
+      encTier: "e2ee-passphrase",
       quota: {
         preset: "r2-free",
         maxBytes: 9_500_000_000,
@@ -196,8 +207,10 @@ export function createDemoStore(): DemoStore {
     {
       name: "icloud-backup",
       url: "~/Library/Mobile Documents/com~apple~CloudDocs/HumaRepo",
-      kind: "git",
+      kind: "local",
       providerHint: "local-folder",
+      hydrationMode: "eager",
+      encTier: "e2ee-passphrase",
       hasStoredCredentials: false,
       hasEncryptionPassphrase: true,
       isDefault: false,
@@ -398,6 +411,145 @@ export function createDemoStore(): DemoStore {
     },
   ];
 
+  const agySessionId = "0195a8f0-1122-7c00-8001-000000000001";
+  const claudeSessionId = "0195a8f0-1122-7c00-8002-000000000002";
+
+  const agyHeads: SessionHeadSummary[] = [
+    {
+      headId: "head-pc1-antigravity",
+      sessionId: agySessionId,
+      ownerDeviceId: "MacBook-Pro",
+      harness: "antigravity",
+      sourceConversationId: "23ff7628-176c-4118-bae2-57091f45ce76",
+      headSnapshotHash: "snap-agy-c7ccb69",
+      tipTurnHash: "turn-068-a91f02",
+      status: "active",
+      turnCount: 44,
+      artifactCount: 3,
+      hasNativeMirror: true,
+      nativeMirrorHydrated: true,
+      nativeMirrorRedacted: false,
+      lastTurnAt: minsAgo(2),
+      updatedAt: minsAgo(2),
+    },
+    {
+      headId: "head-pc2-claude",
+      sessionId: agySessionId,
+      ownerDeviceId: "Mac-Studio",
+      harness: "claude-code",
+      sourceConversationId: "claude-fork-8a91",
+      headSnapshotHash: "snap-claude-9b4e10",
+      tipTurnHash: "turn-060b-d14e22",
+      forkedFromHeadId: "head-pc1-antigravity",
+      forkedFromTurnHash: "turn-044-f102c8",
+      forkReason: "Cross-agent handoff to Claude Code",
+      status: "active",
+      turnCount: 16,
+      artifactCount: 1,
+      hasNativeMirror: true,
+      nativeMirrorHydrated: false,
+      nativeMirrorRedacted: false,
+      lastTurnAt: minsAgo(24),
+      updatedAt: minsAgo(24),
+    },
+    {
+      headId: "head-work-codex",
+      sessionId: agySessionId,
+      ownerDeviceId: "Work-MBP",
+      harness: "codex",
+      sourceConversationId: "codex-fork-4b11",
+      headSnapshotHash: "snap-codex-77ee10",
+      tipTurnHash: "turn-052c-10ab44",
+      forkedFromHeadId: "head-pc1-antigravity",
+      forkedFromTurnHash: "turn-044-f102c8",
+      forkReason: "Parallel CI test triage",
+      status: "active",
+      turnCount: 8,
+      artifactCount: 1,
+      hasNativeMirror: true,
+      nativeMirrorHydrated: false,
+      nativeMirrorRedacted: true,
+      lastTurnAt: hoursAgo(2),
+      updatedAt: hoursAgo(2),
+    },
+  ];
+
+  const claudeHeads: SessionHeadSummary[] = [
+    {
+      headId: "head-r2-macbook",
+      sessionId: claudeSessionId,
+      ownerDeviceId: "MacBook-Pro",
+      harness: "claude-code",
+      sourceConversationId: "claude-conv-01",
+      headSnapshotHash: "snap-r2-71a2d8",
+      tipTurnHash: "turn-041-c44d19",
+      status: "active",
+      turnCount: 29,
+      artifactCount: 2,
+      hasNativeMirror: true,
+      nativeMirrorHydrated: true,
+      nativeMirrorRedacted: false,
+      lastTurnAt: minsAgo(38),
+      updatedAt: minsAgo(38),
+    },
+    {
+      headId: "head-r2-workmbp",
+      sessionId: claudeSessionId,
+      ownerDeviceId: "Work-MBP",
+      harness: "claude-code",
+      sourceConversationId: "claude-conv-01-work",
+      headSnapshotHash: "snap-r2-87af7c",
+      tipTurnHash: "turn-039b-2201aa",
+      forkedFromHeadId: "head-r2-macbook",
+      forkedFromTurnHash: "turn-028-99aa10",
+      forkReason: "Concurrent device continuation",
+      status: "active",
+      turnCount: 12,
+      artifactCount: 1,
+      hasNativeMirror: true,
+      nativeMirrorHydrated: false,
+      nativeMirrorRedacted: false,
+      lastTurnAt: hoursAgo(4),
+      updatedAt: hoursAgo(4),
+    },
+  ];
+
+  const dlpAuditEvents: DlpAuditEvent[] = [
+    {
+      id: "dlp-evt-001",
+      sessionId: agySessionId,
+      headId: "head-pc1-antigravity",
+      targetKind: "turn",
+      targetRef: "turn-067-b10c92",
+      ruleId: "OPENAI_API_KEY",
+      actionTaken: "redacted",
+      matchCount: 1,
+      createdAt: minsAgo(25),
+    },
+    {
+      id: "dlp-evt-002",
+      sessionId: agySessionId,
+      headId: "head-work-codex",
+      targetKind: "native_mirror",
+      targetRef: "conversations/codex-fork-4b11.jsonl",
+      ruleId: "AWS_SECRET_ACCESS_KEY",
+      actionTaken: "stripped",
+      matchCount: 2,
+      createdAt: hoursAgo(2),
+    },
+    {
+      id: "dlp-evt-003",
+      sessionId: claudeSessionId,
+      headId: "head-r2-macbook",
+      targetKind: "user_artifact",
+      targetRef: "benchmark-r2.json",
+      ruleId: "CLOUDFLARE_API_TOKEN",
+      actionTaken: "redacted",
+      matchCount: 1,
+      createdAt: hoursAgo(4),
+    },
+  ];
+
   const sessionsData: ListSessionsResult = {
     projects: [
       {
@@ -451,16 +603,16 @@ export function createDemoStore(): DemoStore {
         projectFingerprint: "huma-4f91a2",
         projectName: "huma",
         meta: {
-          schemaVersion: 1,
-          id: "sess-agy-gui",
+          schemaVersion: 2,
+          id: agySessionId,
           slug: "antigravity-23ff7628",
-          title: "Huma 跨平台桌面端与 Magpie 自动更新架构",
+          title: "Huma v2 纯 Rust 引擎与多 Head 并发同步架构",
           sourceHarness: "antigravity",
           sourceConversationId: "23ff7628-176c-4118-bae2-57091f45ce76",
           sourceDevice: "MacBook-Pro",
           codeCommitSha: "c7ccb69",
-          codeBranch: "main",
-          tags: ["desktop", "tauri", "updater"],
+          codeBranch: "v2",
+          tags: ["desktop", "tauri", "v2", "multi-head"],
           createdAt: hoursAgo(20),
           updatedAt: minsAgo(2),
         },
@@ -468,21 +620,26 @@ export function createDemoStore(): DemoStore {
         artifactCount: 3,
         mergeCount: 2,
         lastTurnAt: minsAgo(2),
+        sessionId: agySessionId,
+        headCount: agyHeads.length,
+        heads: agyHeads,
+        dlpRedactionsCount: 2,
+        hasUnhydratedMirror: true,
       },
       {
         projectFingerprint: "huma-4f91a2",
         projectName: "huma",
         meta: {
-          schemaVersion: 1,
-          id: "sess-claude-r2",
+          schemaVersion: 2,
+          id: claudeSessionId,
           slug: "claude-r2-parallel-upload",
-          title: "Cloudflare R2 并行分片上传与智能内容甄别优化",
+          title: "Cloudflare R2 并行分片上传与 FastCDC 内容去重优化",
           sourceHarness: "claude-code",
           sourceConversationId: "claude-conv-01",
           sourceDevice: "MacBook-Pro",
           codeCommitSha: "71a2d88",
-          codeBranch: "main",
-          tags: ["storage", "r2"],
+          codeBranch: "v2",
+          tags: ["storage", "r2", "fastcdc"],
           createdAt: hoursAgo(30),
           updatedAt: minsAgo(38),
         },
@@ -490,6 +647,11 @@ export function createDemoStore(): DemoStore {
         artifactCount: 2,
         mergeCount: 1,
         lastTurnAt: minsAgo(38),
+        sessionId: claudeSessionId,
+        headCount: claudeHeads.length,
+        heads: claudeHeads,
+        dlpRedactionsCount: 1,
+        hasUnhydratedMirror: true,
       },
       {
         projectFingerprint: "huma-4f91a2",
@@ -622,13 +784,44 @@ export function createDemoStore(): DemoStore {
   const sessionDetails: Record<string, SessionDetail> = {
     "huma-4f91a2/antigravity-23ff7628": {
       projectFingerprint: "huma-4f91a2",
+      sessionId: agySessionId,
+      activeHeadId: agyHeads[0].headId,
+      heads: agyHeads,
+      dlpAuditEvents: dlpAuditEvents.filter((e) => e.sessionId === agySessionId),
       meta: sessionsData.sessions[0].meta,
       context:
-        "完成了 v0.2.4 Antigravity SQLite WAL 原生双向同步、v0.2.5 无损 3-way 自动合并、v0.2.7 Magpie 风格 CI 发布与系统代理感知更新器，目前正在构建 v0.3.0 Tauri v2 跨平台桌面端。",
+        "完成了 Huma v2 纯 Rust SQLite+FTS5 引擎、FastCDC 内容分块去重与 Fork-First 多 Head DAG 架构，支持跨设备与跨 Agent 无损分叉接力。",
       artifacts: [
-        { relativeName: "conversations/23ff7628.db", isBlobPointer: true, sizeBytes: 3_565_158 },
-        { relativeName: "brain/plan.md", isBlobPointer: false, sizeBytes: 14_540 },
-        { relativeName: "huma-desktop-prototype.html", isBlobPointer: false, sizeBytes: 49_766 },
+        {
+          relativeName: "conversations/23ff7628.db",
+          isBlobPointer: true,
+          sizeBytes: 3_565_158,
+          artifactKind: "native_mirror",
+          hydrated: true,
+          dlpStatus: "clean",
+          isNativeMirror: true,
+          dlpRedacted: false,
+        },
+        {
+          relativeName: "brain/plan.md",
+          isBlobPointer: false,
+          sizeBytes: 14_540,
+          artifactKind: "user",
+          hydrated: true,
+          dlpStatus: "clean",
+          isNativeMirror: false,
+          dlpRedacted: false,
+        },
+        {
+          relativeName: "huma-desktop-prototype.html",
+          isBlobPointer: false,
+          sizeBytes: 49_766,
+          artifactKind: "user",
+          hydrated: true,
+          dlpStatus: "clean",
+          isNativeMirror: false,
+          dlpRedacted: false,
+        },
       ],
       turns: [
         {
@@ -721,6 +914,10 @@ export function createDemoStore(): DemoStore {
     },
     "huma-4f91a2/claude-r2-parallel-upload": {
       projectFingerprint: "huma-4f91a2",
+      sessionId: claudeSessionId,
+      activeHeadId: claudeHeads[0].headId,
+      heads: claudeHeads,
+      dlpAuditEvents: dlpAuditEvents.filter((e) => e.sessionId === claudeSessionId),
       meta: sessionsData.sessions[1].meta,
       context:
         "在 packages/storage/src/cf-r2.ts 引入 manifest.blobs 内存索引消除 N 次远程 exists() 查询，将压缩与加密切换为异步多核并发 6 路传输，并在 triage.ts 自动跳过超大构建产物。",
@@ -1264,13 +1461,17 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       initialized: true,
       onboardingCompleted: !forceOnboarding,
       humaHome: "~/.huma",
-      repoDir: "~/.huma/repo",
-      appVersion: "0.3.3",
-      cliVersion: "0.3.3",
+      repoDir: "~/.huma/v2",
+      appVersion: "2.0.0",
+      cliVersion: null,
       platform: "macos",
       arch: "arm64",
       locale: defaultLocale,
       savedLanguage: defaultLocale,
+      v2Engine: true,
+      v1RepoExists: true,
+      v2Migrated: false,
+      migrationPromptNeeded: forceMigratePrompt,
     },
     config: {
       schemaVersion: 1,
@@ -1338,7 +1539,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       running: true,
       stalePidCleaned: false,
       pid: 48291,
-      logPath: "~/.huma/daemon.log",
+      logPath: "~/.huma/v2/sync.log",
       state: {
         status: "running",
         pid: 48291,
@@ -1377,13 +1578,13 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       },
     },
     daemonLogs: [
-      "2026-12-02T17:54:12Z [daemon] watching 6 harness directories (antigravity, claude-code, codex, pi, agy-cli, kimi)",
-      "2026-12-02T17:55:04Z [watcher] detected WAL update in ~/.gemini/antigravity/conversations/23ff7628.db",
-      "2026-12-02T17:55:06Z [snapshot] committed c7ccb69 (+12 turns, 0 large artifacts skipped by triage)",
-      "2026-12-02T17:55:51Z [idle] HIDIdleTime=45.2s >= 45s threshold -> starting background sync to origin (r2://huma-storage/main)",
-      "2026-12-02T17:55:52Z [pull] folded origin/device/mac-studio via lossless 3-way merge (0 conflicts lost)",
-      "2026-12-02T17:55:53Z [push] uploaded 2 encrypted compressed objects (HUMACMP1+HUMAENC1, 412 KB -> 118 KB) in 0.64s",
-      "2026-12-02T17:55:53Z [daemon] phase=idle pendingUploadCommits=0 trackedSessions=5",
+      "2026-12-03T17:54:12Z [sync] pure-rust v2 engine watching 10 enabled harnesses (SQLite WAL + FTS5)",
+      "2026-12-03T17:55:04Z [ingest] detected WAL update in ~/.gemini/antigravity/conversations/23ff7628.db",
+      "2026-12-03T17:55:06Z [cas] chunked native mirror via FastCDC+Zstd (3.4 MB -> 1.1 MB, 72% deduped)",
+      "2026-12-03T17:55:51Z [idle] HIDIdleTime=45.2s >= 45s threshold -> pushing Per-Writer WAL to origin (r2://huma-storage/main)",
+      "2026-12-03T17:55:52Z [pull] merged head-pc2-claude from writers/mac-studio/wal (0 lock contention)",
+      "2026-12-03T17:55:53Z [push] uploaded 2 encrypted objects (HUMAENC2+Zstd, 412 KB -> 109 KB) in 0.41s",
+      "2026-12-03T17:55:53Z [sync] phase=idle pendingOutbox=0 trackedSessions=5",
     ],
     autostart: {
       appAutostartEnabled: true,
@@ -1411,6 +1612,14 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
     },
     sessionsData,
     sessionDetails,
+    dlpAuditEvents,
+    migrationStatus: {
+      v1RepoExists: true,
+      v1HomePath: "~/.huma/repo",
+      v2HomePath: "~/.huma/v2",
+      migrated: false,
+      report: null,
+    },
     gitRefs: {
       headBranch: "main",
       headCommit: commits[0].sha,
@@ -1545,21 +1754,27 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
         overWarning: false,
         overCap: false,
         unfetchedRefs: [],
+        packsBytes: 353_200_000,
+        chunksBytes: 943_982_000,
+        walsBytes: 128_800_000,
+        epochsBytes: 18_000,
+        walCount: 14,
+        epochCount: 2,
       },
     },
     tools: {
-      git: true,
-      humaCli: true,
-      humaCliPath: "~/.local/bin/huma",
-      wrangler: true,
+      git: false,
+      humaCli: false,
+      humaCliPath: null,
+      wrangler: false,
       rclone: true,
       gdriveOauthReady: true,
     },
     updateState: {
       phase: "upToDate",
-      currentVersion: "0.3.3",
-      latestVersion: "0.3.3",
-      tagName: "v0.3.3",
+      currentVersion: "2.0.0",
+      latestVersion: "2.0.0",
+      tagName: "v2.0.0",
       releaseUrl: "https://github.com/langchou/huma/releases/tag/v0.3.3",
       publishedAt: minsAgo(35),
       assetSizeBytes: 19_293_798,

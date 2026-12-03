@@ -20,6 +20,10 @@ pub struct AppBootstrap {
     pub saved_language: Option<String>,
     pub close_to_tray: bool,
     pub onboarding_completed: bool,
+    pub v2_engine: bool,
+    pub v1_repo_exists: bool,
+    pub v2_migrated: bool,
+    pub migration_prompt_needed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,15 +134,6 @@ pub struct SetupAntigravityResponse {
     pub skill_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallBundledCliResponse {
-    pub installed: bool,
-    pub source_path: String,
-    pub target_path: String,
-    pub cli_version: Option<String>,
-}
-
 // ---------------------------------------------------------------------------
 // 3.2 Daemon & Autostart
 // ---------------------------------------------------------------------------
@@ -224,18 +219,80 @@ pub struct ListSessionsResponse {
     pub untracked_live_sessions: Vec<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHeadSummary {
+    pub head_id: String,
+    pub session_id: String,
+    pub owner_device_id: String,
+    pub harness: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_snapshot_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tip_turn_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from_head_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forked_from_turn_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fork_reason: Option<String>,
+    pub status: String,
+    pub turn_count: u64,
+    pub artifact_count: u64,
+    pub has_native_mirror: bool,
+    pub native_mirror_hydrated: bool,
+    pub native_mirror_redacted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_turn_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DlpAuditEventItem {
+    pub id: String,
+    pub session_id: String,
+    pub head_id: String,
+    pub target_kind: String,
+    pub target_ref: String,
+    pub rule_id: String,
+    pub action_taken: String,
+    pub match_count: u32,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionArtifactEntry {
     pub relative_name: String,
     pub is_blob_pointer: bool,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydrated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlp_status: Option<String>,
+    #[serde(default, rename = "isNativeMirror")]
+    pub is_native_mirror: bool,
+    #[serde(default, rename = "dlpRedacted")]
+    pub dlp_redacted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionDetailResponse {
     pub project_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_head_id: Option<String>,
+    #[serde(default)]
+    pub heads: Vec<SessionHeadSummary>,
+    #[serde(default)]
+    pub dlp_audit_events: Vec<DlpAuditEventItem>,
     pub meta: Value,
     pub turns: Vec<Value>,
     pub artifacts: Vec<SessionArtifactEntry>,
@@ -479,6 +536,24 @@ pub struct RemoteFreeTierInfo {
     pub usage_percent: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderStorageQuota {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trashed_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlimited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteQuotaReport {
@@ -525,6 +600,16 @@ pub struct RemoteQuotaReport {
     pub newest_bundle_at: Option<String>,
     #[serde(default)]
     pub free_tier: Option<RemoteFreeTierInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_unlimited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_quota: Option<ProviderStorageQuota>,
     #[serde(default)]
     pub policy: RemoteQuotaPolicy,
     #[serde(default)]
@@ -535,6 +620,19 @@ pub struct RemoteQuotaReport {
     pub over_cap: bool,
     #[serde(default)]
     pub unfetched_refs: Vec<String>,
+    // v2 Mode A object breakdown
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wals_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epochs_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -577,6 +675,10 @@ pub struct ConfiguredRemote {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<RemoteQuotaPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydration_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enc_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,6 +767,10 @@ pub struct UpsertRemoteInput {
     pub init_local_bare_repo: Option<bool>,
     #[serde(default)]
     pub quota: Option<RemoteQuotaPolicy>,
+    #[serde(default)]
+    pub hydration_mode: Option<String>,
+    #[serde(default)]
+    pub enc_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -960,4 +1066,111 @@ pub struct UninstallExecuteResponse {
     pub started: bool,
     pub removed_immediately: Vec<String>,
     pub scheduled_for_exit: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 3.10 Huma v2 Pure-Rust Engine IPC DTOs (#47)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HydrateHeadResult {
+    pub session_id: String,
+    pub head_id: String,
+    pub chunks_downloaded: usize,
+    pub bytes_downloaded: u64,
+    pub hydrated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SynthesizeHeadsResult {
+    pub session_id: String,
+    pub new_head_id: String,
+    pub turn_hash: String,
+    pub snapshot_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSessionHit {
+    pub session_id: String,
+    pub project_fingerprint: String,
+    pub title: String,
+    pub display_slug: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchTurnHit {
+    pub turn_hash: String,
+    pub session_id: String,
+    pub role: String,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchSessionsResult {
+    pub query: String,
+    pub duration_ms: u64,
+    pub session_hits: Vec<SearchSessionHit>,
+    pub turn_hits: Vec<SearchTurnHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct V1MigrationReport {
+    pub projects_migrated: u64,
+    pub sessions_migrated: u64,
+    pub heads_migrated: u64,
+    pub turns_migrated: u64,
+    pub artifacts_migrated: u64,
+    pub missing_blobs_count: u64,
+    pub v1_untouched: bool,
+    pub migrated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct V1MigrationStatus {
+    pub v1_repo_exists: bool,
+    pub v1_home_path: String,
+    pub v2_home_path: String,
+    pub migrated: bool,
+    pub report: Option<V1MigrationReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportGitLayoutResult {
+    pub out_dir: String,
+    pub projects_exported: usize,
+    pub sessions_exported: usize,
+    pub heads_exported: usize,
+    pub turns_exported: usize,
+    pub artifacts_exported: usize,
+    pub skipped_unhydrated: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactRemoteResult {
+    pub dry_run: bool,
+    pub epoch_id: Option<String>,
+    pub wal_segments_compacted: usize,
+    pub events_compacted: usize,
+    pub bytes_written: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GcRemoteResult {
+    pub dry_run: bool,
+    pub wals_deleted: usize,
+    pub chunks_deleted: usize,
+    pub bytes_reclaimed: u64,
+    pub skipped_within_grace: usize,
 }

@@ -1,22 +1,18 @@
 {
-  "name": "huma-monorepo",
+  "name": "huma",
   "private": true,
-  "version": "0.3.4",
-  "description": "Git-Native Zero-Server Multi-Harness AI Coding Session Version Control",
-  "workspaces": [
-    "packages/*"
-  ],
+  "version": "2.0.0",
+  "description": "Pure-Rust Multi-Harness AI Coding Session Asset Manager & High-Concurrency Sync Engine",
   "scripts": {
-    "huma": "bun run packages/cli/src/index.ts",
-    "test": "bun test",
-    "typecheck": "tsc --noEmit",
-    "build": "bun build packages/cli/src/index.ts --outdir dist --target bun",
-    "build:binary": "bun run scripts/build-binary.ts",
+    "desktop:dev": "cd apps/desktop && bun x tauri dev",
+    "desktop:frontend": "cd apps/desktop && bun run dev",
+    "desktop:typecheck": "cd apps/desktop && bun run typecheck",
+    "desktop:build": "cd apps/desktop && bun run build",
+    "desktop:test": "cd apps/desktop && bun run test",
     "build:desktop": "bun run scripts/build-desktop.ts",
-    "build:npm": "bun run scripts/prepare-npm.ts"
-  },
-  "devDependencies": {
-    "@types/bun": "latest",
-    "typescript": "^5.8.2"
+    "rust:check": "cargo check --workspace --all-targets",
+    "rust:test": "cargo test --workspace",
+    "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
+    "server:run": "cargo run -p huma-server --"
   }
 }

@@ -12,6 +12,7 @@ export const CLOUDFLARE_R2_FREE_CLASS_A_OPS = 1_000_000;
 export const CLOUDFLARE_R2_FREE_CLASS_B_OPS = 10_000_000;
 export const GOOGLE_DRIVE_FREE_STORAGE_BYTES = 15_000_000_000;
 export const GOOGLE_DRIVE_SAFE_CAP_BYTES = 14_000_000_000;
+export const GOOGLE_DRIVE_FREE_TIER_DETECT_MAX_BYTES = 16_500_000_000;
 export const DECIMAL_GB_BYTES = 1_000_000_000;
 
 export const DEFAULT_R2_FREE_QUOTA_POLICY: RemoteQuotaPolicy = {
@@ -82,14 +83,35 @@ export function isQuotaSupportedRemote(
     remote.providerHint === "cf-r2" ||
     remote.providerHint === "gdrive" ||
     remote.providerHint === "s3" ||
+    remote.providerHint === "oss" ||
     remote.providerHint === "webdav" ||
     remote.providerHint === "rclone" ||
+    remote.providerHint === "huma-server" ||
     remote.kind === "cf-r2" ||
     remote.kind === "gdrive" ||
     remote.kind === "s3" ||
+    remote.kind === "oss" ||
     remote.kind === "webdav" ||
-    remote.kind === "rclone"
+    remote.kind === "local" ||
+    remote.kind === "rclone" ||
+    remote.kind === "huma-server"
   );
+}
+
+export function isEnterpriseServerRemote(
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
+): boolean {
+  return (
+    remote.providerHint === "huma-server" ||
+    remote.kind === "huma-server" ||
+    /^huma-server:\/\//i.test(remote.url)
+  );
+}
+
+export function supportsModeAMaintenance(
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
+): boolean {
+  return isQuotaSupportedRemote(remote) && !isEnterpriseServerRemote(remote);
 }
 
 export function isR2Remote(
@@ -123,23 +145,148 @@ export type QuotaVisualTone = "normal" | "warn" | "danger";
 export interface QuotaMeterSummary {
   hasCap: boolean;
   capBytes: number | null;
+  providerTotalBytes: number | null;
+  providerUsedBytes: number | null;
+  providerUnlimited: boolean;
   barPercent: number;
   displayPercent: number | null;
   tone: QuotaVisualTone;
   compactLabel: string;
 }
 
+export interface GoogleDriveCapacityInfo {
+  totalBytes: number | null;
+  usedBytes: number | null;
+  unlimited: boolean;
+  isFreeTier: boolean;
+  formattedTotal: string | null;
+}
+
+export function resolveGoogleDriveCapacity(
+  report: RemoteQuotaReport | null | undefined,
+): GoogleDriveCapacityInfo {
+  if (!report) {
+    return {
+      totalBytes: null,
+      usedBytes: null,
+      unlimited: false,
+      isFreeTier: false,
+      formattedTotal: null,
+    };
+  }
+  const providerTotal =
+    typeof report.providerTotalBytes === "number" && report.providerTotalBytes > 0
+      ? report.providerTotalBytes
+      : typeof report.providerQuota?.totalBytes === "number" && report.providerQuota.totalBytes > 0
+        ? report.providerQuota.totalBytes
+        : null;
+  const providerUsed =
+    typeof report.providerUsedBytes === "number" && report.providerUsedBytes >= 0
+      ? report.providerUsedBytes
+      : typeof report.providerQuota?.usedBytes === "number" && report.providerQuota.usedBytes >= 0
+        ? report.providerQuota.usedBytes
+        : null;
+  const providerUnlimited = Boolean(report.providerUnlimited ?? report.providerQuota?.unlimited);
+
+  if (providerUnlimited) {
+    return {
+      totalBytes: null,
+      usedBytes: providerUsed,
+      unlimited: true,
+      isFreeTier: false,
+      formattedTotal: null,
+    };
+  }
+
+  if (providerTotal !== null) {
+    const isFree = providerTotal <= GOOGLE_DRIVE_FREE_TIER_DETECT_MAX_BYTES;
+    return {
+      totalBytes: providerTotal,
+      usedBytes: providerUsed,
+      unlimited: false,
+      isFreeTier: isFree,
+      formattedTotal: formatQuotaBytes(isFree ? GOOGLE_DRIVE_FREE_STORAGE_BYTES : providerTotal),
+    };
+  }
+
+  // Fallback when live provider probe is unavailable: check explicit custom cap > 15 GiB first
+  if (
+    report.policy?.preset === "custom" &&
+    typeof report.policy.maxBytes === "number" &&
+    report.policy.maxBytes > GOOGLE_DRIVE_FREE_TIER_DETECT_MAX_BYTES
+  ) {
+    return {
+      totalBytes: report.policy.maxBytes,
+      usedBytes: providerUsed,
+      unlimited: false,
+      isFreeTier: false,
+      formattedTotal: formatQuotaBytes(report.policy.maxBytes),
+    };
+  }
+
+  if (report.freeTier?.provider === "google-drive") {
+    return {
+      totalBytes: report.freeTier.storageLimitBytes,
+      usedBytes: providerUsed,
+      unlimited: false,
+      isFreeTier: true,
+      formattedTotal: formatQuotaBytes(report.freeTier.storageLimitBytes),
+    };
+  }
+
+  return {
+    totalBytes: null,
+    usedBytes: providerUsed,
+    unlimited: report.policy?.preset === "unlimited",
+    isFreeTier: false,
+    formattedTotal: null,
+  };
+}
+
 export function getQuotaMeterSummary(report: RemoteQuotaReport): QuotaMeterSummary {
+  const providerTotalBytes =
+    typeof report.providerTotalBytes === "number" && report.providerTotalBytes > 0
+      ? report.providerTotalBytes
+      : typeof report.providerQuota?.totalBytes === "number" && report.providerQuota.totalBytes > 0
+        ? report.providerQuota.totalBytes
+        : null;
+  const providerUsedBytes =
+    typeof report.providerUsedBytes === "number" && report.providerUsedBytes >= 0
+      ? report.providerUsedBytes
+      : typeof report.providerQuota?.usedBytes === "number" && report.providerQuota.usedBytes >= 0
+        ? report.providerQuota.usedBytes
+        : null;
+  const providerUnlimited = Boolean(report.providerUnlimited ?? report.providerQuota?.unlimited);
+
   const policyCap =
     typeof report.policy.maxBytes === "number" && report.policy.maxBytes > 0
       ? report.policy.maxBytes
       : null;
-  const freeTierLimit = report.freeTier?.storageLimitBytes ?? null;
-  const capBytes = policyCap ?? freeTierLimit;
-  const hasCap = policyCap !== null;
+  const isPaidOrUnlimitedDrive =
+    providerUnlimited ||
+    (providerTotalBytes !== null && providerTotalBytes > GOOGLE_DRIVE_FREE_TIER_DETECT_MAX_BYTES);
+
+  // Auto-upgrade legacy default `gdrive-free` (14 GB) display when real Drive capacity is > 15 GiB or unlimited
+  const isStaleGdriveFreeCap =
+    report.policy.preset === "gdrive-free" &&
+    policyCap === GOOGLE_DRIVE_SAFE_CAP_BYTES &&
+    isPaidOrUnlimitedDrive;
+
+  const effectivePolicyCap = isStaleGdriveFreeCap
+    ? providerUnlimited
+      ? null
+      : providerTotalBytes
+    : policyCap;
+
+  const freeTierLimit = isPaidOrUnlimitedDrive ? null : (report.freeTier?.storageLimitBytes ?? null);
+  const capBytes = effectivePolicyCap ?? providerTotalBytes ?? freeTierLimit;
+  const hasCap = effectivePolicyCap !== null;
 
   const rawPercent =
-    report.capUsagePercent !== null && report.capUsagePercent !== undefined
+    !isStaleGdriveFreeCap &&
+    effectivePolicyCap !== null &&
+    report.capUsagePercent !== null &&
+    report.capUsagePercent !== undefined
       ? report.capUsagePercent
       : capBytes && capBytes > 0
         ? (report.totalUsedBytes / capBytes) * 100
@@ -156,7 +303,14 @@ export function getQuotaMeterSummary(report: RemoteQuotaReport): QuotaMeterSumma
       : 0;
 
   let tone: QuotaVisualTone = "normal";
-  if (report.overCap || (displayPercent !== null && displayPercent >= 100)) {
+  if (isStaleGdriveFreeCap) {
+    const warnThreshold = report.policy.warnPercent ?? 80;
+    if (capBytes && report.totalUsedBytes > capBytes) {
+      tone = "danger";
+    } else if (displayPercent !== null && displayPercent >= warnThreshold) {
+      tone = "warn";
+    }
+  } else if (report.overCap || (displayPercent !== null && displayPercent >= 100)) {
     tone = "danger";
   } else if (report.overWarning) {
     tone = "warn";
@@ -168,6 +322,9 @@ export function getQuotaMeterSummary(report: RemoteQuotaReport): QuotaMeterSumma
   return {
     hasCap,
     capBytes,
+    providerTotalBytes,
+    providerUsedBytes,
+    providerUnlimited,
     barPercent,
     displayPercent,
     tone,

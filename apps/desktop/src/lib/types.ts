@@ -43,17 +43,30 @@ export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "upd
 export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
 export type DirectoryAccessStatus = "readable" | "permission_denied" | "not_found";
 export type FullDiskAccessState = "granted" | "not_granted" | "not_applicable";
-export type RemoteKind = "cf-r2" | "gdrive" | "s3" | "webdav" | "git" | "rclone";
+export type RemoteKind =
+  | "cf-r2"
+  | "gdrive"
+  | "s3"
+  | "oss"
+  | "webdav"
+  | "git"
+  | "local"
+  | "rclone"
+  | "huma-server";
 export type RemoteProvider =
   | "r2"
   | "cf-r2"
   | "gdrive"
   | "s3"
+  | "oss"
   | "webdav"
+  | "huma-server"
   | "git-remote"
   | "local-folder"
   | "rclone";
 export type RemoteProviderPreset = RemoteProvider;
+export type HydrationMode = "on-demand" | "eager";
+export type EncTier = "none" | "e2ee-passphrase" | "e2ee-x25519" | "enterprise-kms";
 
 export interface IpcError {
   code: string;
@@ -67,12 +80,16 @@ export interface AppBootstrap {
   humaHome: string;
   repoDir: string;
   appVersion: string;
-  cliVersion: string | null;
+  cliVersion?: string | null;
   platform: "macos" | "windows" | "linux";
   arch: string;
   locale: Locale;
   savedLanguage: Locale | null;
   closeToTray?: boolean;
+  v2Engine?: boolean;
+  v1RepoExists?: boolean;
+  v2Migrated?: boolean;
+  migrationPromptNeeded?: boolean;
 }
 
 export interface DirectoryAccessEntry {
@@ -184,6 +201,16 @@ export interface RemoteFreeTierInfo {
 export type FreeTierStatus = RemoteFreeTierInfo;
 export type CloudflareR2FreeTierStatus = RemoteFreeTierInfo;
 
+export interface ProviderStorageQuota {
+  provider: string;
+  totalBytes: number | null;
+  usedBytes: number | null;
+  freeBytes: number | null;
+  trashedBytes?: number | null;
+  unlimited?: boolean;
+  source?: string;
+}
+
 export interface RemoteQuotaReport {
   remoteName: string;
   remoteUrl: string;
@@ -209,11 +236,23 @@ export interface RemoteQuotaReport {
   oldestBlobAt?: string | null;
   newestBundleAt?: string | null;
   freeTier: RemoteFreeTierInfo | null;
+  providerTotalBytes?: number | null;
+  providerUsedBytes?: number | null;
+  providerFreeBytes?: number | null;
+  providerUnlimited?: boolean;
+  providerQuota?: ProviderStorageQuota | null;
   policy: RemoteQuotaPolicy;
   capUsagePercent: number | null;
   overWarning: boolean;
   overCap: boolean;
   unfetchedRefs: string[];
+  // Optional Huma v2 CAS/WAL storage breakdown fields
+  packsBytes?: number;
+  chunksBytes?: number;
+  walsBytes?: number;
+  epochsBytes?: number;
+  walCount?: number;
+  epochCount?: number;
 }
 
 export interface RemoteRotateResult {
@@ -239,6 +278,8 @@ export interface RemoteConfigEntry {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  hydrationMode?: HydrationMode;
+  encTier?: EncTier;
   quota?: RemoteQuotaPolicy;
   updatedAt: string;
 }
@@ -324,13 +365,6 @@ export interface SetupAntigravitySkillResult {
   skillPath: string;
 }
 
-export interface InstallBundledCliResult {
-  installed: boolean;
-  sourcePath: string;
-  targetPath: string;
-  cliVersion: string | null;
-}
-
 export type DaemonPhase =
   | "idle"
   | "watching"
@@ -341,6 +375,9 @@ export type DaemonPhase =
 
 export interface DaemonSyncSummary {
   at: string;
+  timestamp?: string;
+  ok?: boolean;
+  trigger?: string;
   ingestedCreated: number;
   ingestedUpdated: number;
   turnsAdded: number;
@@ -350,9 +387,11 @@ export interface DaemonSyncSummary {
   remoteName: string | null;
   pushed: boolean;
   pulled: boolean;
+  eventsPulled?: number;
+  turnsIndexed?: number;
   diverged: boolean;
   deviceBranchCreated?: string;
-  error?: string;
+  error?: string | null;
 }
 
 export interface DaemonState {
@@ -378,6 +417,7 @@ export interface DaemonState {
   lastUploadAt: string | null;
   trackedSessionsCount: number;
   lastSyncNowNonce: string | null;
+  sseActive?: boolean;
 }
 
 export interface DaemonStatusReport {
@@ -456,6 +496,44 @@ export interface SessionMeta {
   updatedAt: string;
 }
 
+export type SessionHeadStatus = "active" | "archived" | "synthesized";
+
+export interface SessionHeadSummary {
+  headId: string;
+  sessionId: string;
+  ownerDeviceId: string;
+  harness: HarnessType;
+  sourceConversationId?: string | null;
+  headSnapshotHash?: string | null;
+  tipTurnHash?: string | null;
+  forkedFromHeadId?: string | null;
+  forkedFromTurnHash?: string | null;
+  forkReason?: string | null;
+  status: SessionHeadStatus;
+  turnCount: number;
+  artifactCount: number;
+  hasNativeMirror: boolean;
+  nativeMirrorHydrated: boolean;
+  nativeMirrorRedacted: boolean;
+  lastTurnAt?: string | null;
+  updatedAt: string;
+}
+
+export type DlpTargetKind = "turn" | "user_artifact" | "native_mirror";
+export type DlpActionTaken = "redacted" | "stripped" | "blocked" | "warned";
+
+export interface DlpAuditEvent {
+  id: string;
+  sessionId: string;
+  headId: string;
+  targetKind: DlpTargetKind;
+  targetRef: string;
+  ruleId: string;
+  actionTaken: DlpActionTaken;
+  matchCount: number;
+  createdAt: string;
+}
+
 export interface SessionSummary {
   projectFingerprint: string;
   projectName: string;
@@ -464,6 +542,11 @@ export interface SessionSummary {
   artifactCount: number;
   mergeCount: number;
   lastTurnAt: string | null;
+  sessionId?: string;
+  headCount?: number;
+  heads?: SessionHeadSummary[];
+  dlpRedactionsCount?: number;
+  hasUnhydratedMirror?: boolean;
 }
 
 export type LiveSyncState = "synced" | "modified" | "untracked";
@@ -541,6 +624,11 @@ export interface SessionArtifactEntry {
   relativeName: string;
   isBlobPointer: boolean;
   sizeBytes: number;
+  artifactKind?: string;
+  hydrated?: boolean;
+  dlpStatus?: string;
+  isNativeMirror?: boolean;
+  dlpRedacted?: boolean;
 }
 
 export interface SessionCommitEntry {
@@ -568,6 +656,93 @@ export interface SessionDetail {
   context: string;
   merges: MergeRecord[];
   commits?: SessionCommitEntry[];
+  sessionId?: string;
+  activeHeadId?: string;
+  heads?: SessionHeadSummary[];
+  dlpAuditEvents?: DlpAuditEvent[];
+}
+
+export interface HydrateHeadResult {
+  sessionId: string;
+  headId: string;
+  chunksDownloaded: number;
+  bytesDownloaded: number;
+  hydrated: boolean;
+}
+
+export interface SynthesizeHeadsResult {
+  sessionId: string;
+  newHeadId: string;
+  turnHash: string;
+  snapshotHash: string;
+}
+
+export interface SearchSessionHit {
+  sessionId: string;
+  projectFingerprint: string;
+  title: string;
+  displaySlug: string;
+  snippet: string;
+}
+
+export interface SearchTurnHit {
+  turnHash: string;
+  sessionId: string;
+  role: string;
+  snippet: string;
+  createdAt: string;
+}
+
+export interface SearchSessionsResult {
+  query: string;
+  durationMs: number;
+  sessionHits: SearchSessionHit[];
+  turnHits: SearchTurnHit[];
+}
+
+export interface V1MigrationReport {
+  projectsMigrated: number;
+  sessionsMigrated: number;
+  headsMigrated: number;
+  turnsMigrated: number;
+  artifactsMigrated: number;
+  missingBlobsCount: number;
+  v1Untouched: boolean;
+  migratedAt: string;
+}
+
+export interface V1MigrationStatus {
+  v1RepoExists: boolean;
+  v1HomePath: string;
+  v2HomePath: string;
+  migrated: boolean;
+  report?: V1MigrationReport | null;
+}
+
+export interface ExportGitLayoutResult {
+  outDir: string;
+  projectsExported: number;
+  sessionsExported: number;
+  headsExported: number;
+  turnsExported: number;
+  artifactsExported: number;
+  skippedUnhydrated: number;
+}
+
+export interface CompactRemoteResult {
+  dryRun: boolean;
+  epochId?: string | null;
+  walSegmentsCompacted: number;
+  eventsCompacted: number;
+  bytesWritten: number;
+}
+
+export interface GcRemoteResult {
+  dryRun: boolean;
+  walsDeleted: number;
+  chunksDeleted: number;
+  bytesReclaimed: number;
+  skippedWithinGrace: number;
 }
 
 export interface SnapshotResult {
@@ -821,6 +996,8 @@ export interface ConfiguredRemote {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  hydrationMode?: HydrationMode;
+  encTier?: EncTier;
   quota?: RemoteQuotaPolicy;
   hasStoredCredentials: boolean;
   hasEncryptionPassphrase: boolean;
@@ -856,6 +1033,8 @@ export interface UpsertRemoteRequest {
   rootFolderId?: string;
   encryptionPassphrase?: string;
   clearEncryption?: boolean;
+  hydrationMode?: HydrationMode;
+  encTier?: EncTier;
   initLocalBareRepo?: boolean;
   quota?: RemoteQuotaPolicy;
 }
@@ -903,10 +1082,10 @@ export interface MountGoogleDriveOauthResponse {
 }
 
 export interface ToolAvailability {
-  git: boolean;
-  humaCli: boolean;
-  humaCliPath: string | null;
-  wrangler: boolean;
+  git?: boolean;
+  humaCli?: boolean;
+  humaCliPath?: string | null;
+  wrangler?: boolean;
   rclone: boolean;
   gdriveOauthReady?: boolean;
 }

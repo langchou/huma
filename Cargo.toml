@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/huma-core",
+    "crates/huma-storage",
+    "crates/huma-adapters",
+    "crates/huma-server",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT"
+authors = ["Huma Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+huma-core = { path = "crates/huma-core" }
+huma-storage = { path = "crates/huma-storage" }
+huma-adapters = { path = "crates/huma-adapters" }
+
+# Storage & SQLite (`bundled` compiles SQLite with FTS5 + trigram enabled)
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite", "backup"] }
+
+# Identifiers & Chunking & Compression
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
+fastcdc = "3"
+zstd = "0.13"
+flate2 = "1"
+
+# Hashing & Cryptography (HUMAENC2 + legacy HUMAENC1)
+sha2 = "0.10"
+hmac = "0.12"
+aes-gcm = "0.10"
+argon2 = "0.5"
+scrypt = "0.11"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+rand = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+base64 = "0.22"
+hex = "0.4"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# DLP & Pattern Matching
+regex = "1"
+aho-corasick = "1"
+
+# Async Runtime & Utilities
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "json", "socks", "http2", "gzip"] }
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+dirs = "6"
+url = "2"
+
+# Enterprise Server (Phase 4 — crates/huma-server)
+axum = { version = "0.7", features = ["macros", "http2"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+deadpool-postgres = "0.14"
+
+# Testing
+tempfile = "3"
+
+# Prevent Cargo's default release `strip = "debuginfo"` from stripping proc-macro dylib
+# metadata on macOS LLVM 22 / Rust 1.96+ (avoids E0463 loading `phf_macros`).
+[profile.release.build-override]
+strip = "none"

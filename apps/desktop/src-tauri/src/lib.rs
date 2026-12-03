@@ -1,13 +1,12 @@
-pub mod cli;
 pub mod commands;
 pub mod config;
-pub mod daemon;
+pub mod engine;
 pub mod error;
-pub mod git;
 pub mod paths;
 pub mod permissions;
 pub mod remotes;
 pub mod sessions;
+pub mod sync_service;
 pub mod tray;
 pub mod types;
 pub mod uninstall;
@@ -17,19 +16,25 @@ pub mod updater;
 mod tests;
 
 use crate::config::load_desktop_prefs;
-use crate::daemon::{get_daemon_status_sync, start_daemon};
+use crate::engine::V2Engine;
 use crate::paths::HumaPaths;
 use crate::permissions::should_auto_start_daemon;
+use crate::sync_service::SyncService;
 use crate::tray::{
     monotonic_now_ms, refresh_tray_menu, setup_tray, show_main_window, POPOVER_WINDOW_LABEL,
 };
 use crate::types::UpdatePhase;
-use crate::updater::{cleanup_retired_bundles_on_boot, UpdatePreferences, UpdaterManager};
+use crate::updater::{
+    cleanup_retired_bundles_on_boot, ensure_macos_bundle_icon_cache_fresh, UpdatePreferences,
+    UpdaterManager,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+#[cfg(target_os = "macos")]
+use tauri::RunEvent;
+use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,34 +67,12 @@ pub fn decide_window_close_action(
 pub struct AppState {
     pub paths: HumaPaths,
     pub resource_dir: Option<PathBuf>,
+    pub engine: Arc<V2Engine>,
+    pub sync_service: Arc<SyncService>,
     pub updater: Arc<UpdaterManager>,
     pub explicit_quit: Arc<AtomicBool>,
     pub close_to_tray: Arc<AtomicBool>,
     pub popover_last_blur_ms: Arc<AtomicU64>,
-}
-
-fn spawn_daemon_monitor(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut last_fingerprint = String::new();
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            interval.tick().await;
-            let state = app.state::<AppState>();
-            let paths = state.paths.clone();
-            let report = tokio::task::spawn_blocking(move || get_daemon_status_sync(&paths))
-                .await
-                .ok();
-
-            if let Some(report) = report {
-                let fp = serde_json::to_string(&report).unwrap_or_default();
-                if fp != last_fingerprint {
-                    last_fingerprint = fp;
-                    let _ = app.emit("daemon:state-changed", &report);
-                    refresh_tray_menu(&app);
-                }
-            }
-        }
-    });
 }
 
 fn spawn_update_scheduler(app: tauri::AppHandle) {
@@ -113,7 +96,6 @@ fn spawn_update_scheduler(app: tauri::AppHandle) {
                 {
                     refresh_tray_menu(&app);
 
-                    // Auto-download in background when enabled, eligible, and not snoozed/skipped
                     if checked.phase == UpdatePhase::Available
                         && checked.can_self_update
                         && prefs.auto_download
@@ -157,21 +139,38 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            // 1. Clean retired macOS update bundles from prior atomic swaps
-            std::thread::spawn(|| {
+            // 1. Clean retired macOS update bundles from prior atomic swaps & refresh stale icon cache
+            let paths_for_boot = paths.clone();
+            std::thread::spawn(move || {
                 let _ = cleanup_retired_bundles_on_boot();
+                let _ = ensure_macos_bundle_icon_cache_fresh(&paths_for_boot);
             });
 
             let resource_dir = app.path().resource_dir().ok();
-            let updater = Arc::new(UpdaterManager::new(
-                paths.clone(),
-                resource_dir.clone(),
-                env!("CARGO_PKG_VERSION").to_string(),
-            ));
+            let engine = Arc::new(V2Engine::new(paths.clone()));
+            let sync_service = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+
+            // Push live `daemon:state-changed` events & tray menu updates on every transition
+            let app_for_sync_events = app.handle().clone();
+            sync_service.set_state_change_callback(Arc::new(move |report| {
+                let _ = app_for_sync_events.emit("daemon:state-changed", &report);
+                refresh_tray_menu(&app_for_sync_events);
+            }));
+
+            let updater = Arc::new(
+                UpdaterManager::new(
+                    paths.clone(),
+                    resource_dir.clone(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                )
+                .with_sync_service(Arc::clone(&sync_service)),
+            );
 
             app.manage(AppState {
                 paths: paths.clone(),
                 resource_dir: resource_dir.clone(),
+                engine,
+                sync_service: Arc::clone(&sync_service),
                 updater,
                 explicit_quit: explicit_quit.clone(),
                 close_to_tray: close_to_tray.clone(),
@@ -183,34 +182,22 @@ pub fn run() {
                 eprintln!("warning: failed to initialize system tray: {err}");
             }
 
-            // 3. Auto-start daemon on app launch ONLY after onboarding is completed,
-            //    Huma is initialized, and the user has not explicitly stopped it.
-            let app_for_daemon = app.handle().clone();
-            let paths_for_daemon = paths.clone();
-            let res_for_daemon = resource_dir.clone();
-            let prefs_for_daemon = prefs.clone();
+            // 3. Auto-start in-process Tokio SyncService on app launch ONLY after onboarding is completed,
+            //    Huma v2 is initialized, and the user has not explicitly stopped it.
+            let app_for_sync = app.handle().clone();
+            let paths_for_sync = paths.clone();
+            let prefs_for_sync = prefs.clone();
+            let svc_for_boot = Arc::clone(&sync_service);
             tauri::async_runtime::spawn(async move {
-                if should_auto_start_daemon(&prefs_for_daemon, paths_for_daemon.is_initialized()) {
-                    let current = get_daemon_status_sync(&paths_for_daemon);
-                    if !current.running {
-                        let _ = start_daemon(
-                            &paths_for_daemon,
-                            res_for_daemon,
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                        .await;
-                        let updated = get_daemon_status_sync(&paths_for_daemon);
-                        let _ = app_for_daemon.emit("daemon:state-changed", &updated);
-                        refresh_tray_menu(&app_for_daemon);
-                    }
+                if should_auto_start_daemon(&prefs_for_sync, paths_for_sync.is_initialized()) {
+                    let _ = svc_for_boot.start(None, None, None, None).await;
+                    let updated = svc_for_boot.status().await;
+                    let _ = app_for_sync.emit("daemon:state-changed", &updated);
+                    refresh_tray_menu(&app_for_sync);
                 }
             });
 
-            // 4. Start background daemon watcher & periodic update scheduler
-            spawn_daemon_monitor(app.handle().clone());
+            // 4. Start periodic update scheduler
             spawn_update_scheduler(app.handle().clone());
 
             Ok(())
@@ -264,14 +251,13 @@ pub fn run() {
                         let _ = window.hide();
                     }
                     WindowCloseAction::QuitApp => {
-                        // Closing `main` with `close_to_tray == false` must quit cleanly
-                        // rather than leaving the hidden `popover` window stranded as a zombie.
                         api.prevent_close();
                         let already_quitting = state.explicit_quit.swap(true, Ordering::SeqCst);
                         if !already_quitting {
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
                                 let st = app_handle.state::<AppState>();
+                                let _ = st.sync_service.stop(false).await;
                                 if st.updater.has_staged_update().await {
                                     let _ = st.updater.apply_staged_update(false).await;
                                 }
@@ -294,8 +280,7 @@ pub fn run() {
             commands::detect_harnesses,
             commands::set_harness_enabled,
             commands::setup_antigravity_skill,
-            commands::install_bundled_cli,
-            // Daemon & Autostart
+            // In-Process Sync Service & Autostart
             commands::get_daemon_status,
             commands::daemon_start,
             commands::daemon_stop,
@@ -310,7 +295,7 @@ pub fn run() {
             commands::get_session_detail,
             commands::snapshot_now,
             commands::checkout_session,
-            // Git GUI
+            // Pure-Rust v2 Timeline, Checkpoints & Sync
             commands::git_list_refs,
             commands::git_log,
             commands::git_commit_detail,
@@ -360,6 +345,16 @@ pub fn run() {
             // Self-Uninstall
             commands::preview_uninstall,
             commands::execute_uninstall,
+            // New Huma v2 Pure-Rust Engine Commands (#47 / #53)
+            commands::hydrate_head,
+            commands::synthesize_heads,
+            commands::search_sessions,
+            commands::get_dlp_audit,
+            commands::get_v1_migration_status,
+            commands::run_v1_migration,
+            commands::export_git_layout,
+            commands::compact_remote,
+            commands::gc_remote,
         ]);
 
     let app = builder

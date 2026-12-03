@@ -126,8 +126,8 @@ export function Sidebar({
         data-tauri-drag-region
       >
         {platform !== "macos" && (
-          <span className="huma-inline-mark" aria-hidden="true">
-            <HumaBirdMark size={18} />
+          <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
+            <HumaBirdMark size={16} />
           </span>
         )}
         <div className="sidebar-head-actions">
@@ -142,8 +142,8 @@ export function Sidebar({
             <IconSidebar size={15} />
           </button>
           {platform === "macos" && (
-            <span className="huma-inline-mark" aria-hidden="true">
-              <HumaBirdMark size={18} />
+            <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
+              <HumaBirdMark size={16} />
             </span>
           )}
         </div>

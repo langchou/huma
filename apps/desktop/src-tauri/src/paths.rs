@@ -9,6 +9,10 @@ pub const DEFAULT_GITHUB_REPO: &str = "langchou/huma";
 #[derive(Debug, Clone)]
 pub struct HumaPaths {
     pub home: PathBuf,
+    pub v2_home: PathBuf,
+    pub v2_db_path: PathBuf,
+    pub v2_sync_log_path: PathBuf,
+    pub v2_migration_report_path: PathBuf,
     pub config_path: PathBuf,
     pub credentials_path: PathBuf,
     pub device_paths_path: PathBuf,
@@ -29,6 +33,11 @@ impl HumaPaths {
     }
 
     pub fn from_home(home: PathBuf) -> Self {
+        let v2_home = home.join("v2");
+        let v2_db_path = v2_home.join("index.db");
+        let v2_sync_log_path = v2_home.join("sync.log");
+        let v2_migration_report_path =
+            v2_home.join(huma_core::migrate::MIGRATION_REPORT_FILENAME);
         let repo_dir = home.join("repo");
         let projects_dir = repo_dir.join("projects");
         Self {
@@ -41,6 +50,10 @@ impl HumaPaths {
             daemon_state_path: home.join("daemon-state.json"),
             daemon_control_path: home.join("daemon-control.json"),
             daemon_log_path: home.join("daemon.log"),
+            v2_home,
+            v2_db_path,
+            v2_sync_log_path,
+            v2_migration_report_path,
             repo_dir,
             projects_dir,
             home,
@@ -48,7 +61,19 @@ impl HumaPaths {
     }
 
     pub fn is_initialized(&self) -> bool {
-        self.config_path.is_file() && self.repo_dir.join(".git").exists()
+        self.config_path.is_file() && self.v2_db_path.is_file()
+    }
+
+    pub fn v1_repo_exists(&self) -> bool {
+        self.repo_dir.is_dir()
+    }
+
+    pub fn v2_migrated(&self) -> bool {
+        self.v2_migration_report_path.is_file()
+    }
+
+    pub fn migration_prompt_needed(&self) -> bool {
+        self.v1_repo_exists() && !self.v2_migrated()
     }
 }
 
@@ -290,55 +315,60 @@ pub fn find_binary_in_path(name: &str, extra_dir: Option<&Path>) -> Option<PathB
     None
 }
 
-/// Locates the bundled `huma` CLI inside the Tauri resource directory (or macOS app bundle).
-pub fn locate_bundled_cli(resource_dir: Option<&Path>) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let bin_name = "huma.exe";
-    #[cfg(not(windows))]
-    let bin_name = "huma";
-
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(res_dir) = resource_dir {
-        candidates.push(res_dir.join("bin").join(bin_name));
-        candidates.push(res_dir.join("resources").join("bin").join(bin_name));
-    }
-
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            // macOS bundle: Huma.app/Contents/MacOS/Huma -> ../Resources/bin/huma
-            candidates.push(exe_dir.join("../Resources/bin").join(bin_name));
-            candidates.push(exe_dir.join("../Resources/resources/bin").join(bin_name));
-            // Sibling bin dir (Windows/Linux portable layouts)
-            candidates.push(exe_dir.join("bin").join(bin_name));
-            candidates.push(exe_dir.join("resources").join("bin").join(bin_name));
-        }
-    }
-
-    candidates
-        .into_iter()
-        .find(|candidate| is_executable_file(candidate))
+pub fn resolve_default_gdrive_client_id(
+    runtime_val: Option<&str>,
+    compile_time_val: Option<&str>,
+) -> Option<String> {
+    runtime_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| compile_time_val.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToString::to_string)
 }
 
-/// Resolves the preferred `huma` CLI path: HUMA_CLI_BIN override > bundled binary > ~/.local/bin/huma > PATH.
-pub fn resolve_huma_cli(resource_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("HUMA_CLI_BIN") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = expand_tilde(trimmed);
-            if is_executable_file(&p) {
-                return Some(p);
-            }
-        }
-    }
+pub fn resolve_default_gdrive_client_secret(
+    runtime_val: Option<&str>,
+    compile_time_val: Option<&str>,
+) -> Option<String> {
+    runtime_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| compile_time_val.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToString::to_string)
+}
 
-    if let Some(bundled) = locate_bundled_cli(resource_dir) {
-        return Some(bundled);
-    }
+pub fn compute_gdrive_oauth_ready(
+    rclone_available: bool,
+    gdrive_client_id: Option<&str>,
+    default_gdrive_client_id: Option<&str>,
+) -> bool {
+    rclone_available
+        || gdrive_client_id.is_some_and(|s| !s.trim().is_empty())
+        || default_gdrive_client_id.is_some_and(|s| !s.trim().is_empty())
+}
 
-    let local = default_local_cli_path();
-    if is_executable_file(&local) {
-        return Some(local);
-    }
+/// Probes ONLY optional `rclone` + Google Drive OAuth readiness without spawning any external
+/// `huma`, `git`, or `wrangler` binary (ADR-3 / ADR-12).
+pub fn check_tool_availability() -> crate::types::ToolAvailabilityResponse {
+    let rclone = find_binary_in_path("rclone", None).is_some();
+    let env_client_id = std::env::var("HUMA_GDRIVE_CLIENT_ID").ok();
+    let runtime_default_client_id = std::env::var("HUMA_DEFAULT_GDRIVE_CLIENT_ID").ok();
+    let env_default_client_id = resolve_default_gdrive_client_id(
+        runtime_default_client_id.as_deref(),
+        option_env!("HUMA_DEFAULT_GDRIVE_CLIENT_ID"),
+    );
+    let gdrive_oauth_ready = compute_gdrive_oauth_ready(
+        rclone,
+        env_client_id.as_deref(),
+        env_default_client_id.as_deref(),
+    );
 
-    find_binary_in_path("huma", None)
+    crate::types::ToolAvailabilityResponse {
+        git: false,
+        huma_cli: true,
+        huma_cli_path: Some("in-process".to_string()),
+        wrangler: false,
+        rclone,
+        gdrive_oauth_ready,
+    }
 }

@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { shortenHomePath, splitOverviewAgents } from "../agent-icons-data.ts";
 import { parseGdriveRemoteUrl } from "../gdrive.ts";
 import { formatIpcError, humaApi } from "../ipc.ts";
@@ -297,10 +299,9 @@ describe("uninstall preview & execute IPC mocks", () => {
     expect(resPurge.started).toBe(true);
     expect(resPurge.scheduledForExit.some((p) => p.endsWith("/.huma"))).toBe(true);
 
-    // Restore demo daemon / autostart / cli state for test isolation
+    // Restore demo daemon / autostart state for test isolation
     await humaApi.daemonStart();
     await humaApi.setAppAutostart(true);
-    await humaApi.installBundledCli();
   });
 
   test("rejects git-remote in upsertRemote while keeping local-folder supported", async () => {
@@ -322,5 +323,26 @@ describe("uninstall preview & execute IPC mocks", () => {
     });
     expect(local.providerHint).toBe("local-folder");
     await humaApi.removeRemote("tmp-local-folder");
+  });
+
+  test("Huma brand logo tiles stay clean white-background (#ffffff) + black Huma (#0a0a0a) in Light & Dark themes", () => {
+    const appCss = readFileSync(resolve(import.meta.dir, "../../styles/app.css"), "utf-8");
+    const popoverCss = readFileSync(resolve(import.meta.dir, "../../styles/popover.css"), "utf-8");
+    const indexHtml = readFileSync(resolve(import.meta.dir, "../../../index.html"), "utf-8");
+
+    const inlineMarkBlock = /\.huma-inline-mark\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
+    expect(inlineMarkBlock).toContain("background: #ffffff;");
+    expect(inlineMarkBlock).toContain("color: #0a0a0a;");
+
+    const onboardingMarkBlock = /\.onboarding-mark\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
+    expect(onboardingMarkBlock).toContain("background: #ffffff;");
+    expect(onboardingMarkBlock).toContain("color: #0a0a0a;");
+
+    const popoverMarkBlock = /\.pop-agent-btn\s+\.huma-inline-mark\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
+    expect(popoverMarkBlock).toContain("background: #ffffff;");
+    expect(popoverMarkBlock).toContain("color: #0a0a0a;");
+
+    expect(indexHtml).toContain("fill='%23ffffff'");
+    expect(indexHtml).toContain("stroke='%230a0a0a'");
   });
 });

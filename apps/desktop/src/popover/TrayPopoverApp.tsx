@@ -31,6 +31,7 @@ import {
   getQuotaMeterSummary,
   isGdriveRemote,
   isQuotaSupportedRemote,
+  resolveGoogleDriveCapacity,
 } from "../lib/quota-helpers.ts";
 import {
   hidePopover,
@@ -437,15 +438,35 @@ export function TrayPopoverApp() {
 
   const isGdriveDefault = Boolean(defaultRemote && isGdriveRemote(defaultRemote));
   const activeFreeTier = quotaSummary && quotaReport?.freeTier ? quotaReport.freeTier : null;
-  const isGdriveFreeTier = activeFreeTier?.provider === "google-drive";
-  const quotaCardLabel =
-    isGdriveFreeTier || isGdriveDefault ? tr.quota.gdriveFreeBadge : tr.popover.quotaTitle;
-  const quotaCardTitle = activeFreeTier
-    ? isGdriveFreeTier
-      ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
-      : tr.quota.r2FreeContext(activeFreeTier.usagePercent)
-    : isGdriveDefault
-      ? tr.quota.gdriveFreeBadge
+  const gdriveCapacity =
+    isGdriveDefault && quotaSummary ? resolveGoogleDriveCapacity(quotaReport) : null;
+  const isGdriveFreeTier = Boolean(
+    activeFreeTier?.provider === "google-drive" || gdriveCapacity?.isFreeTier,
+  );
+  const quotaCardLabel = isGdriveDefault
+    ? gdriveCapacity?.unlimited
+      ? tr.quota.gdriveUnlimitedBadge
+      : gdriveCapacity?.isFreeTier
+        ? tr.quota.gdriveFreeBadge
+        : gdriveCapacity?.formattedTotal
+          ? tr.quota.gdriveStorageBadge(gdriveCapacity.formattedTotal)
+          : tr.quota.gdriveGenericBadge
+    : tr.popover.quotaTitle;
+  const quotaCardTitle = isGdriveDefault
+    ? gdriveCapacity?.unlimited
+      ? tr.quota.gdriveUnlimitedContext
+      : gdriveCapacity?.isFreeTier && activeFreeTier
+        ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
+        : gdriveCapacity?.formattedTotal &&
+            quotaSummary?.displayPercent !== null &&
+            quotaSummary?.displayPercent !== undefined
+          ? tr.quota.gdriveStorageContext(
+              quotaSummary.displayPercent,
+              gdriveCapacity.formattedTotal,
+            )
+          : tr.quota.gdriveGenericBadge
+    : activeFreeTier
+      ? tr.quota.r2FreeContext(activeFreeTier.usagePercent)
       : undefined;
 
   const quotaDisplayValue = (() => {
@@ -463,10 +484,7 @@ export function TrayPopoverApp() {
   const quotaSubText = (() => {
     if (!defaultRemote) return tr.popover.quotaNoRemote;
     if (quotaSummary && quotaReport) {
-      const usedShort =
-        quotaReport.totalUsedBytes >= 1_000_000_000
-          ? `${(quotaReport.totalUsedBytes / 1_000_000_000).toFixed(1).replace(/\.0$/, "")} GB`
-          : formatQuotaBytes(quotaReport.totalUsedBytes);
+      const usedShort = formatQuotaBytes(quotaReport.totalUsedBytes);
       const compactPair = quotaSummary.capBytes
         ? `${usedShort} / ${formatQuotaBytes(quotaSummary.capBytes)}`
         : usedShort;
@@ -487,7 +505,12 @@ export function TrayPopoverApp() {
     daemon?.state?.phase === "uploading" ||
     daemon?.state?.phase === "snapshotting";
   const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
-  const transportTag = defaultRemote?.hasEncryptionPassphrase ? "E2EE" : "Zstd";
+  const transportTag =
+    defaultRemote?.encTier === "enterprise-kms"
+      ? "KMS"
+      : defaultRemote?.hasEncryptionPassphrase || defaultRemote?.encTier === "e2ee-passphrase"
+        ? "E2EE"
+        : "Zstd";
 
   const syncDotClass = !isRunning
     ? "muted"
@@ -582,7 +605,9 @@ export function TrayPopoverApp() {
             <div className="pop-topbar">
               <div className="pop-agent-track">
                 <span className="pop-agent-btn active" style={{ cursor: "default" }}>
-                  <HumaBirdMark size={15} />
+                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                    <HumaBirdMark size={13} />
+                  </span>
                   <span className="pop-agent-btn-label">{tr.appName}</span>
                 </span>
               </div>
@@ -646,7 +671,9 @@ export function TrayPopoverApp() {
                     setMoreAgentsOpen(false);
                   }}
                 >
-                  <HumaBirdMark size={15} />
+                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                    <HumaBirdMark size={13} />
+                  </span>
                   {selectedHarness === "all" && (
                     <span className="pop-agent-btn-label">{tr.popover.allAgents}</span>
                   )}

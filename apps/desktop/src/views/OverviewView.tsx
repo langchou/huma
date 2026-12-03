@@ -32,6 +32,7 @@ import {
   getQuotaMeterSummary,
   isGdriveRemote,
   isQuotaSupportedRemote,
+  resolveGoogleDriveCapacity,
 } from "../lib/quota-helpers.ts";
 import type {
   AppBootstrap,
@@ -142,20 +143,41 @@ export function OverviewView({
 
   const activeFreeTier =
     activeQuotaSummary && defaultRemoteQuota?.freeTier ? defaultRemoteQuota.freeTier : null;
-  const isGdriveFreeTier = activeFreeTier?.provider === "google-drive";
   const isGdriveDefault = Boolean(defaultRemote && isGdriveRemote(defaultRemote));
-  const freeTierBadgeLabel = activeFreeTier
-    ? isGdriveFreeTier
-      ? tr.quota.gdriveFreeBadge
-      : tr.quota.r2FreeBadge
-    : isGdriveDefault
-      ? tr.quota.gdriveFreeBadge
+  const gdriveCapacity =
+    isGdriveDefault && activeQuotaSummary
+      ? resolveGoogleDriveCapacity(defaultRemoteQuota)
       : null;
-  const freeTierContextTitle = activeFreeTier
-    ? isGdriveFreeTier
-      ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
-      : tr.quota.r2FreeContext(activeFreeTier.usagePercent)
-    : tr.quota.overviewPillTitle;
+  const isGdriveFreeTier = Boolean(
+    activeFreeTier?.provider === "google-drive" || gdriveCapacity?.isFreeTier,
+  );
+  const freeTierBadgeLabel = isGdriveDefault
+    ? gdriveCapacity?.unlimited
+      ? tr.quota.gdriveUnlimitedBadge
+      : gdriveCapacity?.isFreeTier
+        ? tr.quota.gdriveFreeBadge
+        : gdriveCapacity?.formattedTotal
+          ? tr.quota.gdriveStorageBadge(gdriveCapacity.formattedTotal)
+          : tr.quota.gdriveGenericBadge
+    : activeFreeTier
+      ? tr.quota.r2FreeBadge
+      : null;
+  const freeTierContextTitle = isGdriveDefault
+    ? gdriveCapacity?.unlimited
+      ? tr.quota.gdriveUnlimitedContext
+      : gdriveCapacity?.isFreeTier && activeFreeTier
+        ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
+        : gdriveCapacity?.formattedTotal &&
+            activeQuotaSummary?.displayPercent !== null &&
+            activeQuotaSummary?.displayPercent !== undefined
+          ? tr.quota.gdriveStorageContext(
+              activeQuotaSummary.displayPercent,
+              gdriveCapacity.formattedTotal,
+            )
+          : tr.quota.overviewPillTitle
+    : activeFreeTier
+      ? tr.quota.r2FreeContext(activeFreeTier.usagePercent)
+      : tr.quota.overviewPillTitle;
 
   const quotaHeadline = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
@@ -345,10 +367,15 @@ export function OverviewView({
                       <span>{freeTierBadgeLabel}</span>
                     </span>
                   )}
-                  {defaultRemote?.hasEncryptionPassphrase && (
+                  {(defaultRemote?.hasEncryptionPassphrase ||
+                    defaultRemote?.encTier === "enterprise-kms") && (
                     <span className="pill pill-green">
                       <IconLock size={10} />
-                      <span>{tr.overview.e2eeOn}</span>
+                      <span>
+                        {defaultRemote.encTier === "enterprise-kms"
+                          ? tr.remotes.encTierEnterpriseKms
+                          : tr.overview.e2eeOn}
+                      </span>
                     </span>
                   )}
                   {!defaultRemote && (

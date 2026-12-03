@@ -99,8 +99,8 @@ export function TitleBar({
             >
               <IconSidebar size={15} />
             </button>
-            <span className="huma-inline-mark" aria-hidden="true">
-              <HumaBirdMark size={18} />
+            <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
+              <HumaBirdMark size={16} />
             </span>
             <span className="topbar-crumb-divider" aria-hidden="true" />
           </div>

@@ -1,0 +1,31 @@
+[package]
+name = "huma-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Huma v2 pure-Rust native AI coding harness adapters and declarative JSONL/SQLite drivers"
+
+[dependencies]
+huma-core.workspace = true
+rusqlite.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+uuid.workspace = true
+regex.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+url.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

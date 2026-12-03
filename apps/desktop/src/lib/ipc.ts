@@ -21,6 +21,7 @@ import type {
   CheckoutResult,
   CheckpointResult,
   ClearRemoteCredentialsResult,
+  CompactRemoteResult,
   CompleteOnboardingRequest,
   CompleteOnboardingResponse,
   ConfigPatch,
@@ -32,6 +33,9 @@ import type {
   DaemonSyncNowResult,
   DesktopUpdateState,
   DetectHarnessesResult,
+  DlpAuditEvent,
+  ExportGitLayoutResult,
+  GcRemoteResult,
   GitCommitDetail,
   GitLogEntry,
   GitLogResult,
@@ -39,8 +43,8 @@ import type {
   GitRefsResult,
   HarnessType,
   HumaConfig,
+  HydrateHeadResult,
   InitHumaResult,
-  InstallBundledCliResult,
   IpcError,
   LanguagePreference,
   ListSessionsResult,
@@ -61,18 +65,23 @@ import type {
   RemoteRotateResult,
   RemotesListResult,
   ResetOnboardingResponse,
+  SearchSessionsResult,
   SemanticDiffResult,
   SessionDetail,
+  SessionHeadSummary,
   SetupAntigravitySkillResult,
   SnapshotResult,
   StatusReport,
   StorageSyncResult,
+  SynthesizeHeadsResult,
   ToolAvailability,
   UninstallExecuteResponse,
   UninstallOptions,
   UninstallPlanItem,
   UninstallPreviewResponse,
   UpsertRemoteRequest,
+  V1MigrationReport,
+  V1MigrationStatus,
   VerifyRemoteResult,
 } from "./types.ts";
 
@@ -197,7 +206,10 @@ function providerToKind(provider: RemoteProvider): RemoteKind {
   if (provider === "cf-r2") return "cf-r2";
   if (provider === "gdrive") return "gdrive";
   if (provider === "r2" || provider === "s3") return "s3";
+  if (provider === "oss") return "oss";
   if (provider === "webdav") return "webdav";
+  if (provider === "huma-server") return "huma-server";
+  if (provider === "local-folder") return "local";
   if (provider === "rclone") return "rclone";
   return "git";
 }
@@ -291,18 +303,6 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         action: uninstall ? "uninstalled" : "installed",
         skillPath: "~/.gemini/config/skills/huma",
       } satisfies SetupAntigravitySkillResult as T;
-    }
-
-    case "install_bundled_cli": {
-      s.bootstrap.cliVersion = s.bootstrap.appVersion;
-      s.tools.humaCli = true;
-      s.tools.humaCliPath = "~/.local/bin/huma";
-      return {
-        installed: true,
-        sourcePath: "/Applications/Huma.app/Contents/Resources/bin/huma",
-        targetPath: "~/.local/bin/huma",
-        cliVersion: s.bootstrap.appVersion,
-      } satisfies InstallBundledCliResult as T;
     }
 
     case "get_daemon_status":
@@ -419,10 +419,54 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     case "get_session_detail": {
       const fp = String(args.projectFingerprint ?? "");
       const slug = String(args.sessionSlug ?? "");
+      const requestedHeadId = typeof args.headId === "string" && args.headId.trim() ? args.headId.trim() : null;
       const key = `${fp}/${slug}`;
       const existing = s.sessionDetails[key];
       if (existing) {
-        return clone(existing) as T;
+        const out = clone(existing);
+        if (requestedHeadId && out.heads?.some((h) => h.headId === requestedHeadId)) {
+          out.activeHeadId = requestedHeadId;
+          const activeHead = out.heads.find((h) => h.headId === requestedHeadId)!;
+          // Reflect head-specific hydration / redaction state on native mirror artifacts in demo preview
+          out.artifacts = out.artifacts.map((art) =>
+            art.isNativeMirror
+              ? {
+                  ...art,
+                  hydrated: activeHead.nativeMirrorHydrated,
+                  dlpRedacted: activeHead.nativeMirrorRedacted,
+                  dlpStatus: activeHead.nativeMirrorRedacted ? "stripped_by_policy" : "clean",
+                }
+              : art,
+          );
+          if (requestedHeadId !== existing.heads?.[0]?.headId) {
+            out.turns = [
+              ...out.turns.slice(0, 1),
+              {
+                id: `turn-${requestedHeadId}-1`,
+                sequence: Math.max(1, activeHead.turnCount - 1),
+                role: "user",
+                sourceHarness: activeHead.harness,
+                sourceDevice: activeHead.ownerDeviceId,
+                createdAt: activeHead.lastTurnAt || activeHead.updatedAt,
+                content:
+                  activeHead.forkReason ||
+                  `Continued session on ${activeHead.ownerDeviceId} via ${activeHead.harness}.`,
+              },
+              {
+                id: `turn-${requestedHeadId}-2`,
+                sequence: activeHead.turnCount,
+                role: "assistant",
+                sourceHarness: activeHead.harness,
+                sourceDevice: activeHead.ownerDeviceId,
+                createdAt: activeHead.updatedAt,
+                content: activeHead.nativeMirrorRedacted
+                  ? "Completed parallel branch updates. [REDACTED:AWS_SECRET_ACCESS_KEY:9f2a10c4] Binary mirror stripped per DLP policy."
+                  : `Fork head ${activeHead.headId} synced via Per-Writer WAL (${activeHead.turnCount} turns, zero merge conflicts).`,
+              },
+            ];
+          }
+        }
+        return out as T;
       }
       const match = s.sessionsData.sessions.find(
         (sess) => sess.projectFingerprint === fp && sess.meta.slug === slug,
@@ -430,6 +474,12 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       if (match) {
         return clone({
           projectFingerprint: fp,
+          sessionId: match.sessionId,
+          activeHeadId: requestedHeadId ?? match.heads?.[0]?.headId,
+          heads: match.heads,
+          dlpAuditEvents: match.sessionId
+            ? s.dlpAuditEvents.filter((e) => e.sessionId === match.sessionId)
+            : [],
           meta: match.meta,
           turns: [],
           artifacts: [],
@@ -439,6 +489,346 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         } satisfies SessionDetail) as T;
       }
       throw { code: "NOT_FOUND", message: `Session not found: ${key}` };
+    }
+
+    case "hydrate_head": {
+      const sessionId = String(args.sessionId ?? "");
+      const headId = String(args.headId ?? "");
+      let foundHead: SessionHeadSummary | null = null;
+
+      for (const detail of Object.values(s.sessionDetails)) {
+        if (detail.sessionId === sessionId || !sessionId) {
+          const h = detail.heads?.find((x) => x.headId === headId);
+          if (h) {
+            h.nativeMirrorHydrated = true;
+            foundHead = h;
+          }
+        }
+      }
+      for (const sess of s.sessionsData.sessions) {
+        if (sess.sessionId === sessionId || !sessionId) {
+          const h = sess.heads?.find((x) => x.headId === headId);
+          if (h) {
+            h.nativeMirrorHydrated = true;
+            foundHead = h;
+          }
+          if (sess.heads) {
+            sess.hasUnhydratedMirror = sess.heads.some(
+              (x) => x.hasNativeMirror && !x.nativeMirrorHydrated && !x.nativeMirrorRedacted,
+            );
+          }
+        }
+      }
+      if (!foundHead) {
+        throw { code: "NOT_FOUND", message: `Session head not found: ${headId}` };
+      }
+      return {
+        sessionId: foundHead.sessionId,
+        headId: foundHead.headId,
+        chunksDownloaded: 18,
+        bytesDownloaded: 2_845_120,
+        hydrated: true,
+      } satisfies HydrateHeadResult as T;
+    }
+
+    case "synthesize_heads": {
+      const sessionId = String(args.sessionId ?? "");
+      const sourceHeadIds = Array.isArray(args.sourceHeadIds)
+        ? args.sourceHeadIds.map(String)
+        : [];
+      if (sourceHeadIds.length < 2) {
+        throw {
+          code: "INVALID_INPUT",
+          message: "Select at least two heads to synthesize.",
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const shortId = randomShortHex();
+      const newHeadId = `head-synth-${shortId}`;
+      const turnHash = `turn-synth-${shortId}a1b2c3`;
+      const snapshotHash = `snap-synth-${shortId}d4e5f6`;
+      const targetHarness = (args.targetHarness as HarnessType | undefined) ?? "antigravity";
+      const summaryText =
+        typeof args.summary === "string" && args.summary.trim()
+          ? args.summary.trim()
+          : `Synthesized ${sourceHeadIds.length} concurrent heads (${sourceHeadIds.join(", ")}) into a unified continuation head.`;
+
+      const newHead: SessionHeadSummary = {
+        headId: newHeadId,
+        sessionId,
+        ownerDeviceId: s.config.deviceName,
+        harness: targetHarness,
+        headSnapshotHash: snapshotHash,
+        tipTurnHash: turnHash,
+        forkedFromHeadId: sourceHeadIds[0],
+        forkReason: `Synthesized ${sourceHeadIds.length} heads`,
+        status: "active",
+        turnCount: 1,
+        artifactCount: 0,
+        hasNativeMirror: false,
+        nativeMirrorHydrated: true,
+        nativeMirrorRedacted: false,
+        lastTurnAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      for (const detail of Object.values(s.sessionDetails)) {
+        if (detail.sessionId === sessionId) {
+          detail.heads = detail.heads ?? [];
+          for (const h of detail.heads) {
+            if (sourceHeadIds.includes(h.headId)) {
+              h.status = "synthesized";
+            }
+          }
+          detail.heads.unshift(clone(newHead));
+          detail.activeHeadId = newHeadId;
+          detail.turns.push({
+            id: turnHash,
+            sequence: detail.turns.length + 1,
+            role: "system",
+            type: "checkpoint",
+            sourceHarness: targetHarness,
+            sourceDevice: s.config.deviceName,
+            createdAt: nowIso,
+            content: summaryText,
+          });
+        }
+      }
+      for (const sess of s.sessionsData.sessions) {
+        if (sess.sessionId === sessionId) {
+          sess.heads = sess.heads ?? [];
+          for (const h of sess.heads) {
+            if (sourceHeadIds.includes(h.headId)) {
+              h.status = "synthesized";
+            }
+          }
+          sess.heads.unshift(clone(newHead));
+          sess.headCount = sess.heads.length;
+          sess.turnCount += 1;
+          sess.lastTurnAt = nowIso;
+        }
+      }
+
+      return {
+        sessionId,
+        newHeadId,
+        turnHash,
+        snapshotHash,
+      } satisfies SynthesizeHeadsResult as T;
+    }
+
+    case "search_sessions": {
+      const rawQuery = String(args.query ?? "").trim();
+      const q = rawQuery.toLowerCase();
+      const harnessFilter =
+        typeof args.harness === "string" && args.harness ? args.harness : null;
+      const projectFilter =
+        typeof args.projectFingerprint === "string" && args.projectFingerprint
+          ? args.projectFingerprint
+          : null;
+      const limit = typeof args.limit === "number" ? args.limit : 30;
+      if (!q) {
+        return {
+          query: rawQuery,
+          durationMs: 1,
+          sessionHits: [],
+          turnHits: [],
+        } satisfies SearchSessionsResult as T;
+      }
+
+      const sessionHits: SearchSessionsResult["sessionHits"] = [];
+      const turnHits: SearchSessionsResult["turnHits"] = [];
+
+      for (const sess of s.sessionsData.sessions) {
+        if (harnessFilter && sess.meta.sourceHarness !== harnessFilter) continue;
+        if (projectFilter && sess.projectFingerprint !== projectFilter) continue;
+
+        const key = `${sess.projectFingerprint}/${sess.meta.slug}`;
+        const detail = s.sessionDetails[key];
+        const sid = sess.sessionId ?? sess.meta.id;
+        const hay = `${sess.meta.title} ${sess.meta.slug} ${sess.projectName} ${detail?.context ?? ""} ${(sess.meta.tags ?? []).join(" ")}`.toLowerCase();
+
+        let matchedTurnSnippet: string | null = null;
+        if (detail) {
+          for (const turn of detail.turns) {
+            if (turn.content.toLowerCase().includes(q)) {
+              const idx = turn.content.toLowerCase().indexOf(q);
+              const start = Math.max(0, idx - 24);
+              const snippet = turn.content.slice(start, start + 120);
+              if (!matchedTurnSnippet) matchedTurnSnippet = snippet;
+              if (turnHits.length < limit) {
+                turnHits.push({
+                  turnHash: turn.id,
+                  sessionId: sid,
+                  role: turn.role,
+                  snippet,
+                  createdAt: turn.createdAt,
+                });
+              }
+            }
+          }
+        }
+
+        if (hay.includes(q) || matchedTurnSnippet) {
+          if (sessionHits.length < limit) {
+            sessionHits.push({
+              sessionId: sid,
+              projectFingerprint: sess.projectFingerprint,
+              title: sess.meta.title,
+              displaySlug: sess.meta.slug,
+              snippet: matchedTurnSnippet || detail?.context?.slice(0, 120) || sess.meta.title,
+            });
+          }
+        }
+      }
+
+      return {
+        query: rawQuery,
+        durationMs: 2,
+        sessionHits,
+        turnHits,
+      } satisfies SearchSessionsResult as T;
+    }
+
+    case "get_dlp_audit": {
+      const sessionId =
+        typeof args.sessionId === "string" && args.sessionId.trim()
+          ? args.sessionId.trim()
+          : null;
+      const headId =
+        typeof args.headId === "string" && args.headId.trim() ? args.headId.trim() : null;
+      const limit = typeof args.limit === "number" ? args.limit : 100;
+      const filtered = s.dlpAuditEvents.filter((evt) => {
+        if (sessionId && evt.sessionId !== sessionId) return false;
+        if (headId && evt.headId !== headId) return false;
+        return true;
+      });
+      return clone(filtered.slice(0, limit)) as T;
+    }
+
+    case "get_v1_migration_status":
+      return clone(s.migrationStatus) as T;
+
+    case "run_v1_migration": {
+      const nowIso = new Date().toISOString();
+      const report: V1MigrationReport = {
+        projectsMigrated: s.sessionsData.projects.length,
+        sessionsMigrated: s.sessionsData.sessions.length,
+        headsMigrated: s.sessionsData.sessions.reduce(
+          (acc, sess) => acc + (sess.headCount ?? sess.heads?.length ?? 1),
+          0,
+        ),
+        turnsMigrated: s.sessionsData.sessions.reduce((acc, sess) => acc + sess.turnCount, 0),
+        artifactsMigrated: s.sessionsData.sessions.reduce(
+          (acc, sess) => acc + sess.artifactCount,
+          0,
+        ),
+        missingBlobsCount: 0,
+        v1Untouched: true,
+        migratedAt: nowIso,
+      };
+      s.migrationStatus.migrated = true;
+      s.migrationStatus.report = report;
+      s.bootstrap.v2Migrated = true;
+      s.bootstrap.migrationPromptNeeded = false;
+      return clone(report) as T;
+    }
+
+    case "export_git_layout": {
+      const outDir = String(args.outDir ?? "/Users/dev/huma-git-export");
+      const targetSessionId =
+        typeof args.sessionId === "string" && args.sessionId.trim() ? args.sessionId.trim() : null;
+      const matchedSessions = targetSessionId
+        ? s.sessionsData.sessions.filter(
+            (sess) => sess.sessionId === targetSessionId || sess.meta.id === targetSessionId,
+          )
+        : s.sessionsData.sessions;
+      return {
+        outDir,
+        projectsExported: targetSessionId ? Math.min(1, matchedSessions.length) : s.sessionsData.projects.length,
+        sessionsExported: matchedSessions.length,
+        headsExported: matchedSessions.reduce(
+          (acc, sess) => acc + (sess.headCount ?? sess.heads?.length ?? 1),
+          0,
+        ),
+        turnsExported: matchedSessions.reduce((acc, sess) => acc + sess.turnCount, 0),
+        artifactsExported: matchedSessions.reduce((acc, sess) => acc + sess.artifactCount, 0),
+        skippedUnhydrated: matchedSessions.filter((sess) => sess.hasUnhydratedMirror).length,
+      } satisfies ExportGitLayoutResult as T;
+    }
+
+    case "compact_remote": {
+      const targetName =
+        (typeof args.remoteName === "string" && args.remoteName.trim()) ||
+        s.config.defaultRemote ||
+        s.remotes[0]?.name ||
+        "origin";
+      const dryRun = Boolean(args.dryRun);
+      const q = s.remoteQuotas[targetName];
+      const walCount = q?.walCount ?? 12;
+      const walSegmentsCompacted = Math.max(0, walCount - 1);
+      const eventsCompacted = walSegmentsCompacted * 9;
+      const bytesWritten = walSegmentsCompacted > 0 ? 48_200 : 0;
+      const epochId =
+        walSegmentsCompacted > 0
+          ? `${String((q?.epochCount ?? 2) + 1).padStart(16, "0")}-${randomShortHex()}`
+          : null;
+
+      if (!dryRun && q && walSegmentsCompacted > 0) {
+        q.epochCount = (q.epochCount ?? 2) + 1;
+        q.epochsBytes = (q.epochsBytes ?? 18_000) + bytesWritten;
+        q.walCount = 1;
+      }
+      return {
+        dryRun,
+        epochId,
+        walSegmentsCompacted,
+        eventsCompacted,
+        bytesWritten,
+      } satisfies CompactRemoteResult as T;
+    }
+
+    case "gc_remote": {
+      const targetName =
+        (typeof args.remoteName === "string" && args.remoteName.trim()) ||
+        s.config.defaultRemote ||
+        s.remotes[0]?.name ||
+        "origin";
+      const dryRun = Boolean(args.dryRun);
+      const pruneOldWals = args.pruneOldWals !== false;
+      const pruneOrphanChunks = args.pruneOrphanChunks !== false;
+      const graceDays = typeof args.graceDays === "number" ? args.graceDays : 7;
+      const q = s.remoteQuotas[targetName];
+
+      const walsDeleted = pruneOldWals ? Math.max(0, (q?.supersededBundleCount ?? 4)) : 0;
+      const chunksDeleted = pruneOrphanChunks ? Math.max(0, (q?.orphanBlobCount ?? 3)) : 0;
+      const walBytes = pruneOldWals ? (q?.supersededBundlesBytes ?? 42_000_000) : 0;
+      const chunkBytes = pruneOrphanChunks ? (q?.orphanBlobsBytes ?? 55_200_000) : 0;
+      const bytesReclaimed = walBytes + chunkBytes;
+      const skippedWithinGrace = graceDays >= 7 ? 3 : 1;
+
+      if (!dryRun && q && bytesReclaimed > 0) {
+        q.totalUsedBytes = Math.max(q.manifestBytes, q.totalUsedBytes - bytesReclaimed);
+        if (pruneOldWals) {
+          q.walsBytes = Math.max(0, (q.walsBytes ?? 0) - walBytes);
+          q.supersededBundlesBytes = 0;
+          q.supersededBundleCount = 0;
+        }
+        if (pruneOrphanChunks) {
+          q.chunksBytes = Math.max(0, (q.chunksBytes ?? 0) - chunkBytes);
+          q.orphanBlobsBytes = 0;
+          q.orphanBlobCount = 0;
+        }
+        q.reclaimableBytes = Math.max(0, q.reclaimableBytes - bytesReclaimed);
+      }
+
+      return {
+        dryRun,
+        walsDeleted,
+        chunksDeleted,
+        bytesReclaimed,
+        skippedWithinGrace,
+      } satisfies GcRemoteResult as T;
     }
 
     case "snapshot_now": {
@@ -688,23 +1078,24 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
 
     case "checkout_session": {
       const slug = String(args.sessionSlug ?? args.target ?? "session");
+      const headId = typeof args.headId === "string" && args.headId ? args.headId : null;
       const mode = String(args.mode ?? "native");
       const to = String(args.to ?? "antigravity");
+      const targetConv =
+        typeof args.targetConversationId === "string" && args.targetConversationId
+          ? args.targetConversationId
+          : slug;
       return {
         kind: "session_restored",
         restore: {
           harness: to,
           mode,
-          launchCommand:
-            mode === "handoff"
-              ? `open ~/.huma/handoffs/${slug}.md`
-              : `huma checkout ${slug} --mode ${mode}`,
           instructions:
             mode === "native" && to === "antigravity"
-              ? "Restored SQLite & protobuf sidebar index. Reopen Antigravity Desktop to resume."
-              : `Restored ${slug} (${mode}).`,
-          handoffPath: mode === "handoff" ? `~/.huma/handoffs/${slug}.md` : undefined,
-          restoredFiles: [`conversations/${slug}.db`],
+              ? `Restored ${headId ? `head ${headId} ` : ""}directly in-process (SQLite & sidebar index). Reopen Antigravity Desktop to resume.`
+              : `Restored ${slug}${headId ? ` (${headId})` : ""} via ${mode} mode.`,
+          handoffPath: mode === "handoff" ? `~/.huma/v2/handoffs/${targetConv}.md` : undefined,
+          restoredFiles: [`conversations/${targetConv}.db`],
         },
       } satisfies CheckoutResult as T;
     }
@@ -1038,6 +1429,14 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         endpoint: req.endpoint || undefined,
         region: req.region || undefined,
         accountId: req.accountId || undefined,
+        hydrationMode: req.hydrationMode ?? prev?.hydrationMode ?? "on-demand",
+        encTier:
+          req.encTier ??
+          (hasEncryption
+            ? "e2ee-passphrase"
+            : req.provider === "huma-server"
+              ? "enterprise-kms"
+              : prev?.encTier ?? "none"),
         quota: req.quota ?? prev?.quota,
         hasStoredCredentials: hasNewCreds || Boolean(prev?.hasStoredCredentials),
         hasEncryptionPassphrase: hasEncryption,
@@ -1802,7 +2201,6 @@ export const humaApi = {
     invokeCommand<HumaConfig>("set_harness_enabled", { harness, enabled }),
   setupAntigravitySkill: (uninstall = false) =>
     invokeCommand<SetupAntigravitySkillResult>("setup_antigravity_skill", { uninstall }),
-  installBundledCli: () => invokeCommand<InstallBundledCliResult>("install_bundled_cli"),
 
   // 3.2 Daemon & Autostart
   getDaemonStatus: () => invokeCommand<DaemonStatusReport>("get_daemon_status"),
@@ -1833,8 +2231,27 @@ export const humaApi = {
   getSessionDetail: (args: {
     projectFingerprint: string;
     sessionSlug: string;
+    sessionId?: string;
+    headId?: string;
     refName?: string;
   }) => invokeCommand<SessionDetail>("get_session_detail", args),
+  hydrateHead: (args: { sessionId: string; headId: string; remoteName?: string }) =>
+    invokeCommand<HydrateHeadResult>("hydrate_head", args),
+  synthesizeHeads: (args: {
+    sessionId: string;
+    sourceHeadIds: string[];
+    title?: string;
+    summary?: string;
+    targetHarness?: HarnessType;
+  }) => invokeCommand<SynthesizeHeadsResult>("synthesize_heads", args),
+  searchSessions: (args: {
+    query: string;
+    projectFingerprint?: string;
+    harness?: HarnessType;
+    limit?: number;
+  }) => invokeCommand<SearchSessionsResult>("search_sessions", args),
+  getDlpAudit: (args?: { sessionId?: string; headId?: string; limit?: number }) =>
+    invokeCommand<DlpAuditEvent[]>("get_dlp_audit", args),
   snapshotNow: (args?: {
     message?: string;
     all?: boolean;
@@ -1848,6 +2265,9 @@ export const humaApi = {
     target: string;
     projectFingerprint?: string;
     sessionSlug?: string;
+    sessionId?: string;
+    headId?: string;
+    targetConversationId?: string;
     to?: HarnessType | "handoff";
     mode?: "auto" | "native" | "conversation-service" | "handoff" | "agy-cli";
     force?: boolean;
@@ -1953,7 +2373,31 @@ export const humaApi = {
       keepBundles: args?.keepBundles,
       targetPercent: args?.targetPercent,
     }),
+  compactRemote: (args?: {
+    remoteName?: string;
+    dryRun?: boolean;
+    minWalSegments?: number;
+  }) => invokeCommand<CompactRemoteResult>("compact_remote", args),
+  gcRemote: (args?: {
+    remoteName?: string;
+    dryRun?: boolean;
+    graceDays?: number;
+    pruneOldWals?: boolean;
+    pruneOrphanChunks?: boolean;
+  }) => invokeCommand<GcRemoteResult>("gc_remote", args),
   checkToolAvailability: () => invokeCommand<ToolAvailability>("check_tool_availability"),
+
+  // 3.5b v1 -> v2 Migration & Git Layout Export
+  getV1MigrationStatus: () =>
+    invokeCommand<V1MigrationStatus>("get_v1_migration_status"),
+  runV1Migration: (args?: { passphrase?: string; overwrite?: boolean }) =>
+    invokeCommand<V1MigrationReport>("run_v1_migration", args),
+  exportGitLayout: (args: {
+    outDir: string;
+    projectFingerprint?: string;
+    sessionId?: string;
+    includeArchived?: boolean;
+  }) => invokeCommand<ExportGitLayoutResult>("export_git_layout", args),
 
   // 3.6 Updates & System Utilities
   updateGetState: () => invokeCommand<DesktopUpdateState>("update_get_state"),

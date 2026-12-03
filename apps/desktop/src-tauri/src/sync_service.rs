@@ -1,0 +1,1449 @@
+//! In-Process Tokio Tray Sync Service (replaces legacy detached PID/SIGUSR1 `daemon.rs`, ADR-3).
+//!
+//! Runs inside the single Huma Desktop process with:
+//! - TCC-guarded `notify` filesystem watcher on detected enabled harness directories
+//! - Debounce + periodic poll interval + macOS HID idle detection (`ioreg -c IOHIDSystem`)
+//! - `eco` / `balanced` / `fast` resource-profile pacing
+//! - Structured log writer (`~/.huma/v2/sync.log`)
+//! - Push notifications on every state transition (`daemon:state-changed`)
+//! - Graceful shutdown & legacy external v1 daemon PID cleanup
+
+use crate::config::{
+    load_desktop_prefs, now_iso_string, read_json_object, read_resource_profile,
+    save_desktop_prefs,
+};
+use crate::engine::{IngestSessionsParams, V2Engine};
+use crate::error::{strip_ansi_escapes, IpcError, IpcResult};
+use crate::paths::{user_home_dir, HumaPaths};
+use crate::permissions::is_protected_or_symlink_to_protected;
+use crate::remotes::ModeBSseFingerprint;
+use crate::types::{
+    DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse,
+    DaemonSyncNowResponse,
+};
+use huma_core::model::SnapshotKind;
+use huma_storage::mode_b::{ModeBServerCatalog, ModeBSseEvent};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde_json::{json, Value};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, watch, RwLock};
+use uuid::Uuid;
+
+const MAX_SYNC_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rolling cap
+const SSE_PULL_DEBOUNCE: Duration = Duration::from_millis(200);
+const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+pub type StateChangeCallback = Arc<dyn Fn(DaemonStatusReport) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct SyncServiceOptions {
+    pub interval_seconds: u64,
+    pub idle_seconds: u64,
+    pub remote_name: Option<String>,
+    pub auto_push: bool,
+    pub resource_profile: String,
+}
+
+impl SyncServiceOptions {
+    pub fn from_config(paths: &HumaPaths) -> Self {
+        let root = paths
+            .config_path
+            .is_file()
+            .then(|| read_json_object(&paths.config_path).ok())
+            .flatten()
+            .unwrap_or_default();
+
+        let resource_profile = read_resource_profile(paths).to_string();
+        let default_interval = match resource_profile.as_str() {
+            "eco" => 600,
+            "fast" => 60,
+            _ => 300,
+        };
+        let default_idle = match resource_profile.as_str() {
+            "eco" => 240,
+            "fast" => 30,
+            _ => 180,
+        };
+
+        let interval_seconds = root
+            .get("intervalSeconds")
+            .and_then(Value::as_u64)
+            .filter(|&v| v > 0)
+            .unwrap_or(default_interval);
+        let idle_seconds = root
+            .get("idleSeconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(default_idle);
+        let remote_name = root
+            .get("defaultRemote")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let auto_push = root
+            .get("autoSync")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        Self {
+            interval_seconds,
+            idle_seconds,
+            remote_name,
+            auto_push,
+            resource_profile,
+        }
+    }
+
+    pub fn effective_interval(&self) -> Duration {
+        let secs = match self.resource_profile.as_str() {
+            "eco" => self.interval_seconds.max(120),
+            "fast" => self.interval_seconds.clamp(15, 300),
+            _ => self.interval_seconds.max(30),
+        };
+        Duration::from_secs(secs)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InnerState {
+    running: bool,
+    paused: bool,
+    phase: String,
+    started_at: Option<String>,
+    stopped_at: Option<String>,
+    options: SyncServiceOptions,
+    total_ticks: u64,
+    total_commits: u64,
+    total_syncs: u64,
+    last_tick_at: Option<String>,
+    last_sync: Option<Value>,
+    last_error: Option<String>,
+    pending_upload: bool,
+    pending_upload_commits: u64,
+    last_activity_at: Option<String>,
+    last_upload_at: Option<String>,
+    tracked_sessions_count: u64,
+    last_sync_now_nonce: Option<String>,
+    sse_active: bool,
+}
+
+impl InnerState {
+    fn new(paths: &HumaPaths) -> Self {
+        Self {
+            running: false,
+            paused: false,
+            phase: "idle".to_string(),
+            started_at: None,
+            stopped_at: None,
+            options: SyncServiceOptions::from_config(paths),
+            total_ticks: 0,
+            total_commits: 0,
+            total_syncs: 0,
+            last_tick_at: None,
+            last_sync: None,
+            last_error: None,
+            pending_upload: false,
+            pending_upload_commits: 0,
+            last_activity_at: None,
+            last_upload_at: None,
+            tracked_sessions_count: 0,
+            last_sync_now_nonce: None,
+            sse_active: false,
+        }
+    }
+
+    fn to_daemon_state_json(&self) -> Value {
+        let pid = if self.running {
+            Some(std::process::id())
+        } else {
+            None
+        };
+        json!({
+            "status": if self.running { "running" } else { "stopped" },
+            "pid": pid,
+            "startedAt": self.started_at,
+            "stoppedAt": self.stopped_at,
+            "intervalMs": self.options.interval_seconds.saturating_mul(1000),
+            "remoteName": self.options.remote_name,
+            "autoPush": self.options.auto_push,
+            "totalTicks": self.total_ticks,
+            "totalCommits": self.total_commits,
+            "totalSyncs": self.total_syncs,
+            "lastTickAt": self.last_tick_at,
+            "lastSync": self.last_sync,
+            "lastError": self.last_error,
+            "phase": self.phase,
+            "paused": self.paused,
+            "idleSeconds": self.options.idle_seconds,
+            "pendingUpload": self.pending_upload,
+            "pendingUploadCommits": self.pending_upload_commits,
+            "lastActivityAt": self.last_activity_at,
+            "lastUploadAt": self.last_upload_at,
+            "trackedSessionsCount": self.tracked_sessions_count,
+            "lastSyncNowNonce": self.last_sync_now_nonce,
+            "sseActive": self.sse_active,
+        })
+    }
+
+    fn to_status_report(&self, paths: &HumaPaths) -> DaemonStatusReport {
+        DaemonStatusReport {
+            running: self.running,
+            stale_pid_cleaned: false,
+            pid: if self.running {
+                Some(std::process::id())
+            } else {
+                None
+            },
+            state: Some(self.to_daemon_state_json()),
+            log_path: paths.v2_sync_log_path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+enum ControlMsg {
+    ReloadConfig(SyncServiceOptions),
+    SetPaused(bool),
+    FsChanged,
+    SseRemoteEvent {
+        remote_name: String,
+        event: ModeBSseEvent,
+    },
+    SyncNow {
+        remote_name: Option<String>,
+        auto_push: Option<bool>,
+        reply: oneshot::Sender<IpcResult<DaemonSyncNowResponse>>,
+    },
+    Stop(oneshot::Sender<()>),
+}
+
+struct SseListenerHandle {
+    fingerprint: ModeBSseFingerprint,
+    cancel_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SseListenerHandle {
+    fn drop(&mut self) {
+        let _ = self.cancel_tx.send(true);
+        self.task.abort();
+    }
+}
+
+struct RunningHandle {
+    tx: mpsc::Sender<ControlMsg>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// In-process background tray sync service backed by a single Tokio task + TCC-safe `notify` watcher.
+pub struct SyncService {
+    paths: HumaPaths,
+    engine: Arc<V2Engine>,
+    state: Arc<RwLock<InnerState>>,
+    handle: tokio::sync::Mutex<Option<RunningHandle>>,
+    on_state_change: Mutex<Option<StateChangeCallback>>,
+}
+
+impl SyncService {
+    pub fn new(paths: HumaPaths, engine: Arc<V2Engine>) -> Self {
+        let initial = InnerState::new(&paths);
+        Self {
+            paths,
+            engine,
+            state: Arc::new(RwLock::new(initial)),
+            handle: tokio::sync::Mutex::new(None),
+            on_state_change: Mutex::new(None),
+        }
+    }
+
+    /// Registers a state-change listener (used by `lib.rs` to emit `daemon:state-changed` and refresh tray).
+    pub fn set_state_change_callback(&self, cb: StateChangeCallback) {
+        if let Ok(mut guard) = self.on_state_change.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    fn notify_state_changed(&self, report: DaemonStatusReport) {
+        if let Ok(guard) = self.on_state_change.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(report);
+            }
+        }
+    }
+
+    /// Returns current in-process status synchronously (async-safe via `RwLock`).
+    pub async fn status(&self) -> DaemonStatusReport {
+        let guard = self.state.read().await;
+        guard.to_status_report(&self.paths)
+    }
+
+    /// Non-blocking snapshot for synchronous call sites (tray initialization, uninstall preview).
+    pub fn status_blocking(&self) -> DaemonStatusReport {
+        match self.state.try_read() {
+            Ok(guard) => guard.to_status_report(&self.paths),
+            Err(_) => DaemonStatusReport {
+                running: false,
+                stale_pid_cleaned: false,
+                pid: None,
+                state: None,
+                log_path: self.paths.v2_sync_log_path.to_string_lossy().into_owned(),
+            },
+        }
+    }
+
+    /// Starts the in-process Tokio sync loop (idempotent if already running).
+    pub async fn start(
+        self: &Arc<Self>,
+        interval_seconds: Option<f64>,
+        idle_seconds: Option<f64>,
+        remote_name: Option<String>,
+        auto_push: Option<bool>,
+    ) -> IpcResult<DaemonStatusReport> {
+        if !self.paths.is_initialized() {
+            return Err(IpcError::not_initialized(
+                &self.paths.home.to_string_lossy(),
+            ));
+        }
+
+        // Clear explicit user-stopped preference
+        let mut prefs = load_desktop_prefs(&self.paths);
+        if prefs.daemon_user_stopped {
+            prefs.daemon_user_stopped = false;
+            let _ = save_desktop_prefs(&self.paths, &prefs);
+        }
+
+        let mut opts = SyncServiceOptions::from_config(&self.paths);
+        if let Some(iv) = interval_seconds {
+            if iv.is_finite() && iv >= 1.0 {
+                opts.interval_seconds = iv.round() as u64;
+            }
+        }
+        if let Some(id) = idle_seconds {
+            if id.is_finite() && id >= 0.0 {
+                opts.idle_seconds = id.round() as u64;
+            }
+        }
+        if let Some(remote) = remote_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            opts.remote_name = Some(crate::paths::validate_remote_name(remote)?);
+        }
+        if let Some(ap) = auto_push {
+            opts.auto_push = ap;
+        }
+
+        let mut handle_guard = self.handle.lock().await;
+        if let Some(existing) = handle_guard.as_ref() {
+            if !existing.task.is_finished() {
+                {
+                    let mut st = self.state.write().await;
+                    st.options = opts.clone();
+                    st.paused = false;
+                    st.phase = "watching".to_string();
+                }
+                let _ = existing.tx.send(ControlMsg::ReloadConfig(opts)).await;
+                let report = self.status().await;
+                self.notify_state_changed(report.clone());
+                return Ok(report);
+            }
+        }
+
+        // Stop any stale external v1 daemon PID cleanly before starting in-process service
+        stop_legacy_v1_daemon_if_present(&self.paths);
+
+        let now = now_iso_string();
+        let tracked_count = self
+            .engine
+            .open_store()
+            .ok()
+            .and_then(|(db, _, _)| db.count_sessions(None).ok())
+            .unwrap_or(0);
+
+        {
+            let mut st = self.state.write().await;
+            st.running = true;
+            st.paused = false;
+            st.phase = "watching".to_string();
+            st.started_at = Some(now);
+            st.stopped_at = None;
+            st.options = opts.clone();
+            st.last_error = None;
+            st.tracked_sessions_count = tracked_count;
+        }
+
+        append_sync_log(
+            &self.paths.v2_sync_log_path,
+            &format!(
+                "[service] started in-process v2 sync service (profile={}, interval={}s, idle={}s, remote={})",
+                opts.resource_profile,
+                opts.interval_seconds,
+                opts.idle_seconds,
+                opts.remote_name.as_deref().unwrap_or("local-only")
+            ),
+        );
+
+        let (tx, rx) = mpsc::channel::<ControlMsg>(64);
+        let svc = Arc::clone(self);
+        let tx_for_watcher = tx.clone();
+        let task = tokio::spawn(async move {
+            svc.run_loop(rx, tx_for_watcher, opts).await;
+        });
+
+        *handle_guard = Some(RunningHandle { tx, task });
+        drop(handle_guard);
+
+        let report = self.status().await;
+        self.notify_state_changed(report.clone());
+        Ok(report)
+    }
+
+    /// Gracefully stops and flushes the in-process Tokio sync loop.
+    pub async fn stop(&self, mark_user_stopped: bool) -> IpcResult<DaemonStopResponse> {
+        if mark_user_stopped {
+            let mut prefs = load_desktop_prefs(&self.paths);
+            prefs.daemon_user_stopped = true;
+            let _ = save_desktop_prefs(&self.paths, &prefs);
+        }
+
+        // Also clean up any legacy v1 external daemon process if still alive
+        stop_legacy_v1_daemon_if_present(&self.paths);
+
+        let existing = {
+            let mut guard = self.handle.lock().await;
+            guard.take()
+        };
+
+        let was_running = if let Some(h) = existing {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            let _ = h.tx.send(ControlMsg::Stop(ack_tx)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), ack_rx).await;
+            if !h.task.is_finished() {
+                h.task.abort();
+            }
+            true
+        } else {
+            self.state.read().await.running
+        };
+
+        {
+            let mut st = self.state.write().await;
+            st.running = false;
+            st.paused = false;
+            st.sse_active = false;
+            st.phase = "idle".to_string();
+            st.stopped_at = Some(now_iso_string());
+        }
+
+        if was_running {
+            append_sync_log(
+                &self.paths.v2_sync_log_path,
+                "[service] stopped in-process v2 sync service cleanly",
+            );
+        }
+
+        let report = self.status().await;
+        self.notify_state_changed(report);
+
+        Ok(DaemonStopResponse {
+            stopped: true,
+            was_running,
+            pid: if was_running {
+                Some(std::process::id())
+            } else {
+                None
+            },
+        })
+    }
+
+    pub async fn pause(&self) -> IpcResult<DaemonControlResponse> {
+        let report = {
+            let mut st = self.state.write().await;
+            st.paused = true;
+            st.sse_active = false;
+            if st.running {
+                st.phase = "paused".to_string();
+            }
+            st.to_status_report(&self.paths)
+        };
+        {
+            let guard = self.handle.lock().await;
+            if let Some(h) = guard.as_ref() {
+                let _ = h.tx.send(ControlMsg::SetPaused(true)).await;
+            }
+        }
+        append_sync_log(&self.paths.v2_sync_log_path, "[service] auto-sync paused");
+        self.notify_state_changed(report.clone());
+        Ok(DaemonControlResponse {
+            running: report.running,
+            pid: report.pid,
+            paused: true,
+            state: report.state,
+        })
+    }
+
+    pub async fn resume(&self) -> IpcResult<DaemonControlResponse> {
+        let report = {
+            let mut st = self.state.write().await;
+            st.paused = false;
+            if st.running {
+                st.phase = "watching".to_string();
+            }
+            st.to_status_report(&self.paths)
+        };
+        {
+            let guard = self.handle.lock().await;
+            if let Some(h) = guard.as_ref() {
+                let _ = h.tx.send(ControlMsg::SetPaused(false)).await;
+            }
+        }
+        append_sync_log(&self.paths.v2_sync_log_path, "[service] auto-sync resumed");
+        self.notify_state_changed(report.clone());
+        Ok(DaemonControlResponse {
+            running: report.running,
+            pid: report.pid,
+            paused: false,
+            state: report.state,
+        })
+    }
+
+    /// Returns `true` when the Mode B SSE live-notification child task is active.
+    pub async fn is_sse_active(&self) -> bool {
+        self.state.read().await.sse_active
+    }
+
+    /// Reloads runtime options (`resourceProfile`, `idleSeconds`, `intervalSeconds`, `autoSync`, `defaultRemote`).
+    pub async fn reload_config_from_disk(&self) {
+        let opts = SyncServiceOptions::from_config(&self.paths);
+        {
+            let mut st = self.state.write().await;
+            st.options = opts.clone();
+        }
+        let guard = self.handle.lock().await;
+        if let Some(h) = guard.as_ref() {
+            let _ = h.tx.send(ControlMsg::ReloadConfig(opts)).await;
+        }
+        let report = self.status().await;
+        self.notify_state_changed(report);
+    }
+
+    /// Triggers an immediate sync cycle (ingest + optional Mode A bidirectional remote sync).
+    pub async fn sync_now(
+        self: &Arc<Self>,
+        remote_name: Option<String>,
+        auto_push: Option<bool>,
+    ) -> IpcResult<DaemonSyncNowResponse> {
+        if !self.paths.is_initialized() {
+            return Err(IpcError::not_initialized(
+                &self.paths.home.to_string_lossy(),
+            ));
+        }
+
+        let validated_remote = match remote_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(r) => Some(crate::paths::validate_remote_name(r)?),
+            None => None,
+        };
+
+        // Route through active service loop when running so ticks don't overlap
+        let tx_opt = {
+            let guard = self.handle.lock().await;
+            guard
+                .as_ref()
+                .filter(|h| !h.task.is_finished())
+                .map(|h| h.tx.clone())
+        };
+
+        if let Some(tx) = tx_opt {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(ControlMsg::SyncNow {
+                    remote_name: validated_remote.clone(),
+                    auto_push,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                if let Ok(res) = reply_rx.await {
+                    return res;
+                }
+            }
+        }
+
+        // Direct in-process sync when background service is stopped
+        self.execute_sync_cycle(validated_remote, auto_push, "direct", true)
+            .await
+    }
+
+    pub fn read_logs_sync(&self, tail_lines: usize) -> DaemonLogsResponse {
+        read_sync_logs_sync(&self.paths, tail_lines)
+    }
+
+    async fn run_loop(
+        self: Arc<Self>,
+        mut rx: mpsc::Receiver<ControlMsg>,
+        tx_self: mpsc::Sender<ControlMsg>,
+        mut opts: SyncServiceOptions,
+    ) {
+        // Best-effort TCC-safe filesystem watcher across detected enabled harness directories
+        let _watcher = self.build_tcc_safe_watcher(tx_self.clone()).await;
+
+        // Optional real-time Mode B SSE listener when default remote is `"huma-server"` & autoSync is enabled
+        let mut sse_listener: Option<SseListenerHandle> = None;
+        let mut sse_pull_deadline: Option<Instant> = None;
+        let mut sse_pending_remote: Option<String> = None;
+        self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener)
+            .await;
+
+        let mut poll_interval = tokio::time::interval(opts.effective_interval());
+        poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate zero tick so startup stays instantaneous
+        poll_interval.tick().await;
+
+        let mut debounce_check = tokio::time::interval(Duration::from_secs(5));
+        debounce_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut dirty_since: Option<Instant> = None;
+
+        loop {
+            tokio::select! {
+                Some(msg) = rx.recv() => {
+                    match msg {
+                        ControlMsg::ReloadConfig(new_opts) => {
+                            opts = new_opts;
+                            poll_interval = tokio::time::interval(opts.effective_interval());
+                            poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            poll_interval.tick().await;
+                            sse_pull_deadline = None;
+                            sse_pending_remote = None;
+                            self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener).await;
+                            append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                &format!(
+                                    "[service] reloaded config (profile={}, interval={}s, idle={}s, remote={})",
+                                    opts.resource_profile,
+                                    opts.interval_seconds,
+                                    opts.idle_seconds,
+                                    opts.remote_name.as_deref().unwrap_or("local-only")
+                                ),
+                            );
+                        }
+                        ControlMsg::SetPaused(paused) => {
+                            if paused {
+                                sse_pull_deadline = None;
+                                sse_pending_remote = None;
+                            }
+                            self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener).await;
+                        }
+                        ControlMsg::FsChanged => {
+                            dirty_since = Some(Instant::now());
+                            let mut st = self.state.write().await;
+                            st.last_activity_at = Some(now_iso_string());
+                        }
+                        ControlMsg::SseRemoteEvent { remote_name, event } => {
+                            let paused = self.state.read().await.paused;
+                            if paused || !opts.auto_push {
+                                continue;
+                            }
+                            if self.is_sse_event_already_applied(&remote_name, &event) {
+                                continue;
+                            }
+                            sse_pending_remote = Some(remote_name);
+                            sse_pull_deadline = Some(Instant::now() + SSE_PULL_DEBOUNCE);
+                        }
+                        ControlMsg::SyncNow { remote_name, auto_push, reply } => {
+                            dirty_since = None;
+                            sse_pull_deadline = None;
+                            sse_pending_remote = None;
+                            let res = self.execute_sync_cycle(remote_name, auto_push, "daemon", true).await;
+                            let _ = reply.send(res);
+                        }
+                        ControlMsg::Stop(ack) => {
+                            drop(sse_listener.take());
+                            {
+                                let mut st = self.state.write().await;
+                                st.sse_active = false;
+                            }
+                            let _ = ack.send(());
+                            break;
+                        }
+                    }
+                }
+                _ = async {
+                    match sse_pull_deadline {
+                        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    sse_pull_deadline = None;
+                    let target_remote = sse_pending_remote.take().or_else(|| opts.remote_name.clone());
+                    let paused = self.state.read().await.paused;
+                    if !paused && opts.auto_push {
+                        if let Some(rname) = target_remote {
+                            self.execute_sse_pull(&rname).await;
+                        }
+                    }
+                }
+                _ = debounce_check.tick() => {
+                    if let Some(dirty_at) = dirty_since {
+                        let paused = self.state.read().await.paused;
+                        if paused {
+                            continue;
+                        }
+                        let fs_idle_secs = dirty_at.elapsed().as_secs();
+                        let hid_idle_secs = query_system_hid_idle_seconds().unwrap_or(fs_idle_secs);
+                        let effective_idle = fs_idle_secs.min(hid_idle_secs);
+                        let threshold = opts.idle_seconds.max(3);
+                        if effective_idle >= threshold {
+                            dirty_since = None;
+                            let _ = self.execute_sync_cycle(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
+                        }
+                    }
+                }
+                _ = poll_interval.tick() => {
+                    let paused = self.state.read().await.paused;
+                    if paused {
+                        continue;
+                    }
+                    dirty_since = None;
+                    let _ = self.execute_sync_cycle(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
+                }
+            }
+        }
+    }
+
+    fn is_sse_event_already_applied(&self, remote_name: &str, event: &ModeBSseEvent) -> bool {
+        let Ok((db, _, _)) = self.engine.open_store() else {
+            return false;
+        };
+        let project_seq = db
+            .get_sync_cursor(remote_name, "server_project", event.project_id.as_str())
+            .ok()
+            .flatten()
+            .and_then(|c| c.cursor_value.parse::<u64>().ok())
+            .unwrap_or(0);
+        project_seq >= event.server_seq
+    }
+
+    async fn reconcile_sse_listener(
+        &self,
+        opts: &SyncServiceOptions,
+        tx_ctrl: &mpsc::Sender<ControlMsg>,
+        current: &mut Option<SseListenerHandle>,
+    ) {
+        let paused = self.state.read().await.paused;
+        let desired = if paused || !opts.auto_push {
+            None
+        } else {
+            match crate::remotes::build_mode_b_sse_catalog(&self.paths, opts.remote_name.as_deref())
+            {
+                Ok(target) => target,
+                Err(err) => {
+                    append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!("[sse] unable to initialize Mode B SSE listener: {}", err.message),
+                    );
+                    None
+                }
+            }
+        };
+
+        // Keep existing SSE subscription alive if fingerprint matches and task is still running
+        if let (Some((want_fp, _)), Some(active)) = (&desired, current.as_ref()) {
+            if &active.fingerprint == want_fp && !active.task.is_finished() {
+                return;
+            }
+        }
+
+        let mut changed = false;
+        if let Some(old) = current.take() {
+            append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!(
+                    "[sse] stopped Mode B SSE listener for remote={}",
+                    old.fingerprint.remote_name
+                ),
+            );
+            drop(old);
+            changed = true;
+        }
+
+        if let Some((fp, catalog)) = desired {
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let paths = self.paths.clone();
+            let engine = Arc::clone(&self.engine);
+            let remote_name = fp.remote_name.clone();
+            let tx_clone = tx_ctrl.clone();
+            append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!(
+                    "[sse] starting Mode B SSE listener for remote={} ({})",
+                    fp.remote_name, fp.server_url
+                ),
+            );
+            let task = tokio::spawn(async move {
+                run_mode_b_sse_loop(paths, engine, remote_name, catalog, tx_clone, cancel_rx).await;
+            });
+            *current = Some(SseListenerHandle {
+                fingerprint: fp,
+                cancel_tx,
+                task,
+            });
+            let mut st = self.state.write().await;
+            if !st.sse_active {
+                st.sse_active = true;
+                changed = true;
+            }
+        } else {
+            let mut st = self.state.write().await;
+            if st.sse_active {
+                st.sse_active = false;
+                changed = true;
+            }
+        }
+
+        if changed {
+            let report = self.status().await;
+            self.notify_state_changed(report);
+        }
+    }
+
+    async fn execute_sse_pull(&self, remote_name: &str) {
+        {
+            let mut st = self.state.write().await;
+            st.phase = "uploading".to_string();
+            st.last_error = None;
+        }
+        self.notify_state_changed(self.status().await);
+
+        let now = now_iso_string();
+        let (pulled, events_pulled, turns_indexed, sync_error) =
+            match crate::remotes::pull_remote(&self.paths, &self.engine, Some(remote_name)).await {
+                Ok((resolved, rep)) => {
+                    append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!(
+                            "[sse] remote={resolved} pulled {} events ({} turns, {} snapshots)",
+                            rep.events_pulled, rep.turns_indexed, rep.snapshots_indexed
+                        ),
+                    );
+                    (
+                        rep.events_pulled > 0,
+                        rep.events_pulled,
+                        rep.turns_indexed,
+                        None,
+                    )
+                }
+                Err(err) => {
+                    append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!("[sse] remote={remote_name} pull error: {}", err.message),
+                    );
+                    (false, 0, 0, Some(err.message))
+                }
+            };
+
+        let tracked_count = self
+            .engine
+            .open_store()
+            .ok()
+            .and_then(|(db, _, _)| db.count_sessions(None).ok())
+            .unwrap_or(0);
+
+        let summary_json = json!({
+            "at": now,
+            "timestamp": now,
+            "ok": sync_error.is_none(),
+            "trigger": "sse",
+            "ingestedCreated": 0,
+            "ingestedUpdated": 0,
+            "turnsAdded": 0,
+            "artifactsWritten": 0,
+            "committed": false,
+            "commitSha": Value::Null,
+            "remoteName": remote_name,
+            "pulled": pulled,
+            "pushed": false,
+            "eventsPulled": events_pulled,
+            "turnsIndexed": turns_indexed,
+            "diverged": false,
+            "error": sync_error,
+        });
+
+        let report = {
+            let mut st = self.state.write().await;
+            st.total_syncs += 1;
+            st.last_tick_at = Some(now);
+            st.tracked_sessions_count = tracked_count;
+            st.last_sync = Some(summary_json);
+            st.last_error = sync_error.clone();
+            st.phase = if sync_error.is_some() {
+                "error".to_string()
+            } else if st.paused {
+                "paused".to_string()
+            } else if st.running {
+                "watching".to_string()
+            } else {
+                "idle".to_string()
+            };
+            st.to_status_report(&self.paths)
+        };
+
+        self.notify_state_changed(report);
+    }
+
+    async fn build_tcc_safe_watcher(
+        &self,
+        tx: mpsc::Sender<ControlMsg>,
+    ) -> Option<RecommendedWatcher> {
+        let detections = self.engine.detect_harnesses().await;
+        let user_home = user_home_dir();
+        let watch_dirs: Vec<PathBuf> = detections
+            .harnesses
+            .into_iter()
+            .filter(|h| h.detected && h.enabled)
+            .filter_map(|h| h.data_dir.map(PathBuf::from))
+            .filter(|p| p.is_dir())
+            // CRITICAL TCC GUARD: never watch ~/Desktop, ~/Documents, ~/Downloads, ~/Library/Mobile Documents or symlinks to them!
+            .filter(|p| !is_protected_or_symlink_to_protected(p, &user_home))
+            .collect();
+
+        if watch_dirs.is_empty() {
+            return None;
+        }
+
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(event) = res {
+                if !matches!(event.kind, notify::EventKind::Access(_)) {
+                    let _ = tx.try_send(ControlMsg::FsChanged);
+                }
+            }
+        })
+        .ok()?;
+
+        let mut watched_count = 0usize;
+        for dir in watch_dirs {
+            if watcher.watch(&dir, RecursiveMode::Recursive).is_ok() {
+                watched_count += 1;
+            }
+        }
+
+        if watched_count > 0 {
+            append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!("[watcher] watching {watched_count} TCC-safe harness directories"),
+            );
+            Some(watcher)
+        } else {
+            None
+        }
+    }
+
+    async fn execute_sync_cycle(
+        &self,
+        remote_override: Option<String>,
+        auto_push_override: Option<bool>,
+        mode: &str,
+        manual_trigger: bool,
+    ) -> IpcResult<DaemonSyncNowResponse> {
+        let nonce = if manual_trigger {
+            Some(Uuid::new_v4().to_string())
+        } else {
+            None
+        };
+
+        let (resolved_remote, should_push) = {
+            let mut st = self.state.write().await;
+            st.phase = "snapshotting".to_string();
+            st.last_error = None;
+            st.total_ticks += 1;
+            st.last_tick_at = Some(now_iso_string());
+            if let Some(ref n) = nonce {
+                st.last_sync_now_nonce = Some(n.clone());
+            }
+            let r = remote_override
+                .or_else(|| st.options.remote_name.clone())
+                .or_else(|| {
+                    read_json_object(&self.paths.config_path)
+                        .ok()
+                        .and_then(|c| {
+                            c.get("defaultRemote")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                });
+            let push = auto_push_override.unwrap_or(st.options.auto_push);
+            (r, push)
+        };
+        self.notify_state_changed(self.status().await);
+
+        // 1. In-process live session ingestion
+        let ingest_res = self
+            .engine
+            .ingest_sessions(IngestSessionsParams {
+                all: true,
+                include_native_mirror: manual_trigger,
+                snapshot_kind: Some(if manual_trigger {
+                    SnapshotKind::HeadLatest
+                } else {
+                    SnapshotKind::Auto
+                }),
+                force: false,
+                ..Default::default()
+            })
+            .await;
+
+        let batch = match ingest_res {
+            Ok(b) => b,
+            Err(err) => {
+                let err_msg = err.message.clone();
+                {
+                    let mut st = self.state.write().await;
+                    st.phase = "error".to_string();
+                    st.last_error = Some(err_msg.clone());
+                }
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!("[sync] ingest error: {err_msg}"),
+                );
+                self.notify_state_changed(self.status().await);
+                return Err(err);
+            }
+        };
+
+        let committed = batch.created > 0 || batch.updated > 0 || batch.total_turns_added > 0;
+
+        // 2. Optional remote Mode A bidirectional sync
+        let mut pushed = false;
+        let mut pulled = false;
+        let mut sync_error: Option<String> = None;
+
+        if should_push {
+            if let Some(ref rname) = resolved_remote {
+                {
+                    let mut st = self.state.write().await;
+                    st.phase = "uploading".to_string();
+                }
+                self.notify_state_changed(self.status().await);
+
+                match crate::remotes::sync_remote_bidirectional(
+                    &self.paths,
+                    &self.engine,
+                    Some(rname.as_str()),
+                )
+                .await
+                {
+                    Ok(rep) => {
+                        pulled = rep.pull.events_pulled > 0;
+                        pushed = rep.push.events_pushed > 0;
+                        append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[sync] remote={rname} pulled={} events pushed={} events (packs={}, chunks={})",
+                                rep.pull.events_pulled,
+                                rep.push.events_pushed,
+                                rep.push.packs_uploaded,
+                                rep.push.chunks_uploaded
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        sync_error = Some(err.message.clone());
+                        append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!("[sync] remote={rname} error: {}", err.message),
+                        );
+                    }
+                }
+            }
+        }
+
+        let now = now_iso_string();
+        let (tracked_count, pending_count) = match self.engine.open_store() {
+            Ok((db, _, _)) => {
+                let count = db.count_sessions(None).unwrap_or(0);
+                let pend = match resolved_remote.as_deref() {
+                    Some(r) => db
+                        .list_pending_outbox_events(r, false, 10_000)
+                        .map(|v| v.len() as u64)
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                (count, pend)
+            }
+            Err(_) => (0, 0),
+        };
+
+        let summary_json = json!({
+            "at": now,
+            "ingestedCreated": batch.created,
+            "ingestedUpdated": batch.updated,
+            "turnsAdded": batch.total_turns_added,
+            "artifactsWritten": batch.total_artifacts_written,
+            "committed": committed,
+            "commitSha": batch.latest_snapshot_hash,
+            "remoteName": resolved_remote,
+            "pushed": pushed,
+            "pulled": pulled,
+            "diverged": false,
+            "error": sync_error,
+        });
+
+        let report = {
+            let mut st = self.state.write().await;
+            if committed {
+                st.total_commits += 1;
+            }
+            st.total_syncs += 1;
+            if pushed {
+                st.last_upload_at = Some(now.clone());
+            }
+            st.tracked_sessions_count = tracked_count;
+            st.pending_upload_commits = pending_count;
+            st.pending_upload = pending_count > 0;
+            st.last_sync = Some(summary_json.clone());
+            st.last_error = sync_error.clone();
+            st.phase = if sync_error.is_some() {
+                "error".to_string()
+            } else if st.paused {
+                "paused".to_string()
+            } else if st.running {
+                "watching".to_string()
+            } else {
+                "idle".to_string()
+            };
+            st.to_status_report(&self.paths)
+        };
+
+        append_sync_log(
+            &self.paths.v2_sync_log_path,
+            &format!(
+                "[sync] cycle complete ({mode}): created={}, updated={}, turns={}, remote={}",
+                batch.created,
+                batch.updated,
+                batch.total_turns_added,
+                resolved_remote.as_deref().unwrap_or("none")
+            ),
+        );
+        self.notify_state_changed(report.clone());
+
+        Ok(DaemonSyncNowResponse {
+            mode: mode.to_string(),
+            triggered: true,
+            completed: sync_error.is_none(),
+            pid: report.pid,
+            summary: Some(summary_json),
+            state: report.state,
+        })
+    }
+}
+
+async fn run_mode_b_sse_loop(
+    paths: HumaPaths,
+    engine: Arc<V2Engine>,
+    remote_name: String,
+    catalog: ModeBServerCatalog,
+    tx_ctrl: mpsc::Sender<ControlMsg>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let mut backoff = SSE_RECONNECT_INITIAL_BACKOFF;
+    let mut last_seq = engine
+        .open_store()
+        .ok()
+        .and_then(|(db, _, _)| {
+            db.get_sync_cursor(&remote_name, "server_project", "*")
+                .ok()
+                .flatten()
+        })
+        .and_then(|c| c.cursor_value.parse::<u64>().ok());
+
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        let connect_res = tokio::select! {
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return;
+                }
+                continue;
+            }
+            res = catalog.subscribe_sse(None, last_seq) => res,
+        };
+
+        match connect_res {
+            Ok(mut sub) => {
+                backoff = SSE_RECONNECT_INITIAL_BACKOFF;
+                append_sync_log(
+                    &paths.v2_sync_log_path,
+                    &format!(
+                        "[sse] connected to Mode B stream remote={remote_name} (after_seq={})",
+                        last_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
+                    ),
+                );
+
+                loop {
+                    tokio::select! {
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                sub.cancel();
+                                return;
+                            }
+                        }
+                        maybe_item = sub.next_event() => {
+                            match maybe_item {
+                                Some(Ok(ev)) => {
+                                    last_seq = Some(last_seq.map_or(ev.server_seq, |prev| prev.max(ev.server_seq)));
+                                    if tx_ctrl
+                                        .send(ControlMsg::SseRemoteEvent {
+                                            remote_name: remote_name.clone(),
+                                            event: ev,
+                                        })
+                                        .await
+                                        .is_err()
+                                    {
+                                        sub.cancel();
+                                        return;
+                                    }
+                                }
+                                Some(Err(err)) => {
+                                    append_sync_log(
+                                        &paths.v2_sync_log_path,
+                                        &format!(
+                                            "[sse] stream error on remote={remote_name}: {err}; reconnecting in {}ms",
+                                            backoff.as_millis()
+                                        ),
+                                    );
+                                    sub.cancel();
+                                    break;
+                                }
+                                None => {
+                                    append_sync_log(
+                                        &paths.v2_sync_log_path,
+                                        &format!(
+                                            "[sse] stream closed on remote={remote_name}; reconnecting in {}ms",
+                                            backoff.as_millis()
+                                        ),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                append_sync_log(
+                    &paths.v2_sync_log_path,
+                    &format!(
+                        "[sse] subscribe failed on remote={remote_name}: {err}; retrying in {}ms",
+                        backoff.as_millis()
+                    ),
+                );
+            }
+        }
+
+        let sleep_dur = backoff;
+        backoff = (backoff * 2).min(SSE_RECONNECT_MAX_BACKOFF);
+        tokio::select! {
+            changed = cancel_rx.changed() => {
+                if changed.is_err() || *cancel_rx.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
+}
+
+/// Reads the tail lines of `~/.huma/v2/sync.log` (stripping any ANSI sequences).
+pub fn read_sync_logs_sync(paths: &HumaPaths, tail_lines: usize) -> DaemonLogsResponse {
+    let log_path = paths.v2_sync_log_path.to_string_lossy().into_owned();
+    let max_lines = tail_lines.clamp(1, 5000);
+    let Ok(content) = fs::read_to_string(&paths.v2_sync_log_path) else {
+        return DaemonLogsResponse {
+            log_path,
+            lines: Vec::new(),
+        };
+    };
+
+    let all: Vec<String> = content.lines().map(strip_ansi_escapes).collect();
+    let start = all.len().saturating_sub(max_lines);
+    DaemonLogsResponse {
+        log_path,
+        lines: all[start..].to_vec(),
+    }
+}
+
+/// Appends a timestamped structured line to `~/.huma/v2/sync.log` with bounded rolling truncation.
+pub fn append_sync_log(log_path: &Path, line: &str) {
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = fs::metadata(log_path) {
+        if meta.len() > MAX_SYNC_LOG_BYTES {
+            let rotated = log_path.with_extension("log.1");
+            let _ = fs::rename(log_path, rotated);
+        }
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let ts = now_iso_string();
+        let _ = writeln!(file, "{ts} {}", strip_ansi_escapes(line));
+    }
+}
+
+/// Queries macOS HID idle duration in seconds via `ioreg -c IOHIDSystem`.
+/// Returns `None` on non-macOS or if unavailable (caller falls back to fs-activity idle time).
+pub fn query_system_hid_idle_seconds() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/sbin/ioreg")
+            .args(["-c", "IOHIDSystem"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_macos_hid_idle_seconds(&stdout)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Parses `HIDIdleTime` (nanoseconds) from `ioreg -c IOHIDSystem` output into whole seconds.
+pub fn parse_macos_hid_idle_seconds(ioreg_output: &str) -> Option<u64> {
+    for line in ioreg_output.lines() {
+        if let Some(idx) = line.find("\"HIDIdleTime\"") {
+            let rest = &line[idx + "\"HIDIdleTime\"".len()..];
+            if let Some(eq_idx) = rest.find('=') {
+                let num_str = rest[eq_idx + 1..].trim();
+                let digits: String = num_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(ns) = digits.parse::<u64>() {
+                    return Some(ns / 1_000_000_000);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses `tasklist /FI "PID eq <pid>" /FO CSV /NH` output and matches the exact 2nd CSV column (PID).
+pub fn parse_windows_tasklist_csv_contains_pid(stdout: &str, pid: u32) -> bool {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if !line.starts_with('"') {
+            continue;
+        }
+        let mut fields: Vec<String> = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => {
+                    if in_quotes && chars.peek() == Some(&'"') {
+                        current.push('"');
+                        let _ = chars.next();
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                }
+                ',' if !in_quotes => {
+                    fields.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            }
+        }
+        fields.push(current);
+
+        if let Some(pid_col) = fields.get(1) {
+            if pid_col.trim().parse::<u32>().ok() == Some(pid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Cleanly stops any legacy external v1 daemon PID (`~/.huma/daemon.pid`) found during
+/// v1->v2 migration, startup, or uninstall. Never spawns external `huma` CLI.
+pub fn stop_legacy_v1_daemon_if_present(paths: &HumaPaths) -> bool {
+    let Ok(raw) = fs::read_to_string(&paths.daemon_pid_path) else {
+        return false;
+    };
+    let Some(pid) = raw.trim().parse::<u32>().ok().filter(|&p| p > 0) else {
+        let _ = fs::remove_file(&paths.daemon_pid_path);
+        return false;
+    };
+
+    // Never signal ourselves
+    if pid == std::process::id() {
+        let _ = fs::remove_file(&paths.daemon_pid_path);
+        return false;
+    }
+
+    #[cfg(unix)]
+    let stopped_any = {
+        // SAFETY: `kill(pid, 0)` only checks process liveness; `SIGTERM` stops legacy v1 daemon.
+        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
+        if alive {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(windows)]
+    let stopped_any = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        true
+    };
+    #[cfg(not(any(unix, windows)))]
+    let stopped_any = false;
+
+    let _ = fs::remove_file(&paths.daemon_pid_path);
+    stopped_any
+}
+
+/// Checks legacy macOS LaunchAgent status (`~/Library/LaunchAgents/dev.huma.daemon.plist`)
+/// for Settings/Uninstall visibility.
+pub fn check_macos_daemon_launch_agent() -> (bool, bool, Option<bool>) {
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = crate::paths::user_home_dir()
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.huma.daemon.plist");
+        let installed = plist_path.is_file();
+        if !installed {
+            return (true, false, Some(false));
+        }
+        // SAFETY: `getuid()` is always safe.
+        let uid = unsafe { libc::getuid() };
+        let target = format!("gui/{uid}/dev.huma.daemon");
+        let loaded = std::process::Command::new("/bin/launchctl")
+            .args(["print", &target])
+            .output()
+            .ok()
+            .map(|o| o.status.success());
+        (true, true, loaded)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (false, false, None)
+    }
+}

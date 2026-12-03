@@ -1,45 +1,36 @@
-use crate::cli::{
-    check_tool_availability as check_tools_sync, install_bundled_cli_from_app, probe_cli_version,
-    run_huma_json,
-};
 use crate::config::{
-    apply_harness_overrides, detect_harnesses as detect_harnesses_sync, load_config,
-    load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
-    read_resource_profile, resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
+    apply_harness_overrides, load_config, load_desktop_prefs, persist_onboarding_completed,
+    persist_onboarding_reset, resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
     set_language as set_language_sync, update_config as update_config_sync,
 };
-use crate::daemon::{
-    apply_daemon_qos_for_pid, check_macos_daemon_launch_agent, get_daemon_status_sync,
-    pause_daemon, read_daemon_logs_sync, resume_daemon, start_daemon, stop_daemon,
-    sync_now_daemon,
-};
+use crate::engine::{setup_antigravity_skill_sync, IngestSessionsParams};
 use crate::error::{IpcError, IpcResult};
-use crate::git;
-use crate::paths::{
-    expand_tilde, resolve_huma_cli, validate_cli_value, validate_git_ref_arg,
-};
+use crate::paths::{check_tool_availability as check_tools_sync, expand_tilde};
 use crate::permissions;
 use crate::remotes::{self, UpsertRemoteParams};
 use crate::sessions;
+use crate::sync_service::check_macos_daemon_launch_agent;
 use crate::tray::{
     emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
 };
-use crate::uninstall;
 use crate::types::{
-    AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
+    AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse, CompactRemoteResult,
     CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
     DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse,
-    DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, GitCommitDetailResponse,
-    GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
-    InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
-    MountCloudflareOauthResponse, MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse,
-    NavigateEvent, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
-    PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport,
-    RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse, SessionDetailResponse,
+    DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, DlpAuditEventItem,
+    ExportGitLayoutResult, GcRemoteResult, GitCommitDetailResponse, GitLogResponse,
+    GitOperationStatusEvent, GitRefsResponse, HydrateHeadResult, InitHumaResponse,
+    ListRemotesResponse, ListSessionsResponse, MountCloudflareOauthResponse,
+    MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse, NavigateEvent, OkResponse,
+    OpenPermissionSettingsResponse, PermissionPane, PermissionsStatusReport,
+    PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotateResult,
+    RemoveRemoteResponse, ResetOnboardingResponse, SearchSessionsResult, SessionDetailResponse,
     SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
-    StatusResponse, ToolAvailabilityResponse, UninstallExecuteResponse, UninstallOptions,
-    UninstallPreviewResponse, UpdateLaunchResponse, VerifyRemoteResponse,
+    StatusResponse, SynthesizeHeadsResult, ToolAvailabilityResponse, UninstallExecuteResponse,
+    UninstallOptions, UninstallPreviewResponse, UpdateLaunchResponse, V1MigrationReport,
+    V1MigrationStatus, VerifyRemoteResponse,
 };
+use crate::uninstall;
 use crate::AppState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -95,25 +86,30 @@ fn current_arch_name() -> &'static str {
 #[tauri::command]
 pub async fn get_app_bootstrap(state: State<'_, AppState>) -> IpcResult<AppBootstrap> {
     let paths = state.paths.clone();
-    let res_dir = state.resource_dir.clone();
     tokio::task::spawn_blocking(move || {
         let initialized = paths.is_initialized();
-        let cli_version = resolve_huma_cli(res_dir.as_deref()).and_then(|p| probe_cli_version(&p));
         let (locale, saved_language) = resolve_effective_locale(&paths);
         let prefs = load_desktop_prefs(&paths);
+        let v1_repo_exists = paths.v1_repo_exists();
+        let v2_migrated = paths.v2_migrated();
+        let migration_prompt_needed = paths.migration_prompt_needed();
 
         Ok(AppBootstrap {
             initialized,
             huma_home: paths.home.to_string_lossy().into_owned(),
-            repo_dir: paths.repo_dir.to_string_lossy().into_owned(),
+            repo_dir: paths.v2_home.to_string_lossy().into_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            cli_version,
+            cli_version: None,
             platform: current_platform_name().to_string(),
             arch: current_arch_name().to_string(),
             locale,
             saved_language,
             close_to_tray: prefs.close_to_tray,
             onboarding_completed: prefs.onboarding_completed,
+            v2_engine: true,
+            v1_repo_exists,
+            v2_migrated,
+            migration_prompt_needed,
         })
     })
     .await
@@ -127,103 +123,14 @@ pub async fn init_huma(
     device_id: Option<String>,
     device_name: Option<String>,
 ) -> IpcResult<InitHumaResponse> {
-    let mut args = vec!["init".to_string()];
-    if let Some(branch) = default_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--branch".to_string());
-        args.push(validate_git_ref_arg(branch, "defaultBranch")?);
-    }
-    if let Some(id) = device_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--device-id".to_string());
-        args.push(validate_cli_value(id, "deviceId")?);
-    }
-
-    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
-    let already_initialized = val
-        .get("alreadyInitialized")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let head_commit = val
-        .get("headCommit")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-
-    let config = if let Some(name) = device_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let patch = ConfigPatch {
-            device_name: Some(name.to_string()),
-            ..Default::default()
-        };
-        update_config_sync(&state.paths, &patch)?
-    } else {
-        load_config(&state.paths)
-            .ok()
-            .or_else(|| val.get("config").cloned())
-            .unwrap_or_else(|| json!({}))
-    };
-
-    Ok(InitHumaResponse {
-        already_initialized,
-        config,
-        head_commit,
-    })
-}
-
-pub fn status_response_from_value(paths: &crate::paths::HumaPaths, val: &Value) -> StatusResponse {
-    let pending_files_count = val
-        .get("pending")
-        .and_then(|p| p.get("totalFiles"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let live_sessions_count = val
-        .get("liveSessions")
-        .and_then(Value::as_array)
-        .map(|a| a.len() as u64)
-        .unwrap_or(0);
-
-    StatusResponse {
-        huma_home: val
-            .get("humaHome")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-            .unwrap_or_else(|| paths.home.to_string_lossy().into_owned()),
-        device_id: val
-            .get("deviceId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        branch: val
-            .get("branch")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        head_commit: val
-            .get("headCommit")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        head_short_sha: val
-            .get("headShortSha")
-            .and_then(Value::as_str)
-            .map(ToString::to_string),
-        is_clean: val
-            .get("isClean")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        total_projects: val
-            .get("totalProjects")
-            .or_else(|| val.get("projectsCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        total_sessions: val
-            .get("totalSessions")
-            .or_else(|| val.get("sessionsCount"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        pending_files_count,
-        detected_harnesses: val
-            .get("detectedHarnesses")
-            .or_else(|| val.get("harnesses"))
-            .cloned()
-            .unwrap_or_else(|| json!({})),
-        live_sessions_count,
-    }
+    state
+        .engine
+        .init_huma(
+            default_branch.as_deref(),
+            device_id.as_deref(),
+            device_name.as_deref(),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -231,22 +138,10 @@ pub async fn get_status(
     state: State<'_, AppState>,
     include_live: Option<bool>,
 ) -> IpcResult<StatusResponse> {
-    if !state.paths.is_initialized() {
-        return Err(IpcError::not_initialized(
-            &state.paths.home.to_string_lossy(),
-        ));
-    }
-    if include_live == Some(false) {
-        let paths = state.paths.clone();
-        let val = tokio::task::spawn_blocking(move || sessions::get_status_repo_fast_sync(&paths))
-            .await
-            .map_err(|e| IpcError::internal(format!("Fast get_status task failed: {e}")))??;
-        return Ok(status_response_from_value(&state.paths, &val));
-    }
-
-    let args = vec!["status".to_string(), "--all".to_string()];
-    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
-    Ok(status_response_from_value(&state.paths, &val))
+    state
+        .engine
+        .get_status(include_live.unwrap_or(false))
+        .await
 }
 
 #[tauri::command]
@@ -265,23 +160,22 @@ pub async fn update_config(
     if let Some(close_to_tray) = patch.close_to_tray {
         state.close_to_tray.store(close_to_tray, Ordering::SeqCst);
     }
-    let updated_profile = patch.resource_profile.is_some();
+    let affects_sync = patch.resource_profile.is_some()
+        || patch.idle_seconds.is_some()
+        || patch.interval_seconds.is_some()
+        || patch.auto_sync.is_some()
+        || patch.default_remote.is_some();
+
     let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || {
-        let result = update_config_sync(&paths, &patch)?;
-        if updated_profile {
-            let status = get_daemon_status_sync(&paths);
-            if status.running {
-                if let Some(pid) = status.pid {
-                    let profile = read_resource_profile(&paths);
-                    apply_daemon_qos_for_pid(pid, profile, true);
-                }
-            }
-        }
-        Ok(result)
-    })
-    .await
-    .map_err(|e| IpcError::internal(format!("Config update task failed: {e}")))?
+    let result = tokio::task::spawn_blocking(move || update_config_sync(&paths, &patch))
+        .await
+        .map_err(|e| IpcError::internal(format!("Config update task failed: {e}")))??;
+
+    if affects_sync {
+        state.sync_service.reload_config_from_disk().await;
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -300,10 +194,7 @@ pub async fn set_language(
 
 #[tauri::command]
 pub async fn detect_harnesses(state: State<'_, AppState>) -> IpcResult<DetectHarnessesResponse> {
-    let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || Ok(detect_harnesses_sync(&paths)))
-        .await
-        .map_err(|e| IpcError::internal(format!("Harness detect task failed: {e}")))?
+    Ok(state.engine.detect_harnesses().await)
 }
 
 #[tauri::command]
@@ -324,48 +215,21 @@ pub async fn set_harness_enabled(
 
 #[tauri::command]
 pub async fn setup_antigravity_skill(
-    state: State<'_, AppState>,
     uninstall: Option<bool>,
 ) -> IpcResult<SetupAntigravityResponse> {
-    let mut args = vec!["setup".to_string(), "antigravity".to_string()];
-    if uninstall == Some(true) {
-        args.push("--uninstall".to_string());
-    }
-    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
-    Ok(SetupAntigravityResponse {
-        action: val
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or("installed")
-            .to_string(),
-        skill_path: val
-            .get("skillPath")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    })
-}
-
-#[tauri::command]
-pub async fn install_bundled_cli(
-    state: State<'_, AppState>,
-) -> IpcResult<InstallBundledCliResponse> {
-    let res_dir = state.resource_dir.clone();
-    tokio::task::spawn_blocking(move || install_bundled_cli_from_app(res_dir.as_deref(), None))
+    let do_uninstall = uninstall.unwrap_or(false);
+    tokio::task::spawn_blocking(move || setup_antigravity_skill_sync(do_uninstall))
         .await
-        .map_err(|e| IpcError::internal(format!("CLI install task failed: {e}")))?
+        .map_err(|e| IpcError::internal(format!("Setup skill task failed: {e}")))?
 }
 
 // ---------------------------------------------------------------------------
-// 3.2 Daemon & Autostart
+// 3.2 In-Process Tokio Sync Service (Daemon IPC Compatibility) & Autostart
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub async fn get_daemon_status(state: State<'_, AppState>) -> IpcResult<DaemonStatusReport> {
-    let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || Ok(get_daemon_status_sync(&paths)))
-        .await
-        .map_err(|e| IpcError::internal(format!("Daemon status task failed: {e}")))?
+    Ok(state.sync_service.status().await)
 }
 
 #[tauri::command]
@@ -377,15 +241,10 @@ pub async fn daemon_start(
     remote_name: Option<String>,
     auto_push: Option<bool>,
 ) -> IpcResult<DaemonStatusReport> {
-    let report = start_daemon(
-        &state.paths,
-        state.resource_dir.clone(),
-        interval_seconds,
-        idle_seconds,
-        remote_name,
-        auto_push,
-    )
-    .await?;
+    let report = state
+        .sync_service
+        .start(interval_seconds, idle_seconds, remote_name, auto_push)
+        .await?;
     let _ = app.emit("daemon:state-changed", &report);
     refresh_tray_menu(&app);
     Ok(report)
@@ -396,8 +255,8 @@ pub async fn daemon_stop(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> IpcResult<DaemonStopResponse> {
-    let res = stop_daemon(&state.paths, state.resource_dir.clone(), true).await?;
-    let report = get_daemon_status_sync(&state.paths);
+    let res = state.sync_service.stop(true).await?;
+    let report = state.sync_service.status().await;
     let _ = app.emit("daemon:state-changed", &report);
     refresh_tray_menu(&app);
     Ok(res)
@@ -408,8 +267,8 @@ pub async fn daemon_pause(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> IpcResult<DaemonControlResponse> {
-    let res = pause_daemon(&state.paths, state.resource_dir.clone()).await?;
-    let report = get_daemon_status_sync(&state.paths);
+    let res = state.sync_service.pause().await?;
+    let report = state.sync_service.status().await;
     let _ = app.emit("daemon:state-changed", &report);
     refresh_tray_menu(&app);
     Ok(res)
@@ -420,8 +279,8 @@ pub async fn daemon_resume(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> IpcResult<DaemonControlResponse> {
-    let res = resume_daemon(&state.paths, state.resource_dir.clone()).await?;
-    let report = get_daemon_status_sync(&state.paths);
+    let res = state.sync_service.resume().await?;
+    let report = state.sync_service.status().await;
     let _ = app.emit("daemon:state-changed", &report);
     refresh_tray_menu(&app);
     Ok(res)
@@ -435,15 +294,9 @@ pub async fn daemon_sync_now(
     auto_push: Option<bool>,
 ) -> IpcResult<DaemonSyncNowResponse> {
     emit_git_op(&app, "sync", true, None);
-    let res = sync_now_daemon(
-        &state.paths,
-        state.resource_dir.clone(),
-        remote_name,
-        auto_push,
-    )
-    .await;
+    let res = state.sync_service.sync_now(remote_name, auto_push).await;
     emit_git_op(&app, "sync", false, None);
-    let report = get_daemon_status_sync(&state.paths);
+    let report = state.sync_service.status().await;
     let _ = app.emit("daemon:state-changed", &report);
     refresh_tray_menu(&app);
     res
@@ -454,9 +307,9 @@ pub async fn get_daemon_logs(
     state: State<'_, AppState>,
     tail_lines: Option<usize>,
 ) -> IpcResult<DaemonLogsResponse> {
-    let paths = state.paths.clone();
+    let svc = state.sync_service.clone();
     let lines = tail_lines.unwrap_or(200);
-    tokio::task::spawn_blocking(move || Ok(read_daemon_logs_sync(&paths, lines)))
+    tokio::task::spawn_blocking(move || Ok(svc.read_logs_sync(lines)))
         .await
         .map_err(|e| IpcError::internal(format!("Daemon logs task failed: {e}")))?
 }
@@ -496,7 +349,7 @@ pub async fn set_app_autostart(
 }
 
 // ---------------------------------------------------------------------------
-// 3.3 Sessions & Checkout
+// 3.3 Sessions, Multi-Head Operations & Checkout
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
@@ -508,8 +361,7 @@ pub async fn list_sessions(
     include_subagents: Option<bool>,
 ) -> IpcResult<ListSessionsResponse> {
     sessions::list_sessions(
-        &state.paths,
-        state.resource_dir.clone(),
+        &state.engine,
         project_fingerprint,
         harness,
         include_live,
@@ -523,9 +375,23 @@ pub async fn get_session_detail(
     state: State<'_, AppState>,
     project_fingerprint: String,
     session_slug: String,
+    session_id: Option<String>,
+    head_id: Option<String>,
     ref_name: Option<String>,
 ) -> IpcResult<SessionDetailResponse> {
-    sessions::get_session_detail(&state.paths, project_fingerprint, session_slug, ref_name).await
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        sessions::get_session_detail(
+            &engine,
+            &project_fingerprint,
+            &session_slug,
+            session_id.as_deref(),
+            head_id.as_deref(),
+            ref_name.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("get_session_detail task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -543,8 +409,7 @@ pub async fn snapshot_now(
 ) -> IpcResult<Value> {
     emit_git_op(&app, "snapshot", true, None);
     let res = sessions::snapshot_now(
-        &state.paths,
-        state.resource_dir.clone(),
+        &state.engine,
         message,
         all,
         project_fingerprint,
@@ -566,6 +431,9 @@ pub async fn checkout_session(
     target: String,
     project_fingerprint: Option<String>,
     session_slug: Option<String>,
+    session_id: Option<String>,
+    head_id: Option<String>,
+    target_conversation_id: Option<String>,
     to: Option<String>,
     mode: Option<String>,
     force: Option<bool>,
@@ -574,11 +442,13 @@ pub async fn checkout_session(
 ) -> IpcResult<Value> {
     emit_git_op(&app, "checkout", true, None);
     let res = sessions::checkout_session(
-        &state.paths,
-        state.resource_dir.clone(),
+        &state.engine,
         target,
         project_fingerprint,
         session_slug,
+        session_id,
+        head_id,
+        target_conversation_id,
         to,
         mode,
         force,
@@ -591,13 +461,13 @@ pub async fn checkout_session(
 }
 
 // ---------------------------------------------------------------------------
-// 3.4 Git GUI
+// 3.4 Pure-Rust v2 Timeline, Checkpoints & Sync (zero `git` binary!)
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
 pub async fn git_list_refs(state: State<'_, AppState>) -> IpcResult<GitRefsResponse> {
-    let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || git::git_list_refs_sync(&paths))
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.list_refs())
         .await
         .map_err(|e| IpcError::internal(format!("git_list_refs task failed: {e}")))?
 }
@@ -607,21 +477,18 @@ pub async fn git_log(
     state: State<'_, AppState>,
     limit: Option<usize>,
     skip: Option<usize>,
-    all: Option<bool>,
+    _all: Option<bool>,
     ref_name: Option<String>,
     project_fingerprint: Option<String>,
     search: Option<String>,
 ) -> IpcResult<GitLogResponse> {
-    let paths = state.paths.clone();
+    let engine = state.engine.clone();
     let lim = limit.unwrap_or(50);
     let sk = skip.unwrap_or(0);
-    let show_all = all.unwrap_or(ref_name.is_none());
     tokio::task::spawn_blocking(move || {
-        git::git_log_sync(
-            &paths,
+        engine.list_log(
             lim,
             sk,
-            show_all,
             ref_name.as_deref(),
             project_fingerprint.as_deref(),
             search.as_deref(),
@@ -637,13 +504,11 @@ pub async fn git_commit_detail(
     sha: String,
     include_semantic_diff: Option<bool>,
 ) -> IpcResult<GitCommitDetailResponse> {
-    git::git_commit_detail(
-        &state.paths,
-        state.resource_dir.clone(),
-        sha,
-        include_semantic_diff.unwrap_or(true),
-    )
-    .await
+    let engine = state.engine.clone();
+    let inc = include_semantic_diff.unwrap_or(true);
+    tokio::task::spawn_blocking(move || engine.commit_detail(&sha, inc))
+        .await
+        .map_err(|e| IpcError::internal(format!("git_commit_detail task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -652,22 +517,26 @@ pub async fn git_diff(
     ref_a: Option<String>,
     ref_b: Option<String>,
     project_fingerprint: Option<String>,
-    path_filter: Option<String>,
+    _path_filter: Option<String>,
 ) -> IpcResult<Value> {
-    git::git_diff(
-        &state.paths,
-        state.resource_dir.clone(),
-        ref_a,
-        ref_b,
-        project_fingerprint,
-        path_filter,
-    )
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        engine.diff(
+            ref_a.as_deref(),
+            ref_b.as_deref(),
+            project_fingerprint.as_deref(),
+        )
+    })
     .await
+    .map_err(|e| IpcError::internal(format!("git_diff task failed: {e}")))?
 }
 
 #[tauri::command]
 pub async fn git_switch_branch(state: State<'_, AppState>, name: String) -> IpcResult<Value> {
-    git::git_switch_branch(&state.paths, state.resource_dir.clone(), name).await
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.switch_branch(&name))
+        .await
+        .map_err(|e| IpcError::internal(format!("git_switch_branch task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -677,29 +546,23 @@ pub async fn git_create_branch(
     from_ref: Option<String>,
     checkout: Option<bool>,
 ) -> IpcResult<Value> {
-    git::git_create_branch(
-        &state.paths,
-        state.resource_dir.clone(),
-        name,
-        from_ref,
-        checkout.unwrap_or(false),
-    )
-    .await
+    let engine = state.engine.clone();
+    let co = checkout.unwrap_or(false);
+    tokio::task::spawn_blocking(move || engine.create_branch(&name, from_ref.as_deref(), co))
+        .await
+        .map_err(|e| IpcError::internal(format!("git_create_branch task failed: {e}")))?
 }
 
 #[tauri::command]
 pub async fn git_delete_branch(
     state: State<'_, AppState>,
     name: String,
-    force: Option<bool>,
+    _force: Option<bool>,
 ) -> IpcResult<DeleteBranchResponse> {
-    git::git_delete_branch(
-        &state.paths,
-        state.resource_dir.clone(),
-        name,
-        force.unwrap_or(false),
-    )
-    .await
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.delete_branch(&name))
+        .await
+        .map_err(|e| IpcError::internal(format!("git_delete_branch task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -710,15 +573,15 @@ pub async fn git_create_checkpoint(
     project_fingerprint: Option<String>,
     session_slug: Option<String>,
 ) -> IpcResult<Value> {
-    git::git_create_checkpoint(
-        &state.paths,
-        state.resource_dir.clone(),
-        name,
-        message,
-        project_fingerprint,
-        session_slug,
-    )
-    .await
+    state
+        .engine
+        .create_checkpoint(
+            name.as_deref(),
+            message.as_deref(),
+            project_fingerprint.as_deref(),
+            session_slug.as_deref(),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -726,18 +589,15 @@ pub async fn git_merge(
     app: AppHandle,
     state: State<'_, AppState>,
     ref_name: String,
-    message: Option<String>,
+    _message: Option<String>,
     dry_run: Option<bool>,
 ) -> IpcResult<Value> {
     emit_git_op(&app, "merge", true, None);
-    let res = git::git_merge(
-        &state.paths,
-        state.resource_dir.clone(),
-        ref_name,
-        message,
-        dry_run.unwrap_or(false),
-    )
-    .await;
+    let engine = state.engine.clone();
+    let dr = dry_run.unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || engine.merge_branch(&ref_name, dr))
+        .await
+        .map_err(|e| IpcError::internal(format!("git_merge task failed: {e}")))?;
     emit_git_op(&app, "merge", false, None);
     res
 }
@@ -747,18 +607,13 @@ pub async fn git_pull(
     app: AppHandle,
     state: State<'_, AppState>,
     remote_name: Option<String>,
-    branch: Option<String>,
-    auto_merge: Option<bool>,
+    _branch: Option<String>,
+    _auto_merge: Option<bool>,
 ) -> IpcResult<Value> {
     emit_git_op(&app, "pull", true, None);
-    let res = git::git_pull(
-        &state.paths,
-        state.resource_dir.clone(),
-        remote_name,
-        branch,
-        auto_merge,
-    )
-    .await;
+    let res = remotes::pull_remote(&state.paths, &state.engine, remote_name.as_deref())
+        .await
+        .map(|(remote, rep)| remotes::pull_report_to_json(&remote, &rep));
     emit_git_op(&app, "pull", false, None);
     res
 }
@@ -768,20 +623,14 @@ pub async fn git_push(
     app: AppHandle,
     state: State<'_, AppState>,
     remote_name: Option<String>,
-    branch: Option<String>,
-    force: Option<bool>,
-    auto_fork_on_diverge: Option<bool>,
+    _branch: Option<String>,
+    _force: Option<bool>,
+    _auto_fork_on_diverge: Option<bool>,
 ) -> IpcResult<Value> {
     emit_git_op(&app, "push", true, None);
-    let res = git::git_push(
-        &state.paths,
-        state.resource_dir.clone(),
-        remote_name,
-        branch,
-        force.unwrap_or(false),
-        auto_fork_on_diverge,
-    )
-    .await;
+    let res = remotes::push_remote(&state.paths, &state.engine, remote_name.as_deref())
+        .await
+        .map(|(remote, rep)| remotes::push_report_to_json(&remote, &rep));
     emit_git_op(&app, "push", false, None);
     res
 }
@@ -791,22 +640,51 @@ pub async fn git_sync(
     app: AppHandle,
     state: State<'_, AppState>,
     remote_name: Option<String>,
-    branch: Option<String>,
+    _branch: Option<String>,
     commit_first: Option<bool>,
-    auto_merge: Option<bool>,
-    auto_fork_on_diverge: Option<bool>,
+    _auto_merge: Option<bool>,
+    _auto_fork_on_diverge: Option<bool>,
 ) -> IpcResult<Value> {
     emit_git_op(&app, "sync", true, None);
-    let res = git::git_sync(
-        &state.paths,
-        state.resource_dir.clone(),
-        remote_name,
-        branch,
-        commit_first,
-        auto_merge,
-        auto_fork_on_diverge,
-    )
-    .await;
+    let mut local_snapshot: Option<Value> = None;
+    if commit_first.unwrap_or(true) {
+        if let Ok(snap) = state
+            .engine
+            .snapshot_now(IngestSessionsParams {
+                all: true,
+                include_native_mirror: true,
+                force: false,
+                ..Default::default()
+            })
+            .await
+        {
+            local_snapshot = Some(snap);
+        }
+    }
+    let resolved_name = remote_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            load_config(&state.paths)
+                .ok()
+                .and_then(|c| c.get("defaultRemote").and_then(Value::as_str).map(ToString::to_string))
+        })
+        .unwrap_or_else(|| "origin".to_string());
+
+    let res = remotes::sync_remote_bidirectional(&state.paths, &state.engine, remote_name.as_deref())
+        .await
+        .map(|rep| {
+            let mut val = remotes::bidirectional_report_to_json(&resolved_name, &rep);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "localSnapshot".to_string(),
+                    local_snapshot.unwrap_or(Value::Null),
+                );
+            }
+            val
+        });
     emit_git_op(&app, "sync", false, None);
     res
 }
@@ -851,10 +729,11 @@ pub async fn upsert_remote(
     clear_encryption: Option<bool>,
     init_local_bare_repo: Option<bool>,
     quota: Option<RemoteQuotaPolicy>,
+    hydration_mode: Option<String>,
+    enc_tier: Option<String>,
 ) -> IpcResult<ConfiguredRemote> {
-    remotes::upsert_remote(
+    let result = remotes::upsert_remote(
         &state.paths,
-        state.resource_dir.clone(),
         UpsertRemoteParams {
             name,
             mode,
@@ -880,9 +759,13 @@ pub async fn upsert_remote(
             clear_encryption,
             init_local_bare_repo,
             quota,
+            hydration_mode,
+            enc_tier,
         },
     )
-    .await
+    .await?;
+    state.sync_service.reload_config_from_disk().await;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -890,7 +773,9 @@ pub async fn remove_remote(
     state: State<'_, AppState>,
     name: String,
 ) -> IpcResult<RemoveRemoteResponse> {
-    remotes::remove_remote(&state.paths, state.resource_dir.clone(), name).await
+    let res = remotes::remove_remote(&state.paths, name).await?;
+    state.sync_service.reload_config_from_disk().await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -899,9 +784,11 @@ pub async fn set_default_remote(
     name: String,
 ) -> IpcResult<SetDefaultRemoteResponse> {
     let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || remotes::set_default_remote_sync(&paths, &name))
+    let res = tokio::task::spawn_blocking(move || remotes::set_default_remote_sync(&paths, &name))
         .await
-        .map_err(|e| IpcError::internal(format!("set_default_remote task failed: {e}")))?
+        .map_err(|e| IpcError::internal(format!("set_default_remote task failed: {e}")))??;
+    state.sync_service.reload_config_from_disk().await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -909,7 +796,7 @@ pub async fn verify_remote(
     state: State<'_, AppState>,
     name: Option<String>,
 ) -> IpcResult<VerifyRemoteResponse> {
-    remotes::verify_remote(&state.paths, state.resource_dir.clone(), name).await
+    remotes::verify_remote(&state.paths, name).await
 }
 
 #[tauri::command]
@@ -935,9 +822,9 @@ pub async fn mount_cloudflare_oauth(
     pull_after: Option<bool>,
     quota: Option<RemoteQuotaPolicy>,
 ) -> IpcResult<MountCloudflareOauthResponse> {
-    remotes::mount_cloudflare_oauth(
+    let res = remotes::mount_cloudflare_oauth(
         &state.paths,
-        state.resource_dir.clone(),
+        &state.engine,
         bucket,
         prefix,
         remote_name,
@@ -946,7 +833,9 @@ pub async fn mount_cloudflare_oauth(
         pull_after,
         quota,
     )
-    .await
+    .await?;
+    state.sync_service.reload_config_from_disk().await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -954,7 +843,9 @@ pub async fn mount_google_drive_oauth(
     state: State<'_, AppState>,
     input: MountGoogleDriveOauthInput,
 ) -> IpcResult<MountGoogleDriveOauthResponse> {
-    remotes::mount_google_drive_oauth(&state.paths, state.resource_dir.clone(), input).await
+    let res = remotes::mount_google_drive_oauth(&state.paths, input).await?;
+    state.sync_service.reload_config_from_disk().await;
+    Ok(res)
 }
 
 #[tauri::command]
@@ -962,7 +853,7 @@ pub async fn get_remote_quota(
     state: State<'_, AppState>,
     remote_name: Option<String>,
 ) -> IpcResult<RemoteQuotaReport> {
-    remotes::get_remote_quota(&state.paths, state.resource_dir.clone(), remote_name).await
+    remotes::get_remote_quota(&state.paths, remote_name).await
 }
 
 #[tauri::command]
@@ -992,7 +883,6 @@ pub async fn rotate_remote(
 ) -> IpcResult<RemoteRotateResult> {
     remotes::rotate_remote(
         &state.paths,
-        state.resource_dir.clone(),
         remote_name,
         dry_run,
         compact_bundles,
@@ -1006,11 +896,8 @@ pub async fn rotate_remote(
 }
 
 #[tauri::command]
-pub async fn check_tool_availability(
-    state: State<'_, AppState>,
-) -> IpcResult<ToolAvailabilityResponse> {
-    let res_dir = state.resource_dir.clone();
-    tokio::task::spawn_blocking(move || Ok(check_tools_sync(res_dir.as_deref())))
+pub async fn check_tool_availability() -> IpcResult<ToolAvailabilityResponse> {
+    tokio::task::spawn_blocking(move || Ok(check_tools_sync()))
         .await
         .map_err(|e| IpcError::internal(format!("check_tool_availability task failed: {e}")))?
 }
@@ -1078,7 +965,6 @@ pub async fn update_install_and_restart(
         state.explicit_quit.store(true, Ordering::SeqCst);
         let app_clone = app.clone();
         tauri::async_runtime::spawn(async move {
-            // Brief yield so IPC response reaches webview before process exits
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             app_clone.exit(0);
         });
@@ -1130,7 +1016,9 @@ pub async fn pick_directory(
         }
     }
     builder.pick_folder(move |picked| {
-        let resolved = picked.and_then(|fp| fp.into_path().ok()).map(|p| p.to_string_lossy().into_owned());
+        let resolved = picked
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned());
         let _ = tx.send(resolved);
     });
     let path = rx.await.unwrap_or(None);
@@ -1172,7 +1060,10 @@ pub async fn open_external_url(url: String) -> IpcResult<OkResponse> {
             .arg(&url_str)
             .status()?;
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        return Err(IpcError::new("UNSUPPORTED", "Opening URLs is unsupported on this OS"));
+        return Err(IpcError::new(
+            "UNSUPPORTED",
+            "Opening URLs is unsupported on this OS",
+        ));
 
         Ok(OkResponse {
             ok: status.success(),
@@ -1245,7 +1136,10 @@ pub async fn reveal_in_file_manager(path: String) -> IpcResult<OkResponse> {
             std::process::Command::new("xdg-open").arg(dir).status()?
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        return Err(IpcError::new("UNSUPPORTED", "Reveal in file manager unsupported on this OS"));
+        return Err(IpcError::new(
+            "UNSUPPORTED",
+            "Reveal in file manager unsupported on this OS",
+        ));
 
         Ok(OkResponse {
             ok: status.success(),
@@ -1309,6 +1203,7 @@ pub async fn hide_popover(app: AppHandle) -> IpcResult<()> {
 #[tauri::command]
 pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> IpcResult<()> {
     state.explicit_quit.store(true, Ordering::SeqCst);
+    let _ = state.sync_service.stop(false).await;
     if state.updater.has_staged_update().await {
         let _ = state.updater.apply_staged_update(false).await;
     }
@@ -1359,7 +1254,6 @@ pub async fn complete_onboarding(
     init_if_needed: Option<bool>,
     harness_overrides: Option<HashMap<String, bool>>,
 ) -> IpcResult<CompleteOnboardingResponse> {
-    // P2 #5: Keep `start_daemon: None` symmetric across desktop-prefs persistence and spawning.
     let want_daemon = start_daemon.unwrap_or(true);
     let paths_for_prefs = state.paths.clone();
     let saved_prefs = tokio::task::spawn_blocking(move || {
@@ -1370,15 +1264,8 @@ pub async fn complete_onboarding(
 
     let was_initialized = state.paths.is_initialized();
     if init_if_needed == Some(true) && !was_initialized {
-        match run_huma_json(
-            state.paths.clone(),
-            state.resource_dir.clone(),
-            vec!["init".to_string()],
-        )
-        .await
-        {
+        match state.engine.init_huma(None, None, None).await {
             Ok(_) => {
-                // Preserve any language chosen during onboarding Step 1 into the newly created config.json
                 if let Some(lang) = saved_prefs.language_fallback.clone() {
                     let paths_for_lang = state.paths.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1395,8 +1282,8 @@ pub async fn complete_onboarding(
 
     let initialized = state.paths.is_initialized();
 
-    // P1 #4: Persist any unchecked/overridden harness enabled flags into config.json AFTER init
-    // and STRICTLY BEFORE starting the background daemon so opted-out agents are never scanned.
+    // Persist any unchecked/overridden harness enabled flags into config.json AFTER init
+    // and STRICTLY BEFORE starting the background sync service so opted-out agents are never scanned.
     if initialized {
         if let Some(overrides) = harness_overrides.filter(|m| !m.is_empty()) {
             let paths_for_harnesses = state.paths.clone();
@@ -1415,27 +1302,18 @@ pub async fn complete_onboarding(
 
     let mut daemon_started = false;
     if want_daemon && initialized {
-        let current = get_daemon_status_sync(&state.paths);
+        let current = state.sync_service.status().await;
         if current.running {
             daemon_started = true;
             let _ = app.emit("daemon:state-changed", &current);
         } else {
-            match crate::daemon::start_daemon(
-                &state.paths,
-                state.resource_dir.clone(),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            {
+            match state.sync_service.start(None, None, None, None).await {
                 Ok(report) => {
                     daemon_started = report.running;
                     let _ = app.emit("daemon:state-changed", &report);
                 }
                 Err(err) => {
-                    eprintln!("warning: onboarding start_daemon failed: {err}");
+                    eprintln!("warning: onboarding start sync service failed: {err}");
                 }
             }
         }
@@ -1492,12 +1370,13 @@ pub async fn execute_uninstall(
     let opts = options.unwrap_or_default();
     let user_home = crate::paths::user_home_dir();
 
-    // Validate purge_data safety BEFORE stopping daemon or modifying autostart
     if opts.purge_data {
         uninstall::validate_huma_home_purge_target(&state.paths.home, &user_home)?;
     }
 
-    let daemon_was_running = stop_daemon(&state.paths, state.resource_dir.clone(), true)
+    let daemon_was_running = state
+        .sync_service
+        .stop(true)
         .await
         .map(|r| r.was_running)
         .unwrap_or(false);
@@ -1528,4 +1407,224 @@ pub async fn execute_uninstall(
     });
 
     Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// 3.10 New Huma v2 Pure-Rust IPC Commands (#47 / #53)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn hydrate_head(
+    state: State<'_, AppState>,
+    session_id: String,
+    head_id: String,
+    remote_name: Option<String>,
+) -> IpcResult<HydrateHeadResult> {
+    state
+        .engine
+        .hydrate_head(&session_id, &head_id, remote_name.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn synthesize_heads(
+    state: State<'_, AppState>,
+    session_id: String,
+    source_head_ids: Vec<String>,
+    title: Option<String>,
+    summary: Option<String>,
+    target_harness: Option<String>,
+) -> IpcResult<SynthesizeHeadsResult> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        engine.synthesize_heads(&session_id, source_head_ids, title, summary, target_harness)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("synthesize_heads task failed: {e}")))?
+}
+
+pub(crate) async fn search_sessions_impl(
+    engine: &crate::engine::V2Engine,
+    query: String,
+    project_fingerprint: Option<String>,
+    harness: Option<String>,
+    limit: Option<usize>,
+) -> IpcResult<SearchSessionsResult> {
+    let lim = limit.unwrap_or(50);
+    engine
+        .search_sessions_with_enterprise(
+            &query,
+            project_fingerprint.as_deref(),
+            harness.as_deref(),
+            lim,
+            None,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn search_sessions(
+    state: State<'_, AppState>,
+    query: String,
+    project_fingerprint: Option<String>,
+    harness: Option<String>,
+    limit: Option<usize>,
+) -> IpcResult<SearchSessionsResult> {
+    search_sessions_impl(&state.engine, query, project_fingerprint, harness, limit).await
+}
+
+#[tauri::command]
+pub async fn get_dlp_audit(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    head_id: Option<String>,
+    limit: Option<usize>,
+) -> IpcResult<Vec<DlpAuditEventItem>> {
+    let engine = state.engine.clone();
+    let lim = limit.unwrap_or(100);
+    tokio::task::spawn_blocking(move || {
+        engine.get_dlp_audit(session_id.as_deref(), head_id.as_deref(), lim)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("get_dlp_audit task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn get_v1_migration_status(
+    state: State<'_, AppState>,
+) -> IpcResult<V1MigrationStatus> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || Ok(engine.get_v1_migration_status()))
+        .await
+        .map_err(|e| IpcError::internal(format!("get_v1_migration_status task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn run_v1_migration(
+    state: State<'_, AppState>,
+    passphrase: Option<String>,
+    overwrite: Option<bool>,
+) -> IpcResult<V1MigrationReport> {
+    let engine = state.engine.clone();
+    let ow = overwrite.unwrap_or(false);
+    tokio::task::spawn_blocking(move || engine.run_v1_migration(passphrase.as_deref(), ow))
+        .await
+        .map_err(|e| IpcError::internal(format!("run_v1_migration task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn export_git_layout(
+    state: State<'_, AppState>,
+    out_dir: String,
+    project_fingerprint: Option<String>,
+    session_id: Option<String>,
+    head_id: Option<String>,
+    include_archived: Option<bool>,
+) -> IpcResult<ExportGitLayoutResult> {
+    let engine = state.engine.clone();
+    let inc_arch = include_archived.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        engine.export_git_layout(
+            &out_dir,
+            project_fingerprint.as_deref(),
+            session_id.as_deref(),
+            head_id.as_deref(),
+            inc_arch,
+        )
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("export_git_layout task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn compact_remote(
+    state: State<'_, AppState>,
+    remote_name: Option<String>,
+    dry_run: Option<bool>,
+    min_wal_segments: Option<usize>,
+) -> IpcResult<CompactRemoteResult> {
+    remotes::compact_remote(
+        &state.paths,
+        remote_name.as_deref(),
+        dry_run.unwrap_or(true),
+        min_wal_segments.unwrap_or(1),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn gc_remote(
+    state: State<'_, AppState>,
+    remote_name: Option<String>,
+    dry_run: Option<bool>,
+    grace_days: Option<u32>,
+    prune_old_wals: Option<bool>,
+    prune_orphan_chunks: Option<bool>,
+) -> IpcResult<GcRemoteResult> {
+    remotes::gc_remote(
+        &state.paths,
+        remote_name.as_deref(),
+        dry_run.unwrap_or(true),
+        grace_days.unwrap_or(7),
+        prune_old_wals.unwrap_or(true),
+        prune_orphan_chunks.unwrap_or(true),
+    )
+    .await
+}
+
+/// Helper kept for unit tests validating `StatusResponse` shape from JSON values.
+pub fn status_response_from_value(paths: &crate::paths::HumaPaths, val: &Value) -> StatusResponse {
+    let pending_files_count = val
+        .get("pending")
+        .and_then(|p| p.get("totalFiles"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let live_sessions_count = val
+        .get("liveSessions")
+        .and_then(Value::as_array)
+        .map(|a| a.len() as u64)
+        .unwrap_or(0);
+
+    StatusResponse {
+        huma_home: val
+            .get("humaHome")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| paths.home.to_string_lossy().into_owned()),
+        device_id: val
+            .get("deviceId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        branch: val
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        head_commit: val
+            .get("headCommit")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        head_short_sha: val
+            .get("headShortSha")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        is_clean: val.get("isClean").and_then(Value::as_bool).unwrap_or(true),
+        total_projects: val
+            .get("totalProjects")
+            .or_else(|| val.get("projectsCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        total_sessions: val
+            .get("totalSessions")
+            .or_else(|| val.get("sessionsCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        pending_files_count,
+        detected_harnesses: val
+            .get("detectedHarnesses")
+            .or_else(|| val.get("harnesses"))
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+        live_sessions_count,
+    }
 }

@@ -3,6 +3,7 @@ import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   HumaBirdMark,
   IconAlert,
+  IconCheck,
   IconChevronDown,
   IconChevronRight,
   IconExternalLink,
@@ -33,6 +34,7 @@ import type {
   DaemonLogsResult,
   DesktopUpdateState,
   DetectedHarnessInfo,
+  ExportGitLayoutResult,
   HarnessType,
   HumaConfig,
   LanguagePreference,
@@ -43,6 +45,7 @@ import type {
   ThemePreference,
   UninstallExecuteResponse,
   UninstallPreviewResponse,
+  V1MigrationStatus,
 } from "../lib/types.ts";
 
 interface SettingsViewProps {
@@ -55,6 +58,7 @@ interface SettingsViewProps {
   permissions: PermissionsStatusReport | null;
   checkingPermissions: boolean;
   updateState: DesktopUpdateState | null;
+  migrationStatus: V1MigrationStatus | null;
   languagePref: LanguagePreference;
   theme: ThemePreference;
   tr: TranslationBundle;
@@ -63,7 +67,7 @@ interface SettingsViewProps {
   onChangeLanguage: (pref: LanguagePreference) => Promise<void>;
   onChangeTheme: (theme: ThemePreference) => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
-  onInstallCli: () => Promise<void>;
+  onOpenMigrationWizard: () => void;
   onToggleHarness: (harness: HarnessType, enabled: boolean) => Promise<void>;
   onRescanHarnesses: () => Promise<void>;
   onSetupAntigravitySkill: (uninstall: boolean) => Promise<void>;
@@ -86,6 +90,7 @@ export function SettingsView({
   permissions,
   checkingPermissions,
   updateState,
+  migrationStatus,
   languagePref,
   theme,
   tr,
@@ -94,7 +99,7 @@ export function SettingsView({
   onChangeLanguage,
   onChangeTheme,
   onToggleAutostart,
-  onInstallCli,
+  onOpenMigrationWizard,
   onToggleHarness,
   onRescanHarnesses,
   onSetupAntigravitySkill,
@@ -107,7 +112,6 @@ export function SettingsView({
   onNotify,
 }: SettingsViewProps) {
   const [deviceName, setDeviceName] = useState(config?.deviceName ?? "");
-  const [defaultBranch, setDefaultBranch] = useState(config?.defaultBranch ?? "main");
   const [mirror, setMirror] = useState(config?.update?.mirror ?? "");
   const [proxy, setProxy] = useState(config?.update?.proxy ?? "");
   const [idleDelay, setIdleDelay] = useState(config?.idleSeconds ?? 45);
@@ -117,10 +121,11 @@ export function SettingsView({
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [showOtherAgents, setShowOtherAgents] = useState(false);
   const [showNotFoundDirs, setShowNotFoundDirs] = useState(false);
+  const [exportingGit, setExportingGit] = useState(false);
+  const [gitExportResult, setGitExportResult] = useState<ExportGitLayoutResult | null>(null);
 
   // Uninstall confirmation modal state
   const [uninstallOpen, setUninstallOpen] = useState(false);
-  const [uninstallRemoveCli, setUninstallRemoveCli] = useState(true);
   const [uninstallPurgeData, setUninstallPurgeData] = useState(false);
   const [uninstallPreview, setUninstallPreview] = useState<UninstallPreviewResponse | null>(null);
   const [loadingUninstallPreview, setLoadingUninstallPreview] = useState(false);
@@ -134,7 +139,6 @@ export function SettingsView({
 
   useEffect(() => {
     setDeviceName(config?.deviceName ?? "");
-    setDefaultBranch(config?.defaultBranch ?? "main");
     setMirror(config?.update?.mirror ?? "");
     setProxy(config?.update?.proxy ?? "");
     setIdleDelay(config?.idleSeconds ?? 45);
@@ -166,7 +170,7 @@ export function SettingsView({
     setUninstallPreviewError(null);
     void humaApi
       .previewUninstall({
-        removeCli: uninstallRemoveCli,
+        removeCli: true,
         purgeData: uninstallPurgeData,
       })
       .then((res) => {
@@ -184,7 +188,7 @@ export function SettingsView({
           setLoadingUninstallPreview(false);
         }
       });
-  }, [uninstallOpen, uninstallRemoveCli, uninstallPurgeData]);
+  }, [uninstallOpen, uninstallPurgeData]);
 
   useEffect(() => {
     if (!uninstallOpen) return;
@@ -198,7 +202,6 @@ export function SettingsView({
   }, [uninstallOpen, uninstalling, uninstallExecResult]);
 
   const openUninstallModal = () => {
-    setUninstallRemoveCli(true);
     setUninstallPurgeData(false);
     setUninstallPreviewError(null);
     setUninstallExecError(null);
@@ -212,7 +215,7 @@ export function SettingsView({
     setUninstallExecError(null);
     try {
       const res = await humaApi.executeUninstall({
-        removeCli: uninstallRemoveCli,
+        removeCli: true,
         purgeData: uninstallPurgeData,
       });
       setUninstallExecResult(res);
@@ -225,13 +228,29 @@ export function SettingsView({
     }
   };
 
+  const handleExportGitLayout = async () => {
+    if (exportingGit) return;
+    setExportingGit(true);
+    try {
+      const picked = await humaApi.pickDirectory({ title: tr.migration.gitExportTitle });
+      if (!picked.path) return;
+      const res = await humaApi.exportGitLayout({ outDir: picked.path });
+      setGitExportResult(res);
+      onNotify(
+        tr.migration.gitExportSuccess(res.sessionsExported, res.turnsExported, res.outDir),
+        "success",
+      );
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setExportingGit(false);
+    }
+  };
+
   const saveGeneralIdentity = () => {
     const patch: ConfigPatch = {};
     if (deviceName.trim() && deviceName.trim() !== config?.deviceName) {
       patch.deviceName = deviceName.trim();
-    }
-    if (defaultBranch.trim() && defaultBranch.trim() !== config?.defaultBranch) {
-      patch.defaultBranch = defaultBranch.trim();
     }
     if (Object.keys(patch).length > 0) {
       void onUpdateConfig(patch);
@@ -425,20 +444,6 @@ export function SettingsView({
               />
             </div>
 
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div style={{ fontWeight: 540 }}>{tr.settings.defaultBranch}</div>
-              <input
-                className="input mono"
-                style={{ width: 210 }}
-                value={defaultBranch}
-                onChange={(e) => setDefaultBranch(e.target.value)}
-                onBlur={saveGeneralIdentity}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveGeneralIdentity();
-                }}
-              />
-            </div>
-
             <label className="list-row" style={{ cursor: "pointer" }}>
               <div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -473,19 +478,131 @@ export function SettingsView({
                 onChange={(e) => void onUpdateConfig({ closeToTray: e.target.checked })}
               />
             </label>
+          </div>
 
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.cliSync}</div>
-                <div className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {bootstrap?.cliVersion
-                    ? tr.settings.cliSyncInstalled(`v${bootstrap.cliVersion}`)
-                    : tr.settings.cliSyncMissing}
+          {/* Data Migration & Git Layout Export (v2 Pure Rust) */}
+          <div>
+            <div className="section-bar">
+              <span className="section-label">{tr.migration.sectionTitle}</span>
+            </div>
+            <div className="list">
+              <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
+                <div style={{ flex: 1, minWidth: 240 }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
+                    <span style={{ fontWeight: 540 }}>{tr.migration.v1RowTitle}</span>
+                    {migrationStatus?.migrated || bootstrap?.v2Migrated ? (
+                      <span className="pill pill-green">{tr.migration.migratedBadge}</span>
+                    ) : migrationStatus?.v1RepoExists || bootstrap?.v1RepoExists ? (
+                      <span className="pill pill-amber">{tr.migration.pendingBadge}</span>
+                    ) : null}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                    {migrationStatus?.migrated || bootstrap?.v2Migrated
+                      ? tr.migration.v1RowMigrated
+                      : migrationStatus?.v1RepoExists || bootstrap?.v1RepoExists
+                        ? tr.migration.v1RowDetected
+                        : tr.migration.v1RowClean}
+                  </div>
                 </div>
+                {(migrationStatus?.v1RepoExists ||
+                  bootstrap?.v1RepoExists ||
+                  migrationStatus?.migrated) && (
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${
+                      migrationStatus?.migrated || bootstrap?.v2Migrated ? "" : "btn-primary"
+                    } chrome`}
+                    onClick={onOpenMigrationWizard}
+                  >
+                    {tr.migration.openWizardBtn}
+                  </button>
+                )}
               </div>
-              <button type="button" className="btn btn-sm chrome" onClick={() => void onInstallCli()}>
-                {tr.settings.cliReinstall}
-              </button>
+
+              <div
+                className="list-row"
+                style={{ flexDirection: "column", alignItems: "stretch", gap: 10, padding: "12px 16px" }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 240 }}>
+                    <div style={{ fontWeight: 540 }}>{tr.migration.gitExportTitle}</div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                      {tr.migration.gitExportDesc}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm chrome"
+                    disabled={exportingGit}
+                    onClick={() => void handleExportGitLayout()}
+                  >
+                    <IconFolder size={12} />
+                    <span>
+                      {exportingGit
+                        ? tr.migration.gitExportingBtn
+                        : tr.migration.gitExportBtn}
+                    </span>
+                  </button>
+                </div>
+
+                {gitExportResult && (
+                  <div className="notice-box notice-green">
+                    <IconCheck size={14} />
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      <div className="tabular" style={{ fontWeight: 560 }}>
+                        {tr.migration.gitExportSummary(
+                          gitExportResult.projectsExported,
+                          gitExportResult.sessionsExported,
+                          gitExportResult.headsExported,
+                          gitExportResult.turnsExported,
+                          gitExportResult.artifactsExported,
+                        )}
+                      </div>
+                      <div className="mono selectable truncate" style={{ fontSize: 11.5 }}>
+                        {shortenHomePath(gitExportResult.outDir)}
+                      </div>
+                      {gitExportResult.skippedUnhydrated > 0 && (
+                        <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                          {tr.migration.gitExportSkippedUnhydrated(
+                            gitExportResult.skippedUnhydrated,
+                          )}
+                        </div>
+                      )}
+                      <div>
+                        <button
+                          type="button"
+                          className="btn-link chrome"
+                          style={{ paddingLeft: 0 }}
+                          onClick={() =>
+                            void humaApi
+                              .revealInFileManager(gitExportResult.outDir)
+                              .catch((err) => onNotify(formatIpcError(err), "error"))
+                          }
+                        >
+                          <IconFolder size={11} />
+                          <span>{tr.migration.revealExportBtn}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -973,8 +1090,8 @@ export function SettingsView({
                               aria-hidden="true"
                             >
                               {iconTarget === "huma" ? (
-                                <span className="huma-inline-mark" aria-hidden="true">
-                                  <HumaBirdMark size={16} />
+                                <span className="huma-inline-mark huma-inline-mark-sm" aria-hidden="true">
+                                  <HumaBirdMark size={14} />
                                 </span>
                               ) : iconTarget ? (
                                 <AgentIcon harness={iconTarget} variant="bare" size={16} />
@@ -1092,8 +1209,8 @@ export function SettingsView({
           <div className="list">
             <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <span className="huma-inline-mark" aria-hidden="true">
-                  <HumaBirdMark size={26} />
+                <span className="huma-inline-mark huma-inline-mark-lg" aria-hidden="true">
+                  <HumaBirdMark size={24} />
                 </span>
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600 }}>
@@ -1335,20 +1452,6 @@ export function SettingsView({
 
               {/* Uninstall Options */}
               <div className="onboard-section-list">
-                <label className="onboard-row uninstall-opt-row">
-                  <div className="uninstall-opt-copy">
-                    <div className="onboard-row-title">{tr.settings.uninstallRemoveCliLabel}</div>
-                    <div className="onboard-row-sub">{tr.settings.uninstallRemoveCliDesc}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-check"
-                    checked={uninstallRemoveCli}
-                    disabled={uninstalling || Boolean(uninstallExecResult?.started)}
-                    onChange={(e) => setUninstallRemoveCli(e.target.checked)}
-                  />
-                </label>
-
                 <label className="onboard-row uninstall-opt-row">
                   <div className="uninstall-opt-copy">
                     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>

@@ -584,3 +584,76 @@ export function IconRclone({ size = 17, ...rest }: IconProps) {
     </svg>
   );
 }
+
+/**
+ * Multi-tone Enterprise Huma Server rack mark (Obsidian Slate + Sage live LED).
+ */
+export function IconEnterpriseServer({ size = 17, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <rect x="3.5" y="3.5" width="17" height="5.2" rx="1.6" fill="#334155" />
+      <rect x="3.5" y="9.8" width="17" height="5.2" rx="1.6" fill="#1E293B" />
+      <rect x="3.5" y="16.1" width="17" height="4.4" rx="1.5" fill="#0F172A" />
+      <circle cx="6.8" cy="6.1" r="1.0" fill="#6BC497" />
+      <rect x="9.6" y="5.4" width="8.0" height="1.4" rx="0.7" fill="#CBD5E1" fillOpacity="0.85" />
+      <circle cx="6.8" cy="12.4" r="1.0" fill="#6BC497" />
+      <rect x="9.6" y="11.7" width="6.2" height="1.4" rx="0.7" fill="#94A3B8" fillOpacity="0.8" />
+      <circle cx="6.8" cy="18.3" r="0.9" fill="#94A3B8" />
+      <rect x="9.6" y="17.7" width="4.8" height="1.2" rx="0.6" fill="#64748B" />
+    </svg>
+  );
+}
+
+/**
+ * Multi-tone Aliyun OSS cloud object storage mark (#FF6A00 / #FF9436).
+ */
+export function IconOssCloud({ size = 17, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <path
+        d="M7.5 18.2h9.3a3.7 3.7 0 0 0 .5-7.36 5.2 5.2 0 0 0-9.95-1.45A4.1 4.1 0 0 0 7.5 18.2Z"
+        fill="#FF6A00"
+      />
+      <rect x="7.4" y="12.4" width="9.2" height="1.7" rx="0.85" fill="#FFF7ED" fillOpacity="0.92" />
+      <rect x="9.2" y="15.0" width="5.6" height="1.5" rx="0.75" fill="#FFEDD5" fillOpacity="0.82" />
+    </svg>
+  );
+}
+
+export function IconCloudDownload({ size = 13, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <path d="M12 13v8" />
+      <path d="m9 18 3 3 3-3" />
+      <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3" />
+    </svg>
+  );
+}
+
+export function IconSynthesize({ size = 13, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="18" cy="6" r="2.5" />
+      <circle cx="12" cy="18" r="2.5" />
+      <path d="M7.5 8.2 10.7 15.8" />
+      <path d="M16.5 8.2 13.3 15.8" />
+    </svg>
+  );
+}

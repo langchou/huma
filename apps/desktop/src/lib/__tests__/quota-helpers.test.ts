@@ -14,6 +14,7 @@ import {
   isQuotaSupportedRemote,
   isR2Remote,
   quotaPolicyToDraft,
+  resolveGoogleDriveCapacity,
 } from "../quota-helpers.ts";
 import type { RemoteQuotaReport } from "../types.ts";
 
@@ -69,6 +70,8 @@ describe("formatQuotaBytes", () => {
     expect(formatQuotaBytes(CLOUDFLARE_R2_SAFE_CAP_BYTES)).toBe("9.5 GB");
     expect(formatQuotaBytes(CLOUDFLARE_R2_FREE_STORAGE_BYTES)).toBe("10 GB");
     expect(formatQuotaBytes(1_250_000_000_000)).toBe("1.25 TB");
+    expect(formatQuotaBytes(30_000_000_000_000)).toBe("30 TB");
+    expect(formatQuotaBytes(32_985_348_833_280)).toBe("32.99 TB");
   });
 });
 
@@ -146,6 +149,96 @@ describe("getQuotaMeterSummary", () => {
     expect(unlimited.capBytes).toBeNull();
     expect(unlimited.displayPercent).toBeNull();
     expect(unlimited.compactLabel).toBe("250 MB");
+  });
+
+  test("surfaces real 30 TB Google Drive capacity and auto-upgrades legacy 14 GB gdrive-free cap", () => {
+    const thirtyTb = 30_000_000_000_000;
+    const paidDriveReport = makeReport({
+      remoteUrl: "rclone://huma-gdrive/HumaSync",
+      kind: "rclone",
+      totalUsedBytes: 142_600_000,
+      freeTier: null,
+      providerTotalBytes: thirtyTb,
+      providerUsedBytes: 1_500_000_000_000,
+      providerFreeBytes: 28_500_000_000_000,
+      providerUnlimited: false,
+      providerQuota: {
+        provider: "google-drive",
+        totalBytes: thirtyTb,
+        usedBytes: 1_500_000_000_000,
+        freeBytes: 28_500_000_000_000,
+        unlimited: false,
+        source: "rclone-about",
+      },
+      policy: { preset: "custom", maxBytes: thirtyTb, warnPercent: 80, onExceed: "rotate" },
+      capUsagePercent: (142_600_000 / thirtyTb) * 100,
+      overWarning: false,
+      overCap: false,
+    });
+
+    const summary = getQuotaMeterSummary(paidDriveReport);
+    expect(summary.hasCap).toBe(true);
+    expect(summary.capBytes).toBe(thirtyTb);
+    expect(summary.providerTotalBytes).toBe(thirtyTb);
+    expect(summary.compactLabel).toBe("142.6 MB / 30 TB");
+    expect(summary.tone).toBe("normal");
+
+    const capInfo = resolveGoogleDriveCapacity(paidDriveReport);
+    expect(capInfo.totalBytes).toBe(thirtyTb);
+    expect(capInfo.formattedTotal).toBe("30 TB");
+    expect(capInfo.isFreeTier).toBe(false);
+    expect(capInfo.unlimited).toBe(false);
+
+    // Existing remote previously saved with default `gdrive-free` (14 GB cap) whose real Drive is 30 TB
+    const legacySaved30Tb = makeReport({
+      remoteUrl: "rclone://huma-gdrive/HumaSync",
+      kind: "rclone",
+      totalUsedBytes: 20_000_000_000, // 20 GB (> 14 GB legacy cap, tiny fraction of 30 TB)
+      freeTier: {
+        provider: "google-drive",
+        storageLimitBytes: GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+        safeRecommendedCapBytes: GOOGLE_DRIVE_SAFE_CAP_BYTES,
+        usagePercent: 133.3,
+      },
+      providerTotalBytes: thirtyTb,
+      providerUsedBytes: 25_000_000_000,
+      providerUnlimited: false,
+      policy: DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
+      capUsagePercent: 142.9,
+      overWarning: true,
+      overCap: true,
+    });
+
+    const upgraded = getQuotaMeterSummary(legacySaved30Tb);
+    expect(upgraded.capBytes).toBe(thirtyTb);
+    expect(upgraded.compactLabel).toBe("20 GB / 30 TB");
+    expect(upgraded.tone).toBe("normal");
+
+    // Unlimited Google Workspace account (no finite limit)
+    const unlimitedWorkspace = makeReport({
+      remoteUrl: "gdrive://HumaSync",
+      kind: "gdrive",
+      totalUsedBytes: 500_000_000,
+      freeTier: null,
+      providerTotalBytes: null,
+      providerUsedBytes: 50_000_000_000,
+      providerUnlimited: true,
+      policy: { preset: "unlimited", maxBytes: null, warnPercent: 80, onExceed: "warn" },
+      capUsagePercent: null,
+      overWarning: false,
+      overCap: false,
+    });
+
+    const unlSummary = getQuotaMeterSummary(unlimitedWorkspace);
+    expect(unlSummary.hasCap).toBe(false);
+    expect(unlSummary.capBytes).toBeNull();
+    expect(unlSummary.providerUnlimited).toBe(true);
+    expect(unlSummary.compactLabel).toBe("500 MB");
+
+    const unlCap = resolveGoogleDriveCapacity(unlimitedWorkspace);
+    expect(unlCap.unlimited).toBe(true);
+    expect(unlCap.isFreeTier).toBe(false);
+    expect(unlCap.formattedTotal).toBeNull();
   });
 });
 

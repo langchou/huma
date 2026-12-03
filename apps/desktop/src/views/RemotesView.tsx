@@ -7,14 +7,18 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconChevronUp,
+  IconCloudDownload,
   IconCloudflare,
+  IconEnterpriseServer,
   IconFolder,
   IconGoogleDrive,
   IconLocalFolderColor,
   IconLock,
+  IconOssCloud,
   IconPlus,
   IconRclone,
   IconS3Bucket,
+  IconShieldCheck,
   IconSliders,
   IconSync,
   IconWebDavNas,
@@ -32,20 +36,25 @@ import {
   draftToQuotaPolicy,
   formatQuotaBytes,
   getQuotaMeterSummary,
+  isEnterpriseServerRemote,
   isGdriveRemote,
   isQuotaSupportedRemote,
   isR2Remote,
   quotaPolicyToDraft,
+  resolveGoogleDriveCapacity,
+  supportsModeAMaintenance,
   type QuotaEditorDraft,
 } from "../lib/quota-helpers.ts";
 import type {
+  CompactRemoteResult,
   ConfiguredRemote,
+  EncTier,
+  GcRemoteResult,
+  HydrationMode,
   Locale,
   RemoteProvider,
-  RemoteQuotaExceedAction,
   RemoteQuotaPreset,
   RemoteQuotaReport,
-  RemoteRotateResult,
   ToolAvailability,
   UpsertRemoteRequest,
 } from "../lib/types.ts";
@@ -65,6 +74,8 @@ type WizardProviderCardId =
   | "cloudflare-r2"
   | "gdrive"
   | "s3"
+  | "oss"
+  | "huma-server"
   | "webdav"
   | "local-folder"
   | "rclone";
@@ -73,6 +84,8 @@ const WIZARD_PROVIDER_CARDS: readonly WizardProviderCardId[] = [
   "cloudflare-r2",
   "gdrive",
   "s3",
+  "oss",
+  "huma-server",
   "webdav",
   "local-folder",
   "rclone",
@@ -88,6 +101,10 @@ function renderProviderIcon(pid: RemoteProvider | WizardProviderCardId, size = 1
       return <IconGoogleDrive size={size} />;
     case "s3":
       return <IconS3Bucket size={size} />;
+    case "oss":
+      return <IconOssCloud size={size} />;
+    case "huma-server":
+      return <IconEnterpriseServer size={size} />;
     case "webdav":
       return <IconWebDavNas size={size} />;
     case "local-folder":
@@ -100,9 +117,16 @@ function renderProviderIcon(pid: RemoteProvider | WizardProviderCardId, size = 1
 }
 
 function defaultFreePresetForRemote(
-  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url" | "quota">,
+  report?: RemoteQuotaReport | null,
 ): "gdrive-free" | "r2-free" | false {
-  if (isGdriveRemote(remote)) return "gdrive-free";
+  if (isGdriveRemote(remote)) {
+    const cap = resolveGoogleDriveCapacity(report);
+    if (cap.isFreeTier || remote.quota?.preset === "gdrive-free") {
+      return cap.unlimited || (cap.totalBytes !== null && !cap.isFreeTier) ? false : "gdrive-free";
+    }
+    return false;
+  }
   if (isR2Remote(remote)) return "r2-free";
   return false;
 }
@@ -118,7 +142,11 @@ function defaultRemoteNameForProvider(
       ? "gdrive"
       : provider === "cf-r2" || provider === "r2"
         ? "r2"
-        : "remote";
+        : provider === "huma-server"
+          ? "enterprise"
+          : provider === "oss"
+            ? "oss"
+            : "remote";
   if (!taken.has(base)) return base;
   let idx = 2;
   while (taken.has(`${base}-${idx}`)) idx += 1;
@@ -139,6 +167,7 @@ interface WizardFormState {
   region: string;
   webdavUrl: string;
   webdavAuthMode: "basic" | "bearer";
+  enterpriseUrl: string;
   username: string;
   password: string;
   bearerToken: string;
@@ -156,6 +185,8 @@ interface WizardFormState {
   rclonePath: string;
   passphrase: string;
   clearEncryption: boolean;
+  hydrationMode: HydrationMode;
+  encTier: EncTier;
   setAsDefault: boolean;
   enableR2FreeQuota: boolean;
   enableGdriveFreeQuota: boolean;
@@ -164,7 +195,7 @@ interface WizardFormState {
 function emptyWizard(): WizardFormState {
   return {
     mode: "add",
-    provider: "cf-r2",
+    provider: "r2",
     name: "",
     bucket: "huma-storage",
     prefix: "",
@@ -176,6 +207,7 @@ function emptyWizard(): WizardFormState {
     region: "auto",
     webdavUrl: "https://dav.example.com/huma",
     webdavAuthMode: "basic",
+    enterpriseUrl: "https://huma.corp.example",
     username: "",
     password: "",
     bearerToken: "",
@@ -193,9 +225,11 @@ function emptyWizard(): WizardFormState {
     rclonePath: "",
     passphrase: "",
     clearEncryption: false,
+    hydrationMode: "on-demand",
+    encTier: "e2ee-passphrase",
     setAsDefault: false,
     enableR2FreeQuota: true,
-    enableGdriveFreeQuota: true,
+    enableGdriveFreeQuota: false,
   };
 }
 
@@ -214,6 +248,14 @@ function wizardFromRemote(remote: ConfiguredRemote): WizardFormState {
   base.endpoint = remote.endpoint ?? "";
   base.region = remote.region ?? (remote.providerHint === "r2" ? "auto" : "us-east-1");
   base.accountId = remote.accountId ?? "";
+  base.hydrationMode = remote.hydrationMode ?? "on-demand";
+  base.encTier =
+    remote.encTier ??
+    (remote.providerHint === "huma-server"
+      ? "enterprise-kms"
+      : remote.hasEncryptionPassphrase
+        ? "e2ee-passphrase"
+        : "none");
   base.setAsDefault = remote.isDefault;
   base.enableR2FreeQuota = remote.quota?.preset === "r2-free";
   base.enableGdriveFreeQuota = remote.quota?.preset === "gdrive-free";
@@ -237,6 +279,14 @@ function wizardFromRemote(remote: ConfiguredRemote): WizardFormState {
     const parsed = parseBucketAndPrefix(remote.url, "s3://");
     base.bucket = parsed.bucket;
     base.prefix = parsed.prefix;
+  } else if (remote.providerHint === "oss" || remote.kind === "oss") {
+    const parsed = parseBucketAndPrefix(remote.url, "oss://");
+    base.provider = "oss";
+    base.bucket = parsed.bucket;
+    base.prefix = parsed.prefix;
+  } else if (remote.providerHint === "huma-server" || remote.kind === "huma-server") {
+    base.provider = "huma-server";
+    base.enterpriseUrl = remote.url.replace(/^huma-server:\/\//i, "https://");
   } else if (remote.providerHint === "webdav") {
     base.webdavUrl = remote.url
       .replace(/^webdavs:\/\//i, "https://")
@@ -266,6 +316,14 @@ function buildRemoteUrl(form: WizardFormState): string {
       return buildGdriveRemoteUrl(form.gdriveFolder, form.gdriveAppData);
     case "s3":
       return `s3://${form.bucket.trim() || "huma-bucket"}${suffix}`;
+    case "oss":
+      return `oss://${form.bucket.trim() || "huma-bucket"}${suffix}`;
+    case "huma-server": {
+      const raw = form.enterpriseUrl.trim();
+      if (/^huma-server:\/\//i.test(raw)) return raw;
+      if (/^https?:\/\//i.test(raw)) return raw;
+      return raw ? `https://${raw}` : "https://huma.corp.example";
+    }
     case "webdav": {
       const raw = form.webdavUrl.trim();
       if (/^https:\/\//i.test(raw)) return raw.replace(/^https:\/\//i, "webdavs://");
@@ -308,15 +366,20 @@ export function RemotesView({
   const [testingName, setTestingName] = useState<string | null>(null);
   const [busyRemote, setBusyRemote] = useState<string | null>(null);
 
-  // Per-remote storage quota & rotation drawer state
+  // Per-remote storage quota & explicit v2 Compact / 7-Day GC drawer state
   const [quotas, setQuotas] = useState<Record<string, RemoteQuotaReport>>({});
   const [loadingQuotas, setLoadingQuotas] = useState<Record<string, boolean>>({});
   const [quotaErrors, setQuotaErrors] = useState<Record<string, string | null>>({});
   const [expandedQuotaRemote, setExpandedQuotaRemote] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, QuotaEditorDraft>>({});
-  const [rotateResults, setRotateResults] = useState<Record<string, RemoteRotateResult>>({});
   const [savingQuotaRemote, setSavingQuotaRemote] = useState<string | null>(null);
-  const [rotatingOp, setRotatingOp] = useState<{ name: string; dryRun: boolean } | null>(null);
+  const [compactResults, setCompactResults] = useState<Record<string, CompactRemoteResult>>({});
+  const [gcResults, setGcResults] = useState<Record<string, GcRemoteResult>>({});
+  const [gcGraceDaysMap, setGcGraceDaysMap] = useState<Record<string, number>>({});
+  const [gcPruneWalsMap, setGcPruneWalsMap] = useState<Record<string, boolean>>({});
+  const [gcPruneChunksMap, setGcPruneChunksMap] = useState<Record<string, boolean>>({});
+  const [compactBusy, setCompactBusy] = useState<{ name: string; dryRun: boolean } | null>(null);
+  const [gcBusy, setGcBusy] = useState<{ name: string; dryRun: boolean } | null>(null);
   const requestedQuotasRef = useRef<Set<string>>(new Set());
 
   const loadQuota = useCallback(
@@ -362,7 +425,7 @@ export function RemotesView({
       ...prev,
       [remote.name]: quotaPolicyToDraft(
         existingReport?.policy ?? remote.quota,
-        defaultFreePresetForRemote(remote),
+        defaultFreePresetForRemote(remote, existingReport),
       ),
     }));
     setExpandedQuotaRemote(remote.name);
@@ -377,7 +440,7 @@ export function RemotesView({
         prev[remote.name] ??
         quotaPolicyToDraft(
           quotas[remote.name]?.policy ?? remote.quota,
-          defaultFreePresetForRemote(remote),
+          defaultFreePresetForRemote(remote, quotas[remote.name]),
         );
       return {
         ...prev,
@@ -391,7 +454,7 @@ export function RemotesView({
       drafts[remote.name] ??
       quotaPolicyToDraft(
         quotas[remote.name]?.policy ?? remote.quota,
-        defaultFreePresetForRemote(remote),
+        defaultFreePresetForRemote(remote, quotas[remote.name]),
       );
     const policy = draftToQuotaPolicy(draft);
     setSavingQuotaRemote(remote.name);
@@ -399,7 +462,10 @@ export function RemotesView({
       const saved = await humaApi.setRemoteQuota(remote.name, policy);
       setDrafts((prev) => ({
         ...prev,
-        [remote.name]: quotaPolicyToDraft(saved, defaultFreePresetForRemote(remote)),
+        [remote.name]: quotaPolicyToDraft(
+          saved,
+          defaultFreePresetForRemote(remote, quotas[remote.name]),
+        ),
       }));
       await onRefreshRemotes();
       await loadQuota(remote.name);
@@ -411,44 +477,73 @@ export function RemotesView({
     }
   };
 
-  const handleRotateRemote = async (remote: ConfiguredRemote, dryRun: boolean) => {
-    const draft =
-      drafts[remote.name] ??
-      quotaPolicyToDraft(
-        quotas[remote.name]?.policy ?? remote.quota,
-        defaultFreePresetForRemote(remote),
-      );
-    const maxAgeParsed = draft.maxAgeDays.trim() ? Number(draft.maxAgeDays.trim()) : undefined;
-    const maxAgeDays =
-      maxAgeParsed !== undefined && Number.isFinite(maxAgeParsed) && maxAgeParsed >= 1
-        ? Math.min(3650, Math.round(maxAgeParsed))
-        : undefined;
-
-    setRotatingOp({ name: remote.name, dryRun });
+  const handleCompactRemote = async (remote: ConfiguredRemote, dryRun: boolean) => {
+    if (isEnterpriseServerRemote(remote)) {
+      onNotify(tr.maintenance.enterpriseManagedNote, "info");
+      return;
+    }
+    setCompactBusy({ name: remote.name, dryRun });
     try {
-      const result = await humaApi.rotateRemote({
+      const result = await humaApi.compactRemote({
         remoteName: remote.name,
         dryRun,
-        compactBundles: draft.compactBundles,
-        pruneOrphanBlobs: draft.pruneOrphanBlobs,
-        evictOldestBlobs: draft.evictOldestBlobs,
-        maxAgeDays,
-        keepBundles: draft.keepRecentBundles,
-        targetPercent: draft.targetPercent,
       });
-      setRotateResults((prev) => ({ ...prev, [remote.name]: result }));
-      if (!dryRun && result.quotaAfter) {
-        setQuotas((prev) => ({ ...prev, [remote.name]: result.quotaAfter }));
-        onQuotaUpdated?.(remote.name, result.quotaAfter);
+      setCompactResults((prev) => ({ ...prev, [remote.name]: result }));
+      if (!dryRun) {
+        await loadQuota(remote.name);
         onNotify(
-          tr.quota.rotatedToast(remote.name, formatQuotaBytes(result.freedBytes)),
+          result.walSegmentsCompacted > 0 && result.epochId
+            ? tr.maintenance.compactDoneResult(
+                result.epochId,
+                result.walSegmentsCompacted,
+                result.eventsCompacted,
+                formatQuotaBytes(result.bytesWritten),
+              )
+            : tr.maintenance.compactNothingNote,
           "success",
         );
       }
     } catch (err) {
       onNotify(formatIpcError(err), "error");
     } finally {
-      setRotatingOp(null);
+      setCompactBusy(null);
+    }
+  };
+
+  const handleGcRemote = async (remote: ConfiguredRemote, dryRun: boolean) => {
+    if (isEnterpriseServerRemote(remote)) {
+      onNotify(tr.maintenance.enterpriseManagedNote, "info");
+      return;
+    }
+    const graceDays = Math.max(1, Math.min(365, Math.round(gcGraceDaysMap[remote.name] ?? 7)));
+    const pruneOldWals = gcPruneWalsMap[remote.name] ?? true;
+    const pruneOrphanChunks = gcPruneChunksMap[remote.name] ?? true;
+    setGcBusy({ name: remote.name, dryRun });
+    try {
+      const result = await humaApi.gcRemote({
+        remoteName: remote.name,
+        dryRun,
+        graceDays,
+        pruneOldWals,
+        pruneOrphanChunks,
+      });
+      setGcResults((prev) => ({ ...prev, [remote.name]: result }));
+      if (!dryRun) {
+        await loadQuota(remote.name);
+        onNotify(
+          tr.maintenance.gcDoneResult(
+            result.walsDeleted,
+            result.chunksDeleted,
+            formatQuotaBytes(result.bytesReclaimed),
+            result.skippedWithinGrace,
+          ),
+          "success",
+        );
+      }
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setGcBusy(null);
     }
   };
 
@@ -564,7 +659,11 @@ export function RemotesView({
             !form.clearEncryption && form.passphrase.trim()
               ? form.passphrase.trim()
               : undefined,
-          applyFreeTierCap: form.enableGdriveFreeQuota,
+          applyFreeTierCap: form.enableGdriveFreeQuota
+            ? true
+            : form.mode === "edit"
+              ? false
+              : undefined,
         });
         if (form.setAsDefault && !res.remote?.isDefault) {
           await humaApi.setDefaultRemote(remoteName);
@@ -582,6 +681,17 @@ export function RemotesView({
                 : undefined)
             : form.endpoint.trim() || undefined;
 
+        const resolvedEncTier: EncTier =
+          form.provider === "huma-server"
+            ? form.encTier
+            : form.clearEncryption
+              ? "none"
+              : form.passphrase.trim()
+                ? "e2ee-passphrase"
+                : form.mode === "edit" && form.encTier !== "none"
+                  ? form.encTier
+                  : "none";
+
         const req: UpsertRemoteRequest = {
           name: remoteName,
           mode: form.mode,
@@ -590,16 +700,16 @@ export function RemotesView({
           setAsDefault: form.setAsDefault,
           endpoint: computedEndpoint,
           region:
-            form.provider === "s3" || form.provider === "r2"
+            form.provider === "s3" || form.provider === "r2" || form.provider === "oss"
               ? form.region.trim() || undefined
               : undefined,
           accountId: form.provider === "r2" ? form.accountId.trim() || undefined : undefined,
           accessKeyId:
-            form.provider === "r2" || form.provider === "s3"
+            form.provider === "r2" || form.provider === "s3" || form.provider === "oss"
               ? form.accessKeyId.trim() || undefined
               : undefined,
           secretAccessKey:
-            form.provider === "r2" || form.provider === "s3"
+            form.provider === "r2" || form.provider === "s3" || form.provider === "oss"
               ? form.secretAccessKey.trim() || undefined
               : undefined,
           sessionToken:
@@ -613,7 +723,8 @@ export function RemotesView({
               ? form.password.trim() || undefined
               : undefined,
           bearerToken:
-            form.provider === "webdav" && form.webdavAuthMode === "bearer"
+            (form.provider === "webdav" && form.webdavAuthMode === "bearer") ||
+            form.provider === "huma-server"
               ? form.bearerToken.trim() || undefined
               : undefined,
           clientId:
@@ -625,10 +736,14 @@ export function RemotesView({
           accessToken:
             form.provider === "gdrive" ? form.gdriveAccessToken.trim() || undefined : undefined,
           encryptionPassphrase:
-            form.provider !== "git-remote" && !form.clearEncryption
+            form.provider !== "git-remote" &&
+            resolvedEncTier !== "enterprise-kms" &&
+            !form.clearEncryption
               ? form.passphrase.trim() || undefined
               : undefined,
           clearEncryption: form.clearEncryption || undefined,
+          hydrationMode: form.hydrationMode,
+          encTier: resolvedEncTier,
           initLocalBareRepo: form.provider === "local-folder" ? true : undefined,
           quota:
             form.mode === "add" &&
@@ -650,7 +765,10 @@ export function RemotesView({
         form.provider === "cf-r2" ||
         form.provider === "gdrive" ||
         form.provider === "s3" ||
+        form.provider === "oss" ||
+        form.provider === "huma-server" ||
         form.provider === "webdav" ||
+        form.provider === "local-folder" ||
         form.provider === "rclone"
       ) {
         requestedQuotasRef.current.add(remoteName);
@@ -760,7 +878,7 @@ export function RemotesView({
                 </button>
               </div>
 
-              {/* Visual Provider Card Grid (Symmetrical 3x2 Official Brand Bento) */}
+              {/* Visual Provider Card Grid (Symmetrical 4x2 Official Brand Bento) */}
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <span className="field-label">{tr.remotes.providerLabel}</span>
                 <div className="provider-card-grid" role="radiogroup" aria-label={tr.remotes.providerLabel}>
@@ -769,16 +887,22 @@ export function RemotesView({
                       cardId === "cloudflare-r2"
                         ? form.provider === "cf-r2" || form.provider === "r2"
                         : form.provider === cardId;
-                    const freeBadge =
+                    const badge =
                       cardId === "gdrive"
-                        ? { label: tr.remotes.providerBadgeGdriveFree, green: true }
+                        ? { label: tr.remotes.providerBadgeGdriveFree, tone: "pill-green" }
                         : cardId === "cloudflare-r2"
-                          ? { label: tr.remotes.providerBadgeR2Free, green: false }
-                          : null;
+                          ? { label: tr.remotes.providerBadgeR2Free, tone: "" }
+                          : cardId === "huma-server"
+                            ? { label: tr.remotes.providerBadgeEnterprise, tone: "pill-accent" }
+                            : null;
                     const cardLabel =
                       cardId === "cloudflare-r2"
                         ? tr.remotes.providerCardR2
-                        : tr.remotes.providers[cardId];
+                        : cardId === "oss"
+                          ? tr.remotes.providerCardOss
+                          : cardId === "huma-server"
+                            ? tr.remotes.providerCardEnterprise
+                            : tr.remotes.providers[cardId];
                     return (
                       <button
                         key={cardId}
@@ -797,7 +921,7 @@ export function RemotesView({
                               cardId === "cloudflare-r2"
                                 ? prev.provider === "r2" || prev.provider === "cf-r2"
                                   ? prev.provider
-                                  : "cf-r2"
+                                  : "r2"
                                 : cardId;
                             const isAutoName =
                               prev.mode === "add" &&
@@ -811,21 +935,25 @@ export function RemotesView({
                                 : prev.name,
                               gdriveAuthMode:
                                 targetProvider === "gdrive" ? "oauth" : prev.gdriveAuthMode,
+                              encTier:
+                                targetProvider === "huma-server"
+                                  ? "enterprise-kms"
+                                  : prev.encTier === "enterprise-kms"
+                                    ? "e2ee-passphrase"
+                                    : prev.encTier,
                               region:
                                 targetProvider === "r2" || targetProvider === "cf-r2"
                                   ? "auto"
-                                  : prev.region || "us-east-1",
+                                  : targetProvider === "oss"
+                                    ? "oss-cn-hangzhou"
+                                    : prev.region || "us-east-1",
                             };
                           });
                         }}
                       >
                         <div className="provider-card-top">
                           <span className="provider-card-icon">{renderProviderIcon(cardId)}</span>
-                          {freeBadge && (
-                            <span className={`pill ${freeBadge.green ? "pill-green" : ""}`}>
-                              {freeBadge.label}
-                            </span>
-                          )}
+                          {badge && <span className={`pill ${badge.tone}`}>{badge.label}</span>}
                         </div>
                         <span className="provider-card-name truncate">{cardLabel}</span>
                       </button>
@@ -980,20 +1108,17 @@ export function RemotesView({
                             placeholder="main"
                           />
                         </label>
-                        {tools && !tools.wrangler ? (
-                          <div className="span-2 notice-box notice-amber">
-                            <IconAlert size={14} />
-                            <span>{tr.remotes.oauthMissingWrangler}</span>
-                          </div>
-                        ) : (
-                          <div className="span-2 gdrive-status-hint">
-                            <IconCloudflare size={15} />
-                            <span>{tr.remotes.oauthHint}</span>
-                          </div>
-                        )}
+                        <div className="span-2 gdrive-status-hint">
+                          <IconCloudflare size={15} />
+                          <span>{tr.remotes.oauthHint}</span>
+                        </div>
                       </>
                     ) : (
                       <>
+                        <div className="span-2 gdrive-status-hint">
+                          <IconCloudflare size={15} />
+                          <span>{tr.remotes.r2PureRustHint}</span>
+                        </div>
                         <label className="field">
                           <span className="field-label">{tr.remotes.prefix}</span>
                           <input
@@ -1046,7 +1171,7 @@ export function RemotesView({
                   </>
                 )}
 
-                {form.provider === "s3" && (
+                {(form.provider === "s3" || form.provider === "oss") && (
                   <>
                     <label className="field">
                       <span className="field-label">{tr.remotes.bucket}</span>
@@ -1073,7 +1198,11 @@ export function RemotesView({
                         className="input mono"
                         value={form.endpoint}
                         onChange={(e) => setForm((p) => ({ ...p, endpoint: e.target.value }))}
-                        placeholder="https://s3.us-east-1.amazonaws.com"
+                        placeholder={
+                          form.provider === "oss"
+                            ? "https://oss-cn-hangzhou.aliyuncs.com"
+                            : "https://s3.us-east-1.amazonaws.com"
+                        }
                       />
                     </label>
                     <label className="field">
@@ -1082,7 +1211,7 @@ export function RemotesView({
                         className="input mono"
                         value={form.region}
                         onChange={(e) => setForm((p) => ({ ...p, region: e.target.value }))}
-                        placeholder="us-east-1"
+                        placeholder={form.provider === "oss" ? "oss-cn-hangzhou" : "us-east-1"}
                       />
                     </label>
                     <label className="field">
@@ -1106,15 +1235,52 @@ export function RemotesView({
                         placeholder={form.mode === "edit" ? tr.remotes.keepSecretPlaceholder : "••••••••••••••••"}
                       />
                     </label>
+                    {form.provider === "s3" && (
+                      <label className="field span-2">
+                        <span className="field-label">{tr.remotes.sessionToken}</span>
+                        <input
+                          type="password"
+                          className="input mono"
+                          value={form.sessionToken}
+                          onChange={(e) => setForm((p) => ({ ...p, sessionToken: e.target.value }))}
+                        />
+                      </label>
+                    )}
+                  </>
+                )}
+
+                {form.provider === "huma-server" && (
+                  <>
+                    <label className="field">
+                      <span className="field-label">{tr.remotes.enterpriseUrlLabel}</span>
+                      <input
+                        className="input mono"
+                        value={form.enterpriseUrl}
+                        onChange={(e) =>
+                          setForm((p) => ({ ...p, enterpriseUrl: e.target.value }))
+                        }
+                        placeholder={tr.remotes.enterpriseUrlPlaceholder}
+                        required
+                      />
+                    </label>
                     <label className="field span-2">
-                      <span className="field-label">{tr.remotes.sessionToken}</span>
+                      <span className="field-label">{tr.remotes.enterpriseTokenLabel}</span>
                       <input
                         type="password"
                         className="input mono"
-                        value={form.sessionToken}
-                        onChange={(e) => setForm((p) => ({ ...p, sessionToken: e.target.value }))}
+                        value={form.bearerToken}
+                        onChange={(e) => setForm((p) => ({ ...p, bearerToken: e.target.value }))}
+                        placeholder={
+                          form.mode === "edit"
+                            ? tr.remotes.keepSecretPlaceholder
+                            : "huma_ent_••••••••••••••••"
+                        }
                       />
                     </label>
+                    <div className="span-2 gdrive-status-hint">
+                      <IconEnterpriseServer size={15} />
+                      <span>{tr.remotes.enterpriseHint}</span>
+                    </div>
                   </>
                 )}
 
@@ -1239,7 +1405,87 @@ export function RemotesView({
                   </>
                 )}
 
-                <label className="field span-2">
+                {/* Per-Remote Hydration Mode (ADR-6) & HUMAENC2 Encryption Tier (ADR-10) */}
+                <div className="span-2 gdrive-controls-row">
+                  <div className="gdrive-control-group" style={{ flex: 1, justifyContent: "space-between" }}>
+                    <span className="field-label">
+                      <IconCloudDownload size={12} />
+                      <span>{tr.remotes.hydrationModeLabel}</span>
+                    </span>
+                    <div
+                      className="segmented chrome"
+                      role="radiogroup"
+                      aria-label={tr.remotes.hydrationModeLabel}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={form.hydrationMode === "on-demand"}
+                        className={`seg-btn ${form.hydrationMode === "on-demand" ? "active" : ""}`}
+                        onClick={() => setForm((p) => ({ ...p, hydrationMode: "on-demand" }))}
+                      >
+                        {tr.remotes.hydrationOnDemand}
+                      </button>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={form.hydrationMode === "eager"}
+                        className={`seg-btn ${form.hydrationMode === "eager" ? "active" : ""}`}
+                        onClick={() => setForm((p) => ({ ...p, hydrationMode: "eager" }))}
+                      >
+                        {tr.remotes.hydrationEager}
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ width: "100%", fontSize: 11.5, color: "var(--muted)" }}>
+                    {form.hydrationMode === "on-demand"
+                      ? tr.remotes.hydrationOnDemandHint
+                      : tr.remotes.hydrationEagerHint}
+                  </div>
+                </div>
+
+                {form.provider === "huma-server" && (
+                  <div className="span-2 gdrive-controls-row">
+                    <div className="gdrive-control-group" style={{ flex: 1, justifyContent: "space-between" }}>
+                      <span className="field-label">
+                        <IconShieldCheck size={12} />
+                        <span>{tr.remotes.encTierLabel}</span>
+                      </span>
+                      <div
+                        className="segmented chrome"
+                        role="radiogroup"
+                        aria-label={tr.remotes.encTierLabel}
+                      >
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={form.encTier === "enterprise-kms"}
+                          className={`seg-btn ${form.encTier === "enterprise-kms" ? "active" : ""}`}
+                          onClick={() => setForm((p) => ({ ...p, encTier: "enterprise-kms" }))}
+                        >
+                          {tr.remotes.encTierEnterpriseKms}
+                        </button>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={form.encTier === "e2ee-passphrase"}
+                          className={`seg-btn ${form.encTier === "e2ee-passphrase" ? "active" : ""}`}
+                          onClick={() => setForm((p) => ({ ...p, encTier: "e2ee-passphrase" }))}
+                        >
+                          {tr.remotes.encTierE2eePassphrase}
+                        </button>
+                      </div>
+                    </div>
+                    {form.encTier === "enterprise-kms" && (
+                      <div style={{ width: "100%", fontSize: 11.5, color: "var(--muted)" }}>
+                        {tr.remotes.encTierKmsHint}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!(form.provider === "huma-server" && form.encTier === "enterprise-kms") && (
+                  <label className="field span-2">
                     <span className="field-label">
                       <IconLock size={11} />
                       <span>{tr.remotes.e2eeLabel}</span>
@@ -1272,6 +1518,7 @@ export function RemotesView({
                         </label>
                       )}
                   </label>
+                )}
 
                 {form.mode === "add" && (form.provider === "r2" || form.provider === "cf-r2") && (
                   <div className="field span-2 wizard-quota-opt">
@@ -1649,7 +1896,7 @@ export function RemotesView({
                   <button
                     type="submit"
                     className="btn btn-primary chrome"
-                    disabled={saving || (form.provider === "cf-r2" && tools?.wrangler === false)}
+                    disabled={saving}
                   >
                     {saving && form.provider === "gdrive" && form.gdriveAuthMode === "oauth" ? (
                       <>
@@ -1697,6 +1944,8 @@ export function RemotesView({
           ) : (
             remotes.map((r) => {
               const quotaSupported = isQuotaSupportedRemote(r);
+              const enterpriseRemote = isEnterpriseServerRemote(r);
+              const modeAMaintenance = supportsModeAMaintenance(r);
               const gdriveRemote = isGdriveRemote(r);
               const report = quotas[r.name] ?? null;
               const isLoadingQuota = Boolean(loadingQuotas[r.name]);
@@ -1705,21 +1954,64 @@ export function RemotesView({
               const meter = report && report.supported ? getQuotaMeterSummary(report) : null;
               const draft =
                 drafts[r.name] ??
-                quotaPolicyToDraft(report?.policy ?? r.quota, defaultFreePresetForRemote(r));
-              const rotateRes = rotateResults[r.name] ?? null;
+                quotaPolicyToDraft(report?.policy ?? r.quota, defaultFreePresetForRemote(r, report));
               const isSavingPolicy = savingQuotaRemote === r.name;
-              const isDryRunning = rotatingOp?.name === r.name && rotatingOp.dryRun;
-              const isRotatingNow = rotatingOp?.name === r.name && !rotatingOp.dryRun;
-              const anyRotateBusy = rotatingOp?.name === r.name;
 
-              const isGdriveFreeTier = report?.freeTier?.provider === "google-drive";
-              const freeTierBadgeLabel = isGdriveFreeTier
-                ? tr.quota.gdriveFreeBadge
+              const compactRes = compactResults[r.name] ?? null;
+              const gcRes = gcResults[r.name] ?? null;
+              const gcGraceDays = gcGraceDaysMap[r.name] ?? 7;
+              const gcPruneWals = gcPruneWalsMap[r.name] ?? true;
+              const gcPruneChunks = gcPruneChunksMap[r.name] ?? true;
+              const isCompactDryRunning = compactBusy?.name === r.name && compactBusy.dryRun;
+              const isCompactRunning = compactBusy?.name === r.name && !compactBusy.dryRun;
+              const isGcDryRunning = gcBusy?.name === r.name && gcBusy.dryRun;
+              const isGcRunning = gcBusy?.name === r.name && !gcBusy.dryRun;
+              const anyMaintBusy = compactBusy?.name === r.name || gcBusy?.name === r.name;
+              const canConfirmCompact = Boolean(
+                compactRes && compactRes.dryRun && compactRes.walSegmentsCompacted > 0,
+              );
+              const canConfirmGc = Boolean(
+                gcRes &&
+                  gcRes.dryRun &&
+                  (gcRes.walsDeleted > 0 || gcRes.chunksDeleted > 0 || gcRes.bytesReclaimed > 0),
+              );
+
+              const gdriveCapacity = gdriveRemote ? resolveGoogleDriveCapacity(report) : null;
+              const isGdriveFreeTier = Boolean(
+                report?.freeTier?.provider === "google-drive" || gdriveCapacity?.isFreeTier,
+              );
+              const showCapacityPill = Boolean(
+                report?.freeTier ||
+                  (gdriveRemote &&
+                    gdriveCapacity &&
+                    (gdriveCapacity.formattedTotal || gdriveCapacity.unlimited)),
+              );
+              const freeTierBadgeLabel = gdriveRemote
+                ? gdriveCapacity?.unlimited
+                  ? tr.quota.gdriveUnlimitedBadge
+                  : gdriveCapacity?.isFreeTier
+                    ? tr.quota.gdriveFreeBadge
+                    : gdriveCapacity?.formattedTotal
+                      ? tr.quota.gdriveStorageBadge(gdriveCapacity.formattedTotal)
+                      : tr.quota.gdriveGenericBadge
                 : tr.quota.r2FreeBadge;
-              const freeTierContextLabel = report?.freeTier
-                ? isGdriveFreeTier
-                  ? tr.quota.gdriveFreeContext(report.freeTier.usagePercent)
-                  : tr.quota.r2FreeContext(report.freeTier.usagePercent)
+              const freeTierContextLabel = report
+                ? gdriveRemote
+                  ? gdriveCapacity?.unlimited
+                    ? tr.quota.gdriveUnlimitedContext
+                    : gdriveCapacity?.isFreeTier && report.freeTier
+                      ? tr.quota.gdriveFreeContext(report.freeTier.usagePercent)
+                      : gdriveCapacity?.formattedTotal &&
+                          meter?.displayPercent !== null &&
+                          meter?.displayPercent !== undefined
+                        ? tr.quota.gdriveStorageContext(
+                            meter.displayPercent,
+                            gdriveCapacity.formattedTotal,
+                          )
+                        : null
+                  : report.freeTier
+                    ? tr.quota.r2FreeContext(report.freeTier.usagePercent)
+                    : null
                 : null;
 
               const presetOptions: Array<[RemoteQuotaPreset, string]> = gdriveRemote
@@ -1733,19 +2025,34 @@ export function RemotesView({
                     ["custom", tr.quota.presetCustom],
                     ["unlimited", tr.quota.presetUnlimited],
                   ];
-              const exceedOptions: Array<[RemoteQuotaExceedAction, string]> = [
-                ["rotate", tr.quota.onExceedRotate],
-                ["block", tr.quota.onExceedBlock],
-                ["warn", tr.quota.onExceedWarn],
-              ];
+
+              const encTierLabel =
+                r.encTier === "enterprise-kms"
+                  ? tr.remotes.encTierEnterpriseKms
+                  : r.encTier === "e2ee-x25519"
+                    ? tr.remotes.encTierE2eeX25519
+                    : r.hasEncryptionPassphrase || r.encTier === "e2ee-passphrase"
+                      ? tr.remotes.e2eeBadge
+                      : null;
+              const hydrationMode = r.hydrationMode ?? "on-demand";
+              const hasV2Breakdown =
+                report &&
+                (report.packsBytes !== undefined ||
+                  report.chunksBytes !== undefined ||
+                  report.walsBytes !== undefined);
 
               return (
                 <div key={r.name} className="remote-entry">
-                  <div
-                    className="remote-entry-head"
-                    style={{ flexWrap: "wrap" }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div className="remote-entry-head" style={{ flexWrap: "wrap" }}>
+                    <div
+                      style={{
+                        minWidth: 0,
+                        flex: 1,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
                       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 600 }}>{r.name}</span>
                         <span className="tag-chip">
@@ -1755,14 +2062,22 @@ export function RemotesView({
                         {r.isDefault && (
                           <span className="pill pill-accent">{tr.remotes.defaultBadge}</span>
                         )}
-                        {r.hasEncryptionPassphrase ? (
+                        {encTierLabel ? (
                           <span className="pill pill-green">
                             <IconLock size={11} />
-                            <span>{tr.remotes.e2eeBadge}</span>
+                            <span>{encTierLabel}</span>
                           </span>
                         ) : r.providerHint === "git-remote" ? (
                           <span className="pill">{tr.remotes.plainGitBadge}</span>
                         ) : null}
+                        <span className="pill" title={tr.remotes.hydrationModeLabel}>
+                          <IconCloudDownload size={10} />
+                          <span>
+                            {hydrationMode === "eager"
+                              ? tr.remotes.hydrationBadgeEager
+                              : tr.remotes.hydrationBadgeLazy}
+                          </span>
+                        </span>
                         {r.hasStoredCredentials && (
                           <span className="pill">{tr.remotes.credsStored}</span>
                         )}
@@ -1782,7 +2097,15 @@ export function RemotesView({
                       </div>
                     </div>
 
-                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 6,
+                        flexShrink: 0,
+                      }}
+                    >
                       {quotaSupported && (
                         <button
                           type="button"
@@ -1791,7 +2114,7 @@ export function RemotesView({
                           aria-expanded={isExpanded}
                         >
                           <IconSliders size={11} />
-                          <span>{tr.quota.toggleBtn}</span>
+                          <span>{tr.maintenance.toggleBtn}</span>
                         </button>
                       )}
                       <button
@@ -1851,8 +2174,22 @@ export function RemotesView({
                     </div>
                   </div>
 
-                  {/* Live Storage Usage & R2 Free-Tier Capacity Meter */}
-                  {quotaSupported && (
+                  {/* Live Storage Usage & Real Capacity Meter (R2 10 GB / Google Drive 30 TB & Unlimited) */}
+                  {quotaSupported && enterpriseRemote && (
+                    <div className="quota-strip">
+                      <div className="quota-strip-head">
+                        <div className="quota-strip-title-row">
+                          <IconEnterpriseServer size={14} />
+                          <span className="pill">{tr.maintenance.enterpriseManagedBadge}</span>
+                          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                            {tr.maintenance.enterpriseManagedNote}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {quotaSupported && !enterpriseRemote && (
                     <div className="quota-strip">
                       <div className="quota-strip-head">
                         <div className="quota-strip-title-row">
@@ -1881,12 +2218,14 @@ export function RemotesView({
                                   {meter.displayPercent.toFixed(1)}%
                                 </span>
                               )}
-                              {report.freeTier && (
+                              {showCapacityPill && (
                                 <span
                                   className="pill tabular"
                                   title={freeTierContextLabel ?? undefined}
                                 >
-                                  {isGdriveFreeTier && <IconGoogleDrive size={11} />}
+                                  {(isGdriveFreeTier || gdriveRemote) && (
+                                    <IconGoogleDrive size={11} />
+                                  )}
                                   <span>{freeTierBadgeLabel}</span>
                                 </span>
                               )}
@@ -1894,7 +2233,7 @@ export function RemotesView({
                                 <span className="pill pill-red">{tr.quota.overCapBadge}</span>
                               ) : report.overWarning ? (
                                 <span className="pill pill-amber">{tr.quota.warnBadge}</span>
-                              ) : !meter.hasCap && !report.freeTier ? (
+                              ) : !meter.hasCap && !showCapacityPill ? (
                                 <span className="pill">{tr.quota.unlimitedLabel}</span>
                               ) : null}
                             </>
@@ -1939,310 +2278,403 @@ export function RemotesView({
                           )}
 
                           <div className="quota-breakdown tabular">
-                            <span>
-                              {tr.quota.bundlesLabel}:{" "}
-                              <strong className="mono">{formatQuotaBytes(report.bundlesBytes)}</strong>{" "}
-                              <span style={{ color: "var(--muted)" }}>({report.bundleCount})</span>
-                            </span>
-                            <span className="quota-sep" aria-hidden="true">·</span>
-                            <span>
-                              {tr.quota.blobsLabel}:{" "}
-                              <strong className="mono">{formatQuotaBytes(report.blobsBytes)}</strong>{" "}
-                              <span style={{ color: "var(--muted)" }}>({report.blobCount})</span>
-                            </span>
-                            <span className="quota-sep" aria-hidden="true">·</span>
-                            <span>
-                              {tr.quota.reclaimableLabel}:{" "}
-                              <strong
-                                className="mono"
-                                style={{
-                                  color:
-                                    report.reclaimableBytes > 0 ? "var(--accent)" : "var(--fg-2)",
-                                }}
-                              >
-                                {formatQuotaBytes(report.reclaimableBytes)}
-                              </strong>
-                            </span>
-                            {report.freeTier && freeTierContextLabel && (
+                            {hasV2Breakdown ? (
                               <>
-                                <span className="quota-sep" aria-hidden="true">·</span>
+                                <span>
+                                  {tr.maintenance.packsLabel}:{" "}
+                                  <strong className="mono">
+                                    {formatQuotaBytes(report.packsBytes ?? 0)}
+                                  </strong>
+                                </span>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span>
+                                  {tr.maintenance.chunksLabel}:{" "}
+                                  <strong className="mono">
+                                    {formatQuotaBytes(report.chunksBytes ?? 0)}
+                                  </strong>
+                                </span>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span>
+                                  {tr.maintenance.walsLabel}:{" "}
+                                  <strong className="mono">
+                                    {formatQuotaBytes(report.walsBytes ?? 0)}
+                                  </strong>{" "}
+                                  {report.walCount !== undefined && (
+                                    <span style={{ color: "var(--muted)" }}>
+                                      ({report.walCount})
+                                    </span>
+                                  )}
+                                </span>
+                                {report.epochCount !== undefined && (
+                                  <>
+                                    <span className="quota-sep" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span>
+                                      {tr.maintenance.epochsLabel}:{" "}
+                                      <strong className="mono">{report.epochCount}</strong>
+                                    </span>
+                                  </>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <span>
+                                  {tr.quota.bundlesLabel}:{" "}
+                                  <strong className="mono">
+                                    {formatQuotaBytes(report.bundlesBytes)}
+                                  </strong>{" "}
+                                  <span style={{ color: "var(--muted)" }}>
+                                    ({report.bundleCount})
+                                  </span>
+                                </span>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span>
+                                  {tr.quota.blobsLabel}:{" "}
+                                  <strong className="mono">
+                                    {formatQuotaBytes(report.blobsBytes)}
+                                  </strong>{" "}
+                                  <span style={{ color: "var(--muted)" }}>
+                                    ({report.blobCount})
+                                  </span>
+                                </span>
+                              </>
+                            )}
+                            {freeTierContextLabel && (
+                              <>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
                                 <span style={{ color: "var(--muted)" }}>
                                   {freeTierContextLabel}
                                 </span>
                               </>
                             )}
                           </div>
-                          {report.unfetchedRefs && report.unfetchedRefs.length > 0 && (
-                            <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-                              {tr.quota.unfetchedRefsNote(report.unfetchedRefs.length)}
-                            </div>
-                          )}
                         </>
                       )}
                     </div>
                   )}
 
-                  {/* Expandable Quota & Rotate Policy Drawer */}
+                  {/* Expandable Quota Policy + Explicit Storage Maintenance (Compact & 7-Day GC) Drawer */}
                   {quotaSupported && isExpanded && (
                     <div className="quota-drawer">
-                      <div className="quota-drawer-section">
-                        <div className="quota-drawer-row">
-                          <span className="field-label">{tr.quota.presetLabel}</span>
-                          <div className="segmented chrome">
-                            {presetOptions.map(([presetId, presetLabel]) => (
-                              <button
-                                key={presetId}
-                                type="button"
-                                className={`seg-btn ${draft.preset === presetId ? "active" : ""}`}
-                                onClick={() =>
-                                  updateDraft(r, {
-                                    preset: presetId,
-                                    ...(presetId === "r2-free" ? { customGb: "9.5" } : {}),
-                                    ...(presetId === "gdrive-free" ? { customGb: "14" } : {}),
-                                  })
-                                }
-                              >
-                                {presetLabel}
-                              </button>
-                            ))}
-                          </div>
+                      {enterpriseRemote ? (
+                        <div className="notice-box notice-neutral">
+                          <IconEnterpriseServer size={15} />
+                          <span>{tr.maintenance.enterpriseManagedNote}</span>
                         </div>
-
-                        {draft.preset !== "unlimited" && (
-                          <div className="quota-inline-inputs">
-                            {draft.preset === "custom" && (
-                              <label className="field" style={{ maxWidth: 160 }}>
-                                <span className="field-label">{tr.quota.customGbLabel}</span>
-                                <input
-                                  type="number"
-                                  className="input input-sm mono tabular"
-                                  min={0.1}
-                                  step={0.5}
-                                  value={draft.customGb}
-                                  onChange={(e) => updateDraft(r, { customGb: e.target.value })}
-                                />
-                              </label>
-                            )}
-                            <label className="field" style={{ maxWidth: 160 }}>
-                              <span className="field-label">{tr.quota.warnPercentLabel}</span>
-                              <input
-                                type="number"
-                                className="input input-sm mono tabular"
-                                min={10}
-                                max={99}
-                                value={draft.warnPercent}
-                                onChange={(e) =>
-                                  updateDraft(r, { warnPercent: Number(e.target.value) || 80 })
-                                }
-                              />
-                            </label>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="quota-drawer-section">
-                        <div className="quota-drawer-row">
-                          <span className="field-label">{tr.quota.onExceedLabel}</span>
-                          <div className="segmented chrome">
-                            {exceedOptions.map(([actionId, actionLabel]) => (
-                              <button
-                                key={actionId}
-                                type="button"
-                                className={`seg-btn ${draft.onExceed === actionId ? "active" : ""}`}
-                                onClick={() => updateDraft(r, { onExceed: actionId })}
-                              >
-                                {actionLabel}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="quota-drawer-section">
-                        <span className="field-label">{tr.quota.rotateSectionLabel}</span>
-                        <div className="quota-options-col">
-                          <div className="quota-check-inline">
-                            <label className="checkbox-row">
-                              <input
-                                type="checkbox"
-                                checked={draft.compactBundles}
-                                onChange={(e) =>
-                                  updateDraft(r, { compactBundles: e.target.checked })
-                                }
-                              />
-                              <span>{tr.quota.compactBundles}</span>
-                            </label>
-                            <div className="quota-mini-param">
-                              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                {tr.quota.keepRecentLabel}
-                              </span>
-                              <input
-                                type="number"
-                                className="input input-sm mono tabular"
-                                style={{ width: 64 }}
-                                min={1}
-                                max={50}
-                                disabled={!draft.compactBundles}
-                                value={draft.keepRecentBundles}
-                                onChange={(e) =>
-                                  updateDraft(r, {
-                                    keepRecentBundles: Number(e.target.value) || 2,
-                                  })
-                                }
-                              />
-                              {tr.quota.keepRecentUnit && (
-                                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                  {tr.quota.keepRecentUnit}
-                                </span>
-                              )}
+                      ) : (
+                        <>
+                          {/* Quota Cap Policy Section */}
+                          <div className="quota-drawer-section">
+                            <div className="quota-drawer-row">
+                              <span className="field-label">{tr.quota.presetLabel}</span>
+                              <div className="segmented chrome">
+                                {presetOptions.map(([presetId, presetLabel]) => (
+                                  <button
+                                    key={presetId}
+                                    type="button"
+                                    className={`seg-btn ${draft.preset === presetId ? "active" : ""}`}
+                                    onClick={() =>
+                                      updateDraft(r, {
+                                        preset: presetId,
+                                        ...(presetId === "r2-free" ? { customGb: "9.5" } : {}),
+                                        ...(presetId === "gdrive-free" ? { customGb: "14" } : {}),
+                                      })
+                                    }
+                                  >
+                                    {presetLabel}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
-                          </div>
 
-                          <label className="checkbox-row">
-                            <input
-                              type="checkbox"
-                              checked={draft.pruneOrphanBlobs}
-                              onChange={(e) =>
-                                updateDraft(r, { pruneOrphanBlobs: e.target.checked })
-                              }
-                            />
-                            <span>{tr.quota.pruneOrphanBlobs}</span>
-                          </label>
-
-                          <div>
-                            <label className="checkbox-row">
-                              <input
-                                type="checkbox"
-                                checked={draft.evictOldestBlobs}
-                                onChange={(e) =>
-                                  updateDraft(r, { evictOldestBlobs: e.target.checked })
-                                }
-                              />
-                              <span>{tr.quota.evictOldestBlobs}</span>
-                            </label>
-                            <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: 23, marginTop: 2 }}>
-                              {tr.quota.evictOldestHint}
-                            </div>
-                          </div>
-
-                          <div className="quota-inline-inputs" style={{ paddingTop: 2 }}>
-                            <label className="field" style={{ maxWidth: 180 }}>
-                              <span className="field-label">{tr.quota.maxAgeDaysLabel}</span>
-                              <input
-                                type="number"
-                                className="input input-sm mono tabular"
-                                min={1}
-                                max={3650}
-                                placeholder={tr.quota.maxAgeDaysPlaceholder}
-                                value={draft.maxAgeDays}
-                                onChange={(e) => updateDraft(r, { maxAgeDays: e.target.value })}
-                              />
-                            </label>
-                            <label className="field" style={{ maxWidth: 160 }}>
-                              <span className="field-label">{tr.quota.targetPercentLabel}</span>
-                              <input
-                                type="number"
-                                className="input input-sm mono tabular"
-                                min={20}
-                                max={95}
-                                value={draft.targetPercent}
-                                onChange={(e) =>
-                                  updateDraft(r, { targetPercent: Number(e.target.value) || 80 })
-                                }
-                              />
-                            </label>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Inline Dry-Run Preview / Post-Rotate Summary */}
-                      {rotateRes && (
-                        <div
-                          className={`notice-box ${rotateRes.dryRun ? "quota-preview-box" : "notice-green"}`}
-                        >
-                          <span style={{ flexShrink: 0, marginTop: 1 }}>
-                            {rotateRes.dryRun ? <IconSliders size={13} /> : <IconCheck size={13} />}
-                          </span>
-                          <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                              <span style={{ fontWeight: 560 }}>
-                                {rotateRes.dryRun ? tr.quota.previewTitle : tr.quota.rotatedTitle}
-                              </span>
-                              <span className="mono tabular" style={{ fontSize: 11.5 }}>
-                                {tr.quota.previewSummary(
-                                  formatQuotaBytes(rotateRes.beforeBytes),
-                                  formatQuotaBytes(rotateRes.afterBytes),
-                                  formatQuotaBytes(rotateRes.freedBytes),
+                            {draft.preset !== "unlimited" && (
+                              <div className="quota-inline-inputs">
+                                {draft.preset === "custom" && (
+                                  <label className="field" style={{ maxWidth: 160 }}>
+                                    <span className="field-label">{tr.quota.customGbLabel}</span>
+                                    <input
+                                      type="number"
+                                      className="input input-sm mono tabular"
+                                      min={0.1}
+                                      step={0.5}
+                                      value={draft.customGb}
+                                      onChange={(e) =>
+                                        updateDraft(r, { customGb: e.target.value })
+                                      }
+                                    />
+                                  </label>
                                 )}
-                              </span>
-                            </div>
-                            {rotateRes.freedBytes === 0 ? (
-                              <div style={{ color: "var(--muted)" }}>{tr.quota.previewZero}</div>
-                            ) : (
-                              <div className="tabular" style={{ display: "flex", flexWrap: "wrap", gap: "2px 12px", color: "var(--fg-2)" }}>
-                                {rotateRes.bundlesRemoved > 0 && (
-                                  <span>
-                                    {tr.quota.previewBundles(
-                                      rotateRes.bundlesRemoved,
-                                      formatQuotaBytes(rotateRes.bundlesFreedBytes),
-                                    )}
-                                  </span>
-                                )}
-                                {rotateRes.orphanBlobsRemoved > 0 && (
-                                  <span>
-                                    {tr.quota.previewOrphans(
-                                      rotateRes.orphanBlobsRemoved,
-                                      formatQuotaBytes(rotateRes.orphanBlobsFreedBytes),
-                                    )}
-                                  </span>
-                                )}
-                                {rotateRes.evictedBlobsRemoved > 0 && (
-                                  <span>
-                                    {tr.quota.previewEvicted(
-                                      rotateRes.evictedBlobsRemoved,
-                                      formatQuotaBytes(rotateRes.evictedBlobsFreedBytes),
-                                    )}
-                                  </span>
-                                )}
+                                <label className="field" style={{ maxWidth: 160 }}>
+                                  <span className="field-label">{tr.quota.warnPercentLabel}</span>
+                                  <input
+                                    type="number"
+                                    className="input input-sm mono tabular"
+                                    min={10}
+                                    max={99}
+                                    value={draft.warnPercent}
+                                    onChange={(e) =>
+                                      updateDraft(r, {
+                                        warnPercent: Number(e.target.value) || 80,
+                                      })
+                                    }
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary chrome"
+                                  disabled={isSavingPolicy || anyMaintBusy}
+                                  onClick={() => void handleSaveQuotaPolicy(r)}
+                                >
+                                  {isSavingPolicy
+                                    ? tr.quota.savingPolicy
+                                    : tr.quota.savePolicyBtn}
+                                </button>
                               </div>
                             )}
-                            {rotateRes.skippedUnfetchedRefs.length > 0 && (
-                              <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                {tr.quota.skippedRefsNote(rotateRes.skippedUnfetchedRefs.length)}
+                            {draft.preset === "unlimited" && (
+                              <div>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary chrome"
+                                  disabled={isSavingPolicy || anyMaintBusy}
+                                  onClick={() => void handleSaveQuotaPolicy(r)}
+                                >
+                                  {isSavingPolicy
+                                    ? tr.quota.savingPolicy
+                                    : tr.quota.savePolicyBtn}
+                                </button>
                               </div>
                             )}
                           </div>
-                        </div>
+
+                          {/* Explicit Storage Maintenance (ADR-7: Compact & 7-Day GC with Mandatory Dry-Run) */}
+                          {modeAMaintenance && (
+                            <div className="maint-panel">
+                              <div className="maint-header">
+                                <span className="field-label">{tr.maintenance.heading}</span>
+                              </div>
+                              <div className="notice-box notice-neutral" style={{ fontSize: 12 }}>
+                                <IconShieldCheck size={14} />
+                                <span>{tr.maintenance.appendOnlyNotice}</span>
+                              </div>
+
+                              {/* 1. Compact WAL -> Immutable Epoch */}
+                              <div className="maint-action-block">
+                                <div className="maint-action-copy">
+                                  <div style={{ fontWeight: 560, fontSize: 12.5 }}>
+                                    {tr.maintenance.compactTitle}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                    {tr.maintenance.compactDesc}
+                                  </div>
+                                </div>
+
+                                <div className="maint-btn-row">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm chrome"
+                                    disabled={anyMaintBusy || isSavingPolicy}
+                                    onClick={() => void handleCompactRemote(r, true)}
+                                  >
+                                    {isCompactDryRunning
+                                      ? tr.quota.dryRunning
+                                      : tr.maintenance.compactDryRunBtn}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary chrome"
+                                    disabled={!canConfirmCompact || anyMaintBusy || isSavingPolicy}
+                                    onClick={() => void handleCompactRemote(r, false)}
+                                  >
+                                    {isCompactRunning
+                                      ? tr.maintenance.compacting
+                                      : tr.maintenance.compactConfirmBtn}
+                                  </button>
+                                  {!canConfirmCompact && !compactRes && (
+                                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                      {tr.maintenance.dryRunRequiredHint}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {compactRes && (
+                                  <div
+                                    className={`notice-box ${
+                                      compactRes.dryRun ? "quota-preview-box" : "notice-green"
+                                    }`}
+                                    style={{ fontSize: 12 }}
+                                  >
+                                    {compactRes.dryRun ? (
+                                      <IconSliders size={13} />
+                                    ) : (
+                                      <IconCheck size={13} />
+                                    )}
+                                    <span className="tabular">
+                                      {compactRes.walSegmentsCompacted === 0
+                                        ? tr.maintenance.compactNothingNote
+                                        : compactRes.dryRun
+                                          ? tr.maintenance.compactPreviewResult(
+                                              compactRes.walSegmentsCompacted,
+                                              compactRes.eventsCompacted,
+                                              formatQuotaBytes(compactRes.bytesWritten),
+                                            )
+                                          : tr.maintenance.compactDoneResult(
+                                              compactRes.epochId ?? "epoch",
+                                              compactRes.walSegmentsCompacted,
+                                              compactRes.eventsCompacted,
+                                              formatQuotaBytes(compactRes.bytesWritten),
+                                            )}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* 2. Garbage Collection (7-Day Safety Grace Period) */}
+                              <div className="maint-action-block">
+                                <div className="maint-action-copy">
+                                  <div style={{ fontWeight: 560, fontSize: 12.5 }}>
+                                    {tr.maintenance.gcTitle}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                    {tr.maintenance.gcDesc}
+                                  </div>
+                                </div>
+
+                                <div className="quota-inline-inputs">
+                                  <label className="field" style={{ maxWidth: 165 }}>
+                                    <span className="field-label">
+                                      {tr.maintenance.gcGraceDaysLabel}
+                                    </span>
+                                    <input
+                                      type="number"
+                                      className="input input-sm mono tabular"
+                                      min={1}
+                                      max={365}
+                                      value={gcGraceDays}
+                                      onChange={(e) => {
+                                        const val = Math.max(1, Number(e.target.value) || 7);
+                                        setGcGraceDaysMap((prev) => ({ ...prev, [r.name]: val }));
+                                        setGcResults((prev) => {
+                                          const copy = { ...prev };
+                                          delete copy[r.name];
+                                          return copy;
+                                        });
+                                      }}
+                                    />
+                                  </label>
+                                  <label className="checkbox-row">
+                                    <input
+                                      type="checkbox"
+                                      checked={gcPruneWals}
+                                      onChange={(e) => {
+                                        setGcPruneWalsMap((prev) => ({
+                                          ...prev,
+                                          [r.name]: e.target.checked,
+                                        }));
+                                        setGcResults((prev) => {
+                                          const copy = { ...prev };
+                                          delete copy[r.name];
+                                          return copy;
+                                        });
+                                      }}
+                                    />
+                                    <span>{tr.maintenance.gcPruneWals}</span>
+                                  </label>
+                                  <label className="checkbox-row">
+                                    <input
+                                      type="checkbox"
+                                      checked={gcPruneChunks}
+                                      onChange={(e) => {
+                                        setGcPruneChunksMap((prev) => ({
+                                          ...prev,
+                                          [r.name]: e.target.checked,
+                                        }));
+                                        setGcResults((prev) => {
+                                          const copy = { ...prev };
+                                          delete copy[r.name];
+                                          return copy;
+                                        });
+                                      }}
+                                    />
+                                    <span>{tr.maintenance.gcPruneChunks}</span>
+                                  </label>
+                                </div>
+
+                                <div className="maint-btn-row">
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm chrome"
+                                    disabled={
+                                      anyMaintBusy ||
+                                      isSavingPolicy ||
+                                      (!gcPruneWals && !gcPruneChunks)
+                                    }
+                                    onClick={() => void handleGcRemote(r, true)}
+                                  >
+                                    {isGcDryRunning
+                                      ? tr.quota.dryRunning
+                                      : tr.maintenance.gcDryRunBtn}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-danger chrome"
+                                    disabled={!canConfirmGc || anyMaintBusy || isSavingPolicy}
+                                    onClick={() => void handleGcRemote(r, false)}
+                                  >
+                                    {isGcRunning
+                                      ? tr.maintenance.gcRunning
+                                      : tr.maintenance.gcConfirmBtn}
+                                  </button>
+                                  {!canConfirmGc && !gcRes && (
+                                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                      {tr.maintenance.dryRunRequiredHint}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {gcRes && (
+                                  <div
+                                    className={`notice-box ${
+                                      gcRes.dryRun ? "quota-preview-box" : "notice-green"
+                                    }`}
+                                    style={{ fontSize: 12 }}
+                                  >
+                                    {gcRes.dryRun ? (
+                                      <IconSliders size={13} />
+                                    ) : (
+                                      <IconCheck size={13} />
+                                    )}
+                                    <span className="tabular">
+                                      {gcRes.dryRun
+                                        ? tr.maintenance.gcPreviewResult(
+                                            gcRes.walsDeleted,
+                                            gcRes.chunksDeleted,
+                                            formatQuotaBytes(gcRes.bytesReclaimed),
+                                            gcRes.skippedWithinGrace,
+                                          )
+                                        : tr.maintenance.gcDoneResult(
+                                            gcRes.walsDeleted,
+                                            gcRes.chunksDeleted,
+                                            formatQuotaBytes(gcRes.bytesReclaimed),
+                                            gcRes.skippedWithinGrace,
+                                          )}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </>
                       )}
-
-                      <div className="quota-drawer-footer">
-                        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm chrome"
-                            disabled={anyRotateBusy || isSavingPolicy}
-                            onClick={() => void handleRotateRemote(r, true)}
-                          >
-                            {isDryRunning ? tr.quota.dryRunning : tr.quota.dryRunBtn}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm chrome"
-                            disabled={anyRotateBusy || isSavingPolicy}
-                            onClick={() => void handleRotateRemote(r, false)}
-                          >
-                            {isRotatingNow ? tr.quota.rotating : tr.quota.rotateNowBtn}
-                          </button>
-                        </div>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary chrome"
-                          disabled={isSavingPolicy || anyRotateBusy}
-                          onClick={() => void handleSaveQuotaPolicy(r)}
-                        >
-                          {isSavingPolicy ? tr.quota.savingPolicy : tr.quota.savePolicyBtn}
-                        </button>
-                      </div>
                     </div>
                   )}
                 </div>

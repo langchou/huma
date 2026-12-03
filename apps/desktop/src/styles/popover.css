@@ -97,6 +97,12 @@ html.popover-mode #root {
   max-width: 136px;
 }
 
+.pop-agent-btn .huma-inline-mark {
+  background: #ffffff;
+  color: #0a0a0a;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
 .pop-agent-btn-label {
   overflow: hidden;
   text-overflow: ellipsis;

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional release tag to publish (e.g. v0.3.0); leave empty for build-only verification"
+        description: "Optional release tag to publish (e.g. v2.0.0); leave empty for build-only verification"
         required: false
         type: string
 
@@ -25,76 +25,116 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - name: Install Linux Tauri system dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          APPINDICATOR_PKG="libayatana-appindicator3-dev"
+          if apt-cache policy libappindicator3-dev 2>/dev/null | grep -Eq 'Candidate:[[:space:]]+[^ (]'; then
+            APPINDICATOR_PKG="libappindicator3-dev"
+          fi
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            "$APPINDICATOR_PKG" \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile || bun install
-      - run: bun run typecheck
-      - run: bun test
-      - name: Validate shell installer scripts
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify desktop frontend
+        working-directory: apps/desktop
         run: |
           set -euo pipefail
-          sh -n install.sh
+          bun install --frozen-lockfile
+          npx tsc --noEmit
+          bun test src/lib/__tests__
+          bun run build
+      - name: Verify Rust workspace (clippy & tests)
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+      - name: Validate shell installer and uninstaller scripts
+        run: |
+          set -euo pipefail
           sh -n scripts/install-desktop.sh
           sh -n scripts/uninstall.sh
 
-  build-cli:
+  build-server:
     needs: test
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_suffix: linux-x64
+            rust_target: x86_64-unknown-linux-gnu
+            cross_arm64: false
+            native_smoke: true
+          - os: ubuntu-latest
+            artifact_suffix: linux-arm64
+            rust_target: aarch64-unknown-linux-gnu
+            cross_arm64: true
+            native_smoke: false
+          - os: macos-15
+            artifact_suffix: darwin-arm64
+            rust_target: aarch64-apple-darwin
+            cross_arm64: false
+            native_smoke: true
+          - os: macos-15
+            artifact_suffix: darwin-x64
+            rust_target: x86_64-apple-darwin
+            cross_arm64: false
+            native_smoke: false
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: oven-sh/setup-bun@v2
+      - name: Install ARM64 Linux cross-compilation toolchain
+        if: matrix.cross_arm64
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          bun-version: latest
-      - run: bun install --frozen-lockfile || bun install
-      - name: Cross-compile standalone binaries (macOS, Linux & Windows)
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: server-${{ matrix.artifact_suffix }}
+      - name: Build huma-server (${{ matrix.artifact_suffix }})
         env:
-          HUMA_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_ID }}
-          HUMA_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          CROSS_ARM64: ${{ matrix.cross_arm64 }}
         run: |
           set -euo pipefail
-          mkdir -p dist-cli
-          for entry in \
-            "bun-darwin-arm64:huma-darwin-arm64" \
-            "bun-darwin-x64:huma-darwin-x64" \
-            "bun-linux-x64:huma-linux-x64" \
-            "bun-linux-arm64:huma-linux-arm64" \
-            "bun-windows-x64:huma-windows-x64.exe"; do
-            target="${entry%%:*}"
-            artifact="${entry##*:}"
-            echo "Building ${artifact} (${target})..."
-            bun run scripts/build-binary.ts \
-              --target="${target}" \
-              --outfile="dist-cli/${artifact}"
-            if [ "${artifact%.exe}" = "${artifact}" ]; then
-              chmod +x "dist-cli/${artifact}"
-            fi
-          done
-      - name: Smoke test native linux-x64 binary
-        run: ./dist-cli/huma-linux-x64 --version
-      - name: Generate legacy CLI SHA-256 checksums (checksums.txt)
-        working-directory: dist-cli
-        run: |
-          set -euo pipefail
-          LC_ALL=C sha256sum huma-* > checksums.txt
-          cat checksums.txt
-      - name: Stage CLI and Desktop installer scripts
-        run: |
-          set -euo pipefail
-          cp install.sh dist-cli/install.sh
-          cp scripts/install-desktop.sh dist-cli/install-desktop.sh
-          cp scripts/uninstall.sh dist-cli/uninstall.sh
-          chmod +x dist-cli/install.sh dist-cli/install-desktop.sh dist-cli/uninstall.sh
-          sh -n dist-cli/install.sh
-          sh -n dist-cli/install-desktop.sh
-          sh -n dist-cli/uninstall.sh
-      - name: Upload CLI release artifacts
+          if [ "$CROSS_ARM64" = "true" ]; then
+            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          fi
+          cargo build --release -p huma-server --bin huma-server --target "$RUST_TARGET"
+          mkdir -p dist-server
+          cp "target/${RUST_TARGET}/release/huma-server" "dist-server/huma-server-${ARTIFACT_SUFFIX}"
+          chmod +x "dist-server/huma-server-${ARTIFACT_SUFFIX}"
+          test -s "dist-server/huma-server-${ARTIFACT_SUFFIX}"
+          ls -lh "dist-server/huma-server-${ARTIFACT_SUFFIX}"
+      - name: Smoke test native huma-server binary
+        if: matrix.native_smoke
+        run: ./dist-server/huma-server-${{ matrix.artifact_suffix }} --version
+      - name: Upload huma-server artifact (${{ matrix.artifact_suffix }})
         uses: actions/upload-artifact@v4
         with:
-          name: cli-release-assets
-          path: dist-cli/*
+          name: server-${{ matrix.artifact_suffix }}-assets
+          path: dist-server/huma-server-${{ matrix.artifact_suffix }}
           if-no-files-found: error
           retention-days: 5
 
@@ -121,9 +161,7 @@ jobs:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
           key: macos-${{ matrix.arch }}
-      - run: bun install --frozen-lockfile || bun install
       - name: Determine release version
         id: meta
         env:
@@ -187,6 +225,11 @@ jobs:
             --out-dir="${OUT_DIR}"
           codesign --verify --deep --strict "${OUT_DIR}/Huma.app"
           hdiutil verify "${OUT_DIR}/Huma-darwin-${ARCH}.dmg"
+          BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${OUT_DIR}/Huma.app/Contents/Info.plist")"
+          BUNDLE_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${OUT_DIR}/Huma.app/Contents/Info.plist")"
+          test "$BUNDLE_ID" = "dev.huma.menubar"
+          test "$BUNDLE_EXEC" = "Huma"
+          test -x "${OUT_DIR}/Huma.app/Contents/MacOS/Huma"
           mkdir -p dist-macos-assets
           cp "${OUT_DIR}/Huma-darwin-${ARCH}.dmg" dist-macos-assets/
           cp "${OUT_DIR}/Huma-darwin-${ARCH}.zip" dist-macos-assets/
@@ -197,9 +240,6 @@ jobs:
           if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
             security delete-keychain "$KEYCHAIN_PATH" || true
           fi
-      - name: Smoke test bundled arm64 CLI inside Huma.app
-        if: matrix.arch == 'arm64'
-        run: ./dist/desktop-macos-arm64/Huma.app/Contents/Resources/bin/huma -v
       - name: Upload macOS Desktop release artifacts (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
@@ -223,11 +263,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
           key: windows-x64
-      - name: Install workspace dependencies
-        shell: bash
-        run: bun install --frozen-lockfile || bun install
       - name: Determine release version
         id: meta
         shell: bash
@@ -300,9 +336,7 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
           key: linux-x64
-      - run: bun install --frozen-lockfile || bun install
       - name: Determine release version
         id: meta
         env:
@@ -347,7 +381,7 @@ jobs:
           retention-days: 5
 
   publish-release:
-    needs: [build-cli, build-desktop-macos, build-desktop-windows, build-desktop-linux]
+    needs: [build-server, build-desktop-macos, build-desktop-windows, build-desktop-linux]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -366,7 +400,6 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile || bun install
       - name: Resolve and validate release tag
         id: meta
         env:
@@ -384,23 +417,38 @@ jobs:
             exit 1
           fi
           if [[ "$TAG" != v* ]]; then
-            echo "Invalid release tag format: ${TAG} (must start with 'v', e.g. v0.3.0)" >&2
+            echo "Invalid release tag format: ${TAG} (must start with 'v', e.g. v2.0.0)" >&2
             exit 1
           fi
           META_JSON="$(bun run scripts/select-latest-tag.ts --tag "$TAG" --json)"
           IS_VALID="$(printf '%s' "$META_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isValidSemver ? "true" : "false");')"
           if [ "$IS_VALID" != "true" ]; then
-            echo "Invalid release tag format: ${TAG} (expected SemVer 2.0.0 tag like v0.3.0)" >&2
+            echo "Invalid release tag format: ${TAG} (expected SemVer 2.0.0 tag like v2.0.0)" >&2
             exit 1
           fi
           IS_PRERELEASE="$(printf '%s' "$META_JSON" | bun -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.isPrerelease ? "true" : "false");')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-      - name: Download CLI release artifacts
+      - name: Download huma-server release artifacts (linux-x64)
         uses: actions/download-artifact@v4
         with:
-          name: cli-release-assets
+          name: server-linux-x64-assets
+          path: dist
+      - name: Download huma-server release artifacts (linux-arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: server-linux-arm64-assets
+          path: dist
+      - name: Download huma-server release artifacts (darwin-arm64)
+        uses: actions/download-artifact@v4
+        with:
+          name: server-darwin-arm64-assets
+          path: dist
+      - name: Download huma-server release artifacts (darwin-x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: server-darwin-x64-assets
           path: dist
       - name: Download macOS Desktop release artifacts (arm64)
         uses: actions/download-artifact@v4
@@ -422,19 +470,22 @@ jobs:
         with:
           name: desktop-linux-assets
           path: dist
-      - name: Assemble legacy macOS checksums and normalize permissions in dist/
+      - name: Stage Desktop installer scripts, assemble macOS checksums, and normalize permissions
         run: |
           set -euo pipefail
+          cp scripts/install-desktop.sh dist/install-desktop.sh
+          cp scripts/uninstall.sh dist/uninstall.sh
+          sh -n dist/install-desktop.sh
+          sh -n dist/uninstall.sh
           (cd dist && sha256sum -c checksums-macos-app-arm64.txt && sha256sum -c checksums-macos-app-x64.txt)
           LC_ALL=C sort -k2 dist/checksums-macos-app-arm64.txt dist/checksums-macos-app-x64.txt > dist/checksums-macos-app.txt
           rm -f dist/checksums-macos-app-arm64.txt dist/checksums-macos-app-x64.txt
           chmod +x \
-            dist/huma-darwin-arm64 \
-            dist/huma-darwin-x64 \
-            dist/huma-linux-x64 \
-            dist/huma-linux-arm64 \
+            dist/huma-server-linux-x64 \
+            dist/huma-server-linux-arm64 \
+            dist/huma-server-darwin-arm64 \
+            dist/huma-server-darwin-x64 \
             dist/Huma-linux-x64.AppImage \
-            dist/install.sh \
             dist/install-desktop.sh \
             dist/uninstall.sh
           ls -la dist/
@@ -447,13 +498,13 @@ jobs:
           bun run scripts/extract-release-notes.ts "$RELEASE_TAG" \
             --out release-meta/release-notes.md \
             --strict
-      - name: Generate unified SHA256SUMS, latest.json (with recentReleases), and verify all expected assets
+      - name: Generate unified SHA256SUMS, latest.json (schemaVersion 1), and verify all expected assets
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          EXPECTED_FILES="huma-darwin-arm64,huma-darwin-x64,huma-linux-x64,huma-linux-arm64,huma-windows-x64.exe,Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,install.sh,install-desktop.sh,uninstall.sh,checksums.txt,checksums-macos-app.txt,SHA256SUMS,latest.json"
+          EXPECTED_FILES="Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,huma-server-linux-x64,huma-server-linux-arm64,huma-server-darwin-arm64,huma-server-darwin-x64,install-desktop.sh,uninstall.sh,checksums-macos-app.txt,SHA256SUMS,latest.json"
           bun run scripts/generate-release-manifest.ts \
             --dist-dir dist \
             --tag "$RELEASE_TAG" \
@@ -466,12 +517,10 @@ jobs:
           cat dist/SHA256SUMS
           echo "--- Verifying SHA256SUMS ---"
           (cd dist && sha256sum -c SHA256SUMS)
-          echo "--- Verifying legacy checksums.txt ---"
-          (cd dist && sha256sum -c checksums.txt)
-          echo "--- Verifying legacy checksums-macos-app.txt ---"
+          echo "--- Verifying checksums-macos-app.txt ---"
           (cd dist && sha256sum -c checksums-macos-app.txt)
           echo "--- latest.json summary ---"
-          bun -e 'const m = await Bun.file("dist/latest.json").json(); console.log(JSON.stringify({ schemaVersion: m.schemaVersion, tag: m.tag, version: m.version, checksumsFile: m.checksumsFile, assetCount: Object.keys(m.assets).length, recentReleasesCount: Array.isArray(m.recentReleases) ? m.recentReleases.length : 0, locales: Object.keys(m.notesByLocale) }, null, 2));'
+          bun -e 'const m = await Bun.file("dist/latest.json").json(); if (m.schemaVersion !== 1) throw new Error("latest.json schemaVersion must remain 1 for v0.3.4 auto-updater compatibility"); console.log(JSON.stringify({ schemaVersion: m.schemaVersion, tag: m.tag, version: m.version, checksumsFile: m.checksumsFile, assetCount: Object.keys(m.assets).length, recentReleasesCount: Array.isArray(m.recentReleases) ? m.recentReleases.length : 0, locales: Object.keys(m.notesByLocale) }, null, 2));'
       - name: Create or update draft GitHub Release with all assets atomically
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -531,44 +580,4 @@ jobs:
               echo "Concurrent newer release ${HIGHEST_TAG} detected post-publish; restoring Latest to ${HIGHEST_TAG}."
               gh release edit "$HIGHEST_TAG" --latest=true
             fi
-          fi
-
-  publish-npm:
-    needs: [publish-release]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-      - run: bun install --frozen-lockfile || bun install
-      - name: Prepare huma-git npm package
-        env:
-          HUMA_RELEASE_VERSION: ${{ needs.publish-release.outputs.tag }}
-        run: bun run build:npm
-      - name: Publish huma-git to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          IS_PRERELEASE: ${{ needs.publish-release.outputs.is_prerelease }}
-        run: |
-          set -euo pipefail
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish."
-            exit 0
-          fi
-          cd dist/npm
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            npm publish --access public --provenance --tag next
-          else
-            npm publish --access public --provenance
           fi

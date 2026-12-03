@@ -1,15 +1,11 @@
-#[cfg(target_os = "macos")]
-use crate::cli::install_bundled_cli_atomic;
 use crate::config::{
     merge_update_config_fields, now_iso_string, read_update_config_value, resolve_effective_locale,
 };
-#[cfg(target_os = "macos")]
-use crate::daemon::start_daemon;
-use crate::daemon::stop_daemon;
 use crate::error::{IpcError, IpcResult};
 #[cfg(target_os = "macos")]
-use crate::paths::{default_local_cli_path, is_executable_file, APP_BUNDLE_IDENTIFIER};
+use crate::paths::{is_executable_file, APP_BUNDLE_IDENTIFIER};
 use crate::paths::{HumaPaths, DEFAULT_GITHUB_REPO};
+use crate::sync_service::{stop_legacy_v1_daemon_if_present, SyncService};
 use crate::types::{
     AggregatedChangelogItem, AggregatedChangelogSection, DesktopUpdateState, UpdatePhase,
 };
@@ -1597,12 +1593,30 @@ pub fn cleanup_retired_bundles_on_boot() -> usize {
     removed
 }
 
-/// Best-effort, non-fatal macOS icon cache refresh for a `.app` bundle after in-app updates:
-/// updates the bundle mtime via `/usr/bin/touch` and re-registers it with LaunchServices
-/// (`lsregister -f`) so Dock / Finder pick up updated `.icns` artwork immediately.
+/// Best-effort, non-fatal macOS icon cache refresh for a `.app` bundle after in-app updates
+/// or manual DMG upgrades: updates mtimes on the `.app` bundle, `Contents/Info.plist`, and
+/// `Contents/Resources/icon.icns` via `/usr/bin/touch`, then re-registers the bundle with
+/// LaunchServices (`lsregister -f`) so Dock / Finder / Spotlight pick up updated `.icns` artwork.
 #[cfg(target_os = "macos")]
 pub fn refresh_macos_bundle_icon_cache(app_bundle: &Path) {
     refresh_macos_bundle_icon_cache_with_lsregister(app_bundle, Path::new(MACOS_LSREGISTER_PATH));
+}
+
+#[cfg(target_os = "macos")]
+fn touch_non_symlink_path(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let _ = std::process::Command::new("/usr/bin/touch")
+        .arg("--")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 #[cfg(target_os = "macos")]
@@ -1614,13 +1628,9 @@ pub fn refresh_macos_bundle_icon_cache_with_lsregister(app_bundle: &Path, lsregi
         return;
     }
 
-    let _ = std::process::Command::new("/usr/bin/touch")
-        .arg("--")
-        .arg(app_bundle)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    touch_non_symlink_path(&app_bundle.join("Contents").join("Resources").join("icon.icns"));
+    touch_non_symlink_path(&app_bundle.join("Contents").join("Info.plist"));
+    touch_non_symlink_path(app_bundle);
 
     if is_executable_file(lsregister_path) {
         let _ = std::process::Command::new(lsregister_path)
@@ -1631,6 +1641,59 @@ pub fn refresh_macos_bundle_icon_cache_with_lsregister(app_bundle: &Path, lsregi
             .stderr(std::process::Stdio::null())
             .status();
     }
+}
+
+/// Checks whether the running macOS `.app` bundle's `icon.icns` fingerprint has changed since
+/// the last LaunchServices refresh (covering both DMG drag-replace installs and in-app updates
+/// from older releases that shipped a dark-background icon). Runs at most once per icon change.
+#[cfg(target_os = "macos")]
+pub fn ensure_macos_bundle_icon_cache_fresh(paths: &HumaPaths) -> bool {
+    let Ok(bundle_path) = resolve_current_macos_app_bundle() else {
+        return false;
+    };
+    let marker_path = paths.home.join(".macos-icon-fingerprint");
+    ensure_macos_bundle_icon_cache_fresh_for_bundle(
+        &bundle_path,
+        &marker_path,
+        Path::new(MACOS_LSREGISTER_PATH),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_macos_bundle_icon_cache_fresh_for_bundle(
+    app_bundle: &Path,
+    marker_path: &Path,
+    lsregister_path: &Path,
+) -> bool {
+    let icon_path = app_bundle.join("Contents").join("Resources").join("icon.icns");
+    let Ok(meta) = fs::symlink_metadata(&icon_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&icon_path) else {
+        return false;
+    };
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let fingerprint = format!("{}:{digest}", app_bundle.display());
+
+    if let Ok(existing) = fs::read_to_string(marker_path) {
+        if existing.trim() == fingerprint {
+            return false;
+        }
+    }
+
+    refresh_macos_bundle_icon_cache_with_lsregister(app_bundle, lsregister_path);
+    if marker_path.parent().is_some_and(Path::is_dir) {
+        let _ = fs::write(marker_path, format!("{fingerprint}\n"));
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ensure_macos_bundle_icon_cache_fresh(_paths: &HumaPaths) -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1847,6 +1910,8 @@ fi
 if mv -- "$TARGET" "$BACKUP"; then
   if mv -- "$STAGED" "$TARGET"; then
     log_line "swap succeeded; old bundle retired to $BACKUP"
+    /usr/bin/touch -- "${TARGET}/Contents/Resources/icon.icns" >/dev/null 2>&1 || true
+    /usr/bin/touch -- "${TARGET}/Contents/Info.plist" >/dev/null 2>&1 || true
     /usr/bin/touch -- "$TARGET" >/dev/null 2>&1 || true
     LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
     if [ -x "$LSREGISTER" ]; then
@@ -2257,9 +2322,11 @@ struct UpdaterInner {
 
 pub struct UpdaterManager {
     paths: HumaPaths,
+    #[allow(dead_code)]
     resource_dir: Option<PathBuf>,
     current_version: String,
     repo: String,
+    sync_service: Option<Arc<SyncService>>,
     inner: Mutex<UpdaterInner>,
 }
 
@@ -2301,6 +2368,7 @@ impl UpdaterManager {
             resource_dir,
             current_version: normalize_semver(&current_version),
             repo,
+            sync_service: None,
             inner: Mutex::new(UpdaterInner {
                 state,
                 latest_release: None,
@@ -2308,6 +2376,11 @@ impl UpdaterManager {
                 cancel_flag: Arc::new(AtomicBool::new(false)),
             }),
         }
+    }
+
+    pub fn with_sync_service(mut self, sync_service: Arc<SyncService>) -> Self {
+        self.sync_service = Some(sync_service);
+        self
     }
 
     pub async fn get_state(&self) -> DesktopUpdateState {
@@ -3517,28 +3590,17 @@ impl UpdaterManager {
                 staged_payload_path,
                 staging_root_path,
             } => {
-                // 1. Sync ~/.local/bin/huma best-effort if user already installed CLI there
-                let local_cli = default_local_cli_path();
-                if local_cli.exists() {
-                    let staged_cli = staged_payload_path
-                        .join("Contents")
-                        .join("Resources")
-                        .join("bin")
-                        .join("huma");
-                    if staged_cli.is_file() {
-                        let _ = install_bundled_cli_atomic(&staged_cli, &local_cli);
-                    }
-                }
+                // 1. Cleanly stop & flush in-process Tokio SyncService (without marking daemonUserStopped!)
+                let was_daemon_running = if let Some(ref svc) = self.sync_service {
+                    svc.stop(false)
+                        .await
+                        .map(|r| r.was_running)
+                        .unwrap_or(false)
+                } else {
+                    stop_legacy_v1_daemon_if_present(&self.paths)
+                };
 
-                // 2. Cleanly stop running daemon (without marking daemonUserStopped!)
-                let daemon_stop_res =
-                    stop_daemon(&self.paths, self.resource_dir.clone(), false).await;
-                let was_daemon_running = daemon_stop_res
-                    .as_ref()
-                    .map(|r| r.was_running)
-                    .unwrap_or(false);
-
-                // 3. Spawn detached swap helper with setsid + fd-3 READY handshake
+                // 2. Spawn detached swap helper with setsid + fd-3 READY handshake
                 let log_path = self.paths.home.join("self-update.log");
                 let spawn_res = spawn_macos_atomic_swap_helper(
                     std::process::id(),
@@ -3550,17 +3612,11 @@ impl UpdaterManager {
                 );
 
                 if let Err(err) = spawn_res {
-                    // Restart daemon best-effort so it doesn't remain stopped on spawn failure!
+                    // Restart in-process SyncService best-effort so it doesn't remain stopped on spawn failure!
                     if was_daemon_running {
-                        let _ = start_daemon(
-                            &self.paths,
-                            self.resource_dir.clone(),
-                            None,
-                            None,
-                            None,
-                            None,
-                        )
-                        .await;
+                        if let Some(ref svc) = self.sync_service {
+                            let _ = svc.start(None, None, None, None).await;
+                        }
                     }
                     return Err(err);
                 }
@@ -3570,7 +3626,11 @@ impl UpdaterManager {
 
             #[cfg(target_os = "windows")]
             StagedUpdatePayload::WindowsInstaller { installer_path } => {
-                let _ = stop_daemon(&self.paths, self.resource_dir.clone(), false).await;
+                if let Some(ref svc) = self.sync_service {
+                    let _ = svc.stop(false).await;
+                } else {
+                    stop_legacy_v1_daemon_if_present(&self.paths);
+                }
                 let mut cmd = std::process::Command::new(&installer_path);
                 if !relaunch {
                     // Silent NSIS install when applying on explicit Quit
@@ -3591,7 +3651,11 @@ impl UpdaterManager {
                 target_appimage,
                 staged_appimage,
             } => {
-                let _ = stop_daemon(&self.paths, self.resource_dir.clone(), false).await;
+                if let Some(ref svc) = self.sync_service {
+                    let _ = svc.stop(false).await;
+                } else {
+                    stop_legacy_v1_daemon_if_present(&self.paths);
+                }
                 fs::rename(&staged_appimage, &target_appimage)?;
                 if relaunch {
                     spawn_linux_appimage_relaunch(std::process::id(), &target_appimage)?;

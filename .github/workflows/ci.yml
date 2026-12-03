@@ -2,68 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, v2]
   pull_request:
-    branches: [main]
+    branches: [main, v2]
 
 jobs:
-  verify:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile || bun install
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Run tests
-        run: bun test
-
-      - name: Build CLI bundle
-        run: bun run build
-
-      - name: Validate shell installer scripts
-        run: |
-          set -euo pipefail
-          sh -n install.sh
-          sh -n scripts/install-desktop.sh
-          sh -n scripts/uninstall.sh
-
-  verify-desktop-frontend:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/desktop
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
-      - name: Install desktop frontend dependencies
-        run: bun install --frozen-lockfile || bun install
-
-      - name: Typecheck desktop frontend
-        run: bun run typecheck
-
-      - name: Build desktop frontend
-        run: bun run build
-
-      - name: Run desktop frontend tests
-        run: bun test
-
-  verify-desktop-rust:
+  verify-rust:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -87,20 +31,68 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "apps/desktop/src-tauri -> target"
+          components: clippy
 
-      - name: Prepare Tauri frontendDist and resource placeholders
+      - name: Cache Rust workspace build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure Tauri frontendDist directory exists
+        run: mkdir -p apps/desktop/dist
+
+      - name: Cargo clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo test (workspace)
+        run: cargo test --workspace
+
+  verify-desktop-frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install desktop frontend dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck desktop frontend
+        run: npx tsc --noEmit
+
+      - name: Run desktop frontend tests
+        run: bun test src/lib/__tests__
+
+      - name: Build desktop frontend
+        run: bun run build
+
+  verify-scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Validate shell installer and uninstaller scripts
         run: |
           set -euo pipefail
-          mkdir -p apps/desktop/dist apps/desktop/src-tauri/resources/bin
-          touch apps/desktop/src-tauri/resources/bin/.gitkeep
+          sh -n scripts/install-desktop.sh
+          sh -n scripts/uninstall.sh
 
-      - name: Cargo check desktop backend
-        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
-
-      - name: Cargo test desktop backend
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Validate TypeScript release and build scripts
+        run: |
+          set -euo pipefail
+          for script in scripts/*.ts; do
+            echo "Checking ${script}..."
+            bun build --no-bundle --target=bun "$script" >/dev/null
+          done

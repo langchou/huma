@@ -1,4 +1,3 @@
-use crate::daemon::get_daemon_status_sync;
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{user_home_dir, HumaPaths};
 use crate::types::{
@@ -474,6 +473,7 @@ fn path_exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+#[cfg(unix)]
 fn is_parent_writable(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
@@ -484,20 +484,13 @@ fn is_parent_writable(path: &Path) -> bool {
     if !meta.is_dir() || meta.permissions().readonly() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(cpath) = CString::new(parent.as_os_str().as_bytes()) else {
-            return false;
-        };
-        // SAFETY: `cpath` is a NUL-terminated path string.
-        unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(parent.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `cpath` is a NUL-terminated path string.
+    unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 /// Resolves the macOS `.app` bundle containing `exe_path` if running inside `Huma.app/Contents/MacOS/Huma`.
@@ -809,16 +802,16 @@ pub fn preview_uninstall_with_context(
     options: &UninstallOptions,
 ) -> IpcResult<UninstallPreviewResponse> {
     let data_size_bytes = dir_size_bytes_safe(&paths.home);
-    let daemon = get_daemon_status_sync(paths);
 
     let mut items: Vec<UninstallPlanItem> = Vec::new();
 
-    // 1. Daemon
+    // 1. Background Sync Service / Legacy Daemon PID
     items.push(UninstallPlanItem {
         kind: "daemon".to_string(),
-        label: "Background sync daemon".to_string(),
-        path: paths.daemon_pid_path.to_string_lossy().into_owned(),
-        exists: daemon.running || path_exists_no_follow(&paths.daemon_pid_path),
+        label: "Background sync service".to_string(),
+        path: paths.v2_sync_log_path.to_string_lossy().into_owned(),
+        exists: path_exists_no_follow(&paths.v2_sync_log_path)
+            || path_exists_no_follow(&paths.daemon_pid_path),
     });
 
     // 2. Autostart entries
@@ -1103,7 +1096,7 @@ fn spawn_detached_windows_uninstall_helper(
 
     let args = build_windows_uninstall_helper_args(parent_pid, script_path, targets);
     std::process::Command::new("powershell.exe")
-        .args(&args)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

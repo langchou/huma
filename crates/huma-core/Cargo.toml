@@ -1,0 +1,42 @@
+[package]
+name = "huma-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Huma v2 pure-Rust core engine: domain model, UUIDv7, HLC, SQLite WAL+FTS5, FastCDC CAS, DLP, HUMAENC2, migration & git export"
+
+[dependencies]
+rusqlite.workspace = true
+uuid.workspace = true
+fastcdc.workspace = true
+zstd.workspace = true
+flate2.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+aes-gcm.workspace = true
+argon2.workspace = true
+scrypt.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+regex.workspace = true
+aho-corasick.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -19,8 +19,6 @@ import { basename, join, resolve } from "node:path";
 const ROOT = resolve(import.meta.dir, "..");
 const DESKTOP_DIR = join(ROOT, "apps", "desktop");
 const TAURI_DIR = join(DESKTOP_DIR, "src-tauri");
-const RESOURCES_BIN_DIR = join(TAURI_DIR, "resources", "bin");
-const BUILD_BINARY_SCRIPT_PATH = join(ROOT, "scripts", "build-binary.ts");
 
 export type DesktopPlatform = "darwin" | "win32" | "linux";
 export type DesktopArch = "arm64" | "x64";
@@ -29,8 +27,6 @@ export interface DesktopTargetSpec {
   readonly platform: DesktopPlatform;
   readonly arch: DesktopArch;
   readonly rustTarget: string;
-  readonly bunTarget: string;
-  readonly cliBinaryName: "huma" | "huma.exe";
   readonly tauriBundles: readonly string[];
   readonly expectedArtifacts: readonly string[];
 }
@@ -40,7 +36,6 @@ export interface BuildDesktopOptions {
   readonly arch: DesktopArch;
   readonly version: string;
   readonly outDir: string;
-  readonly cliBin?: string;
   readonly rustTargetOverride?: string;
   readonly skipFrontend?: boolean;
   readonly noDmg?: boolean;
@@ -107,8 +102,6 @@ export function resolveDesktopTarget(
       platform,
       arch,
       rustTarget: "aarch64-apple-darwin",
-      bunTarget: "bun-darwin-arm64",
-      cliBinaryName: "huma",
       tauriBundles: ["app"],
       expectedArtifacts: ["Huma-darwin-arm64.dmg", "Huma-darwin-arm64.zip"],
     };
@@ -118,8 +111,6 @@ export function resolveDesktopTarget(
       platform,
       arch,
       rustTarget: "x86_64-apple-darwin",
-      bunTarget: "bun-darwin-x64",
-      cliBinaryName: "huma",
       tauriBundles: ["app"],
       expectedArtifacts: ["Huma-darwin-x64.dmg", "Huma-darwin-x64.zip"],
     };
@@ -129,8 +120,6 @@ export function resolveDesktopTarget(
       platform,
       arch,
       rustTarget: "x86_64-pc-windows-msvc",
-      bunTarget: "bun-windows-x64",
-      cliBinaryName: "huma.exe",
       tauriBundles: ["nsis"],
       expectedArtifacts: ["Huma-windows-x64-setup.exe"],
     };
@@ -140,8 +129,6 @@ export function resolveDesktopTarget(
       platform,
       arch,
       rustTarget: "x86_64-unknown-linux-gnu",
-      bunTarget: "bun-linux-x64",
-      cliBinaryName: "huma",
       tauriBundles: ["appimage", "deb"],
       expectedArtifacts: ["Huma-linux-x64.AppImage", "Huma-linux-x64.deb"],
     };
@@ -176,16 +163,38 @@ export function computeExplicitDmgSizeMb(bundleBytes: number): number {
 }
 
 export function resolveTauriBundleDir(tauriDir: string, rustTarget: string): string {
-  const targetSpecific = join(tauriDir, "target", rustTarget, "release", "bundle");
-  if (existsSync(targetSpecific)) {
-    return targetSpecific;
+  const candidates: string[] = [];
+  const isDefaultTauriDir = resolve(tauriDir) === resolve(TAURI_DIR);
+
+  if (isDefaultTauriDir) {
+    const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim();
+    if (cargoTargetDir) {
+      const resolvedCargoTarget = resolve(ROOT, cargoTargetDir);
+      candidates.push(
+        join(resolvedCargoTarget, rustTarget, "release", "bundle"),
+        join(resolvedCargoTarget, "release", "bundle"),
+      );
+    }
+    // Huma v2 builds apps/desktop/src-tauri as part of the root Cargo workspace.
+    candidates.push(
+      join(ROOT, "target", rustTarget, "release", "bundle"),
+      join(ROOT, "target", "release", "bundle"),
+    );
   }
-  const defaultBundleDir = join(tauriDir, "target", "release", "bundle");
-  if (existsSync(defaultBundleDir)) {
-    return defaultBundleDir;
+
+  candidates.push(
+    join(tauriDir, "target", rustTarget, "release", "bundle"),
+    join(tauriDir, "target", "release", "bundle"),
+  );
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
   }
+
   throw new Error(
-    `Tauri bundle directory was not found at ${targetSpecific} (or ${defaultBundleDir}).`,
+    `Tauri bundle directory was not found. Checked:\n${candidates.map((c) => `  - ${c}`).join("\n")}`,
   );
 }
 
@@ -332,40 +341,6 @@ function findSingleMatchingFile(dir: string, predicate: (name: string) => boolea
   return join(dir, matches[0]!);
 }
 
-function buildCliSidecar(spec: DesktopTargetSpec, cliBin?: string): string {
-  mkdirSync(RESOURCES_BIN_DIR, { recursive: true });
-  const otherBinName = spec.cliBinaryName === "huma" ? "huma.exe" : "huma";
-  rmSync(join(RESOURCES_BIN_DIR, otherBinName), { force: true });
-
-  const sidecarPath = join(RESOURCES_BIN_DIR, spec.cliBinaryName);
-  rmSync(sidecarPath, { force: true });
-
-  if (cliBin) {
-    const resolvedCliBin = resolve(ROOT, cliBin);
-    if (!existsSync(resolvedCliBin)) {
-      throw new Error(`Provided --cli-bin does not exist: ${resolvedCliBin}`);
-    }
-    copyFileSync(resolvedCliBin, sidecarPath);
-  } else {
-    runChecked(
-      [
-        process.execPath,
-        "run",
-        BUILD_BINARY_SCRIPT_PATH,
-        `--target=${spec.bunTarget}`,
-        `--outfile=${sidecarPath}`,
-      ],
-      `build-binary.ts (${spec.bunTarget})`,
-      { inheritOutput: true },
-    );
-  }
-
-  if (spec.platform !== "win32") {
-    chmodSync(sidecarPath, 0o755);
-  }
-  return sidecarPath;
-}
-
 function buildDesktopFrontend(): void {
   if (!existsSync(join(DESKTOP_DIR, "package.json"))) {
     throw new Error(`Desktop frontend package.json not found at ${join(DESKTOP_DIR, "package.json")}`);
@@ -418,7 +393,8 @@ function invokeTauriBuild(params: {
     versionConfigPath,
   ];
 
-  // Clean env: avoid double-signing on macOS before our inside-out Bun JIT signing step,
+  // Clean env: avoid double-signing on macOS before our explicit codesign/notarization step,
+  // preserve HUMA_DEFAULT_GDRIVE_CLIENT_ID / HUMA_DEFAULT_GDRIVE_CLIENT_SECRET for Rust option_env!(),
   // and default NO_STRIP=true on Linux to avoid Ubuntu 24.04 linuxdeploy RELR strip failures.
   const childEnv: Record<string, string | undefined> = { ...process.env };
   if (params.spec.platform === "darwin") {
@@ -486,7 +462,6 @@ function packageMacOsArtifacts(params: {
   readonly bundleDir: string;
   readonly outDir: string;
   readonly stagingRoot: string;
-  readonly sidecarPath: string;
   readonly noDmg: boolean;
 }): { readonly appBundlePath: string; readonly artifacts: string[]; readonly checksumsPath: string } {
   const codesign = resolveTool("codesign", "/usr/bin/codesign");
@@ -502,25 +477,6 @@ function packageMacOsArtifacts(params: {
   rmSync(appBundlePath, { recursive: true, force: true });
   runChecked([ditto, builtAppPath, appBundlePath], "ditto stage built Huma.app");
 
-  // Ensure bundled CLI is present at Contents/Resources/bin/huma with 0755 permissions
-  const resourcesBinDir = join(appBundlePath, "Contents", "Resources", "bin");
-  const bundledCliPath = join(resourcesBinDir, "huma");
-  if (!existsSync(bundledCliPath)) {
-    mkdirSync(resourcesBinDir, { recursive: true });
-    const nestedCandidate = join(
-      appBundlePath,
-      "Contents",
-      "Resources",
-      "resources",
-      "bin",
-      "huma",
-    );
-    const sourceCli = existsSync(nestedCandidate) ? nestedCandidate : params.sidecarPath;
-    copyFileSync(sourceCli, bundledCliPath);
-  }
-  rmSync(join(resourcesBinDir, ".gitkeep"), { force: true });
-  chmodSync(bundledCliPath, 0o755);
-
   if (existsSync("/usr/bin/xattr")) {
     Bun.spawnSync(["/usr/bin/xattr", "-cr", appBundlePath], {
       stdin: "ignore",
@@ -529,46 +485,11 @@ function packageMacOsArtifacts(params: {
     });
   }
 
-  // Sign inside-out (Developer ID with Bun JIT entitlements if MACOS_SIGN_IDENTITY set, else ad-hoc)
+  // Sign pure-Rust Huma.app (Developer ID + hardened runtime if MACOS_SIGN_IDENTITY set, else ad-hoc)
   const signingConfig = readSigningAndNotarizationConfig();
   if (signingConfig) {
     console.log(
-      `[4/5] Signing Huma.app with Developer ID ("${signingConfig.signIdentity}") and verifying...`,
-    );
-    const bunEntitlementsPath = join(params.stagingRoot, "bun-cli.entitlements.plist");
-    writeFileSync(
-      bunEntitlementsPath,
-      [
-        '<?xml version="1.0" encoding="UTF-8"?>',
-        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-        '<plist version="1.0">',
-        "<dict>",
-        "  <key>com.apple.security.cs.allow-jit</key>",
-        "  <true/>",
-        "  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>",
-        "  <true/>",
-        "  <key>com.apple.security.cs.disable-library-validation</key>",
-        "  <true/>",
-        "</dict>",
-        "</plist>",
-        "",
-      ].join("\n"),
-      "utf-8",
-    );
-    runChecked(
-      [
-        codesign,
-        "--force",
-        "--options",
-        "runtime",
-        "--timestamp",
-        "--entitlements",
-        bunEntitlementsPath,
-        "--sign",
-        signingConfig.signIdentity,
-        bundledCliPath,
-      ],
-      "codesign bundled huma CLI (Developer ID)",
+      `[3/4] Signing Huma.app with Developer ID ("${signingConfig.signIdentity}") and verifying...`,
     );
     runChecked(
       [
@@ -584,8 +505,7 @@ function packageMacOsArtifacts(params: {
       "codesign Huma.app (Developer ID)",
     );
   } else {
-    console.log("[4/5] Ad-hoc signing and verifying Huma.app (inside-out)...");
-    runChecked([codesign, "--force", "--sign", "-", bundledCliPath], "codesign bundled huma CLI");
+    console.log("[3/4] Ad-hoc signing and verifying Huma.app...");
     runChecked([codesign, "--force", "--sign", "-", appBundlePath], "codesign Huma.app");
   }
   runChecked(
@@ -593,10 +513,10 @@ function packageMacOsArtifacts(params: {
     "codesign --verify Huma.app",
   );
 
-  // Package standardized ZIP + DMG
+  // Package standardized ZIP + DMG (preserving exact updater archive layout via ditto --keepParent)
   const zipPath = join(params.outDir, `Huma-darwin-${params.spec.arch}.zip`);
   rmSync(zipPath, { force: true });
-  console.log(`[5/5] Packaging ${zipPath}...`);
+  console.log(`[4/4] Packaging ${zipPath}...`);
   runChecked(
     [ditto, "-c", "-k", "--sequesterRsrc", "--keepParent", appBundlePath, zipPath],
     "ditto zip packaging",
@@ -779,20 +699,15 @@ export function buildDesktopApp(options: BuildDesktopOptions): BuildDesktopResul
 
   const stagingRoot = mkdtempSync(join(tmpdir(), `huma-desktop-${spec.platform}-${spec.arch}-`));
   try {
-    console.log(
-      `[1/5] Building standalone huma CLI sidecar (${spec.bunTarget} -> ${spec.cliBinaryName})...`,
-    );
-    const sidecarPath = buildCliSidecar(spec, options.cliBin);
-
     if (options.skipFrontend) {
-      console.log("[2/5] Skipping desktop frontend build (--skip-frontend).");
+      console.log("[1/4] Skipping desktop frontend build (--skip-frontend).");
     } else {
-      console.log("[2/5] Installing dependencies and building apps/desktop frontend...");
+      console.log("[1/4] Installing dependencies and building apps/desktop frontend...");
       buildDesktopFrontend();
     }
 
     console.log(
-      `[3/5] Running Tauri bundler (target=${rustTarget}, bundles=${spec.tauriBundles.join(",")}, version=${options.version})...`,
+      `[2/4] Running Tauri bundler (target=${rustTarget}, bundles=${spec.tauriBundles.join(",")}, version=${options.version})...`,
     );
     invokeTauriBuild({
       spec,
@@ -809,7 +724,6 @@ export function buildDesktopApp(options: BuildDesktopOptions): BuildDesktopResul
         bundleDir,
         outDir,
         stagingRoot,
-        sidecarPath,
         noDmg: Boolean(options.noDmg),
       });
       console.log(
@@ -828,10 +742,10 @@ export function buildDesktopApp(options: BuildDesktopOptions): BuildDesktopResul
     }
 
     if (spec.platform === "win32") {
-      console.log("[4/5] Staging standardized Windows NSIS installer...");
+      console.log("[3/4] Staging standardized Windows NSIS installer...");
       const artifacts = packageWindowsArtifacts({ spec, bundleDir, outDir });
       console.log(
-        `[5/5] Built Huma Desktop v${options.version} (${spec.platform}-${spec.arch}): ${artifacts.map((p) => basename(p)).join(", ")}`,
+        `[4/4] Built Huma Desktop v${options.version} (${spec.platform}-${spec.arch}): ${artifacts.map((p) => basename(p)).join(", ")}`,
       );
       return {
         platform: spec.platform,
@@ -843,10 +757,10 @@ export function buildDesktopApp(options: BuildDesktopOptions): BuildDesktopResul
       };
     }
 
-    console.log("[4/5] Staging standardized Linux AppImage and .deb packages...");
+    console.log("[3/4] Staging standardized Linux AppImage and .deb packages...");
     const artifacts = packageLinuxArtifacts({ spec, bundleDir, outDir });
     console.log(
-      `[5/5] Built Huma Desktop v${options.version} (${spec.platform}-${spec.arch}): ${artifacts.map((p) => basename(p)).join(", ")}`,
+      `[4/4] Built Huma Desktop v${options.version} (${spec.platform}-${spec.arch}): ${artifacts.map((p) => basename(p)).join(", ")}`,
     );
     return {
       platform: spec.platform,
@@ -866,7 +780,6 @@ if (import.meta.main) {
   const arch = normalizeDesktopArch(parseArg(process.argv, "arch"));
   const version = normalizeVersion(parseArg(process.argv, "version"));
   const outDir = parseArg(process.argv, "out-dir") ?? join("dist", `desktop-${platform}-${arch}`);
-  const cliBin = parseArg(process.argv, "cli-bin");
   const rustTargetOverride = parseArg(process.argv, "target");
   const skipFrontend = hasFlag(process.argv, "skip-frontend");
   const noDmg = hasFlag(process.argv, "no-dmg");
@@ -876,7 +789,6 @@ if (import.meta.main) {
     arch,
     version,
     outDir,
-    cliBin,
     rustTargetOverride,
     skipFrontend,
     noDmg,
