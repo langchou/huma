@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { Command } from "commander";
 import pc from "picocolors";
 import {
@@ -56,6 +57,11 @@ import {
 } from "./autostart.ts";
 import { prepareCloudflareR2Bucket } from "./cf-mount.ts";
 import { prepareGoogleDriveMount } from "./gdrive-mount.ts";
+import {
+  buildUninstallPlan,
+  executeUninstall,
+  type UninstallResult,
+} from "./uninstall.ts";
 import {
   getDaemonStatus,
   pauseDaemon,
@@ -2678,6 +2684,121 @@ export function createProgram(): Command {
       emitOutput(result, formatSelfUpdateOutput(result, locale), globals.json);
     });
 
+  // huma uninstall
+  const formatUninstallOutput = (res: UninstallResult): string => {
+    const lines: string[] = [];
+    if (res.dryRun) {
+      lines.push(pc.cyan(pc.bold(t("uninstall.dryRunHeader"))));
+      const existing = res.planned.filter((item) => item.exists);
+      if (existing.length === 0) {
+        lines.push(`  ${pc.dim(t("uninstall.nothingFound"))}`);
+      } else {
+        for (const item of existing) {
+          lines.push(`  [${item.kind}] ${item.path}`);
+        }
+      }
+    } else {
+      lines.push(pc.green(pc.bold(t("uninstall.completedHeader"))));
+      if (res.removed.length === 0) {
+        lines.push(`  ${pc.dim(t("uninstall.nothingFound"))}`);
+      } else {
+        for (const item of res.removed) {
+          lines.push(`  - [${item.kind}] ${item.path}`);
+        }
+      }
+      if (res.errors.length > 0) {
+        lines.push("", pc.yellow(t("uninstall.errorsHeader")));
+        for (const err of res.errors) {
+          lines.push(`  ! ${err.path}: ${err.reason}`);
+        }
+      }
+    }
+
+    lines.push("");
+    if (res.dataPreserved) {
+      lines.push(pc.dim(t("uninstall.dataPreserved", { path: res.humaHome })));
+    } else {
+      lines.push(pc.yellow(t("uninstall.dataPurged", { path: res.humaHome })));
+    }
+    return lines.join("\n");
+  };
+
+  program
+    .command("uninstall")
+    .description(t("cmd.uninstall.desc"))
+    .option("--cli-only", "Remove only the huma CLI binary and daemon autostart")
+    .option("--desktop-only", "Remove only Huma Desktop app, caches, and desktop autostart")
+    .option("--purge", "Also permanently delete local session repository and credentials (~/.huma/)")
+    .option("--remove-data", "Alias for --purge")
+    .option("--dry-run", "Preview what would be removed without modifying any files")
+    .option("-y, --yes", "Skip interactive confirmation prompt (required in non-TTY mode)")
+    .action(async (options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const cliOnly = Boolean(options.cliOnly);
+      const desktopOnly = Boolean(options.desktopOnly);
+      const purge = Boolean(options.purge || options.removeData);
+      const dryRun = Boolean(options.dryRun);
+      const yes = Boolean(options.yes);
+
+      const plan = buildUninstallPlan({
+        cliOnly,
+        desktopOnly,
+        purge,
+        dryRun,
+        humaHome: globals.home,
+      });
+
+      if (!dryRun && !yes) {
+        if (!process.stdin.isTTY || globals.json) {
+          throw new Error(t("uninstall.requireYes"));
+        }
+
+        const existingItems = plan.items.filter((i) => i.exists);
+        for (const item of existingItems) {
+          console.error(`  [${item.kind}] ${item.path}`);
+        }
+        if (purge) {
+          console.error(pc.yellow(t("uninstall.confirmPurgeWarn", { path: plan.humaHome })));
+        } else {
+          console.error(pc.dim(t("uninstall.dataPreserved", { path: plan.humaHome })));
+        }
+
+        const rl = createInterface({ input: process.stdin, output: process.stderr });
+        let answer = "";
+        try {
+          answer = (
+            await rl.question(t("uninstall.confirmPrompt", { count: String(existingItems.length) }))
+          ).trim();
+        } finally {
+          rl.close();
+        }
+        if (!/^(?:y|yes)$/i.test(answer)) {
+          emitOutput(
+            {
+              cancelled: true,
+              dryRun: false,
+              purge,
+              dataPreserved: true,
+              humaHome: plan.humaHome,
+            },
+            pc.dim(t("uninstall.cancelled")),
+            globals.json,
+          );
+          return;
+        }
+      }
+
+      const result = await executeUninstall({
+        cliOnly,
+        desktopOnly,
+        purge,
+        dryRun,
+        humaHome: globals.home,
+      });
+
+      emitOutput(result, formatUninstallOutput(result), globals.json);
+    });
+
   // Non-intrusive cached update reminder after normal CLI commands
   program.hook("postAction", async (_thisCommand, actionCommand) => {
     try {
@@ -2687,7 +2808,7 @@ export function createProgram(): Command {
           ? `${actionCommand.parent.name()} ${actionCommand.name()}`
           : actionCommand.name();
 
-      if (fullCommandName === "daemon _run") {
+      if (fullCommandName === "daemon _run" || fullCommandName === "uninstall") {
         return;
       }
 

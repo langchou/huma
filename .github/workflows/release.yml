@@ -36,6 +36,7 @@ jobs:
           set -euo pipefail
           sh -n install.sh
           sh -n scripts/install-desktop.sh
+          sh -n scripts/uninstall.sh
 
   build-cli:
     needs: test
@@ -84,9 +85,11 @@ jobs:
           set -euo pipefail
           cp install.sh dist-cli/install.sh
           cp scripts/install-desktop.sh dist-cli/install-desktop.sh
-          chmod +x dist-cli/install.sh dist-cli/install-desktop.sh
+          cp scripts/uninstall.sh dist-cli/uninstall.sh
+          chmod +x dist-cli/install.sh dist-cli/install-desktop.sh dist-cli/uninstall.sh
           sh -n dist-cli/install.sh
           sh -n dist-cli/install-desktop.sh
+          sh -n dist-cli/uninstall.sh
       - name: Upload CLI release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -432,7 +435,8 @@ jobs:
             dist/huma-linux-arm64 \
             dist/Huma-linux-x64.AppImage \
             dist/install.sh \
-            dist/install-desktop.sh
+            dist/install-desktop.sh \
+            dist/uninstall.sh
           ls -la dist/
       - name: Extract bilingual release notes from CHANGELOG.md
         env:
@@ -449,7 +453,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          EXPECTED_FILES="huma-darwin-arm64,huma-darwin-x64,huma-linux-x64,huma-linux-arm64,huma-windows-x64.exe,Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,install.sh,install-desktop.sh,checksums.txt,checksums-macos-app.txt,SHA256SUMS,latest.json"
+          EXPECTED_FILES="huma-darwin-arm64,huma-darwin-x64,huma-linux-x64,huma-linux-arm64,huma-windows-x64.exe,Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,install.sh,install-desktop.sh,uninstall.sh,checksums.txt,checksums-macos-app.txt,SHA256SUMS,latest.json"
           bun run scripts/generate-release-manifest.ts \
             --dist-dir dist \
             --tag "$RELEASE_TAG" \

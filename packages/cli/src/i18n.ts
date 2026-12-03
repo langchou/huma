@@ -109,6 +109,8 @@ const enMessages = {
   "cmd.config.profile.desc": "Show or set background daemon resource profile (eco|balanced|fast)",
   "cmd.update.desc":
     "Check for and install the latest huma release with release notes and SHA-256 verification",
+  "cmd.uninstall.desc":
+    "Uninstall Huma CLI, Desktop app, autostart entries, and caches (preserves ~/.huma/ unless --purge is passed)",
 
   // Update command & self-update messages
   "update.checking": "Checking for updates...",
@@ -485,6 +487,19 @@ const enMessages = {
   "mount.gdrive.next.sync": "  huma sync                        # Sync local sessions with Google Drive",
   "config.profile.current": "Resource profile: {{profile}} (poll {{pollSeconds}}s, {{harnessesPerPoll}} harness/tick, concurrency {{concurrency}})",
   "config.profile.saved": "Saved background resource profile: {{profile}}",
+  "uninstall.dryRunHeader": "Uninstall preview (--dry-run) — no files were modified:",
+  "uninstall.completedHeader": "Huma uninstall completed",
+  "uninstall.cancelled": "Uninstall cancelled. No files were removed.",
+  "uninstall.requireYes":
+    "Non-interactive uninstall requires --yes (or pass --dry-run to preview what would be removed).",
+  "uninstall.confirmPrompt": "Proceed with uninstalling Huma ({{count}} existing item(s))? [y/N] ",
+  "uninstall.confirmPurgeWarn":
+    "WARNING: --purge will permanently delete {{path}} (local session history and credentials).",
+  "uninstall.dataPreserved":
+    "Local session repository & credentials preserved at {{path}} (pass --purge to remove).",
+  "uninstall.dataPurged": "Removed local session repository & credentials at {{path}}.",
+  "uninstall.nothingFound": "No installed Huma files were found to remove.",
+  "uninstall.errorsHeader": "Some items could not be removed:",
 
   "logout.cleared": "Cleared saved credentials",
   "logout.forRemote": "for remote",
@@ -624,6 +639,8 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.config.desc": "查看和修改 ~/.huma/config.json 持久化配置",
   "cmd.config.profile.desc": "查看或设置后台守护进程资源占用模式（eco|balanced|fast）",
   "cmd.update.desc": "检查并安装最新 huma 版本（展示更新内容并校验 SHA-256）",
+  "cmd.uninstall.desc":
+    "卸载 Huma CLI、桌面端应用、自启动项与缓存（默认保留 ~/.huma/，传入 --purge 可一并清除）",
 
   // Update command & self-update messages
   "update.checking": "正在检查更新...",
@@ -993,6 +1010,19 @@ const zhCNMessages: Record<MessageKey, string> = {
   "mount.gdrive.next.sync": "  huma sync                        # 与 Google Drive 双向同步本地会话",
   "config.profile.current": "后台资源模式：{{profile}}（轮询 {{pollSeconds}} 秒，每次 {{harnessesPerPoll}} 个 Agent，上传并发 {{concurrency}}）",
   "config.profile.saved": "已保存后台资源占用模式：{{profile}}",
+  "uninstall.dryRunHeader": "卸载预览（--dry-run）——未修改任何文件：",
+  "uninstall.completedHeader": "已完成 Huma 卸载",
+  "uninstall.cancelled": "已取消卸载，未删除任何文件。",
+  "uninstall.requireYes":
+    "非交互环境下卸载需要传入 --yes 参数（或使用 --dry-run 预览将被清理的项目）。",
+  "uninstall.confirmPrompt": "确认卸载 Huma（共检测到 {{count}} 个已安装项目）？[y/N] ",
+  "uninstall.confirmPurgeWarn":
+    "警告：--purge 将永久删除 {{path}}（包含本地会话历史与凭据，远端云备份不受影响）。",
+  "uninstall.dataPreserved":
+    "已保留本地会话仓库与凭据：{{path}}（如需一并删除请附加 --purge）。",
+  "uninstall.dataPurged": "已删除本地会话仓库与凭据：{{path}}。",
+  "uninstall.nothingFound": "未检测到需要清理的 Huma 安装文件。",
+  "uninstall.errorsHeader": "以下项目未能自动删除：",
 
   "logout.cleared": "已清除保存的凭据",
   "logout.forRemote": "，远端：",
