@@ -18,6 +18,7 @@ import {
   summarizeDirectoryAudit,
 } from "./lib/permissions-helper.ts";
 import { isQuotaSupportedRemote } from "./lib/quota-helpers.ts";
+import { persistThemePreference, readInitialTheme } from "./lib/tauri.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -33,6 +34,7 @@ import type {
   LanguagePreference,
   ListSessionsResult,
   Locale,
+  NavNavigateEvent,
   NavView,
   PermissionPane,
   PermissionsStatusReport,
@@ -52,23 +54,19 @@ import {
 } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
 
-const THEME_STORAGE_KEY = "huma.desktop.theme";
-
-function readStoredTheme(): ThemePreference {
-  try {
-    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === "light" || raw === "dark" || raw === "system") return raw;
-  } catch {
-    // ignore storage errors
-  }
-  return "system";
-}
+const VALID_NAV_VIEWS: ReadonlySet<NavView> = new Set([
+  "overview",
+  "sessions",
+  "history",
+  "remotes",
+  "settings",
+]);
 
 export function App() {
   const [nav, setNav] = useState<NavView>("overview");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [theme, setTheme] = useState<ThemePreference>(readStoredTheme);
+  const [theme, setTheme] = useState<ThemePreference>(readInitialTheme);
 
   const [bootstrap, setBootstrap] = useState<AppBootstrap | null>(null);
   const [locale, setLocale] = useState<Locale>("zh-CN");
@@ -164,11 +162,7 @@ export function App() {
   // Apply theme attribute to document root
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-      // ignore
-    }
+    persistThemePreference(theme);
   }, [theme]);
 
   useEffect(() => {
@@ -180,7 +174,7 @@ export function App() {
       humaApi.getStatus({ includeLive: true }),
       humaApi.listSessions({ includeLive: true }),
       humaApi.gitListRefs(),
-      humaApi.gitLog({ limit: 60, all: true }),
+      humaApi.gitLog({ limit: 160, all: true }),
     ]);
     if (st.status === "fulfilled") setStatus(st.value);
     if (sess.status === "fulfilled") setSessionsData(sess.value);
@@ -331,6 +325,28 @@ export function App() {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
+    const handleNavigateEvent = (payload: NavNavigateEvent) => {
+      if (!active || !payload) return;
+      if (typeof payload.view === "string" && VALID_NAV_VIEWS.has(payload.view as NavView)) {
+        setNav(payload.view as NavView);
+      }
+      if (payload.harness) {
+        setSelectedAgent(payload.harness);
+      }
+      if (
+        payload.tab === "general" ||
+        payload.tab === "daemon" ||
+        payload.tab === "agents" ||
+        payload.tab === "permissions" ||
+        payload.tab === "updates"
+      ) {
+        setSettingsTab(payload.tab);
+      }
+      if (payload.openUpdateModal) {
+        setUpdateModalOpen(true);
+      }
+    };
+
     const setup = async () => {
       const subs = await Promise.all([
         subscribeEvent("daemon:state-changed", (payload) => {
@@ -344,22 +360,8 @@ export function App() {
           setGitBusyOp(payload.running ? payload.op : null);
           if (payload.op === "sync") setSyncing(payload.running);
         }),
-        subscribeEvent("nav:navigate", (payload) => {
-          if (!active) return;
-          if (payload.view) setNav(payload.view);
-          if (
-            payload.tab === "general" ||
-            payload.tab === "daemon" ||
-            payload.tab === "agents" ||
-            payload.tab === "permissions" ||
-            payload.tab === "updates"
-          ) {
-            setSettingsTab(payload.tab);
-          }
-          if (payload.openUpdateModal) {
-            setUpdateModalOpen(true);
-          }
-        }),
+        subscribeEvent("nav:navigate", handleNavigateEvent),
+        subscribeEvent("huma:navigate", handleNavigateEvent),
       ]);
       if (!active) {
         for (const u of subs) u();
@@ -387,6 +389,11 @@ export function App() {
     }
     return map;
   }, [unifiedSessions]);
+
+  const syncedSessionsCount = useMemo(
+    () => unifiedSessions.filter((s) => s.state === "synced").length,
+    [unifiedSessions],
+  );
 
   // Actions
   const handleCopyText = useCallback(
@@ -919,6 +926,7 @@ export function App() {
               commits={commits}
               sessionCountsByHarness={sessionCountsByHarness}
               totalSessionsCount={unifiedSessions.length}
+              syncedSessionsCount={syncedSessionsCount}
               locale={locale}
               tr={tr}
               busy={{ initializing, syncing, snapshotting, daemonOp }}

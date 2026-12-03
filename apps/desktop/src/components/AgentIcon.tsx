@@ -91,7 +91,7 @@ export function AgentIcon({
 }: AgentIconProps) {
   const spec = getAgentVisual(harness);
   const svgSize = size ?? (variant === "badge" ? 15 : 14);
-  const fgColor = inheritColor ? "currentColor" : spec.fgVar;
+  const fgColor = inheritColor ? "currentColor" : "var(--agent-mono-fg)";
 
   const glyph = (
     <svg
@@ -100,7 +100,7 @@ export function AgentIcon({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.8}
+      strokeWidth={1.75}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -135,9 +135,9 @@ export function AgentIcon({
       title={title}
       aria-hidden="true"
       style={{
-        background: spec.softVar,
+        background: "var(--agent-mono-soft)",
         color: fgColor,
-        borderColor: `color-mix(in srgb, ${spec.fgVar} 18%, var(--line))`,
+        borderColor: "var(--bento-line)",
         ...style,
       }}
     >

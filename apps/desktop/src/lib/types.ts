@@ -908,7 +908,8 @@ export interface GitOperationStatusEvent {
 }
 
 export interface NavNavigateEvent {
-  view: NavView;
+  view?: NavView | string;
   tab?: string;
+  harness?: HarnessType | "all" | null;
   openUpdateModal?: boolean;
 }

@@ -23,6 +23,24 @@ const now = Date.now();
 const minsAgo = (m: number) => new Date(now - m * 60_000).toISOString();
 const hoursAgo = (h: number) => new Date(now - h * 3_600_000).toISOString();
 
+function localDayHour(daysOffset: number, hour: number, minute = 15): string {
+  const base = new Date(now);
+  const target = new Date(
+    base.getFullYear(),
+    base.getMonth(),
+    base.getDate() + daysOffset,
+    hour,
+    minute,
+    0,
+    0,
+  );
+  // Never emit a future timestamp for today
+  if (daysOffset === 0 && target.getTime() > now - 60_000) {
+    return new Date(now - Math.max(2, minute) * 60_000).toISOString();
+  }
+  return target.toISOString();
+}
+
 const DEMO_RECENT_RELEASES: RecentReleaseEntry[] = [
   {
     version: "0.3.3",
@@ -118,12 +136,18 @@ export interface DemoStore {
 }
 
 export function createDemoStore(): DemoStore {
+  const urlLang =
+    typeof window !== "undefined" && typeof window.location?.search === "string"
+      ? new URLSearchParams(window.location.search).get("lang")
+      : null;
   const defaultLocale: Locale =
-    typeof navigator !== "undefined" &&
-    typeof navigator.language === "string" &&
-    navigator.language.toLowerCase().startsWith("zh")
-      ? "zh-CN"
-      : "zh-CN";
+    urlLang === "en" || urlLang === "zh-CN"
+      ? urlLang
+      : typeof navigator !== "undefined" &&
+          typeof navigator.language === "string" &&
+          navigator.language.toLowerCase().startsWith("en")
+        ? "en"
+        : "zh-CN";
   const forceOnboarding =
     typeof window !== "undefined" &&
     typeof window.location?.search === "string" &&
@@ -270,13 +294,13 @@ export function createDemoStore(): DemoStore {
     {
       sha: "87af7c54b199a0e4d23c1b2980f7730c1824ef01",
       shortSha: "87af7c5",
-      parents: [],
+      parents: ["52ce01a94d1e2b8f77c30e1129aa43bc8910de01"],
       refs: ["device/work-mbp"],
       branches: ["device/work-mbp"],
       checkpoints: [],
       authorName: "Work-MBP",
       authorEmail: "work-mbp@huma.local",
-      authoredAt: hoursAgo(26),
+      authoredAt: localDayHour(-1, 21, 10),
       subject: "Initial snapshot: pi-harness-adapter-bidi (6 new adapters)",
       body: "",
       trailers: { "Huma-Device": "Work-MBP", "Huma-Project": "pi-88c1e0" },
@@ -284,6 +308,101 @@ export function createDemoStore(): DemoStore {
       sessionsTouched: ["pi-harness-adapter-bidi"],
       filesCount: 2,
       insertions: 94,
+      deletions: 0,
+    },
+    {
+      sha: "52ce01a94d1e2b8f77c30e1129aa43bc8910de01",
+      shortSha: "52ce01a",
+      parents: ["41bd02f83c0d1a7e66b20d00189932ab7801cd02"],
+      refs: [],
+      branches: [],
+      checkpoints: [],
+      authorName: "MacBook-Pro",
+      authorEmail: "macbook-pro@huma.local",
+      authoredAt: localDayHour(-1, 18, 40),
+      subject: "Snapshot antigravity-23ff7628: editorial bento layout pass",
+      body: "",
+      trailers: { "Huma-Device": "MacBook-Pro", "Huma-Project": "huma-4f91a2" },
+      projectsTouched: ["huma-4f91a2"],
+      sessionsTouched: ["antigravity-23ff7628"],
+      filesCount: 3,
+      insertions: 68,
+      deletions: 11,
+    },
+    {
+      sha: "41bd02f83c0d1a7e66b20d00189932ab7801cd02",
+      shortSha: "41bd02f",
+      parents: ["30ac03e72b9c096d55a19c990788219a6790bc03"],
+      refs: [],
+      branches: [],
+      checkpoints: [],
+      authorName: "MacBook-Pro",
+      authorEmail: "macbook-pro@huma.local",
+      authoredAt: localDayHour(-1, 14, 25),
+      subject: "Snapshot claude-r2-parallel-upload: quota & auto-rotate tests",
+      body: "",
+      trailers: { "Huma-Device": "MacBook-Pro", "Huma-Project": "huma-4f91a2" },
+      projectsTouched: ["huma-4f91a2"],
+      sessionsTouched: ["claude-r2-parallel-upload"],
+      filesCount: 2,
+      insertions: 54,
+      deletions: 6,
+    },
+    {
+      sha: "30ac03e72b9c096d55a19c990788219a6790bc03",
+      shortSha: "30ac03e",
+      parents: ["209b04d61a8b985c44908b88967710895689ab04"],
+      refs: [],
+      branches: [],
+      checkpoints: [],
+      authorName: "Mac-Studio",
+      authorEmail: "mac-studio@huma.local",
+      authoredAt: localDayHour(-1, 11, 5),
+      subject: "Snapshot codex-protobuf-wire-codec: summary index parser",
+      body: "",
+      trailers: { "Huma-Device": "Mac-Studio", "Huma-Project": "huma-4f91a2" },
+      projectsTouched: ["huma-4f91a2"],
+      sessionsTouched: ["codex-protobuf-wire-codec"],
+      filesCount: 2,
+      insertions: 41,
+      deletions: 3,
+    },
+    {
+      sha: "209b04d61a8b985c44908b88967710895689ab04",
+      shortSha: "209b04d",
+      parents: ["108a05c5097a874b33897a778566097845789a05"],
+      refs: [],
+      branches: [],
+      checkpoints: [],
+      authorName: "MacBook-Pro",
+      authorEmail: "macbook-pro@huma.local",
+      authoredAt: localDayHour(-1, 9, 20),
+      subject: "Snapshot agy-cli-jetbox-sync: cross-machine resume check",
+      body: "",
+      trailers: { "Huma-Device": "MacBook-Pro", "Huma-Project": "huma-4f91a2" },
+      projectsTouched: ["huma-4f91a2"],
+      sessionsTouched: ["agy-cli-jetbox-sync"],
+      filesCount: 1,
+      insertions: 28,
+      deletions: 0,
+    },
+    {
+      sha: "108a05c5097a874b33897a778566097845789a05",
+      shortSha: "108a05c",
+      parents: [],
+      refs: [],
+      branches: [],
+      checkpoints: [],
+      authorName: "MacBook-Pro",
+      authorEmail: "macbook-pro@huma.local",
+      authoredAt: localDayHour(-2, 16, 10),
+      subject: "Snapshot antigravity-23ff7628: Tauri v2 tray & IPC scaffolding",
+      body: "",
+      trailers: { "Huma-Device": "MacBook-Pro", "Huma-Project": "huma-4f91a2" },
+      projectsTouched: ["huma-4f91a2"],
+      sessionsTouched: ["antigravity-23ff7628"],
+      filesCount: 4,
+      insertions: 120,
       deletions: 0,
     },
   ];
@@ -1393,19 +1512,19 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
         supported: true,
         measuredAt: minsAgo(1),
         manifestGeneration: 14,
-        totalUsedBytes: 142_600_000,
-        bundlesBytes: 48_200_000,
+        totalUsedBytes: 1_426_000_000,
+        bundlesBytes: 482_000_000,
         bundleCount: 7,
-        activeBundlesBytes: 19_400_000,
-        supersededBundlesBytes: 28_800_000,
+        activeBundlesBytes: 353_200_000,
+        supersededBundlesBytes: 128_800_000,
         supersededBundleCount: 5,
-        blobsBytes: 94_382_000,
+        blobsBytes: 943_982_000,
         blobCount: 18,
-        referencedBlobsBytes: 79_182_000,
-        orphanBlobsBytes: 15_200_000,
+        referencedBlobsBytes: 888_782_000,
+        orphanBlobsBytes: 55_200_000,
         orphanBlobCount: 3,
         manifestBytes: 18_000,
-        reclaimableBytes: 44_000_000,
+        reclaimableBytes: 184_000_000,
         activeRefCount: 2,
         oldestBlobAt: hoursAgo(96),
         newestBundleAt: minsAgo(2),
@@ -1415,7 +1534,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
           safeRecommendedCapBytes: 9_500_000_000,
           classALimitMonthly: 1_000_000,
           classBLimitMonthly: 10_000_000,
-          usagePercent: 1.43,
+          usagePercent: 14.26,
         },
         policy: {
           preset: "r2-free",
@@ -1430,7 +1549,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
             targetPercent: 80,
           },
         },
-        capUsagePercent: 1.5,
+        capUsagePercent: 15.0,
         overWarning: false,
         overCap: false,
         unfetchedRefs: [],

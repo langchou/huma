@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { QuotaDonutRing } from "../components/EditorialVisuals.tsx";
 import {
   IconAlert,
   IconCheck,
@@ -1114,6 +1115,12 @@ export function RemotesView({
                     <div className="quota-strip">
                       <div className="quota-strip-head">
                         <div className="quota-strip-title-row">
+                          <QuotaDonutRing
+                            percent={meter?.displayPercent ?? null}
+                            tone={meter?.tone}
+                            size={24}
+                            strokeWidth={3.4}
+                          />
                           <span className="quota-strip-label">{tr.quota.usageLabel}</span>
                           {meter && report ? (
                             <>

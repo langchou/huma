@@ -114,13 +114,17 @@ type EventName =
   | "daemon:state-changed"
   | "update:state-changed"
   | "git:operation-status"
-  | "nav:navigate";
+  | "nav:navigate"
+  | "huma:navigate"
+  | "popover:shown";
 
 type EventPayloadMap = {
   "daemon:state-changed": DaemonStatusReport;
   "update:state-changed": DesktopUpdateState;
   "git:operation-status": GitOperationStatusEvent;
   "nav:navigate": NavNavigateEvent;
+  "huma:navigate": NavNavigateEvent;
+  "popover:shown": unknown;
 };
 
 let demoStoreInstance: DemoStore | null = null;
@@ -1484,6 +1488,22 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       } satisfies RemoteRotateResult) as T;
     }
 
+    case "open_main_window": {
+      const view = typeof args.view === "string" ? args.view : undefined;
+      const harness = typeof args.harness === "string" ? args.harness : undefined;
+      if (view) {
+        emitDemoEvent("huma:navigate", {
+          view,
+          harness: harness as HarnessType | undefined,
+        });
+      }
+      return undefined as T;
+    }
+
+    case "hide_popover":
+    case "quit_app":
+      return undefined as T;
+
     default:
       throw { code: "UNKNOWN_COMMAND", message: `Unsupported demo command: ${cmd}` };
   }
@@ -1739,4 +1759,13 @@ export const humaApi = {
     }),
   resetOnboarding: () =>
     invokeCommand<ResetOnboardingResponse>("reset_onboarding"),
+
+  // 3.8 Menu Bar Popover & Window Handoff
+  openMainWindow: (view?: string, harness?: string) =>
+    invokeCommand<void>("open_main_window", {
+      ...(view ? { view } : {}),
+      ...(harness ? { harness } : {}),
+    }),
+  hidePopover: () => invokeCommand<void>("hide_popover"),
+  quitApp: () => invokeCommand<void>("quit_app"),
 };
