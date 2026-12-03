@@ -3,6 +3,8 @@ import {
   CLOUDFLARE_R2_FREE_CLASS_B_OPS,
   CLOUDFLARE_R2_FREE_STORAGE_BYTES,
   CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+  GOOGLE_DRIVE_SAFE_CAP_BYTES,
   type HumaRepository,
   type RemoteKind,
   type RemoteQuotaPolicy,
@@ -18,6 +20,8 @@ import type {
 } from "./object-bundle-transport.ts";
 import type {
   CloudflareR2FreeTierStatus,
+  GoogleDriveFreeTierStatus,
+  RemoteFreeTierStatus,
   RemoteQuotaReport,
   RemoteRotateResult,
   ResolvedRemoteQuotaPolicy,
@@ -30,6 +34,13 @@ export function isCloudflareR2Remote(kind: RemoteKind, url: string): boolean {
   }
   const lower = url.trim().toLowerCase();
   return lower.startsWith("cf-r2://") || lower.startsWith("r2://");
+}
+
+export function isGoogleDriveRemote(kind: RemoteKind, url: string): boolean {
+  if (kind === "gdrive") {
+    return true;
+  }
+  return url.trim().toLowerCase().startsWith("gdrive://");
 }
 
 export function createR2FreeQuotaPolicy(
@@ -55,6 +66,29 @@ export function createR2FreeQuotaPolicy(
   });
 }
 
+export function createGdriveFreeQuotaPolicy(
+  overrides?: Partial<RemoteQuotaPolicyInput>,
+): RemoteQuotaPolicy {
+  const rotateOverrides = overrides?.rotate ?? {};
+  const rotate = RemoteRotatePolicySchema.parse({
+    compactBundles: true,
+    keepRecentBundles: 2,
+    pruneOrphanBlobs: true,
+    evictOldestBlobs: false,
+    targetPercent: 80,
+    ...rotateOverrides,
+  });
+
+  return RemoteQuotaPolicySchema.parse({
+    warnPercent: 80,
+    onExceed: "rotate",
+    ...overrides,
+    preset: overrides?.preset ?? "gdrive-free",
+    maxBytes: overrides?.maxBytes ?? GOOGLE_DRIVE_SAFE_CAP_BYTES,
+    rotate,
+  });
+}
+
 export function resolveRemoteQuotaPolicy(
   rawPolicy?: RemoteQuotaPolicyInput | null,
 ): ResolvedRemoteQuotaPolicy {
@@ -70,6 +104,9 @@ export function resolveRemoteQuotaPolicy(
   } else if (parsed.preset === "r2-free") {
     preset = "r2-free";
     maxBytes = parsed.maxBytes ?? CLOUDFLARE_R2_SAFE_CAP_BYTES;
+  } else if (parsed.preset === "gdrive-free") {
+    preset = "gdrive-free";
+    maxBytes = parsed.maxBytes ?? GOOGLE_DRIVE_SAFE_CAP_BYTES;
   } else if (parsed.maxBytes !== undefined && parsed.maxBytes !== null) {
     preset = parsed.preset ?? "custom";
     maxBytes = parsed.maxBytes;
@@ -123,13 +160,40 @@ export function computeCloudflareR2FreeTierStatus(
   };
 }
 
+export function computeGoogleDriveFreeTierStatus(
+  kind: RemoteKind,
+  url: string,
+  totalUsedBytes: number,
+): GoogleDriveFreeTierStatus | null {
+  if (!isGoogleDriveRemote(kind, url)) {
+    return null;
+  }
+  return {
+    provider: "google-drive",
+    storageLimitBytes: GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+    safeRecommendedCapBytes: GOOGLE_DRIVE_SAFE_CAP_BYTES,
+    usagePercent: (totalUsedBytes / GOOGLE_DRIVE_FREE_STORAGE_BYTES) * 100,
+  };
+}
+
+export function computeRemoteFreeTierStatus(
+  kind: RemoteKind,
+  url: string,
+  totalUsedBytes: number,
+): RemoteFreeTierStatus | null {
+  return (
+    computeCloudflareR2FreeTierStatus(kind, url, totalUsedBytes) ??
+    computeGoogleDriveFreeTierStatus(kind, url, totalUsedBytes)
+  );
+}
+
 export function computeStorageQuotaStatus(input: {
   totalUsedBytes: number;
   policy: ResolvedRemoteQuotaPolicy;
   transportKind: RemoteKind;
   url: string;
 }): StorageQuotaStatus {
-  const freeTier = computeCloudflareR2FreeTierStatus(
+  const freeTier = computeRemoteFreeTierStatus(
     input.transportKind,
     input.url,
     input.totalUsedBytes,
@@ -291,7 +355,7 @@ export async function computeRemoteQuotaFromManifest(input: {
   const measuredAt = new Date().toISOString();
   const manifest = input.manifest;
   if (!manifest) {
-    const freeTier = computeCloudflareR2FreeTierStatus(input.transportKind, input.url, 0);
+    const freeTier = computeRemoteFreeTierStatus(input.transportKind, input.url, 0);
     return {
       remoteName: input.remoteName,
       remoteUrl: input.url,
@@ -395,7 +459,7 @@ export async function computeRemoteQuotaFromManifest(input: {
 
   const manifestBytes = Math.max(0, input.manifestBytes);
   const totalUsedBytes = bundlesBytes + blobsBytes + manifestBytes;
-  const freeTier = computeCloudflareR2FreeTierStatus(
+  const freeTier = computeRemoteFreeTierStatus(
     input.transportKind,
     input.url,
     totalUsedBytes,

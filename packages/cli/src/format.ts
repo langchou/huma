@@ -351,6 +351,8 @@ function formatTransportKindBadge(kind: ConfiguredRemote["kind"]): string {
   switch (kind) {
     case "cf-r2":
       return pc.yellow("[cf-r2]");
+    case "gdrive":
+      return pc.green("[gdrive]");
     case "webdav":
       return pc.blue("[webdav]");
     case "s3":

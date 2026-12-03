@@ -66,15 +66,17 @@ const enMessages = {
   "cmd.log.desc": "Inspect session commit history, branches, and checkpoints",
   "cmd.diff.desc": "Show semantic diff of sessions, turns, artifacts, and context",
   "cmd.remote.desc":
-    "Manage switchable storage backends (Cloudflare R2, Native Git, WebDAV, S3/R2, or rclone://)",
+    "Manage switchable storage backends (Cloudflare R2, Google Drive, Native Git, WebDAV, S3/R2, or rclone://)",
   "cmd.remote.list.desc": "List configured storage remotes",
   "cmd.remote.add.desc":
     "Add a new storage remote (credentials stored securely in ~/.huma/credentials.json)",
   "cmd.remote.setUrl.desc":
-    "Switch an existing remote to another Cloudflare R2, Git, WebDAV, S3/R2, or rclone backend",
+    "Switch an existing remote to another Cloudflare R2, Google Drive, Git, WebDAV, S3/R2, or rclone backend",
   "cmd.remote.remove.desc": "Remove a configured storage remote",
   "cmd.remote.verify.desc": "Verify connectivity to the configured storage remote",
-  "cmd.remote.quota.desc": "Inspect remote storage usage, R2 free-tier headroom, and quota policy",
+  "cmd.remote.mountGdrive.desc":
+    "Mount a Google Drive folder directly via browser OAuth 2.0 PKCE (zero external binaries)",
+  "cmd.remote.quota.desc": "Inspect remote storage usage, free-tier headroom, and quota policy",
   "cmd.remote.quota.show.desc": "Show current storage usage, free-tier headroom, and active quota policy",
   "cmd.remote.quota.set.desc": "Configure per-remote storage quota caps and rotation policy",
   "cmd.remote.rotate.desc": "Safely compact bundles, prune orphan blobs, and reclaim remote storage space",
@@ -251,7 +253,7 @@ const enMessages = {
 
   // Remotes output
   "remotes.empty":
-    "No remotes configured. Run `huma mount cloudflare` or `huma remote add origin cf-r2://... | webdavs://... | r2://... | git@...`",
+    "No remotes configured. Run `huma mount cloudflare`, `huma remote mount-gdrive`, or `huma remote add origin cf-r2://... | gdrive://... | webdavs://... | r2://... | git@...`",
   "remotes.encrypted": " (encrypted)",
   "remotes.authSaved": " (auth saved)",
   "remotes.added": "Added remote",
@@ -266,6 +268,8 @@ const enMessages = {
   "quota.used": "  Used:         {{used}} (manifest gen {{gen}})",
   "quota.freeTierR2": "  R2 Free Tier: {{bar}} {{percent}}% ({{used}} / {{limit}}, safe cap {{safeCap}})",
   "quota.freeTierR2Ops": "                Class A: {{classA}}/mo · Class B: {{classB}}/mo",
+  "quota.freeTierGdrive":
+    "  Google Drive: {{bar}} {{percent}}% ({{used}} / {{limit}}, safe cap {{safeCap}})",
   "quota.capUsage": "  Quota Cap:    {{bar}} {{percent}}% ({{used}} / {{limit}})",
   "quota.capUnlimited": "  Quota Cap:    unlimited",
   "quota.overCap": "  Status:       EXCEEDED CAP",
@@ -454,6 +458,25 @@ const enMessages = {
     "Cloudflare R2 is not activated on your account yet.\nOpen {{url}} (free tier includes 10 GB/month) to enable R2 with one click, then re-run.",
   "mount.cf.createBucketFailed": 'Failed to create R2 bucket "{{bucket}}":\n{{details}}',
   "mount.cf.createdBucket": 'Created R2 bucket "{{bucket}}".',
+  "mount.gdrive.checkingAuth": "Checking saved Google Drive credentials...",
+  "mount.gdrive.openingBrowser":
+    "Opening your browser to sign in with Google Drive via OAuth 2.0 PKCE...",
+  "mount.gdrive.manualUrlHint": "If the browser does not open automatically, visit: {{url}}",
+  "mount.gdrive.openUrlPrompt": "Open this URL in your browser to authorize Google Drive:",
+  "mount.gdrive.exchangingCode": "Exchanging Google OAuth authorization code for tokens...",
+  "mount.gdrive.verifyingAccess": "Verifying Google Drive folder access...",
+  "mount.gdrive.missingClientId":
+    "Missing Google OAuth Client ID. Pass --client-id <id>, --client-json <path>, or set HUMA_GDRIVE_CLIENT_ID.",
+  "mount.gdrive.stateMismatch":
+    "OAuth state verification failed (possible CSRF or stale callback). Please try signing in again.",
+  "mount.gdrive.oauthDenied": "Google OAuth sign-in was cancelled or denied: {{detail}}",
+  "mount.gdrive.missingCode": "Google OAuth callback did not include an authorization code.",
+  "mount.gdrive.timeout": "Timed out waiting for Google OAuth callback after {{seconds}}s.",
+  "mount.gdrive.success": "Mounted Google Drive remote via OAuth 2.0",
+  "mount.gdrive.folder": "  Folder:    ",
+  "mount.gdrive.account": "  Account:   ",
+  "mount.gdrive.quotaPreset": "  Quota:     {{preset}} (cap {{cap}})",
+  "mount.gdrive.next.sync": "  huma sync                        # Sync local sessions with Google Drive",
 
   "logout.cleared": "Cleared saved credentials",
   "logout.forRemote": "for remote",
@@ -556,13 +579,16 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.log.desc": "查看会话提交历史、分支与里程碑",
   "cmd.diff.desc": "查看会话、轮次、产物与上下文的语义对比",
   "cmd.remote.desc":
-    "管理可热切换的存储后端（Cloudflare R2、原生 Git、WebDAV、S3/R2 或 rclone://）",
+    "管理可热切换的存储后端（Cloudflare R2、Google Drive、原生 Git、WebDAV、S3/R2 或 rclone://）",
   "cmd.remote.list.desc": "列出已配置的存储远端",
   "cmd.remote.add.desc": "添加新的存储远端（凭据安全保存于 ~/.huma/credentials.json）",
-  "cmd.remote.setUrl.desc": "将已有远端切换至其他 Cloudflare R2、Git、WebDAV、S3/R2 或 rclone 后端",
+  "cmd.remote.setUrl.desc":
+    "将已有远端切换至其他 Cloudflare R2、Google Drive、Git、WebDAV、S3/R2 或 rclone 后端",
   "cmd.remote.remove.desc": "移除已配置的存储远端",
   "cmd.remote.verify.desc": "验证存储远端的连通性",
-  "cmd.remote.quota.desc": "查看远端存储用量、Cloudflare R2 免费额度与配额策略",
+  "cmd.remote.mountGdrive.desc":
+    "通过浏览器 OAuth 2.0 PKCE 直接挂载 Google Drive 文件夹（无需任何外部二进制工具）",
+  "cmd.remote.quota.desc": "查看远端存储用量、免费额度余量与配额策略",
   "cmd.remote.quota.show.desc": "查看当前远端存储用量、免费额度余量与生效配额策略",
   "cmd.remote.quota.set.desc": "配置指定远端的容量上限与自动轮换策略",
   "cmd.remote.rotate.desc": "安全压缩打包历史、清理孤立文件块并回收远端存储空间",
@@ -731,7 +757,7 @@ const zhCNMessages: Record<MessageKey, string> = {
 
   // Remotes output
   "remotes.empty":
-    "尚未配置任何存储远端。请运行 `huma mount cloudflare` 或 `huma remote add origin cf-r2://... | webdavs://... | r2://... | git@...`",
+    "尚未配置任何存储远端。请运行 `huma mount cloudflare`、`huma remote mount-gdrive` 或 `huma remote add origin cf-r2://... | gdrive://... | webdavs://... | r2://... | git@...`",
   "remotes.encrypted": " (已加密)",
   "remotes.authSaved": " (已保存凭据)",
   "remotes.added": "已添加远端",
@@ -746,6 +772,8 @@ const zhCNMessages: Record<MessageKey, string> = {
   "quota.used": "  已用空间：    {{used}}（清单代际 {{gen}}）",
   "quota.freeTierR2": "  R2 免费额度： {{bar}} {{percent}}%（{{used}} / {{limit}}，建议安全上限 {{safeCap}}）",
   "quota.freeTierR2Ops": "                Class A：{{classA}} 次/月 · Class B：{{classB}} 次/月",
+  "quota.freeTierGdrive":
+    "  Google Drive：{{bar}} {{percent}}%（{{used}} / {{limit}}，建议安全上限 {{safeCap}}）",
   "quota.capUsage": "  配额上限：    {{bar}} {{percent}}%（{{used}} / {{limit}}）",
   "quota.capUnlimited": "  配额上限：    无限制",
   "quota.overCap": "  配额状态：    已超出上限",
@@ -932,6 +960,23 @@ const zhCNMessages: Record<MessageKey, string> = {
     "你的 Cloudflare 账号尚未开通 R2 服务。\n请打开 {{url}}（免费额度 10 GB/月）一键开通后重试。",
   "mount.cf.createBucketFailed": '创建 R2 存储桶 "{{bucket}}" 失败：\n{{details}}',
   "mount.cf.createdBucket": '已创建 R2 存储桶 "{{bucket}}"。',
+  "mount.gdrive.checkingAuth": "正在检查已保存的 Google Drive 凭据...",
+  "mount.gdrive.openingBrowser": "正在打开浏览器通过 OAuth 2.0 PKCE 登录 Google Drive...",
+  "mount.gdrive.manualUrlHint": "如浏览器未自动打开，请手动访问：{{url}}",
+  "mount.gdrive.openUrlPrompt": "请在浏览器中打开以下链接以授权 Google Drive：",
+  "mount.gdrive.exchangingCode": "正在使用 Google OAuth 授权码换取访问令牌...",
+  "mount.gdrive.verifyingAccess": "正在验证 Google Drive 文件夹访问权限...",
+  "mount.gdrive.missingClientId":
+    "缺少 Google OAuth Client ID。请传入 --client-id <id>、--client-json <path>，或设置 HUMA_GDRIVE_CLIENT_ID 环境变量。",
+  "mount.gdrive.stateMismatch": "OAuth state 校验失败（可能存在 CSRF 或过期回调），请重新发起登录。",
+  "mount.gdrive.oauthDenied": "Google OAuth 登录已取消或被拒绝：{{detail}}",
+  "mount.gdrive.missingCode": "Google OAuth 回调未包含授权码。",
+  "mount.gdrive.timeout": "等待 Google OAuth 登录回调超时（{{seconds}} 秒）。",
+  "mount.gdrive.success": "已通过 OAuth 2.0 成功挂载 Google Drive 远端",
+  "mount.gdrive.folder": "  文件夹：  ",
+  "mount.gdrive.account": "  账号：    ",
+  "mount.gdrive.quotaPreset": "  配额策略：{{preset}}（上限 {{cap}}）",
+  "mount.gdrive.next.sync": "  huma sync                        # 与 Google Drive 双向同步本地会话",
 
   "logout.cleared": "已清除保存的凭据",
   "logout.forRemote": "，远端：",

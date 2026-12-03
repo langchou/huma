@@ -20,11 +20,16 @@ import {
   getRemoteEncryptionPassphrase,
   setRemoteEncryptionPassphrase,
 } from "./crypto-codec.ts";
+import {
+  GoogleDriveStorageTransport,
+  type GoogleDriveTransportOptions,
+} from "./gdrive-store.ts";
 import { GitStorageTransport } from "./git-transport.ts";
 import type { ObjectBundleTransportOptions } from "./object-bundle-transport.ts";
 import {
   buildUnsupportedQuotaReport,
   buildUnsupportedRotateResult,
+  createGdriveFreeQuotaPolicy,
   createR2FreeQuotaPolicy,
   resolveRemoteQuotaPolicy,
 } from "./quota.ts";
@@ -70,6 +75,14 @@ export interface RemoteConfigureOptions {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  // Google Drive OAuth / token auth
+  clientId?: string;
+  clientSecret?: string;
+  refreshToken?: string;
+  accessToken?: string;
+  accessTokenExpiresAt?: string;
+  accountEmail?: string;
+  rootFolderId?: string;
   // End-to-end client-side encryption (supported on any remote kind)
   passphrase?: string;
   encryptionPassphrase?: string;
@@ -100,6 +113,7 @@ function validateRemoteName(name: string): string {
 
 function mapParsedKind(parsed: ParsedRemoteUrl): RemoteKind {
   if (parsed.kind === "cf-r2") return "cf-r2";
+  if (parsed.kind === "gdrive") return "gdrive";
   if (parsed.kind === "rclone") return "rclone";
   if (parsed.kind === "webdav") return "webdav";
   if (parsed.kind === "s3") return "s3";
@@ -140,6 +154,44 @@ function persistCredentialsIfProvided(
         endpoint: options?.endpoint ?? parsed.endpoint,
         region: options?.region ?? parsed.region,
         accountId: options?.accountId ?? parsed.accountId,
+      });
+      saved = true;
+    }
+  } else if (parsed.kind === "gdrive") {
+    const clientId = options?.clientId?.trim() || undefined;
+    const clientSecret = options?.clientSecret?.trim() || undefined;
+    const refreshToken = options?.refreshToken?.trim() || undefined;
+    const accessToken = options?.accessToken?.trim() || undefined;
+    const accessTokenExpiresAt = options?.accessTokenExpiresAt?.trim() || undefined;
+    const accountEmail = options?.accountEmail?.trim() || undefined;
+    const rootFolderId = options?.rootFolderId?.trim() || undefined;
+
+    const hasExplicitGdriveFields =
+      clientId !== undefined ||
+      clientSecret !== undefined ||
+      refreshToken !== undefined ||
+      accessToken !== undefined ||
+      accessTokenExpiresAt !== undefined ||
+      accountEmail !== undefined ||
+      rootFolderId !== undefined;
+
+    if (hasExplicitGdriveFields) {
+      const existing = getRemoteCredential(repo.paths, name);
+      const prevGdrive = existing?.kind === "gdrive" ? existing : null;
+      setRemoteCredential(repo.paths, name, {
+        kind: "gdrive",
+        ...(prevGdrive ?? {}),
+        ...(clientId !== undefined ? { clientId } : {}),
+        ...(clientSecret !== undefined ? { clientSecret } : {}),
+        ...(refreshToken !== undefined ? { refreshToken } : {}),
+        ...(accessToken !== undefined ? { accessToken } : {}),
+        ...(accessTokenExpiresAt !== undefined ? { accessTokenExpiresAt } : {}),
+        ...(accountEmail !== undefined ? { accountEmail } : {}),
+        ...(rootFolderId !== undefined
+          ? { rootFolderId }
+          : parsed.rootFolderId !== undefined
+            ? { rootFolderId: parsed.rootFolderId }
+            : {}),
       });
       saved = true;
     }
@@ -389,7 +441,7 @@ export function resolveRemoteName(repo: HumaRepository, explicitName?: string): 
     return names[0];
   }
   throw new Error(
-    `No storage remote configured. Run "huma mount cloudflare" or "huma remote add origin <url>" (supports cf-r2://, webdavs://, s3://, r2://, git@..., or rclone://).`,
+    `No storage remote configured. Run "huma mount cloudflare", "huma remote mount-gdrive", or "huma remote add origin <url>" (supports cf-r2://, gdrive://, webdavs://, s3://, r2://, git@..., or rclone://).`,
   );
 }
 
@@ -399,6 +451,7 @@ export function createStorageTransport(
   rcloneOptions?: RcloneTransportOptions,
   cfR2Options?: CfR2TransportOptions,
   transportOptions?: ObjectBundleTransportOptions,
+  gdriveOptions?: GoogleDriveTransportOptions,
 ): StorageTransport {
   const remoteName = resolveRemoteName(repo, explicitRemoteName);
   const config = repo.loadConfig();
@@ -414,6 +467,19 @@ export function createStorageTransport(
       ...mergedTransportOptions,
       ...cfR2Options,
     });
+  }
+
+  if (entry.kind === "gdrive") {
+    return new GoogleDriveStorageTransport(
+      repo,
+      remoteName,
+      entry.url,
+      cred?.kind === "gdrive" ? cred : null,
+      {
+        ...mergedTransportOptions,
+        ...gdriveOptions,
+      },
+    );
   }
 
   if (entry.kind === "webdav") {
@@ -457,6 +523,7 @@ export async function syncWithRemote(
     remoteName?: string;
     rcloneOptions?: RcloneTransportOptions;
     cfR2Options?: CfR2TransportOptions;
+    gdriveOptions?: GoogleDriveTransportOptions;
   },
 ): Promise<BidirectionalSyncResult> {
   const transport = createStorageTransport(
@@ -469,6 +536,7 @@ export async function syncWithRemote(
       encryptionPassphrase: options?.encryptionPassphrase,
       encryptionKey: options?.encryptionKey,
     },
+    options?.gdriveOptions,
   );
 
   const pull = await transport.pull({
@@ -520,6 +588,7 @@ export async function fetchMissingBlobsFromRemotes(
     remoteName?: string;
     rcloneOptions?: RcloneTransportOptions;
     cfR2Options?: CfR2TransportOptions;
+    gdriveOptions?: GoogleDriveTransportOptions;
   },
 ): Promise<{ downloaded: number; skippedLocal: number; missingRemote: string[] }> {
   const remotes = listConfiguredRemotes(repo);
@@ -548,6 +617,7 @@ export async function fetchMissingBlobsFromRemotes(
           encryptionKey: options?.encryptionKey,
           concurrency: options?.concurrency,
         },
+        options?.gdriveOptions,
       );
       if (!transport.fetchBlobsForRef) {
         continue;
@@ -634,6 +704,19 @@ export function setRemoteQuota(
       preset: "r2-free",
       rotate,
     };
+  } else if (update.preset === "gdrive-free") {
+    const gdriveDefault = createGdriveFreeQuotaPolicy();
+    const rotate = mergeRotate(gdriveDefault.rotate, update.rotate);
+    nextPolicyInput = {
+      ...gdriveDefault,
+      ...(update.maxBytes !== undefined && update.maxBytes !== null
+        ? { maxBytes: update.maxBytes }
+        : {}),
+      ...(update.warnPercent !== undefined ? { warnPercent: update.warnPercent } : {}),
+      ...(update.onExceed !== undefined ? { onExceed: update.onExceed } : {}),
+      preset: "gdrive-free",
+      rotate,
+    };
   } else if (update.preset === "unlimited") {
     const rotate =
       prev?.rotate || update.rotate ? mergeRotate(prev?.rotate, update.rotate) : undefined;
@@ -703,6 +786,7 @@ export function setRemoteQuota(
 export interface GetRemoteQuotaOptions extends MeasureQuotaOptions {
   rcloneOptions?: RcloneTransportOptions;
   cfR2Options?: CfR2TransportOptions;
+  gdriveOptions?: GoogleDriveTransportOptions;
 }
 
 export async function getRemoteQuota(
@@ -718,6 +802,8 @@ export async function getRemoteQuota(
     remoteName,
     options?.rcloneOptions,
     options?.cfR2Options,
+    undefined,
+    options?.gdriveOptions,
   );
   if (!transport.measureQuota) {
     return buildUnsupportedQuotaReport({
@@ -733,6 +819,7 @@ export async function getRemoteQuota(
 export interface RotateRemoteOptions extends RemoteRotateOptions {
   rcloneOptions?: RcloneTransportOptions;
   cfR2Options?: CfR2TransportOptions;
+  gdriveOptions?: GoogleDriveTransportOptions;
 }
 
 export async function rotateRemote(
@@ -754,6 +841,7 @@ export async function rotateRemote(
       encryptionKey: options?.encryptionKey,
       concurrency: options?.concurrency,
     },
+    options?.gdriveOptions,
   );
   if (!transport.rotateStorage) {
     return buildUnsupportedRotateResult({
@@ -787,6 +875,7 @@ export class StorageManager {
     rcloneOptions?: RcloneTransportOptions,
     cfR2Options?: CfR2TransportOptions,
     transportOptions?: ObjectBundleTransportOptions,
+    gdriveOptions?: GoogleDriveTransportOptions,
   ): StorageTransport {
     return createStorageTransport(
       this.repo,
@@ -794,6 +883,7 @@ export class StorageManager {
       rcloneOptions,
       cfR2Options,
       transportOptions,
+      gdriveOptions,
     );
   }
 

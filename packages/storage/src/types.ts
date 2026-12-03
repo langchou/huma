@@ -15,6 +15,14 @@ export type ParsedRemoteUrl =
       prefix: string;
     }
   | {
+      kind: "gdrive";
+      rawUrl: string;
+      sanitizedUrl: string;
+      space: "drive" | "appDataFolder";
+      folderPath: string;
+      rootFolderId?: string;
+    }
+  | {
       kind: "rclone";
       rawUrl: string;
       sanitizedUrl: string;
@@ -87,6 +95,98 @@ export function parseRemoteUrl(rawUrl: string): ParsedRemoteUrl {
       sanitizedUrl,
       bucket,
       prefix,
+    };
+  }
+
+  // gdrive://appDataFolder[/<prefix>]
+  // gdrive://folder/<folderId>[/<prefix>]
+  // gdrive://<folderName>[/<subpath>]
+  if (trimmed.startsWith("gdrive://")) {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: reject control chars in remote URLs
+    if (/[\x00-\x1f\x7f]/.test(rawUrl)) {
+      throw new Error(`Invalid gdrive URL "${rawUrl}": contains control characters.`);
+    }
+    const afterScheme = trimmed.slice("gdrive://".length);
+    if (!afterScheme || afterScheme.startsWith("/")) {
+      throw new Error(`Invalid gdrive URL "${rawUrl}": missing folder name or space.`);
+    }
+    const withoutTrailingSlashes = afterScheme.replace(/\/+$/, "");
+    if (!withoutTrailingSlashes) {
+      throw new Error(`Invalid gdrive URL "${rawUrl}": missing folder name or space.`);
+    }
+
+    const segments = withoutTrailingSlashes.split("/");
+    for (const seg of segments) {
+      if (seg.length === 0) {
+        throw new Error(`Invalid gdrive URL "${rawUrl}": empty path segment.`);
+      }
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(seg);
+      } catch {
+        // Keep raw segment if not valid percent-encoding
+      }
+      if (
+        seg === "." ||
+        seg === ".." ||
+        decoded === "." ||
+        decoded === ".." ||
+        decoded.includes("/") ||
+        decoded.includes("\\") ||
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: reject encoded control chars
+        /[\x00-\x1f\x7f]/.test(decoded)
+      ) {
+        throw new Error(`Invalid gdrive URL "${rawUrl}": invalid or unsafe path segment "${seg}".`);
+      }
+    }
+
+    const head = segments[0]!;
+    if (head === "appDataFolder") {
+      const folderPath = segments.slice(1).join("/");
+      const sanitizedUrl = folderPath
+        ? `gdrive://appDataFolder/${folderPath}`
+        : "gdrive://appDataFolder";
+      return {
+        kind: "gdrive",
+        rawUrl: trimmed,
+        sanitizedUrl,
+        space: "appDataFolder",
+        folderPath,
+        rootFolderId: undefined,
+      };
+    }
+
+    if (head === "folder") {
+      const folderId = segments[1];
+      if (!folderId) {
+        throw new Error(`Invalid gdrive URL "${rawUrl}": missing folder ID after gdrive://folder/.`);
+      }
+      if (!/^[a-zA-Z0-9._-]+$/.test(folderId)) {
+        throw new Error(`Invalid gdrive URL "${rawUrl}": invalid Google Drive folder ID "${folderId}".`);
+      }
+      const folderPath = segments.slice(2).join("/");
+      const sanitizedUrl = folderPath
+        ? `gdrive://folder/${folderId}/${folderPath}`
+        : `gdrive://folder/${folderId}`;
+      return {
+        kind: "gdrive",
+        rawUrl: trimmed,
+        sanitizedUrl,
+        space: "drive",
+        rootFolderId: folderId,
+        folderPath,
+      };
+    }
+
+    const folderPath = segments.join("/");
+    const sanitizedUrl = `gdrive://${folderPath}`;
+    return {
+      kind: "gdrive",
+      rawUrl: trimmed,
+      sanitizedUrl,
+      space: "drive",
+      folderPath,
+      rootFolderId: undefined,
     };
   }
 
@@ -287,6 +387,18 @@ export interface CloudflareR2FreeTierStatus {
   usagePercent: number;
 }
 
+export interface GoogleDriveFreeTierStatus {
+  provider: "google-drive";
+  storageLimitBytes: number;
+  safeRecommendedCapBytes: number;
+  classALimitMonthly?: number;
+  classBLimitMonthly?: number;
+  usagePercent: number;
+}
+
+export type RemoteFreeTierStatus = CloudflareR2FreeTierStatus | GoogleDriveFreeTierStatus;
+export type FreeTierStatus = RemoteFreeTierStatus;
+
 export interface RemoteQuotaReport {
   remoteName: string;
   remoteUrl: string;
@@ -311,7 +423,7 @@ export interface RemoteQuotaReport {
   activeRefCount: number;
   oldestBlobAt: string | null;
   newestBundleAt: string | null;
-  freeTier: CloudflareR2FreeTierStatus | null;
+  freeTier: RemoteFreeTierStatus | null;
   policy: ResolvedRemoteQuotaPolicy;
   capUsagePercent: number | null;
   overWarning: boolean;

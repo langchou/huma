@@ -1,4 +1,13 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import {
   type CredentialsFile,
@@ -27,14 +36,31 @@ export function saveCredentials(paths: HumaPaths, creds: CredentialsFile): void 
     updatedAt: new Date().toISOString(),
   });
   mkdirSync(dirname(paths.credentialsPath), { recursive: true });
-  writeFileSync(paths.credentialsPath, `${JSON.stringify(validated, null, 2)}\n`, {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
+  const payload = `${JSON.stringify(validated, null, 2)}\n`;
+  const tmpPath = `${paths.credentialsPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
-    chmodSync(paths.credentialsPath, 0o600);
-  } catch {
-    // Windows / restricted FS fallback
+    writeFileSync(tmpPath, payload, {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    try {
+      chmodSync(tmpPath, 0o600);
+    } catch {
+      // Windows / restricted FS fallback
+    }
+    renameSync(tmpPath, paths.credentialsPath);
+    try {
+      chmodSync(paths.credentialsPath, 0o600);
+    } catch {
+      // Windows / restricted FS fallback
+    }
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+    throw err;
   }
 }
 

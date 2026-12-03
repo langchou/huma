@@ -178,7 +178,10 @@ export const CLOUDFLARE_R2_SAFE_CAP_BYTES = 9_500_000_000;
 export const CLOUDFLARE_R2_FREE_CLASS_A_OPS = 1_000_000;
 export const CLOUDFLARE_R2_FREE_CLASS_B_OPS = 10_000_000;
 
-export const RemoteKindSchema = z.enum(["cf-r2", "git", "rclone", "webdav", "s3"]);
+export const GOOGLE_DRIVE_FREE_STORAGE_BYTES = 15_000_000_000;
+export const GOOGLE_DRIVE_SAFE_CAP_BYTES = 14_000_000_000;
+
+export const RemoteKindSchema = z.enum(["cf-r2", "gdrive", "git", "rclone", "webdav", "s3"]);
 export type RemoteKind = z.infer<typeof RemoteKindSchema>;
 
 export const RemoteRotatePolicySchema = z
@@ -194,7 +197,7 @@ export const RemoteRotatePolicySchema = z
 export type RemoteRotatePolicy = z.infer<typeof RemoteRotatePolicySchema>;
 export type RemoteRotatePolicyInput = z.input<typeof RemoteRotatePolicySchema>;
 
-export const RemoteQuotaPresetSchema = z.enum(["r2-free", "custom", "unlimited"]);
+export const RemoteQuotaPresetSchema = z.enum(["r2-free", "gdrive-free", "custom", "unlimited"]);
 export type RemoteQuotaPreset = z.infer<typeof RemoteQuotaPresetSchema>;
 
 export const RemoteQuotaOnExceedSchema = z.enum(["rotate", "block", "warn"]);
@@ -245,9 +248,23 @@ export const S3CredentialSchema = z.object({
 });
 export type S3Credential = z.infer<typeof S3CredentialSchema>;
 
+export const GdriveCredentialSchema = z.object({
+  kind: z.literal("gdrive"),
+  clientId: z.string().min(1).optional(),
+  clientSecret: z.string().optional(),
+  refreshToken: z.string().min(1).optional(),
+  accessToken: z.string().min(1).optional(),
+  accessTokenExpiresAt: z.string().datetime().optional(),
+  accountEmail: z.string().optional(),
+  rootFolderId: z.string().optional(),
+  encryptionPassphrase: z.string().optional(),
+});
+export type GdriveCredential = z.infer<typeof GdriveCredentialSchema>;
+
 export const RemoteCredentialSchema = z.discriminatedUnion("kind", [
   WebdavCredentialSchema,
   S3CredentialSchema,
+  GdriveCredentialSchema,
 ]);
 export type RemoteCredential = z.infer<typeof RemoteCredentialSchema>;
 

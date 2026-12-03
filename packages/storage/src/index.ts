@@ -1,6 +1,7 @@
 export * from "./blobs.ts";
 export * from "./cf-r2-store.ts";
 export * from "./crypto-codec.ts";
+export * from "./gdrive-store.ts";
 export * from "./git-transport.ts";
 export * from "./manager.ts";
 export * from "./object-bundle-transport.ts";

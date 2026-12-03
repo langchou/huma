@@ -19,6 +19,7 @@ import {
   HarnessTypeSchema,
   reconcileBranches,
   RemoteQuotaOnExceedSchema,
+  type RemoteQuotaPreset,
   RemoteQuotaPresetSchema,
   resolveProjectIdentity,
   HumaRepository,
@@ -32,6 +33,7 @@ import {
   formatQuotaBytes,
   getRemoteQuota,
   listConfiguredRemotes,
+  parseGoogleDesktopClientJson,
   type RemoteQuotaReport,
   type RemoteRotateResult,
   removeRemote,
@@ -49,6 +51,7 @@ import {
   uninstallLaunchAgentAutostart,
 } from "./autostart.ts";
 import { prepareCloudflareR2Bucket } from "./cf-mount.ts";
+import { prepareGoogleDriveMount } from "./gdrive-mount.ts";
 import {
   getDaemonStatus,
   pauseDaemon,
@@ -230,23 +233,35 @@ function formatRemoteQuotaOutput(report: RemoteQuotaReport): string {
     const pct = report.freeTier.usagePercent;
     const bar = renderQuotaProgressBar(pct);
     const coloredBar = pct >= 95 ? pc.red(bar) : pct >= 80 ? pc.yellow(bar) : pc.green(bar);
-    lines.push(
-      t("quota.freeTierR2", {
-        bar: coloredBar,
-        percent: pct.toFixed(2),
-        used: formatQuotaBytes(report.totalUsedBytes),
-        limit: formatQuotaBytes(report.freeTier.storageLimitBytes),
-        safeCap: formatQuotaBytes(report.freeTier.safeRecommendedCapBytes),
-      }),
-    );
-    lines.push(
-      pc.dim(
-        t("quota.freeTierR2Ops", {
-          classA: formatOpsCount(report.freeTier.classALimitMonthly),
-          classB: formatOpsCount(report.freeTier.classBLimitMonthly),
+    if (report.freeTier.provider === "google-drive") {
+      lines.push(
+        t("quota.freeTierGdrive", {
+          bar: coloredBar,
+          percent: pct.toFixed(2),
+          used: formatQuotaBytes(report.totalUsedBytes),
+          limit: formatQuotaBytes(report.freeTier.storageLimitBytes),
+          safeCap: formatQuotaBytes(report.freeTier.safeRecommendedCapBytes),
         }),
-      ),
-    );
+      );
+    } else {
+      lines.push(
+        t("quota.freeTierR2", {
+          bar: coloredBar,
+          percent: pct.toFixed(2),
+          used: formatQuotaBytes(report.totalUsedBytes),
+          limit: formatQuotaBytes(report.freeTier.storageLimitBytes),
+          safeCap: formatQuotaBytes(report.freeTier.safeRecommendedCapBytes),
+        }),
+      );
+      lines.push(
+        pc.dim(
+          t("quota.freeTierR2Ops", {
+            classA: formatOpsCount(report.freeTier.classALimitMonthly),
+            classB: formatOpsCount(report.freeTier.classBLimitMonthly),
+          }),
+        ),
+      );
+    }
   }
 
   if (report.policy.maxBytes !== null && report.capUsagePercent !== null) {
@@ -647,6 +662,11 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Custom S3-compatible endpoint (MinIO, OSS, R2, B2)")
     .option("--region <region>", "S3 region")
     .option("--account-id <id>", "Cloudflare Account ID for r2:// remotes")
+    .option("--client-id <id>", "Google Drive OAuth 2.0 Client ID")
+    .option("--client-secret <secret>", "Google Drive OAuth 2.0 Client Secret")
+    .option("--refresh-token <token>", "Google Drive OAuth 2.0 Refresh Token")
+    .option("--access-token <token>", "Google Drive OAuth 2.0 Access Token")
+    .option("--client-json <path>", "Path to Google Cloud Desktop OAuth client JSON file")
     .action(async (url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
@@ -665,6 +685,13 @@ export function createProgram(): Command {
       let remoteObj = null;
 
       if (url) {
+        let gdriveFromJson: { clientId: string; clientSecret?: string } | null = null;
+        if (options.clientJson) {
+          const rawJson = readFileSync(resolve(String(options.clientJson)), "utf-8");
+          gdriveFromJson = parseGoogleDesktopClientJson(rawJson);
+        }
+        const effectivePassphrase =
+          options.passphrase ?? process.env.HUMA_REMOTE_PASSPHRASE?.trim() ?? undefined;
         const configured = await setRemoteUrl(repo, options.remote, url.trim(), {
           username: options.username,
           password: options.password,
@@ -675,7 +702,11 @@ export function createProgram(): Command {
           endpoint: options.endpoint,
           region: options.region,
           accountId: options.accountId,
-          passphrase: options.passphrase,
+          clientId: options.clientId ?? gdriveFromJson?.clientId,
+          clientSecret: options.clientSecret ?? gdriveFromJson?.clientSecret,
+          refreshToken: options.refreshToken,
+          accessToken: options.accessToken,
+          passphrase: effectivePassphrase,
         });
         remoteObj = configured;
         remoteName = configured.name;
@@ -1226,12 +1257,32 @@ export function createProgram(): Command {
       emitOutput({ remotes }, formatRemotesOutput(remotes), globals.json);
     });
 
+  const readGdriveClientOptions = (options: {
+    clientId?: string;
+    clientSecret?: string;
+    refreshToken?: string;
+    accessToken?: string;
+    clientJson?: string;
+  }) => {
+    let fromJson: { clientId: string; clientSecret?: string } | null = null;
+    if (options.clientJson) {
+      const rawJson = readFileSync(resolve(String(options.clientJson)), "utf-8");
+      fromJson = parseGoogleDesktopClientJson(rawJson);
+    }
+    return {
+      clientId: options.clientId ?? fromJson?.clientId,
+      clientSecret: options.clientSecret ?? fromJson?.clientSecret,
+      refreshToken: options.refreshToken,
+      accessToken: options.accessToken,
+    };
+  };
+
   remoteCmd
     .command("add")
     .argument("<name>", "Remote name (e.g. origin)")
     .argument(
       "<url>",
-      "Storage URL (cf-r2://..., webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
+      "Storage URL (cf-r2://..., gdrive://..., webdavs://..., s3://bucket/prefix, r2://bucket/prefix, git@..., rclone://...)",
     )
     .description(t("cmd.remote.add.desc"))
     .option("--username <user>", "WebDAV Basic Auth username")
@@ -1243,6 +1294,11 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Custom S3-compatible endpoint (MinIO, OSS, R2, B2)")
     .option("--region <region>", "S3 region (defaults to 'auto' for R2, 'us-east-1' for S3)")
     .option("--account-id <id>", "Cloudflare Account ID for r2:// remotes")
+    .option("--client-id <id>", "Google Drive OAuth 2.0 Client ID")
+    .option("--client-secret <secret>", "Google Drive OAuth 2.0 Client Secret")
+    .option("--refresh-token <token>", "Google Drive OAuth 2.0 Refresh Token")
+    .option("--access-token <token>", "Google Drive OAuth 2.0 Access Token")
+    .option("--client-json <path>", "Path to Google Cloud Desktop OAuth client JSON file")
     .option(
       "--passphrase <secret>",
       "Client-side AES-256-GCM encryption passphrase or 32-byte key (saved to 0600 credentials.json)",
@@ -1250,6 +1306,9 @@ export function createProgram(): Command {
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
+      const gdriveOpts = readGdriveClientOptions(options);
+      const effectivePassphrase =
+        options.passphrase ?? process.env.HUMA_REMOTE_PASSPHRASE?.trim() ?? undefined;
       const added = await addRemote(repo, name, url.trim(), {
         username: options.username,
         password: options.password,
@@ -1260,7 +1319,8 @@ export function createProgram(): Command {
         endpoint: options.endpoint,
         region: options.region,
         accountId: options.accountId,
-        passphrase: options.passphrase,
+        ...gdriveOpts,
+        passphrase: effectivePassphrase,
       });
       const encNote = added.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
       const authNote = added.hasStoredCredentials
@@ -1287,6 +1347,11 @@ export function createProgram(): Command {
     .option("--endpoint <url>", "Custom S3-compatible endpoint (MinIO, OSS, R2, B2)")
     .option("--region <region>", "S3 region")
     .option("--account-id <id>", "Cloudflare Account ID for r2:// remotes")
+    .option("--client-id <id>", "Google Drive OAuth 2.0 Client ID")
+    .option("--client-secret <secret>", "Google Drive OAuth 2.0 Client Secret")
+    .option("--refresh-token <token>", "Google Drive OAuth 2.0 Refresh Token")
+    .option("--access-token <token>", "Google Drive OAuth 2.0 Access Token")
+    .option("--client-json <path>", "Path to Google Cloud Desktop OAuth client JSON file")
     .option(
       "--passphrase <secret>",
       "Client-side AES-256-GCM encryption passphrase or 32-byte key (saved to 0600 credentials.json)",
@@ -1294,6 +1359,9 @@ export function createProgram(): Command {
     .action(async (name, url, options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
+      const gdriveOpts = readGdriveClientOptions(options);
+      const effectivePassphrase =
+        options.passphrase ?? process.env.HUMA_REMOTE_PASSPHRASE?.trim() ?? undefined;
       const updated = await setRemoteUrl(repo, name, url.trim(), {
         username: options.username,
         password: options.password,
@@ -1304,7 +1372,8 @@ export function createProgram(): Command {
         endpoint: options.endpoint,
         region: options.region,
         accountId: options.accountId,
-        passphrase: options.passphrase,
+        ...gdriveOpts,
+        passphrase: effectivePassphrase,
       });
       const encNote = updated.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
       const authNote = updated.hasStoredCredentials
@@ -1313,6 +1382,138 @@ export function createProgram(): Command {
       emitOutput(
         updated,
         `${pc.green(t("remotes.updated"))} ${pc.bold(updated.name)} [${updated.kind}] → ${updated.url}${encNote}${authNote}`,
+        globals.json,
+      );
+    });
+
+  // huma remote mount-gdrive [folder]
+  remoteCmd
+    .command("mount-gdrive")
+    .argument(
+      "[folder]",
+      "Google Drive folder name/path (default: HumaSync, or appDataFolder with --app-data)",
+    )
+    .description(t("cmd.remote.mountGdrive.desc"))
+    .option("--name <name>", "Remote name to bind", "origin")
+    .option("--client-id <id>", "Google OAuth 2.0 Desktop Client ID")
+    .option(
+      "--client-secret <secret>",
+      "Optional Google OAuth 2.0 Desktop Client Secret (or set HUMA_GDRIVE_CLIENT_SECRET)",
+    )
+    .option("--client-json <path>", "Path to Google Cloud Desktop OAuth client JSON file")
+    .option(
+      "--app-data",
+      "Store backups in Google Drive hidden AppData folder (uses minimal drive.appdata scope)",
+    )
+    .option("--relogin", "Force browser OAuth sign-in even if credentials are already saved")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (or set HUMA_REMOTE_PASSPHRASE)",
+    )
+    .option("--preset <preset>", "Optional quota preset to apply (gdrive-free|custom|unlimited)")
+    .option("--no-browser", "Print the Google OAuth URL instead of automatically opening a browser")
+    .action(async (folder, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+
+      let preset: RemoteQuotaPreset | undefined;
+      if (options.preset !== undefined) {
+        const parsedPreset = RemoteQuotaPresetSchema.safeParse(options.preset);
+        if (!parsedPreset.success) {
+          throw new Error(
+            t("common.invalidOptionValue", {
+              option: "--preset",
+              value: String(options.preset),
+            }),
+          );
+        }
+        preset = parsedPreset.data;
+      }
+
+      if (!repo.isInitialized()) {
+        await repo.init();
+      }
+
+      const openBrowser = options.browser !== false;
+      const logFn =
+        globals.json && openBrowser ? () => {} : (line: string) => console.error(line);
+
+      const prepared = await prepareGoogleDriveMount({
+        repo,
+        remoteName: String(options.name || "origin").trim(),
+        folder: folder !== undefined ? String(folder) : undefined,
+        appData: Boolean(options.appData),
+        clientId: options.clientId,
+        clientSecret: options.clientSecret,
+        clientJsonPath: options.clientJson,
+        relogin: Boolean(options.relogin),
+        openBrowser,
+        log: logFn,
+      });
+
+      const effectivePassphrase =
+        (typeof options.passphrase === "string" && options.passphrase.trim().length > 0
+          ? options.passphrase.trim()
+          : undefined) ??
+        (process.env.HUMA_REMOTE_PASSPHRASE?.trim() || undefined);
+
+      let remote = await setRemoteUrl(repo, String(options.name || "origin"), prepared.remoteUrl, {
+        clientId: prepared.credential.clientId,
+        clientSecret: prepared.credential.clientSecret,
+        refreshToken: prepared.credential.refreshToken,
+        accessToken: prepared.credential.accessToken,
+        accessTokenExpiresAt: prepared.credential.accessTokenExpiresAt,
+        accountEmail: prepared.credential.accountEmail,
+        rootFolderId: prepared.credential.rootFolderId,
+        passphrase: effectivePassphrase,
+      });
+
+      let appliedQuotaCap: string | null = null;
+      if (preset !== undefined) {
+        const quotaRes = setRemoteQuota(repo, remote.name, { preset });
+        remote = {
+          ...remote,
+          quota: quotaRes.policy,
+          updatedAt: quotaRes.updatedAt,
+        };
+        appliedQuotaCap =
+          quotaRes.resolvedPolicy.maxBytes !== null
+            ? formatQuotaBytes(quotaRes.resolvedPolicy.maxBytes)
+            : "unlimited";
+      }
+
+      const encSuffix = remote.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
+      const summaryMessage =
+        prepared.verifyMessage ?? `${t("mount.gdrive.success")} (${prepared.folder})`;
+
+      const lines = [
+        "",
+        pc.green(pc.bold(t("mount.gdrive.success"))),
+        `${t("mount.remote")}${pc.bold(remote.name)} ${pc.green("[gdrive]")} → ${remote.url}${encSuffix}`,
+        `${t("mount.gdrive.folder")}${prepared.folder}`,
+        ...(prepared.accountEmail
+          ? [`${t("mount.gdrive.account")}${pc.cyan(prepared.accountEmail)}`]
+          : []),
+        ...(preset && appliedQuotaCap
+          ? [t("mount.gdrive.quotaPreset", { preset, cap: appliedQuotaCap })]
+          : []),
+        "",
+        pc.bold(t("common.nextSteps")),
+        t("mount.gdrive.next.sync"),
+        t("mount.next.daemon"),
+      ];
+
+      emitOutput(
+        {
+          provider: "gdrive",
+          remote,
+          folder: prepared.folder,
+          space: prepared.space,
+          ...(prepared.accountEmail ? { accountEmail: prepared.accountEmail } : {}),
+          authenticatedViaBrowser: prepared.authenticatedViaBrowser,
+          message: summaryMessage,
+        },
+        lines.join("\n"),
         globals.json,
       );
     });
@@ -1412,7 +1613,7 @@ export function createProgram(): Command {
     .command("set")
     .argument("[remote]", "Remote name (defaults to default remote)")
     .description(t("cmd.remote.quota.set.desc"))
-    .option("--preset <preset>", "Quota preset (r2-free|custom|unlimited)")
+    .option("--preset <preset>", "Quota preset (r2-free|gdrive-free|custom|unlimited)")
     .option("--max-gb <n>", "Maximum remote storage cap in decimal GB (1 GB = 1,000,000,000 B)")
     .option("--max-mb <n>", "Maximum remote storage cap in decimal MB (1 MB = 1,000,000 B)")
     .option("--warn-percent <n>", "Warning threshold percentage (10-99)")
@@ -1436,7 +1637,7 @@ export function createProgram(): Command {
         );
       }
 
-      let preset: "r2-free" | "custom" | "unlimited" | undefined;
+      let preset: RemoteQuotaPreset | undefined;
       if (options.preset !== undefined) {
         const parsedPreset = RemoteQuotaPresetSchema.safeParse(options.preset);
         if (!parsedPreset.success) {
