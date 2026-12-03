@@ -50,6 +50,15 @@ export function IconOverview({ size = 15, ...rest }: IconProps) {
   );
 }
 
+export function IconAgents({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="4 17 10 11 4 5" />
+      <line x1="12" y1="19" x2="20" y2="19" />
+    </svg>
+  );
+}
+
 export function IconSessions({ size = 15, ...rest }: IconProps) {
   return (
     <svg {...baseProps(size)} {...rest}>
@@ -313,6 +322,14 @@ export function IconChevronDown({ size = 12, ...rest }: IconProps) {
   );
 }
 
+export function IconChevronUp({ size = 12, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="18 15 12 9 6 15" />
+    </svg>
+  );
+}
+
 export function IconChevronRight({ size = 12, ...rest }: IconProps) {
   return (
     <svg {...baseProps(size)} {...rest}>
@@ -327,6 +344,42 @@ export function IconLayers({ size = 14, ...rest }: IconProps) {
       <polygon points="12 2 2 7 12 12 22 7 12 2" />
       <polyline points="2 12 12 17 22 12" />
       <polyline points="2 17 12 22 22 17" />
+    </svg>
+  );
+}
+
+export function IconMoreHorizontal({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconPause({ size = 13, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <rect x="6" y="4" width="4" height="16" rx="1" />
+      <rect x="14" y="4" width="4" height="16" rx="1" />
+    </svg>
+  );
+}
+
+export function IconPlay({ size = 13, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polygon points="6 4 20 12 6 20 6 4" />
+    </svg>
+  );
+}
+
+export function IconPower({ size = 13, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+      <line x1="12" y1="2" x2="12" y2="12" />
     </svg>
   );
 }

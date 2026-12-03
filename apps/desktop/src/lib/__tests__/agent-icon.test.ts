@@ -5,11 +5,13 @@ import {
   AGENT_COLOR_GROUPS,
   AGENT_VISUAL_REGISTRY,
   ALL_HARNESS_TYPES,
+  filterConnectedAgents,
   filterDetectedAgents,
   getAgentVisual,
   resolveAuditEntryHarness,
   shortenHomePath,
   splitCatalogAgents,
+  splitDetectedByConnection,
 } from "../agent-icons-data.ts";
 import { getHarnessMeta, HARNESS_META } from "../i18n.ts";
 import { formatIpcError, stripAnsi } from "../ipc.ts";
@@ -257,6 +259,51 @@ describe("detected-only agent filtering, catalog splitting, and path shortening"
       "kimi",
       "opencode",
     ]);
+  });
+
+  test("filterConnectedAgents excludes disabled agents even when older synced sessions exist", () => {
+    const mixed: DetectedHarnessInfo[] = [
+      ...sampleHarnesses,
+      {
+        harness: "codex",
+        displayName: "Codex",
+        detected: true,
+        enabled: false,
+        dataDir: "/Users/jonty/.codex",
+      },
+    ];
+    const connected = filterConnectedAgents(mixed, {
+      antigravity: 12,
+      codex: 8,
+      kimi: 4,
+    });
+    expect(connected.map((a) => a.harness)).toEqual(["antigravity", "claude-code"]);
+  });
+
+  test("splitDetectedByConnection cleanly separates connected vs disconnected detected agents", () => {
+    const mixed: DetectedHarnessInfo[] = [
+      ...sampleHarnesses,
+      {
+        harness: "codex",
+        displayName: "Codex",
+        detected: true,
+        enabled: false,
+        dataDir: "/Users/jonty/.codex",
+      },
+      {
+        harness: "pi",
+        displayName: "Pi",
+        detected: true,
+        enabled: false,
+        dataDir: "/Users/jonty/.pi",
+      },
+    ];
+    const { connected, disconnected } = splitDetectedByConnection(mixed, {
+      antigravity: 10,
+      codex: 5,
+    });
+    expect(connected.map((a) => a.harness)).toEqual(["antigravity", "claude-code"]);
+    expect(disconnected.map((a) => a.harness)).toEqual(["codex", "pi"]);
   });
 
   test("splitCatalogAgents separates detected agents from remaining 33-agent supported catalog", () => {

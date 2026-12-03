@@ -1,6 +1,7 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
 import type { DaemonStatusReport, NavView } from "../lib/types.ts";
 import {
+  IconAgents,
   IconHistory,
   IconOverview,
   IconRemotes,
@@ -12,6 +13,7 @@ import {
 interface SidebarProps {
   nav: NavView;
   collapsed: boolean;
+  connectedAgentsCount: number;
   sessionsCount: number;
   commitsCount: number;
   remotesCount: number;
@@ -62,6 +64,7 @@ export function getDaemonIndicator(
 export function Sidebar({
   nav,
   collapsed,
+  connectedAgentsCount,
   sessionsCount,
   commitsCount,
   remotesCount,
@@ -78,6 +81,12 @@ export function Sidebar({
     badge?: number;
   }> = [
     { id: "overview", label: tr.nav.overview, icon: <IconOverview size={15} /> },
+    {
+      id: "agents",
+      label: tr.nav.agents,
+      icon: <IconAgents size={15} />,
+      badge: connectedAgentsCount,
+    },
     {
       id: "sessions",
       label: tr.nav.sessions,

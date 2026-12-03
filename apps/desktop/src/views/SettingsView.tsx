@@ -14,6 +14,7 @@ import {
   resolveAuditEntryHarness,
   shortenHomePath,
   splitCatalogAgents,
+  splitDetectedByConnection,
 } from "../lib/agent-icons-data.ts";
 import {
   formatBytes,
@@ -185,6 +186,8 @@ export function SettingsView({
     harnesses,
     sessionCountsByHarness,
   );
+  const { connected: connectedAgents, disconnected: disconnectedAgents } =
+    splitDetectedByConnection(harnesses, sessionCountsByHarness);
   const activeAuditDirs = (permissions?.directories ?? []).filter(
     (entry) => entry.status !== "not_found",
   );
@@ -503,41 +506,118 @@ export function SettingsView({
               </button>
             </div>
 
-            <div className="list">
-              {detectedAgents.length === 0 ? (
+            {detectedAgents.length === 0 ? (
+              <div className="list">
                 <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
                   {tr.settings.noDetectedAgents}
                 </div>
-              ) : (
-                detectedAgents.map((agent) => {
-                  const vis = getHarnessMeta(agent.harness);
-                  const pathTip = agent.dataDir
-                    ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
-                    : undefined;
-                  return (
-                    <label
-                      key={agent.harness}
-                      className="list-row agent-row-compact"
-                      title={pathTip}
-                      style={{ cursor: "pointer" }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                        <AgentIcon harness={agent.harness} variant="badge" />
-                        <span className="truncate" style={{ fontWeight: 540 }}>
-                          {agent.displayName || vis.displayName}
-                        </span>
-                      </div>
-                      <input
-                        type="checkbox"
-                        className="toggle-check"
-                        checked={agent.enabled}
-                        onChange={(e) => void onToggleHarness(agent.harness, e.target.checked)}
-                      />
-                    </label>
-                  );
-                })
-              )}
-            </div>
+              </div>
+            ) : (
+              <>
+                {connectedAgents.length > 0 && (
+                  <div>
+                    <div className="section-bar">
+                      <span className="section-label tabular">
+                        {tr.agents.connectedHeading} ({connectedAgents.length})
+                      </span>
+                    </div>
+                    <div className="list">
+                      {connectedAgents.map((agent) => {
+                        const vis = getHarnessMeta(agent.harness);
+                        const name = agent.displayName || vis.displayName;
+                        const count = sessionCountsByHarness[agent.harness] ?? 0;
+                        const pathTip = agent.dataDir
+                          ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                          : undefined;
+                        return (
+                          <div
+                            key={agent.harness}
+                            className="list-row agent-connect-row"
+                            title={pathTip}
+                          >
+                            <div className="agent-connect-main">
+                              <AgentIcon harness={agent.harness} variant="badge" size={20} />
+                              <div className="agent-connect-copy">
+                                <div className="agent-connect-name truncate">{name}</div>
+                                <div className="agent-connect-status tabular">
+                                  <span
+                                    className="status-dot green"
+                                    style={{ width: 6, height: 6 }}
+                                  />
+                                  <span className="truncate">
+                                    {tr.agents.connectedStatus(count)}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={true}
+                              aria-label={name}
+                              className="mac-switch on chrome"
+                              onClick={() => void onToggleHarness(agent.harness, false)}
+                            >
+                              <span className="mac-switch-thumb" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {disconnectedAgents.length > 0 && (
+                  <div>
+                    <div className="section-bar">
+                      <span className="section-label tabular">
+                        {tr.agents.disconnectedHeading} ({disconnectedAgents.length})
+                      </span>
+                    </div>
+                    <div className="list">
+                      {disconnectedAgents.map((agent) => {
+                        const vis = getHarnessMeta(agent.harness);
+                        const name = agent.displayName || vis.displayName;
+                        const pathTip = agent.dataDir
+                          ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                          : undefined;
+                        return (
+                          <div
+                            key={agent.harness}
+                            className="list-row agent-connect-row disconnected"
+                            title={pathTip}
+                          >
+                            <div className="agent-connect-main">
+                              <AgentIcon harness={agent.harness} variant="badge" size={20} />
+                              <div className="agent-connect-copy">
+                                <div className="agent-connect-name truncate">{name}</div>
+                                <div className="agent-connect-status">
+                                  <span
+                                    className="status-dot muted"
+                                    style={{ width: 6, height: 6 }}
+                                  />
+                                  <span className="truncate">{tr.agents.disconnectedStatus}</span>
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={false}
+                              aria-label={name}
+                              className="mac-switch chrome"
+                              onClick={() => void onToggleHarness(agent.harness, true)}
+                            >
+                              <span className="mac-switch-thumb" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
 
             {otherSupportedAgents.length > 0 && (
               <div className="list">
@@ -754,11 +834,11 @@ export function SettingsView({
                               aria-hidden="true"
                             >
                               {iconTarget === "huma" ? (
-                                <span className="huma-brand-tile huma-brand-tile-sm" aria-hidden="true">
-                                  <HumaBirdMark size={13} />
+                                <span className="huma-inline-mark" aria-hidden="true">
+                                  <HumaBirdMark size={16} />
                                 </span>
                               ) : iconTarget ? (
-                                <AgentIcon harness={iconTarget} variant="bare" size={15} />
+                                <AgentIcon harness={iconTarget} variant="bare" size={16} />
                               ) : (
                                 <IconFolder size={14} />
                               )}
@@ -873,9 +953,9 @@ export function SettingsView({
           <div className="list">
             <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <div className="huma-brand-tile huma-brand-tile-lg" aria-hidden="true">
-                  <HumaBirdMark size={24} />
-                </div>
+                <span className="huma-inline-mark" aria-hidden="true">
+                  <HumaBirdMark size={26} />
+                </span>
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600 }}>
                     Huma Desktop{" "}

@@ -1,0 +1,611 @@
+/* ============================================================================
+   Menu Bar Popover (`index.html#popover` / `?mode=popover`)
+   Alabaster Editorial Bento (Light) & Matte Obsidian Bento (Dark)
+   ============================================================================ */
+
+html.popover-mode,
+body.popover-mode,
+html.popover-mode #root {
+  background: transparent !important;
+  overflow: hidden !important;
+}
+
+.popover-viewport {
+  width: 100vw;
+  height: 100vh;
+  padding: 9px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background: transparent;
+  overflow: hidden;
+}
+
+.popover-shell {
+  position: relative;
+  width: 350px;
+  max-width: calc(100vw - 18px);
+  max-height: calc(100vh - 18px);
+  border-radius: 22px;
+  background: var(--pop-bg);
+  backdrop-filter: blur(22px) saturate(1.12);
+  -webkit-backdrop-filter: blur(22px) saturate(1.12);
+  border: 1px solid var(--pop-border);
+  box-shadow: var(--pop-shadow);
+  padding: 13px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+  color: var(--fg);
+}
+
+/* Row 1: Top Agent Switcher Pill Bar + Quick Actions */
+.pop-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  flex-shrink: 0;
+}
+
+.pop-agent-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--seg-track);
+  min-width: 0;
+  max-width: 246px;
+}
+
+.pop-agent-btn {
+  height: 28px;
+  min-width: 28px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--ctl-fg);
+  font-size: 12px;
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease-out, color 140ms ease-out, box-shadow 140ms ease-out;
+}
+
+.pop-agent-btn:hover {
+  color: var(--fg);
+  background: color-mix(in srgb, var(--seg-thumb) 55%, transparent);
+}
+
+.pop-agent-btn.active {
+  background: var(--seg-thumb);
+  color: var(--fg);
+  font-weight: 620;
+  padding: 0 11px 0 8px;
+  box-shadow: var(--seg-edge);
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 136px;
+}
+
+.pop-agent-btn-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: -0.01em;
+}
+
+.pop-more-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ctl-fg);
+  padding: 0 7px;
+}
+
+.pop-util-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--seg-track);
+  flex-shrink: 0;
+}
+
+.pop-util-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--ctl-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.pop-util-btn:hover:not(:disabled) {
+  background: var(--seg-thumb);
+  color: var(--fg);
+  box-shadow: var(--seg-edge);
+}
+
+.pop-util-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Floating Popover Dropdowns (More Agents & Utility Menu) */
+.pop-float-menu {
+  position: absolute;
+  top: 48px;
+  z-index: 40;
+  min-width: 176px;
+  max-width: 216px;
+  max-height: 240px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  animation: popoverPopIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.pop-float-menu.align-left {
+  left: 14px;
+}
+
+.pop-float-menu.align-right {
+  right: 14px;
+}
+
+.pop-menu-item {
+  width: 100%;
+  min-height: 31px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 480;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 100ms ease-out, color 100ms ease-out;
+}
+
+.pop-menu-item:hover {
+  background: var(--pill);
+}
+
+.pop-menu-item.selected {
+  background: var(--sel);
+  font-weight: 600;
+}
+
+.pop-menu-item.danger {
+  color: var(--red);
+}
+
+.pop-menu-item.danger:hover {
+  background: var(--red-soft);
+}
+
+.pop-menu-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pop-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-2);
+}
+
+/* Row 2: Hero Metric + Isometric Wireframe (directly on alabaster/obsidian shell) */
+.pop-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 0;
+  min-height: 88px;
+  flex-shrink: 0;
+}
+
+.pop-hero-left {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pop-hero-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  line-height: 1.25;
+}
+
+.pop-hero-value {
+  font-size: 38px;
+  font-weight: 720;
+  letter-spacing: -0.04em;
+  line-height: 1.02;
+  color: var(--fg);
+  margin: 1px 0 3px;
+}
+
+.pop-hero-sub {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pop-ratio-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--pill);
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 620;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.pop-ratio-pill-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  pointer-events: none;
+}
+
+.pop-ratio-pill-text {
+  position: relative;
+  z-index: 1;
+}
+
+.pop-hero-context {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-hero-context strong {
+  color: var(--fg);
+  font-weight: 620;
+}
+
+/* Elevated Bento Card inside Popover */
+.pop-card {
+  border-radius: var(--bento-radius);
+  background: var(--card);
+  border: 1px solid var(--bento-line);
+  box-shadow: var(--bento-shadow);
+  padding: 12px 14px;
+  flex-shrink: 0;
+}
+
+.pop-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.pop-card-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.pop-seg-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--seg-track);
+  gap: 2px;
+}
+
+.pop-seg-btn {
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--ctl-fg);
+  font-size: 11.5px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.pop-seg-btn:hover {
+  color: var(--fg);
+}
+
+.pop-seg-btn.active {
+  background: var(--seg-thumb);
+  color: var(--fg);
+  font-weight: 620;
+  box-shadow: var(--seg-edge);
+}
+
+/* Row 4: 2-Column Interactive Bento Pair */
+.pop-pair-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.pop-mini-card {
+  border-radius: var(--bento-radius);
+  background: var(--card);
+  border: 1px solid var(--bento-line);
+  box-shadow: var(--bento-shadow);
+  padding: 11px 12px 12px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 94px;
+  min-width: 0;
+  overflow: hidden;
+  transition: border-color 140ms ease-out, transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.pop-mini-card:hover:not(:disabled) {
+  border-color: var(--line);
+  transform: translateY(-0.5px);
+}
+
+.pop-mini-card:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.pop-mini-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.pop-mini-value {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  color: var(--fg);
+  margin: 4px 0 3px;
+}
+
+.pop-mini-sub {
+  font-size: 10.5px;
+  letter-spacing: -0.01em;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 540;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.pop-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.pop-live-dot.sage {
+  background: var(--sage);
+}
+
+.pop-live-dot.terracotta {
+  background: var(--terracotta);
+}
+
+.pop-live-dot.crimson {
+  background: var(--red);
+}
+
+.pop-live-dot.muted {
+  background: var(--faint);
+}
+
+/* Row 5: 4-Column Stat Strip Card */
+.pop-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px 13px;
+}
+
+.pop-stat-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pop-stat-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-stat-value {
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+  line-height: 1.2;
+}
+
+.pop-stat-value.warn {
+  color: var(--terracotta);
+}
+
+/* Row 6: Footer Action Pills */
+.pop-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 2px;
+  flex-shrink: 0;
+}
+
+.pop-btn-tonal {
+  height: 36px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid var(--bento-line);
+  background: var(--pill);
+  color: var(--fg);
+  font-size: 13px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 120ms ease-out;
+}
+
+.pop-btn-tonal:hover {
+  background: var(--pill-hover);
+}
+
+.pop-btn-primary {
+  height: 36px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: none;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: opacity 120ms ease-out, transform 120ms ease-out;
+}
+
+.pop-btn-primary:hover {
+  opacity: 0.9;
+}
+
+/* Compact Setup State inside Popover (before onboarding/init completes) */
+.pop-setup-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 22px 16px;
+}
+
+.pop-setup-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 640;
+  letter-spacing: -0.02em;
+  color: var(--fg);
+}
+
+.pop-setup-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  max-width: 34ch;
+}
+
+/* Compact Inline IPC Error Banner inside Popover */
+.pop-error-banner {
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
+  background: var(--red-soft);
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--red);
+  flex-shrink: 0;
+}
+
+.pop-error-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pop-error-retry {
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pop-error-retry:hover {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}

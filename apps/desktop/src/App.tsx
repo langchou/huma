@@ -8,6 +8,7 @@ import { Sidebar } from "./components/Sidebar.tsx";
 import { TitleBar } from "./components/TitleBar.tsx";
 import { Toast, type ToastMessage } from "./components/Toast.tsx";
 import { UpdateModal } from "./components/UpdateModal.tsx";
+import { filterConnectedAgents } from "./lib/agent-icons-data.ts";
 import { getTranslations } from "./lib/i18n.ts";
 import { formatIpcError, humaApi, subscribeEvent } from "./lib/ipc.ts";
 import {
@@ -18,6 +19,7 @@ import {
   summarizeDirectoryAudit,
 } from "./lib/permissions-helper.ts";
 import { isQuotaSupportedRemote } from "./lib/quota-helpers.ts";
+import { persistThemePreference, readInitialTheme } from "./lib/tauri.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -33,6 +35,7 @@ import type {
   LanguagePreference,
   ListSessionsResult,
   Locale,
+  NavNavigateEvent,
   NavView,
   PermissionPane,
   PermissionsStatusReport,
@@ -42,6 +45,7 @@ import type {
   ThemePreference,
   ToolAvailability,
 } from "./lib/types.ts";
+import { AgentsView } from "./views/AgentsView.tsx";
 import { HistoryView } from "./views/HistoryView.tsx";
 import { OverviewView } from "./views/OverviewView.tsx";
 import { RemotesView } from "./views/RemotesView.tsx";
@@ -52,23 +56,31 @@ import {
 } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
 
-const THEME_STORAGE_KEY = "huma.desktop.theme";
+const VALID_NAV_VIEWS: ReadonlySet<NavView> = new Set([
+  "overview",
+  "agents",
+  "sessions",
+  "history",
+  "remotes",
+  "settings",
+]);
 
-function readStoredTheme(): ThemePreference {
+function readInitialNav(): NavView {
+  if (typeof window === "undefined") return "overview";
   try {
-    const raw = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+    const v = new URLSearchParams(window.location.search).get("view");
+    if (v && VALID_NAV_VIEWS.has(v as NavView)) return v as NavView;
   } catch {
-    // ignore storage errors
+    // ignore URL errors
   }
-  return "system";
+  return "overview";
 }
 
 export function App() {
-  const [nav, setNav] = useState<NavView>("overview");
+  const [nav, setNav] = useState<NavView>(readInitialNav);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [theme, setTheme] = useState<ThemePreference>(readStoredTheme);
+  const [theme, setTheme] = useState<ThemePreference>(readInitialTheme);
 
   const [bootstrap, setBootstrap] = useState<AppBootstrap | null>(null);
   const [locale, setLocale] = useState<Locale>("zh-CN");
@@ -164,11 +176,7 @@ export function App() {
   // Apply theme attribute to document root
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-      // ignore
-    }
+    persistThemePreference(theme);
   }, [theme]);
 
   useEffect(() => {
@@ -180,7 +188,7 @@ export function App() {
       humaApi.getStatus({ includeLive: true }),
       humaApi.listSessions({ includeLive: true }),
       humaApi.gitListRefs(),
-      humaApi.gitLog({ limit: 60, all: true }),
+      humaApi.gitLog({ limit: 160, all: true }),
     ]);
     if (st.status === "fulfilled") setStatus(st.value);
     if (sess.status === "fulfilled") setSessionsData(sess.value);
@@ -331,6 +339,28 @@ export function App() {
     let active = true;
     const unlisteners: Array<() => void> = [];
 
+    const handleNavigateEvent = (payload: NavNavigateEvent) => {
+      if (!active || !payload) return;
+      if (typeof payload.view === "string" && VALID_NAV_VIEWS.has(payload.view as NavView)) {
+        setNav(payload.view as NavView);
+      }
+      if (payload.harness) {
+        setSelectedAgent(payload.harness);
+      }
+      if (
+        payload.tab === "general" ||
+        payload.tab === "daemon" ||
+        payload.tab === "agents" ||
+        payload.tab === "permissions" ||
+        payload.tab === "updates"
+      ) {
+        setSettingsTab(payload.tab);
+      }
+      if (payload.openUpdateModal) {
+        setUpdateModalOpen(true);
+      }
+    };
+
     const setup = async () => {
       const subs = await Promise.all([
         subscribeEvent("daemon:state-changed", (payload) => {
@@ -344,21 +374,16 @@ export function App() {
           setGitBusyOp(payload.running ? payload.op : null);
           if (payload.op === "sync") setSyncing(payload.running);
         }),
-        subscribeEvent("nav:navigate", (payload) => {
+        subscribeEvent("nav:navigate", handleNavigateEvent),
+        subscribeEvent("huma:navigate", handleNavigateEvent),
+        subscribeEvent("harnesses:changed", () => {
           if (!active) return;
-          if (payload.view) setNav(payload.view);
-          if (
-            payload.tab === "general" ||
-            payload.tab === "daemon" ||
-            payload.tab === "agents" ||
-            payload.tab === "permissions" ||
-            payload.tab === "updates"
-          ) {
-            setSettingsTab(payload.tab);
-          }
-          if (payload.openUpdateModal) {
-            setUpdateModalOpen(true);
-          }
+          void humaApi
+            .detectHarnesses()
+            .then((res) => {
+              if (active) setHarnesses(res.harnesses);
+            })
+            .catch(() => {});
         }),
       ]);
       if (!active) {
@@ -387,6 +412,16 @@ export function App() {
     }
     return map;
   }, [unifiedSessions]);
+
+  const syncedSessionsCount = useMemo(
+    () => unifiedSessions.filter((s) => s.state === "synced").length,
+    [unifiedSessions],
+  );
+
+  const connectedAgentsCount = useMemo(
+    () => filterConnectedAgents(harnesses, sessionCountsByHarness).length,
+    [harnesses, sessionCountsByHarness],
+  );
 
   // Actions
   const handleCopyText = useCallback(
@@ -856,12 +891,13 @@ export function App() {
         <Sidebar
           nav={nav}
           collapsed={sidebarCollapsed}
+          connectedAgentsCount={connectedAgentsCount}
           sessionsCount={unifiedSessions.length}
           commitsCount={commits.length}
           remotesCount={remotes.length}
           daemon={daemon}
           defaultRemote={defaultRemoteName}
-          appVersion={bootstrap?.appVersion ?? "0.3.0"}
+          appVersion={bootstrap?.appVersion ?? "0.3.3"}
           tr={tr}
           onSelectNav={setNav}
         />
@@ -919,6 +955,7 @@ export function App() {
               commits={commits}
               sessionCountsByHarness={sessionCountsByHarness}
               totalSessionsCount={unifiedSessions.length}
+              syncedSessionsCount={syncedSessionsCount}
               locale={locale}
               tr={tr}
               busy={{ initializing, syncing, snapshotting, daemonOp }}
@@ -929,6 +966,7 @@ export function App() {
               onToggleRunDaemon={() => void handleToggleRunDaemon()}
               onNavigateRemotes={() => setNav("remotes")}
               onNavigateHistory={() => setNav("history")}
+              onNavigateAgents={() => setNav("agents")}
               onOpenAgentSessions={(harness) => {
                 setSelectedAgent(harness);
                 setNav("sessions");
@@ -936,6 +974,21 @@ export function App() {
               onJumpToCommit={(sha) => {
                 setSelectedCommitSha(sha);
                 setNav("history");
+              }}
+            />
+          )}
+
+          {nav === "agents" && (
+            <AgentsView
+              bootstrap={bootstrap}
+              harnesses={harnesses}
+              sessionCountsByHarness={sessionCountsByHarness}
+              tr={tr}
+              onToggleHarness={handleToggleHarness}
+              onRescanHarnesses={handleRescanHarnesses}
+              onOpenAgentSessions={(harness) => {
+                setSelectedAgent(harness);
+                setNav("sessions");
               }}
             />
           )}

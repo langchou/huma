@@ -210,7 +210,7 @@ export function OnboardingModal({
           {step === 1 && (
             <div className="onboarding-step-content">
               <div className="onboarding-hero">
-                <div className="onboarding-mark huma-brand-tile" aria-hidden="true">
+                <div className="onboarding-mark" aria-hidden="true">
                   <HumaBirdMark size={26} />
                 </div>
                 <div style={{ minWidth: 0 }}>
@@ -448,28 +448,31 @@ export function OnboardingModal({
                       ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
                       : undefined;
                     return (
-                      <label
+                      <div
                         key={agent.harness}
                         className="onboard-row"
                         title={pathTip}
-                        style={{ cursor: "pointer" }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                          <AgentIcon harness={agent.harness} variant="badge" />
+                        <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                          <AgentIcon harness={agent.harness} variant="badge" size={20} />
                           <span className="onboard-row-title truncate">
                             {agent.displayName || vis.displayName}
                           </span>
                         </div>
-                        <input
-                          type="checkbox"
-                          className="toggle-check"
-                          checked={effectiveEnabled}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={effectiveEnabled}
+                          aria-label={agent.displayName || vis.displayName}
+                          className={`mac-switch ${effectiveEnabled ? "on" : ""} chrome`}
                           disabled={Boolean(finishingDest)}
-                          onChange={(e) =>
-                            void handleHarnessSwitch(agent.harness, e.target.checked)
+                          onClick={() =>
+                            void handleHarnessSwitch(agent.harness, !effectiveEnabled)
                           }
-                        />
-                      </label>
+                        >
+                          <span className="mac-switch-thumb" />
+                        </button>
+                      </div>
                     );
                   })
                 )}
