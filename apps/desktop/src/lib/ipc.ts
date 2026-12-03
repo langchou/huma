@@ -98,20 +98,49 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "");
 }
 
+function normalizeErrorForDedup(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function deduplicateInlineParenthetical(text: string): string {
+  const match = text.match(/^(.+?)\s*\((.+)\)$/s);
+  if (!match) return text;
+  const head = match[1].trim();
+  const tail = match[2].trim();
+  const normHead = normalizeErrorForDedup(head);
+  const normTail = normalizeErrorForDedup(tail);
+  if (!normHead || !normTail) return text;
+  if (normHead === normTail || normHead.includes(normTail)) return head;
+  if (normTail.includes(normHead)) return tail;
+  return text;
+}
+
 export function formatIpcError(err: unknown): string {
   if (!err) return "Unknown error";
-  if (typeof err === "string") return stripAnsi(err).trim() || "Unknown error";
+  if (typeof err === "string") {
+    const clean = stripAnsi(err).trim();
+    return clean ? deduplicateInlineParenthetical(clean) : "Unknown error";
+  }
   if (typeof err === "object") {
     const e = err as Partial<IpcError> & { message?: string };
-    if (e.message) {
-      const cleanMessage = stripAnsi(e.message).trim();
-      const cleanDetail = e.detail ? stripAnsi(e.detail).trim() : "";
-      if (cleanMessage && cleanDetail) return `${cleanMessage} (${cleanDetail})`;
-      if (cleanMessage) return cleanMessage;
-      if (cleanDetail) return cleanDetail;
+    const cleanMessage = typeof e.message === "string" ? stripAnsi(e.message).trim() : "";
+    const cleanDetail = typeof e.detail === "string" ? stripAnsi(e.detail).trim() : "";
+    if (cleanMessage && cleanDetail) {
+      const normMsg = normalizeErrorForDedup(cleanMessage);
+      const normDet = normalizeErrorForDedup(cleanDetail);
+      if (normMsg === normDet || normMsg.includes(normDet)) {
+        return deduplicateInlineParenthetical(cleanMessage);
+      }
+      if (normDet.includes(normMsg)) {
+        return deduplicateInlineParenthetical(cleanDetail);
+      }
+      return `${cleanMessage} (${cleanDetail})`;
     }
+    if (cleanMessage) return deduplicateInlineParenthetical(cleanMessage);
+    if (cleanDetail) return deduplicateInlineParenthetical(cleanDetail);
   }
-  return stripAnsi(String(err)).trim() || "Unknown error";
+  const fallback = stripAnsi(String(err)).trim();
+  return fallback ? deduplicateInlineParenthetical(fallback) : "Unknown error";
 }
 
 // =============================================================================
@@ -215,6 +244,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       if (patch.intervalSeconds !== undefined) {
         s.config.intervalSeconds = patch.intervalSeconds;
         if (s.daemon.state) s.daemon.state.intervalMs = patch.intervalSeconds * 1000;
+      }
+      if (patch.resourceProfile !== undefined) {
+        s.config.resourceProfile = patch.resourceProfile;
       }
       if (patch.update) {
         s.config.update = { ...(s.config.update ?? {}), ...patch.update };

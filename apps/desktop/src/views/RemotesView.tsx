@@ -5,6 +5,7 @@ import {
   IconBranch,
   IconCheck,
   IconChevronDown,
+  IconChevronRight,
   IconChevronUp,
   IconFolder,
   IconGoogleDrive,
@@ -93,6 +94,24 @@ function defaultFreePresetForRemote(
   if (isGdriveRemote(remote)) return "gdrive-free";
   if (isR2Remote(remote)) return "r2-free";
   return false;
+}
+
+function defaultRemoteNameForProvider(
+  existingRemotes: ReadonlyArray<ConfiguredRemote>,
+  provider: RemoteProvider,
+): string {
+  const taken = new Set(existingRemotes.map((r) => r.name));
+  if (!taken.has("origin")) return "origin";
+  const base =
+    provider === "gdrive"
+      ? "gdrive"
+      : provider === "cf-r2" || provider === "r2"
+        ? "r2"
+        : "remote";
+  if (!taken.has(base)) return base;
+  let idx = 2;
+  while (taken.has(`${base}-${idx}`)) idx += 1;
+  return `${base}-${idx}`;
 }
 
 interface WizardFormState {
@@ -268,7 +287,8 @@ export function RemotesView({
   const [form, setForm] = useState<WizardFormState>(() => emptyWizard());
   const [saving, setSaving] = useState(false);
   const [wizardError, setWizardError] = useState<string | null>(null);
-  const [gdriveJsonOpen, setGdriveJsonOpen] = useState(true);
+  const [advancedGdriveOpen, setAdvancedGdriveOpen] = useState(false);
+  const [gdriveJsonOpen, setGdriveJsonOpen] = useState(false);
   const [gdriveJsonText, setGdriveJsonText] = useState("");
   const [gdriveJsonStatus, setGdriveJsonStatus] = useState<{
     state: "idle" | "parsed" | "invalid";
@@ -469,17 +489,19 @@ export function RemotesView({
 
   const openAddWizard = () => {
     const next = emptyWizard();
-    next.name = remotes.length === 0 ? "origin" : "";
+    next.name = defaultRemoteNameForProvider(remotes, next.provider);
     next.setAsDefault = remotes.length === 0;
     setForm(next);
     setWizardError(null);
-    resetGdriveJsonHelper(true);
+    setAdvancedGdriveOpen(false);
+    resetGdriveJsonHelper(false);
     setWizardOpen(true);
   };
 
   const openEditWizard = (remote: ConfiguredRemote) => {
     setForm(wizardFromRemote(remote));
     setWizardError(null);
+    setAdvancedGdriveOpen(false);
     resetGdriveJsonHelper(false);
     setWizardOpen(true);
   };
@@ -500,7 +522,7 @@ export function RemotesView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const remoteName = form.name.trim() || `remote-${remotes.length + 1}`;
+    const remoteName = form.name.trim() || defaultRemoteNameForProvider(remotes, form.provider);
     setSaving(true);
     setWizardError(null);
     try {
@@ -747,11 +769,25 @@ export function RemotesView({
                         className={`provider-card chrome ${active ? "active" : ""}`}
                         onClick={() => {
                           setWizardError(null);
-                          setForm((prev) => ({
-                            ...prev,
-                            provider: pid,
-                            region: pid === "r2" ? "auto" : prev.region || "us-east-1",
-                          }));
+                          if (pid === "gdrive") {
+                            setAdvancedGdriveOpen(false);
+                            resetGdriveJsonHelper(false);
+                          }
+                          setForm((prev) => {
+                            const isAutoName =
+                              prev.mode === "add" &&
+                              (!prev.name.trim() ||
+                                prev.name === defaultRemoteNameForProvider(remotes, prev.provider));
+                            return {
+                              ...prev,
+                              provider: pid,
+                              name: isAutoName
+                                ? defaultRemoteNameForProvider(remotes, pid)
+                                : prev.name,
+                              gdriveAuthMode: pid === "gdrive" ? "oauth" : prev.gdriveAuthMode,
+                              region: pid === "r2" ? "auto" : prev.region || "us-east-1",
+                            };
+                          });
                         }}
                       >
                         <div className="provider-card-top">
@@ -773,7 +809,11 @@ export function RemotesView({
 
               {/* Dynamic Form Fields per Provider */}
               <div className="form-grid">
-                <label className="field">
+                <label
+                  className={`field ${
+                    form.provider === "gdrive" && form.gdriveAppData ? "span-2" : ""
+                  }`}
+                >
                   <span className="field-label">{tr.remotes.remoteName}</span>
                   <input
                     className="input mono"
@@ -784,64 +824,28 @@ export function RemotesView({
                       setForm((p) => ({ ...p, name: e.target.value }));
                     }}
                     placeholder="origin"
-                    required
+                    required={form.provider !== "gdrive"}
                   />
                 </label>
 
                 {form.provider === "gdrive" && (
                   <>
-                    <label className="field">
-                      <span className="field-label">
-                        {form.gdriveAppData
-                          ? tr.remotes.gdriveAppDataSubpathLabel
-                          : tr.remotes.gdriveFolderLabel}
-                      </span>
-                      <input
-                        className="input mono"
-                        value={form.gdriveFolder}
-                        onChange={(e) => {
-                          setWizardError(null);
-                          setForm((p) => ({ ...p, gdriveFolder: e.target.value }));
-                        }}
-                        placeholder={
-                          form.gdriveAppData
-                            ? tr.remotes.gdriveAppDataSubpathPlaceholder
-                            : "HumaSync"
-                        }
-                      />
-                    </label>
+                    {!form.gdriveAppData && (
+                      <label className="field">
+                        <span className="field-label">{tr.remotes.gdriveFolderLabel}</span>
+                        <input
+                          className="input mono"
+                          value={form.gdriveFolder}
+                          onChange={(e) => {
+                            setWizardError(null);
+                            setForm((p) => ({ ...p, gdriveFolder: e.target.value }));
+                          }}
+                          placeholder="HumaSync"
+                        />
+                      </label>
+                    )}
 
                     <div className="span-2 gdrive-controls-row">
-                      <div className="gdrive-control-group">
-                        <span className="field-label">{tr.remotes.authMode}</span>
-                        <div className="segmented chrome" role="tablist" aria-label={tr.remotes.authMode}>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={form.gdriveAuthMode === "oauth"}
-                            className={`seg-btn ${form.gdriveAuthMode === "oauth" ? "active" : ""}`}
-                            onClick={() => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveAuthMode: "oauth" }));
-                            }}
-                          >
-                            {tr.remotes.gdriveModeOauth}
-                          </button>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={form.gdriveAuthMode === "manual"}
-                            className={`seg-btn ${form.gdriveAuthMode === "manual" ? "active" : ""}`}
-                            onClick={() => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveAuthMode: "manual" }));
-                            }}
-                          >
-                            {tr.remotes.gdriveModeManual}
-                          </button>
-                        </div>
-                      </div>
-
                       <div className="gdrive-control-group">
                         <span className="field-label">{tr.remotes.gdriveStorageModeLabel}</span>
                         <div
@@ -865,206 +869,22 @@ export function RemotesView({
                           </button>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="span-2 gdrive-url-strip">
-                      <span>{tr.remotes.gdriveRemoteUrlPreview}:</span>
                       <code className="mono gdrive-url-code selectable">
                         {buildGdriveRemoteUrl(form.gdriveFolder, form.gdriveAppData)}
                       </code>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {form.gdriveAppData
-                          ? tr.remotes.gdriveScopeAppDataHint
-                          : tr.remotes.gdriveScopeMyDriveHint}
-                      </span>
                     </div>
 
-                    {form.gdriveAuthMode === "oauth" ? (
-                      <>
-                        <div className="span-2 gdrive-json-panel">
-                          <button
-                            type="button"
-                            className="gdrive-json-toggle chrome"
-                            aria-expanded={gdriveJsonOpen}
-                            onClick={() => setGdriveJsonOpen((v) => !v)}
-                          >
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                              <IconGoogleDrive size={14} />
-                              <span>{tr.remotes.gdrivePasteJsonToggle}</span>
-                              {gdriveJsonStatus.state === "parsed" && (
-                                <span className="pill pill-green">
-                                  <IconCheck size={10} />
-                                  <span>
-                                    {tr.remotes.gdrivePasteJsonParsed(
-                                      Boolean(gdriveJsonStatus.hasSecret),
-                                    )}
-                                  </span>
-                                </span>
-                              )}
-                            </span>
-                            {gdriveJsonOpen ? (
-                              <IconChevronUp size={13} />
-                            ) : (
-                              <IconChevronDown size={13} />
-                            )}
-                          </button>
-
-                          {gdriveJsonOpen && (
-                            <div className="gdrive-json-body">
-                              <textarea
-                                className="textarea mono"
-                                rows={3}
-                                value={gdriveJsonText}
-                                onChange={(e) => handleGdriveJsonChange(e.target.value)}
-                                placeholder={tr.remotes.gdrivePasteJsonPlaceholder}
-                                spellCheck={false}
-                              />
-                              <div
-                                style={{
-                                  fontSize: 11.5,
-                                  color:
-                                    gdriveJsonStatus.state === "invalid"
-                                      ? "var(--red)"
-                                      : gdriveJsonStatus.state === "parsed"
-                                        ? "var(--green)"
-                                        : "var(--muted)",
-                                }}
-                              >
-                                {gdriveJsonStatus.state === "invalid"
-                                  ? tr.remotes.gdrivePasteJsonInvalid
-                                  : gdriveJsonStatus.state === "parsed"
-                                    ? tr.remotes.gdrivePasteJsonParsed(
-                                        Boolean(gdriveJsonStatus.hasSecret),
-                                      )
-                                    : tr.remotes.gdrivePasteJsonHint}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <label className="field">
-                          <span className="field-label">{tr.remotes.gdriveClientId}</span>
-                          <input
-                            className="input mono"
-                            value={form.gdriveClientId}
-                            onChange={(e) => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveClientId: e.target.value }));
-                            }}
-                            placeholder={
-                              form.mode === "edit"
-                                ? tr.remotes.keepSecretPlaceholder
-                                : tr.remotes.gdriveClientIdPlaceholder
-                            }
-                          />
-                        </label>
-                        <label className="field">
-                          <span className="field-label">{tr.remotes.gdriveClientSecret}</span>
-                          <input
-                            type="password"
-                            className="input mono"
-                            value={form.gdriveClientSecret}
-                            onChange={(e) => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveClientSecret: e.target.value }));
-                            }}
-                            placeholder={
-                              form.mode === "edit"
-                                ? tr.remotes.keepSecretPlaceholder
-                                : tr.remotes.gdriveClientSecretPlaceholder
-                            }
-                          />
-                        </label>
-
-                        {form.mode === "edit" && (
-                          <div className="span-2">
-                            <label className="checkbox-row">
-                              <input
-                                type="checkbox"
-                                checked={form.gdriveRelogin}
-                                onChange={(e) =>
-                                  setForm((p) => ({ ...p, gdriveRelogin: e.target.checked }))
-                                }
-                              />
-                              <span>{tr.remotes.gdriveReloginCheck}</span>
-                            </label>
-                          </div>
-                        )}
-                      </>
+                    {tools === null || tools.rclone || tools.gdriveOauthReady ? (
+                      <div className="span-2 gdrive-status-hint">
+                        <IconGoogleDrive size={14} />
+                        <span>{tr.remotes.gdriveSimpleReadyHint}</span>
+                      </div>
                     ) : (
-                      <>
-                        <label className="field">
-                          <span className="field-label">{tr.remotes.gdriveClientId}</span>
-                          <input
-                            className="input mono"
-                            value={form.gdriveClientId}
-                            onChange={(e) => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveClientId: e.target.value }));
-                            }}
-                            placeholder={
-                              form.mode === "edit"
-                                ? tr.remotes.keepSecretPlaceholder
-                                : tr.remotes.gdriveClientIdPlaceholder
-                            }
-                          />
-                        </label>
-                        <label className="field">
-                          <span className="field-label">{tr.remotes.gdriveClientSecret}</span>
-                          <input
-                            type="password"
-                            className="input mono"
-                            value={form.gdriveClientSecret}
-                            onChange={(e) => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveClientSecret: e.target.value }));
-                            }}
-                            placeholder={
-                              form.mode === "edit"
-                                ? tr.remotes.keepSecretPlaceholder
-                                : tr.remotes.gdriveClientSecretPlaceholder
-                            }
-                          />
-                        </label>
-                        <label className="field">
-                          <span className="field-label">{tr.remotes.gdriveRefreshToken}</span>
-                          <input
-                            type="password"
-                            className="input mono"
-                            value={form.gdriveRefreshToken}
-                            onChange={(e) => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveRefreshToken: e.target.value }));
-                            }}
-                            placeholder={
-                              form.mode === "edit"
-                                ? tr.remotes.keepSecretPlaceholder
-                                : tr.remotes.gdriveRefreshTokenPlaceholder
-                            }
-                          />
-                        </label>
-                        <label className="field">
-                          <span className="field-label">{tr.remotes.gdriveAccessToken}</span>
-                          <input
-                            type="password"
-                            className="input mono"
-                            value={form.gdriveAccessToken}
-                            onChange={(e) => {
-                              setWizardError(null);
-                              setForm((p) => ({ ...p, gdriveAccessToken: e.target.value }));
-                            }}
-                            placeholder={
-                              form.mode === "edit"
-                                ? tr.remotes.keepSecretPlaceholder
-                                : tr.remotes.gdriveAccessTokenPlaceholder
-                            }
-                          />
-                        </label>
-                        <div className="span-2" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                          {tr.remotes.gdriveManualHint}
-                        </div>
-                      </>
+                      <div className="span-2 notice-box notice-neutral">
+                        <IconAlert size={14} />
+                        <span>{tr.remotes.gdriveSimpleInstallHint}</span>
+                      </div>
                     )}
                   </>
                 )}
@@ -1421,6 +1241,288 @@ export function RemotesView({
                       </div>
                     </div>
                   )}
+
+                {form.provider === "gdrive" && (
+                  <div className="span-2 gdrive-advanced-panel">
+                    <button
+                      type="button"
+                      className="gdrive-advanced-toggle chrome"
+                      aria-expanded={advancedGdriveOpen}
+                      onClick={() => {
+                        setWizardError(null);
+                        setAdvancedGdriveOpen((open) => {
+                          const next = !open;
+                          if (
+                            !next &&
+                            !form.gdriveRefreshToken.trim() &&
+                            !form.gdriveAccessToken.trim()
+                          ) {
+                            setForm((p) => ({ ...p, gdriveAuthMode: "oauth" }));
+                          }
+                          return next;
+                        });
+                      }}
+                    >
+                      <span className="gdrive-advanced-toggle-label">
+                        {advancedGdriveOpen ? (
+                          <IconChevronDown size={12} />
+                        ) : (
+                          <IconChevronRight size={12} />
+                        )}
+                        <span>{tr.remotes.gdriveAdvancedToggle}</span>
+                      </span>
+                      {form.gdriveAuthMode === "manual" ? (
+                        <span className="pill">{tr.remotes.gdriveModeManual}</span>
+                      ) : form.gdriveClientId.trim() ? (
+                        <span className="pill pill-green">
+                          <IconCheck size={10} />
+                          <span>{tr.remotes.gdriveModeOauth}</span>
+                        </span>
+                      ) : null}
+                    </button>
+
+                    {advancedGdriveOpen && (
+                      <div className="gdrive-advanced-body">
+                        <div className="gdrive-advanced-tabs">
+                          <div
+                            className="segmented chrome"
+                            role="tablist"
+                            aria-label={tr.remotes.authMode}
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={form.gdriveAuthMode === "oauth"}
+                              className={`seg-btn ${form.gdriveAuthMode === "oauth" ? "active" : ""}`}
+                              onClick={() => {
+                                setWizardError(null);
+                                setForm((p) => ({ ...p, gdriveAuthMode: "oauth" }));
+                              }}
+                            >
+                              {tr.remotes.gdriveModeOauth}
+                            </button>
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={form.gdriveAuthMode === "manual"}
+                              className={`seg-btn ${form.gdriveAuthMode === "manual" ? "active" : ""}`}
+                              onClick={() => {
+                                setWizardError(null);
+                                setForm((p) => ({ ...p, gdriveAuthMode: "manual" }));
+                              }}
+                            >
+                              {tr.remotes.gdriveModeManual}
+                            </button>
+                          </div>
+                        </div>
+
+                        {form.gdriveAuthMode === "oauth" ? (
+                          <div className="form-grid">
+                            {form.gdriveAppData && (
+                              <label className="field span-2">
+                                <span className="field-label">
+                                  {tr.remotes.gdriveAppDataSubpathLabel}
+                                </span>
+                                <input
+                                  className="input mono"
+                                  value={form.gdriveFolder}
+                                  onChange={(e) => {
+                                    setWizardError(null);
+                                    setForm((p) => ({ ...p, gdriveFolder: e.target.value }));
+                                  }}
+                                  placeholder={tr.remotes.gdriveAppDataSubpathPlaceholder}
+                                />
+                              </label>
+                            )}
+
+                            <div className="span-2 gdrive-json-panel">
+                              <button
+                                type="button"
+                                className="gdrive-json-toggle chrome"
+                                aria-expanded={gdriveJsonOpen}
+                                onClick={() => setGdriveJsonOpen((v) => !v)}
+                              >
+                                <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                                  <IconGoogleDrive size={14} />
+                                  <span>{tr.remotes.gdrivePasteJsonToggle}</span>
+                                  {gdriveJsonStatus.state === "parsed" && (
+                                    <span className="pill pill-green">
+                                      <IconCheck size={10} />
+                                      <span>
+                                        {tr.remotes.gdrivePasteJsonParsed(
+                                          Boolean(gdriveJsonStatus.hasSecret),
+                                        )}
+                                      </span>
+                                    </span>
+                                  )}
+                                </span>
+                                {gdriveJsonOpen ? (
+                                  <IconChevronUp size={13} />
+                                ) : (
+                                  <IconChevronDown size={13} />
+                                )}
+                              </button>
+
+                              {gdriveJsonOpen && (
+                                <div className="gdrive-json-body">
+                                  <textarea
+                                    className="textarea mono"
+                                    rows={3}
+                                    value={gdriveJsonText}
+                                    onChange={(e) => handleGdriveJsonChange(e.target.value)}
+                                    placeholder={tr.remotes.gdrivePasteJsonPlaceholder}
+                                    spellCheck={false}
+                                  />
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color:
+                                        gdriveJsonStatus.state === "invalid"
+                                          ? "var(--red)"
+                                          : gdriveJsonStatus.state === "parsed"
+                                            ? "var(--green)"
+                                            : "var(--muted)",
+                                    }}
+                                  >
+                                    {gdriveJsonStatus.state === "invalid"
+                                      ? tr.remotes.gdrivePasteJsonInvalid
+                                      : gdriveJsonStatus.state === "parsed"
+                                        ? tr.remotes.gdrivePasteJsonParsed(
+                                            Boolean(gdriveJsonStatus.hasSecret),
+                                          )
+                                        : tr.remotes.gdrivePasteJsonHint}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            <label className="field">
+                              <span className="field-label">{tr.remotes.gdriveClientId}</span>
+                              <input
+                                className="input mono"
+                                value={form.gdriveClientId}
+                                onChange={(e) => {
+                                  setWizardError(null);
+                                  setForm((p) => ({ ...p, gdriveClientId: e.target.value }));
+                                }}
+                                placeholder={
+                                  form.mode === "edit"
+                                    ? tr.remotes.keepSecretPlaceholder
+                                    : tr.remotes.gdriveClientIdPlaceholder
+                                }
+                              />
+                            </label>
+                            <label className="field">
+                              <span className="field-label">{tr.remotes.gdriveClientSecret}</span>
+                              <input
+                                type="password"
+                                className="input mono"
+                                value={form.gdriveClientSecret}
+                                onChange={(e) => {
+                                  setWizardError(null);
+                                  setForm((p) => ({ ...p, gdriveClientSecret: e.target.value }));
+                                }}
+                                placeholder={
+                                  form.mode === "edit"
+                                    ? tr.remotes.keepSecretPlaceholder
+                                    : tr.remotes.gdriveClientSecretPlaceholder
+                                }
+                              />
+                            </label>
+
+                            {form.mode === "edit" && (
+                              <div className="span-2">
+                                <label className="checkbox-row">
+                                  <input
+                                    type="checkbox"
+                                    checked={form.gdriveRelogin}
+                                    onChange={(e) =>
+                                      setForm((p) => ({ ...p, gdriveRelogin: e.target.checked }))
+                                    }
+                                  />
+                                  <span>{tr.remotes.gdriveReloginCheck}</span>
+                                </label>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="form-grid">
+                            <label className="field">
+                              <span className="field-label">{tr.remotes.gdriveClientId}</span>
+                              <input
+                                className="input mono"
+                                value={form.gdriveClientId}
+                                onChange={(e) => {
+                                  setWizardError(null);
+                                  setForm((p) => ({ ...p, gdriveClientId: e.target.value }));
+                                }}
+                                placeholder={
+                                  form.mode === "edit"
+                                    ? tr.remotes.keepSecretPlaceholder
+                                    : tr.remotes.gdriveClientIdPlaceholder
+                                }
+                              />
+                            </label>
+                            <label className="field">
+                              <span className="field-label">{tr.remotes.gdriveClientSecret}</span>
+                              <input
+                                type="password"
+                                className="input mono"
+                                value={form.gdriveClientSecret}
+                                onChange={(e) => {
+                                  setWizardError(null);
+                                  setForm((p) => ({ ...p, gdriveClientSecret: e.target.value }));
+                                }}
+                                placeholder={
+                                  form.mode === "edit"
+                                    ? tr.remotes.keepSecretPlaceholder
+                                    : tr.remotes.gdriveClientSecretPlaceholder
+                                }
+                              />
+                            </label>
+                            <label className="field">
+                              <span className="field-label">{tr.remotes.gdriveRefreshToken}</span>
+                              <input
+                                type="password"
+                                className="input mono"
+                                value={form.gdriveRefreshToken}
+                                onChange={(e) => {
+                                  setWizardError(null);
+                                  setForm((p) => ({ ...p, gdriveRefreshToken: e.target.value }));
+                                }}
+                                placeholder={
+                                  form.mode === "edit"
+                                    ? tr.remotes.keepSecretPlaceholder
+                                    : tr.remotes.gdriveRefreshTokenPlaceholder
+                                }
+                              />
+                            </label>
+                            <label className="field">
+                              <span className="field-label">{tr.remotes.gdriveAccessToken}</span>
+                              <input
+                                type="password"
+                                className="input mono"
+                                value={form.gdriveAccessToken}
+                                onChange={(e) => {
+                                  setWizardError(null);
+                                  setForm((p) => ({ ...p, gdriveAccessToken: e.target.value }));
+                                }}
+                                placeholder={
+                                  form.mode === "edit"
+                                    ? tr.remotes.keepSecretPlaceholder
+                                    : tr.remotes.gdriveAccessTokenPlaceholder
+                                }
+                              />
+                            </label>
+                            <div className="span-2" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                              {tr.remotes.gdriveManualHint}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {saving && form.provider === "gdrive" && form.gdriveAuthMode === "oauth" && (

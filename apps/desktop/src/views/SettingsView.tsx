@@ -36,6 +36,7 @@ import type {
   LanguagePreference,
   PermissionPane,
   PermissionsStatusReport,
+  ResourceProfile,
   SettingsTab,
   ThemePreference,
 } from "../lib/types.ts";
@@ -199,6 +200,7 @@ export function SettingsView({
   const currentVersion = updateState?.currentVersion ?? bootstrap?.appVersion ?? "0.3.0";
   const updatePhase = updateState?.phase ?? "idle";
   const checkIntervalHours = config?.update?.checkIntervalHours ?? 6;
+  const resourceProfile: ResourceProfile = config?.resourceProfile ?? "balanced";
 
   return (
     <div className="page-scroll">
@@ -283,6 +285,39 @@ export function SettingsView({
                 >
                   {tr.settings.langAuto}
                 </button>
+              </div>
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
+              <div style={{ flex: 1, minWidth: 240 }}>
+                <div style={{ fontWeight: 540 }}>{tr.settings.resourceProfile}</div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2, maxWidth: "60ch" }}>
+                  {tr.settings.resourceProfileDesc}
+                </div>
+              </div>
+              <div
+                className="segmented chrome"
+                role="radiogroup"
+                aria-label={tr.settings.resourceProfile}
+              >
+                {(
+                  [
+                    ["eco", tr.settings.resourceProfileEco],
+                    ["balanced", tr.settings.resourceProfileBalanced],
+                    ["fast", tr.settings.resourceProfileFast],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={resourceProfile === id}
+                    className={`seg-btn ${resourceProfile === id ? "active" : ""}`}
+                    onClick={() => void onUpdateConfig({ resourceProfile: id })}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
 

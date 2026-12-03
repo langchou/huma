@@ -122,6 +122,7 @@ export function App() {
   // Toast feedback
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshSeqRef = useRef(0);
 
   const tr = useMemo(() => getTranslations(locale), [locale]);
   const trRef = useRef(tr);
@@ -183,27 +184,75 @@ export function App() {
     document.documentElement.lang = locale;
   }, [locale]);
 
-  const refreshGitAndSessions = useCallback(async () => {
-    const [st, sess, refs, log] = await Promise.allSettled([
-      humaApi.getStatus({ includeLive: true }),
-      humaApi.listSessions({ includeLive: true }),
-      humaApi.gitListRefs(),
-      humaApi.gitLog({ limit: 160, all: true }),
-    ]);
-    if (st.status === "fulfilled") setStatus(st.value);
-    if (sess.status === "fulfilled") setSessionsData(sess.value);
-    if (refs.status === "fulfilled") setGitRefs(refs.value);
-    if (log.status === "fulfilled") {
-      setCommits(log.value.entries);
-      setHasMoreCommits(log.value.hasMore);
-    }
-    const results = [st, sess, refs, log];
-    if (results.some((r) => r.status === "rejected" && isPermissionDeniedError(r.reason))) {
+  const flagPermissionError = useCallback((err: unknown) => {
+    if (isPermissionDeniedError(err)) {
       setRuntimePermissionDenied(true);
       setPermissionBannerDismissed(false);
     }
-    setRefreshToken((n) => n + 1);
   }, []);
+
+  const refreshGitAndSessions = useCallback(
+    async (options?: { includeLive?: boolean }) => {
+      const includeLive = options?.includeLive ?? false;
+      const seq = ++refreshSeqRef.current;
+
+      // Fire each independent IPC call progressively without a blocking barrier
+      // so the UI paints immediately (<30ms) as each pure-Rust reader resolves.
+      const tasks = [
+        humaApi
+          .getStatus({ includeLive })
+          .then((st) => {
+            if (refreshSeqRef.current === seq) setStatus(st);
+          })
+          .catch(flagPermissionError),
+        humaApi
+          .listSessions({ includeLive })
+          .then((sess) => {
+            if (refreshSeqRef.current === seq) setSessionsData(sess);
+          })
+          .catch(flagPermissionError),
+        humaApi
+          .gitListRefs()
+          .then((refs) => {
+            if (refreshSeqRef.current === seq) setGitRefs(refs);
+          })
+          .catch(flagPermissionError),
+        humaApi
+          .gitLog({ limit: 160, all: true })
+          .then((log) => {
+            if (refreshSeqRef.current === seq) {
+              setCommits(log.entries);
+              setHasMoreCommits(log.hasMore);
+            }
+          })
+          .catch(flagPermissionError),
+      ];
+
+      await Promise.allSettled(tasks);
+      if (refreshSeqRef.current === seq) {
+        setRefreshToken((n) => n + 1);
+      }
+    },
+    [flagPermissionError],
+  );
+
+  // Explicit non-blocking background live-session overlay used ONLY after user-triggered
+  // Sync Now / Snapshot Now so heavy live harness discovery never blocks interactive state.
+  const refreshLiveOverlayInBackground = useCallback(() => {
+    const seq = ++refreshSeqRef.current;
+    void humaApi
+      .getStatus({ includeLive: true })
+      .then((st) => {
+        if (refreshSeqRef.current === seq) setStatus(st);
+      })
+      .catch(flagPermissionError);
+    void humaApi
+      .listSessions({ includeLive: true })
+      .then((sess) => {
+        if (refreshSeqRef.current === seq) setSessionsData(sess);
+      })
+      .catch(flagPermissionError);
+  }, [flagPermissionError]);
 
   const refreshDefaultRemoteQuota = useCallback(
     async (remoteList: ConfiguredRemote[], defaultName?: string | null) => {
@@ -242,60 +291,52 @@ export function App() {
       // Zero cold scanning on first launch before onboarding completes
       if (shouldGateStartupScan(boot)) {
         setOnboardingOpen(true);
-        const [permRes, cfgRes, autoRes, updRes, remRes] = await Promise.allSettled([
-          humaApi.getPermissionsStatus(),
-          boot.initialized ? humaApi.getConfig() : Promise.resolve(null),
-          humaApi.getAutostartStatus(),
-          humaApi.updateGetState(),
-          humaApi.listRemotes(),
-        ]);
-
-        if (permRes.status === "fulfilled") setPermissions(permRes.value);
-        if (cfgRes.status === "fulfilled" && cfgRes.value) setConfig(cfgRes.value);
-        if (autoRes.status === "fulfilled") setAutostart(autoRes.value);
-        if (updRes.status === "fulfilled") setUpdateState(updRes.value);
-        if (remRes.status === "fulfilled") setRemotes(remRes.value.remotes);
+        const gatedTasks: Promise<unknown>[] = [
+          humaApi.getPermissionsStatus().then(setPermissions).catch(() => {}),
+          boot.initialized
+            ? humaApi.getConfig().then(setConfig).catch(() => {})
+            : Promise.resolve(),
+          humaApi.getAutostartStatus().then(setAutostart).catch(() => {}),
+          humaApi.updateGetState().then(setUpdateState).catch(() => {}),
+          humaApi
+            .listRemotes()
+            .then((res) => setRemotes(res.remotes))
+            .catch(() => {}),
+        ];
+        await Promise.allSettled(gatedTasks);
         return;
       }
 
       setOnboardingOpen(false);
-      const [
-        permRes,
-        cfgRes,
-        harRes,
-        daeRes,
-        autoRes,
-        remRes,
-        toolRes,
-        updRes,
-      ] = await Promise.allSettled([
-        humaApi.getPermissionsStatus(),
-        humaApi.getConfig(),
-        humaApi.detectHarnesses(),
-        humaApi.getDaemonStatus(),
-        humaApi.getAutostartStatus(),
-        humaApi.listRemotes(),
-        humaApi.checkToolAvailability(),
-        humaApi.updateGetState(),
-      ]);
-
-      if (permRes.status === "fulfilled") setPermissions(permRes.value);
-      if (cfgRes.status === "fulfilled") setConfig(cfgRes.value);
-      if (harRes.status === "fulfilled") setHarnesses(harRes.value.harnesses);
-      if (daeRes.status === "fulfilled") setDaemon(daeRes.value);
-      if (autoRes.status === "fulfilled") setAutostart(autoRes.value);
-      if (remRes.status === "fulfilled") {
-        setRemotes(remRes.value.remotes);
-        if (boot.initialized) {
-          void refreshDefaultRemoteQuota(remRes.value.remotes, remRes.value.defaultRemote);
-        }
-      }
-      if (toolRes.status === "fulfilled") setTools(toolRes.value);
-      if (updRes.status === "fulfilled") setUpdateState(updRes.value);
+      // Fire every independent IPC call concurrently and update each slice immediately
+      // on resolution (no single Promise.allSettled barrier blocking initial paint).
+      const progressiveTasks: Promise<unknown>[] = [
+        humaApi.getPermissionsStatus().then(setPermissions).catch(() => {}),
+        humaApi.getConfig().then(setConfig).catch(() => {}),
+        humaApi
+          .detectHarnesses()
+          .then((res) => setHarnesses(res.harnesses))
+          .catch(() => {}),
+        humaApi.getDaemonStatus().then(setDaemon).catch(() => {}),
+        humaApi.getAutostartStatus().then(setAutostart).catch(() => {}),
+        humaApi
+          .listRemotes()
+          .then((res) => {
+            setRemotes(res.remotes);
+            if (boot.initialized) {
+              void refreshDefaultRemoteQuota(res.remotes, res.defaultRemote);
+            }
+          })
+          .catch(() => {}),
+        humaApi.checkToolAvailability().then(setTools).catch(() => {}),
+        humaApi.updateGetState().then(setUpdateState).catch(() => {}),
+      ];
 
       if (boot.initialized) {
-        await refreshGitAndSessions();
+        progressiveTasks.push(refreshGitAndSessions({ includeLive: false }));
       }
+
+      await Promise.allSettled(progressiveTasks);
     } catch (err) {
       notifyError(err);
     }
@@ -456,8 +497,9 @@ export function App() {
       } else {
         await humaApi.daemonSyncNow();
       }
-      await refreshGitAndSessions();
+      await refreshGitAndSessions({ includeLive: false });
       await refreshRemotes();
+      refreshLiveOverlayInBackground();
       notify(tr.toasts.syncDone, "success");
     } catch (err) {
       notifyError(err);
@@ -472,7 +514,8 @@ export function App() {
     setGitBusyOp("snapshot");
     try {
       const res = await humaApi.snapshotNow({ all: true });
-      await refreshGitAndSessions();
+      await refreshGitAndSessions({ includeLive: false });
+      refreshLiveOverlayInBackground();
       if (res.committed && res.shortSha) {
         setSelectedCommitSha(res.sha);
         notify(tr.toasts.snapshotDone(res.shortSha), "success");
@@ -495,7 +538,8 @@ export function App() {
         sessionSlug: row.isUntrackedLive ? undefined : row.slug,
         harness: row.harness,
       });
-      await refreshGitAndSessions();
+      await refreshGitAndSessions({ includeLive: false });
+      refreshLiveOverlayInBackground();
       if (res.committed && res.shortSha) {
         notify(tr.toasts.snapshotDone(res.shortSha), "success");
       } else {

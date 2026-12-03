@@ -105,12 +105,16 @@ export function isR2Remote(
 }
 
 export function isGdriveRemote(
-  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url"> & {
+    quota?: ConfiguredRemote["quota"];
+  },
 ): boolean {
   return (
     remote.providerHint === "gdrive" ||
     remote.kind === "gdrive" ||
-    /^gdrive:\/\//i.test(remote.url)
+    /^gdrive:\/\//i.test(remote.url) ||
+    /^rclone:\/\/huma-gdrive(?:\/|$)/i.test(remote.url) ||
+    remote.quota?.preset === "gdrive-free"
   );
 }
 

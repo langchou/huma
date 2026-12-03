@@ -37,6 +37,7 @@ export type HarnessType =
 export type Locale = "en" | "zh-CN";
 export type LanguagePreference = Locale | "auto";
 export type ThemePreference = "system" | "light" | "dark";
+export type ResourceProfile = "eco" | "balanced" | "fast";
 export type NavView = "overview" | "agents" | "sessions" | "history" | "remotes" | "settings";
 export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "updates";
 export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
@@ -243,6 +244,7 @@ export interface HumaConfig {
   closeToTray?: boolean;
   idleSeconds?: number;
   intervalSeconds?: number;
+  resourceProfile?: ResourceProfile;
   [key: string]: unknown;
 }
 
@@ -255,6 +257,7 @@ export interface ConfigPatch {
   closeToTray?: boolean;
   idleSeconds?: number;
   intervalSeconds?: number;
+  resourceProfile?: ResourceProfile;
 }
 
 export interface InitHumaResult {
@@ -878,6 +881,7 @@ export interface ToolAvailability {
   humaCliPath: string | null;
   wrangler: boolean;
   rclone: boolean;
+  gdriveOauthReady?: boolean;
 }
 
 export type UpdatePhase =

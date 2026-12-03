@@ -81,6 +81,7 @@ export function TrayPopoverApp() {
   const [ipcError, setIpcError] = useState<string | null>(null);
 
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const loadSeqRef = useRef(0);
   const tr = useMemo(() => getTranslations(locale), [locale]);
 
   // Apply theme to document root & stay synced when main window changes theme
@@ -124,49 +125,111 @@ export function TrayPopoverApp() {
   );
 
   const loadPopoverData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const boot = await humaApi.getAppBootstrap();
+      if (loadSeqRef.current !== seq) return;
       setBootstrap(boot);
       setLocale(boot.locale);
       setIpcError(null);
 
       if (!boot.onboardingCompleted || !boot.initialized) {
-        const [daeRes, updRes] = await Promise.allSettled([
-          humaApi.getDaemonStatus(),
-          humaApi.updateGetState(),
-        ]);
-        if (daeRes.status === "fulfilled") setDaemon(daeRes.value);
-        if (updRes.status === "fulfilled") setUpdateState(updRes.value);
+        const tasks: Promise<unknown>[] = [
+          humaApi
+            .getDaemonStatus()
+            .then((dae) => {
+              if (loadSeqRef.current === seq) setDaemon(dae);
+            })
+            .catch(() => {}),
+          humaApi
+            .updateGetState()
+            .then((upd) => {
+              if (loadSeqRef.current === seq) setUpdateState(upd);
+            })
+            .catch(() => {}),
+        ];
+        await Promise.allSettled(tasks);
         return;
       }
 
-      const [cfgRes, stRes, harRes, daeRes, sessRes, logRes, remRes, updRes] =
-        await Promise.allSettled([
-          humaApi.getConfig(),
-          humaApi.getStatus({ includeLive: true }),
-          humaApi.detectHarnesses(),
-          humaApi.getDaemonStatus(),
-          humaApi.listSessions({ includeLive: true }),
-          humaApi.gitLog({ limit: 200, all: true }),
-          humaApi.listRemotes(),
-          humaApi.updateGetState(),
-        ]);
+      // Progressive non-blocking load using sub-20ms pure-Rust repo reader (`includeLive: false`).
+      // NEVER spawns heavy live harness scans on popover open!
+      const tasks: Promise<unknown>[] = [
+        humaApi
+          .getConfig()
+          .then((cfg) => {
+            if (loadSeqRef.current === seq) setConfig(cfg);
+          })
+          .catch(() => {}),
+        humaApi
+          .getStatus({ includeLive: false })
+          .then((st) => {
+            if (loadSeqRef.current === seq) setStatus(st);
+          })
+          .catch(() => {}),
+        humaApi
+          .detectHarnesses()
+          .then((har) => {
+            if (loadSeqRef.current === seq) setHarnesses(har.harnesses);
+          })
+          .catch(() => {}),
+        humaApi
+          .getDaemonStatus()
+          .then((dae) => {
+            if (loadSeqRef.current === seq) setDaemon(dae);
+          })
+          .catch(() => {}),
+        humaApi
+          .listSessions({ includeLive: false })
+          .then((sess) => {
+            if (loadSeqRef.current === seq) setSessionsData(sess);
+          })
+          .catch(() => {}),
+        humaApi
+          .gitLog({ limit: 200, all: true })
+          .then((log) => {
+            if (loadSeqRef.current === seq) setCommits(log.entries);
+          })
+          .catch(() => {}),
+        humaApi
+          .listRemotes()
+          .then((rem) => {
+            if (loadSeqRef.current !== seq) return;
+            setRemotes(rem.remotes);
+            void refreshQuotaAsync(rem.remotes, rem.defaultRemote);
+          })
+          .catch(() => {}),
+        humaApi
+          .updateGetState()
+          .then((upd) => {
+            if (loadSeqRef.current === seq) setUpdateState(upd);
+          })
+          .catch(() => {}),
+      ];
 
-      if (cfgRes.status === "fulfilled") setConfig(cfgRes.value);
-      if (stRes.status === "fulfilled") setStatus(stRes.value);
-      if (harRes.status === "fulfilled") setHarnesses(harRes.value.harnesses);
-      if (daeRes.status === "fulfilled") setDaemon(daeRes.value);
-      if (sessRes.status === "fulfilled") setSessionsData(sessRes.value);
-      if (logRes.status === "fulfilled") setCommits(logRes.value.entries);
-      if (updRes.status === "fulfilled") setUpdateState(updRes.value);
-      if (remRes.status === "fulfilled") {
-        setRemotes(remRes.value.remotes);
-        void refreshQuotaAsync(remRes.value.remotes, remRes.value.defaultRemote);
-      }
+      await Promise.allSettled(tasks);
     } catch (err) {
-      setIpcError(formatIpcError(err));
+      if (loadSeqRef.current === seq) {
+        setIpcError(formatIpcError(err));
+      }
     }
   }, [refreshQuotaAsync]);
+
+  const refreshPopoverLiveInBackground = useCallback(() => {
+    const seq = ++loadSeqRef.current;
+    void humaApi
+      .getStatus({ includeLive: true })
+      .then((st) => {
+        if (loadSeqRef.current === seq) setStatus(st);
+      })
+      .catch(() => {});
+    void humaApi
+      .listSessions({ includeLive: true })
+      .then((sess) => {
+        if (loadSeqRef.current === seq) setSessionsData(sess);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     void loadPopoverData();
@@ -470,6 +533,7 @@ export function TrayPopoverApp() {
     try {
       await humaApi.daemonSyncNow();
       await loadPopoverData();
+      refreshPopoverLiveInBackground();
     } catch (err) {
       setIpcError(formatIpcError(err));
     } finally {

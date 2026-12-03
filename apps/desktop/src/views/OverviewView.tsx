@@ -8,13 +8,19 @@ import {
 import {
   IconArrowUpRight,
   IconCamera,
+  IconChevronDown,
   IconChevronRight,
+  IconChevronUp,
   IconGoogleDrive,
   IconLock,
   IconSync,
 } from "../components/Icons.tsx";
 import { buildActivitySeries, type ActivityMode } from "../lib/activity.ts";
-import { filterConnectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
+import {
+  filterConnectedAgents,
+  shortenHomePath,
+  splitOverviewAgents,
+} from "../lib/agent-icons-data.ts";
 import {
   formatRelativeTime,
   getHarnessMeta,
@@ -99,6 +105,7 @@ export function OverviewView({
   onJumpToCommit,
 }: OverviewViewProps) {
   const [activityMode, setActivityMode] = useState<ActivityMode>("day");
+  const [agentsExpanded, setAgentsExpanded] = useState(false);
 
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
   const isRunning = Boolean(daemon?.running);
@@ -198,6 +205,15 @@ export function OverviewView({
       (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
     );
   }, [harnesses, sessionCountsByHarness]);
+
+  const { visibleAgents, collapsedAgents } = useMemo(
+    () => splitOverviewAgents(connectedAgents, sessionCountsByHarness, 6),
+    [connectedAgents, sessionCountsByHarness],
+  );
+
+  const displayedAgents = agentsExpanded
+    ? [...visibleAgents, ...collapsedAgents]
+    : visibleAgents;
 
   const activitySeries = useMemo(
     () => buildActivitySeries(commits, activityMode, Date.now(), locale),
@@ -458,50 +474,76 @@ export function OverviewView({
                   </button>
                 </div>
               ) : (
-                connectedAgents.map((agent) => {
-                  const vis = getHarnessMeta(agent.harness);
-                  const count = sessionCountsByHarness[agent.harness] ?? 0;
-                  const pathTip = agent.dataDir
-                    ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
-                    : undefined;
-                  return (
-                    <button
-                      key={agent.harness}
-                      type="button"
-                      className="list-row list-row-btn agent-row-compact"
-                      title={pathTip}
-                      onClick={() => onOpenAgentSessions(agent.harness)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
-                        <AgentIcon harness={agent.harness} variant="badge" size={20} />
-                        <span
-                          className="truncate"
-                          style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
-                        >
-                          {agent.displayName || vis.displayName}
-                        </span>
-                      </div>
-
-                      <div
-                        className="tabular"
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 8,
-                          flexShrink: 0,
-                        }}
+                <>
+                  {displayedAgents.map((agent) => {
+                    const vis = getHarnessMeta(agent.harness);
+                    const count = sessionCountsByHarness[agent.harness] ?? 0;
+                    const pathTip = agent.dataDir
+                      ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                      : undefined;
+                    return (
+                      <button
+                        key={agent.harness}
+                        type="button"
+                        className="list-row list-row-btn agent-row-compact"
+                        title={pathTip}
+                        onClick={() => onOpenAgentSessions(agent.harness)}
                       >
-                        <span style={{ fontSize: 12, fontWeight: 540, color: "var(--fg-2)" }}>
-                          {count}{" "}
-                          {locale === "en" && count === 1 ? "session" : tr.overview.sessionsUnit}
-                        </span>
-                        <span style={{ color: "var(--muted)", display: "inline-flex" }}>
-                          <IconArrowUpRight size={13} />
-                        </span>
-                      </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                          <AgentIcon harness={agent.harness} variant="badge" size={20} />
+                          <span
+                            className="truncate"
+                            style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
+                          >
+                            {agent.displayName || vis.displayName}
+                          </span>
+                        </div>
+
+                        <div
+                          className="tabular"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 8,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: 12,
+                              fontWeight: 540,
+                              color: count > 0 ? "var(--fg-2)" : "var(--muted)",
+                            }}
+                          >
+                            {count}{" "}
+                            {locale === "en" && count === 1 ? "session" : tr.overview.sessionsUnit}
+                          </span>
+                          <span style={{ color: "var(--muted)", display: "inline-flex" }}>
+                            <IconArrowUpRight size={13} />
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {collapsedAgents.length > 0 && (
+                    <button
+                      type="button"
+                      className="list-row list-row-btn disclosure-row overview-agents-toggle chrome"
+                      aria-expanded={agentsExpanded}
+                      onClick={() => setAgentsExpanded((prev) => !prev)}
+                    >
+                      <span className="tabular truncate">
+                        {agentsExpanded
+                          ? tr.agents.overviewCollapseLessUsed
+                          : tr.agents.overviewShowLessUsed(collapsedAgents.length)}
+                      </span>
+                      <span className="overview-agents-toggle-icon" aria-hidden="true">
+                        {agentsExpanded ? <IconChevronUp size={12} /> : <IconChevronDown size={12} />}
+                      </span>
                     </button>
-                  );
-                })
+                  )}
+                </>
               )}
             </div>
           </section>
