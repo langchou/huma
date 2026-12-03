@@ -2,7 +2,9 @@ use crate::cli::{
     compute_child_proxy_env, install_bundled_cli_atomic, resolve_writable_cwd,
     resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, DEFAULT_NO_PROXY,
 };
-use crate::commands::{canonicalize_reveal_target, validate_external_http_url};
+use crate::commands::{
+    build_navigate_event, canonicalize_reveal_target, validate_external_http_url,
+};
 use crate::config::{
     apply_harness_overrides, clear_remote_credentials, detect_harnesses_in_home,
     detect_harnesses_with_context, has_remote_credentials, has_remote_encryption, load_config,
@@ -27,7 +29,11 @@ use crate::permissions::{
     is_protected_macos_folder, is_protected_or_symlink_to_protected, macos_fda_probe_paths,
     probe_fda_paths, should_auto_start_daemon,
 };
-use crate::tray::is_tray_sync_enabled;
+use crate::tray::{
+    compute_popover_position, extract_usable_tray_rect_physical, is_tray_sync_enabled,
+    should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS, POPOVER_WINDOW_LABEL,
+};
+use crate::{decide_window_close_action, WindowCloseAction};
 use crate::remotes::{
     build_remote_quota_args, build_remote_rotate_args, infer_provider_hint, list_remotes_sync,
     normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote,
@@ -35,8 +41,8 @@ use crate::remotes::{
 };
 use crate::sessions::{get_session_detail, list_projects_sync};
 use crate::types::{
-    ConfigPatch, DesktopPrefs, PermissionGrantState, PermissionPane, RemoteQuotaPolicy,
-    RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult, UpdatePhase,
+    ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
+    RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult, UpdatePhase,
     CLOUDFLARE_R2_SAFE_CAP_BYTES,
 };
 use crate::updater::{
@@ -2638,4 +2644,341 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
     assert!(!audit_ids.contains(&"workbuddy"));
     assert!(!audit_ids.contains(&"claude-code")); // sign-in-only .credentials.json skipped!
     assert!(!audit_ids.contains(&"codex")); // sign-in-only auth.json skipped!
+}
+
+#[test]
+fn popover_position_macos_windows_hidpi_and_multimonitor() {
+    // 1. macOS top bar centered (1.0x)
+    // tray center x = 1100 + 14 = 1114; pop_w = 368 -> x = 1114 - 184 = 930
+    // y = tray_y(0) + tray_h(24) + gap(4) = 28
+    assert_eq!(
+        compute_popover_position(
+            1100.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+        ),
+        (930, 28)
+    );
+
+    // 2. macOS right-edge clamping (1.0x): max_x = 1440 - 368 - 8 = 1064
+    assert_eq!(
+        compute_popover_position(
+            1400.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+        ),
+        (1064, 28)
+    );
+
+    // 3. macOS left-edge clamping (1.0x): min_x = 0 + 8 = 8
+    assert_eq!(
+        compute_popover_position(
+            12.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+        ),
+        (8, 28)
+    );
+
+    // 4. Windows bottom taskbar (1.0x): tray in bottom half -> place ABOVE tray
+    // raw_x = 1750 + 16 - 184 = 1582 -> clamped to 1920 - 368 - 8 = 1544
+    // raw_y = 1040 - 606 - 4 = 430 (within [8, 1080 - 606 - 8 = 466])
+    assert_eq!(
+        compute_popover_position(
+            1750.0, 1040.0, 32.0, 40.0, 368.0, 606.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+        ),
+        (1544, 430)
+    );
+
+    // 5. Linux / non-macOS top bar (1.0x): tray in upper half -> place BELOW tray
+    assert_eq!(
+        compute_popover_position(
+            1200.0, 0.0, 28.0, 28.0, 368.0, 606.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+        ),
+        (1030, 32)
+    );
+
+    // 6. HiDPI 2.0x scale factor (macOS Retina): margin = 16, gap = 8
+    // Centered: raw_x = 2200 + 28 - 368 = 1860, y = 0 + 48 + 8 = 56
+    assert_eq!(
+        compute_popover_position(
+            2200.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+        ),
+        (1860, 56)
+    );
+    // Right-edge clamp at 2.0x: max_x = 2880 - 736 - 16 = 2128
+    assert_eq!(
+        compute_popover_position(
+            2810.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+        ),
+        (2128, 56)
+    );
+    // Left-edge clamp at 2.0x: min_x = 16
+    assert_eq!(
+        compute_popover_position(
+            10.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+        ),
+        (16, 56)
+    );
+
+    // 7. Multi-monitor negative mon_x (secondary display left of primary)
+    // mon_x = -1920, mon_w = 1920 -> right edge = 0 -> max_x = 0 - 368 - 8 = -376
+    assert_eq!(
+        compute_popover_position(
+            -50.0, 0.0, 28.0, 24.0, 368.0, 606.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (-376, 28)
+    );
+    // Centered on negative-x monitor: raw_x = -960 + 14 - 184 = -1130
+    assert_eq!(
+        compute_popover_position(
+            -960.0, 0.0, 28.0, 24.0, 368.0, 606.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (-1130, 28)
+    );
+
+    // 8. Multi-monitor positive offset (mon_x = 2880, mon_y = 120)
+    // raw_x = 4600 + 14 - 184 = 4430, max_x = 2880 + 1920 - 368 - 8 = 4424 -> clamped to 4424
+    // raw_y = 120 + 24 + 4 = 148
+    assert_eq!(
+        compute_popover_position(
+            4600.0, 120.0, 28.0, 24.0, 368.0, 606.0, 2880.0, 120.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (4424, 148)
+    );
+
+    // 9. Defensive edge cases: invalid scale & tiny monitor must never panic
+    assert_eq!(
+        compute_popover_position(
+            50.0, 0.0, 20.0, 20.0, 368.0, 606.0, 0.0, 0.0, 300.0, 400.0, 0.0, true
+        ),
+        (8, 8)
+    );
+    assert_eq!(
+        compute_popover_position(
+            1100.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, f64::NAN, true
+        ),
+        (930, 28)
+    );
+}
+
+#[test]
+fn popover_blur_debounce_suppression_boundaries() {
+    // Never blurred (0 sentinel) -> allow opening
+    assert!(!should_suppress_reopen_after_blur(0, 0));
+    assert!(!should_suppress_reopen_after_blur(0, 100));
+
+    // Immediately after blur -> suppress reopen
+    assert!(should_suppress_reopen_after_blur(1_000, 1_000));
+    assert!(should_suppress_reopen_after_blur(1_000, 1_120));
+    assert!(should_suppress_reopen_after_blur(
+        1_000,
+        1_000 + POPOVER_BLUR_DEBOUNCE_MS - 1
+    ));
+
+    // Exact boundary and beyond -> allow reopen
+    assert!(!should_suppress_reopen_after_blur(
+        1_000,
+        1_000 + POPOVER_BLUR_DEBOUNCE_MS
+    ));
+    assert!(!should_suppress_reopen_after_blur(1_000, 2_500));
+
+    // Clock regression (now < last) -> fail open, never permanently lock out popover
+    assert!(!should_suppress_reopen_after_blur(2_000, 1_900));
+}
+
+#[test]
+fn navigate_event_serialization_preserves_backward_compat_and_harness() {
+    let from_popover = NavigateEvent {
+        view: "sessions".to_string(),
+        tab: None,
+        open_update_modal: None,
+        harness: Some("claude-code".to_string()),
+    };
+    let val = serde_json::to_value(&from_popover).expect("serialize popover nav event");
+    assert_eq!(val, json!({ "view": "sessions", "harness": "claude-code" }));
+
+    let from_tray_update = NavigateEvent {
+        view: "settings".to_string(),
+        tab: Some("updates".to_string()),
+        open_update_modal: Some(true),
+        harness: None,
+    };
+    let val2 = serde_json::to_value(&from_tray_update).expect("serialize update nav event");
+    assert_eq!(
+        val2,
+        json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
+
+    // Verify `build_navigate_event` supports `"agents"`, `tab`, and `open_update_modal`
+    let agents_ev = build_navigate_event(Some(" agents ".to_string()), None, None, None)
+        .expect("agents nav event");
+    assert_eq!(agents_ev.view, "agents");
+    assert_eq!(agents_ev.harness, None);
+    assert_eq!(agents_ev.tab, None);
+    assert_eq!(agents_ev.open_update_modal, None);
+
+    let update_ev = build_navigate_event(
+        Some("settings".to_string()),
+        Some("  ".to_string()),
+        Some(" updates ".to_string()),
+        Some(true),
+    )
+    .expect("settings updates nav event");
+    assert_eq!(
+        serde_json::to_value(&update_ev).unwrap(),
+        json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
+
+    assert_eq!(build_navigate_event(None, None, None, None), None);
+    assert_eq!(
+        build_navigate_event(Some("   ".to_string()), None, Some("updates".to_string()), None),
+        None
+    );
+}
+
+#[test]
+fn window_close_policy_prevents_zombie_popover_and_preserves_tray_hide() {
+    // Popover hides on user close, allows close on explicit quit
+    assert_eq!(
+        decide_window_close_action(POPOVER_WINDOW_LABEL, true, false),
+        WindowCloseAction::PreventAndHide
+    );
+    assert_eq!(
+        decide_window_close_action(POPOVER_WINDOW_LABEL, false, false),
+        WindowCloseAction::PreventAndHide
+    );
+    assert_eq!(
+        decide_window_close_action(POPOVER_WINDOW_LABEL, false, true),
+        WindowCloseAction::AllowClose
+    );
+
+    // Main window hides when close_to_tray is enabled, quits cleanly when disabled or explicit_quit
+    assert_eq!(
+        decide_window_close_action("main", true, false),
+        WindowCloseAction::PreventAndHide
+    );
+    assert_eq!(
+        decide_window_close_action("main", false, false),
+        WindowCloseAction::QuitApp
+    );
+    assert_eq!(
+        decide_window_close_action("main", true, true),
+        WindowCloseAction::QuitApp
+    );
+}
+
+#[test]
+fn tray_rect_guard_rejects_zero_sized_rects_and_scales_logical_rects() {
+    // Default / zero-sized rects fall through to corner fallback
+    assert_eq!(
+        extract_usable_tray_rect_physical(&tauri::Rect::default(), 2.0),
+        None
+    );
+    let zero_phys = tauri::Rect {
+        position: tauri::Position::Physical(tauri::PhysicalPosition::new(100, 0)),
+        size: tauri::Size::Physical(tauri::PhysicalSize::new(0, 0)),
+    };
+    assert_eq!(extract_usable_tray_rect_physical(&zero_phys, 1.0), None);
+
+    // Valid physical rect is preserved without double-scaling
+    let valid_phys = tauri::Rect {
+        position: tauri::Position::Physical(tauri::PhysicalPosition::new(2200, 0)),
+        size: tauri::Size::Physical(tauri::PhysicalSize::new(56, 48)),
+    };
+    assert_eq!(
+        extract_usable_tray_rect_physical(&valid_phys, 2.0),
+        Some((2200.0, 0.0, 56.0, 48.0))
+    );
+
+    // Valid logical rect scales cleanly by monitor scale factor
+    let valid_logical = tauri::Rect {
+        position: tauri::Position::Logical(tauri::LogicalPosition::new(1100.0, 0.0)),
+        size: tauri::Size::Logical(tauri::LogicalSize::new(28.0, 24.0)),
+    };
+    assert_eq!(
+        extract_usable_tray_rect_physical(&valid_logical, 2.0),
+        Some((2200.0, 0.0, 56.0, 48.0))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bundle_icon_cache_refresh_touches_bundle_and_runs_lsregister() {
+    use crate::updater::{
+        macos_swap_helper_script, refresh_macos_bundle_icon_cache_with_lsregister,
+        MACOS_LSREGISTER_PATH,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Detached macOS swap helper must touch the replaced bundle and call lsregister -f
+    //    immediately after atomic swap and before relaunching via `open -n`.
+    let script = macos_swap_helper_script();
+    let swap_idx = script
+        .find(r#"mv -- "$STAGED" "$TARGET""#)
+        .expect("swap move in helper script");
+    let touch_idx = script
+        .find(r#"/usr/bin/touch -- "$TARGET""#)
+        .expect("bundle touch in helper script");
+    let lsreg_idx = script
+        .find(MACOS_LSREGISTER_PATH)
+        .expect("lsregister path in helper script");
+    let lsreg_flag_idx = script
+        .find(r#""$LSREGISTER" -f "$TARGET""#)
+        .expect("lsregister -f invocation in helper script");
+    let open_idx = script
+        .rfind(r#"if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then"#)
+        .expect("relaunch block in helper script");
+    assert!(swap_idx < touch_idx);
+    assert!(touch_idx < lsreg_idx);
+    assert!(lsreg_idx < lsreg_flag_idx);
+    assert!(lsreg_flag_idx < open_idx);
+
+    // 2. Rust helper updates bundle mtime and invokes lsregister -f <bundle> non-fatally.
+    let tmp = TempDir::new().expect("tempdir");
+    let app_bundle = tmp.path().join("Huma.app");
+    fs::create_dir_all(app_bundle.join("Contents")).unwrap();
+
+    // Set an older mtime via `touch -t` so we can verify mtime advances cleanly.
+    let status = std::process::Command::new("/usr/bin/touch")
+        .args(["-t", "202001010000", app_bundle.to_str().unwrap()])
+        .status()
+        .expect("backdate mtime");
+    assert!(status.success());
+    let before_mtime = fs::metadata(&app_bundle).unwrap().modified().unwrap();
+
+    let log_file = tmp.path().join("lsregister-args.log");
+    let fake_lsregister = tmp.path().join("fake-lsregister");
+    fs::write(
+        &fake_lsregister,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", log_file.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_lsregister, fs::Permissions::from_mode(0o755)).unwrap();
+
+    refresh_macos_bundle_icon_cache_with_lsregister(&app_bundle, &fake_lsregister);
+
+    let after_mtime = fs::metadata(&app_bundle).unwrap().modified().unwrap();
+    assert!(
+        after_mtime > before_mtime,
+        "expected bundle mtime to advance after refresh"
+    );
+    let logged = fs::read_to_string(&log_file).expect("fake lsregister log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines, vec!["-f", app_bundle.to_str().unwrap()]);
+
+    // 3. Missing lsregister, non-existent path, and symlinks must be safely ignored (non-fatal).
+    let missing_lsregister = tmp.path().join("does-not-exist");
+    refresh_macos_bundle_icon_cache_with_lsregister(&app_bundle, &missing_lsregister);
+    refresh_macos_bundle_icon_cache_with_lsregister(&tmp.path().join("NoSuch.app"), &fake_lsregister);
+
+    let symlink_bundle = tmp.path().join("Symlink.app");
+    std::os::unix::fs::symlink(&app_bundle, &symlink_bundle).unwrap();
+    let sym_log = tmp.path().join("sym-lsregister.log");
+    let sym_lsregister = tmp.path().join("sym-lsregister");
+    fs::write(
+        &sym_lsregister,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", sym_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&sym_lsregister, fs::Permissions::from_mode(0o755)).unwrap();
+    refresh_macos_bundle_icon_cache_with_lsregister(&symlink_bundle, &sym_lsregister);
+    assert!(
+        !sym_log.exists(),
+        "symlink app bundle must be refused by icon cache refresh"
+    );
 }

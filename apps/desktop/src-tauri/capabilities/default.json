@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for Huma Desktop main window",
-  "windows": ["main"],
+  "description": "Default capability for Huma Desktop main and popover windows",
+  "windows": ["main", "popover"],
   "permissions": [
     "core:default",
     "core:event:default",
@@ -11,6 +11,9 @@
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
     "dialog:default",
     "autostart:default"
   ]

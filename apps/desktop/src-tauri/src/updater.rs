@@ -43,6 +43,8 @@ pub const MAX_DOWNLOAD_RETRIES: usize = 4;
 pub const STAGING_DIR_NAME: &str = ".huma-update";
 #[cfg(target_os = "macos")]
 pub const STAGED_PAYLOAD_NAME: &str = "payload";
+#[cfg(target_os = "macos")]
+pub const MACOS_LSREGISTER_PATH: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
 
 const CANONICAL_GITHUB_HOSTS: &[&str] = &[
     "github.com",
@@ -1587,7 +1589,48 @@ pub fn cleanup_retired_bundles_on_boot() -> usize {
     {
         let _ = fs::remove_dir(&update_root);
     }
+    if removed > 0 {
+        // Also refresh LaunchServices / Dock icon cache on first boot after an in-app swap
+        // (covers upgrades from older releases whose swap helper did not run lsregister yet).
+        refresh_macos_bundle_icon_cache(&bundle_path);
+    }
     removed
+}
+
+/// Best-effort, non-fatal macOS icon cache refresh for a `.app` bundle after in-app updates:
+/// updates the bundle mtime via `/usr/bin/touch` and re-registers it with LaunchServices
+/// (`lsregister -f`) so Dock / Finder pick up updated `.icns` artwork immediately.
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_bundle_icon_cache(app_bundle: &Path) {
+    refresh_macos_bundle_icon_cache_with_lsregister(app_bundle, Path::new(MACOS_LSREGISTER_PATH));
+}
+
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_bundle_icon_cache_with_lsregister(app_bundle: &Path, lsregister_path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(app_bundle) else {
+        return;
+    };
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+
+    let _ = std::process::Command::new("/usr/bin/touch")
+        .arg("--")
+        .arg(app_bundle)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    if is_executable_file(lsregister_path) {
+        let _ = std::process::Command::new(lsregister_path)
+            .arg("-f")
+            .arg(app_bundle)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1804,6 +1847,11 @@ fi
 if mv -- "$TARGET" "$BACKUP"; then
   if mv -- "$STAGED" "$TARGET"; then
     log_line "swap succeeded; old bundle retired to $BACKUP"
+    /usr/bin/touch -- "$TARGET" >/dev/null 2>&1 || true
+    LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    if [ -x "$LSREGISTER" ]; then
+      "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
+    fi
   else
     log_line "swap move staged->target failed; rolling back from $BACKUP"
     rm -rf -- "$TARGET" 2>/dev/null || true
@@ -1835,6 +1883,11 @@ if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then
   fi
 fi
 "#;
+
+#[cfg(target_os = "macos")]
+pub fn macos_swap_helper_script() -> &'static str {
+    MACOS_SWAP_HELPER_SCRIPT
+}
 
 /// Spawns the detached `/bin/sh` macOS atomic swap helper using `posix_spawn` with
 /// `POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT` and a synchronous fd-3 `READY` pipe handshake.

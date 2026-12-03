@@ -6,12 +6,22 @@ use crate::types::{
 use crate::AppState;
 use serde_json::Value;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+use std::time::Instant;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const TRAY_ID: &str = "huma-tray";
+pub const POPOVER_WINDOW_LABEL: &str = "popover";
+pub const POPOVER_LOGICAL_WIDTH: f64 = 368.0;
+pub const POPOVER_LOGICAL_HEIGHT: f64 = 606.0;
+pub const POPOVER_EDGE_MARGIN_LOGICAL: f64 = 8.0;
+pub const POPOVER_TRAY_GAP_LOGICAL: f64 = 4.0;
+pub const POPOVER_BLUR_DEBOUNCE_MS: u64 = 260;
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 const ID_STATUS: &str = "tray-status";
 const ID_OPEN: &str = "tray-open";
@@ -22,12 +32,254 @@ const ID_QUIT: &str = "tray-quit";
 
 const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-icon@2x.png");
 
+/// Monotonic process-lifetime clock in milliseconds (always `>= 1`, reserving `0` as "unset").
+pub fn monotonic_now_ms() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    let elapsed_ms = Instant::now()
+        .saturating_duration_since(*epoch)
+        .as_millis()
+        .min(u128::from(u64::MAX - 1)) as u64;
+    elapsed_ms.saturating_add(1)
+}
+
+/// Returns `true` when the popover was dismissed by focus loss less than
+/// `POPOVER_BLUR_DEBOUNCE_MS` ago, preventing a tray-icon click that triggered
+/// the blur from immediately reopening the popover.
+pub fn should_suppress_reopen_after_blur(last_blur_ms: u64, now_ms: u64) -> bool {
+    if last_blur_ms == 0 {
+        return false;
+    }
+    let Some(elapsed) = now_ms.checked_sub(last_blur_ms) else {
+        return false;
+    };
+    elapsed < POPOVER_BLUR_DEBOUNCE_MS
+}
+
+/// Compute the target top-left physical pixel position `(x, y)` for the tray popover
+/// anchored to the tray icon rect and clamped cleanly within the monitor bounds.
+///
+/// All coordinates and dimensions (`tray_*`, `pop_*`, `mon_*`) are in physical pixels;
+/// `scale_factor` scales the logical monitor edge margin (`8pt`) and vertical gap (`4pt`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_popover_position(
+    tray_x: f64,
+    tray_y: f64,
+    tray_w: f64,
+    tray_h: f64,
+    pop_w: f64,
+    pop_h: f64,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    scale_factor: f64,
+    is_macos: bool,
+) -> (i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let margin = POPOVER_EDGE_MARGIN_LOGICAL * scale;
+    let gap = POPOVER_TRAY_GAP_LOGICAL * scale;
+
+    // Horizontally center popover on the tray icon, clamped to monitor bounds with margin.
+    let raw_x = tray_x + tray_w / 2.0 - pop_w / 2.0;
+    let min_x = mon_x + margin;
+    let max_x = (mon_x + mon_w - pop_w - margin).max(min_x);
+    let x = raw_x.clamp(min_x, max_x);
+
+    // Vertically anchor below tray icon on macOS or when tray sits in the upper half
+    // of the monitor (e.g., Linux top bar / top taskbar); otherwise anchor above it.
+    let tray_center_y = tray_y + tray_h / 2.0;
+    let place_below = is_macos || tray_center_y < mon_y + mon_h / 2.0;
+    let raw_y = if place_below {
+        tray_y + tray_h + gap
+    } else {
+        tray_y - pop_h - gap
+    };
+    let min_y = mon_y + margin;
+    let max_y = (mon_y + mon_h - pop_h - margin).max(min_y);
+    let y = raw_y.clamp(min_y, max_y);
+
+    (x.round() as i32, y.round() as i32)
+}
+
+pub fn hide_popover_window(app: &AppHandle) {
+    if let Some(popover) = app.get_webview_window(POPOVER_WINDOW_LABEL) {
+        if popover.is_visible().unwrap_or(true) {
+            let _ = popover.hide();
+        }
+    }
+}
+
 pub fn show_main_window(app: &AppHandle) {
+    hide_popover_window(app);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+pub fn emit_navigate_main(app: &AppHandle, payload: &NavigateEvent) {
+    let _ = app.emit_to("main", "huma:navigate", payload);
+    let _ = app.emit_to("main", "nav:navigate", payload);
+}
+
+/// Extracts physical tray icon bounds `(x, y, width, height)` when `rect` has positive
+/// dimensions; returns `None` for zero-sized/degenerate rects (such as `Rect::default()`
+/// on platforms that don't report tray geometry) so callers fall back to monitor-corner anchoring.
+pub fn extract_usable_tray_rect_physical(
+    rect: &tauri::Rect,
+    scale_factor: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let valid_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let pos = rect.position.to_physical::<f64>(valid_scale);
+    let sz = rect.size.to_physical::<f64>(valid_scale);
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !sz.width.is_finite()
+        || !sz.height.is_finite()
+        || (sz.width <= 0.0 && sz.height <= 0.0)
+    {
+        return None;
+    }
+    Some((pos.x, pos.y, sz.width.max(0.0), sz.height.max(0.0)))
+}
+
+fn select_monitor_for_tray(
+    app: &AppHandle,
+    popover: &tauri::WebviewWindow,
+    tray_rect: Option<&tauri::Rect>,
+) -> Option<tauri::Monitor> {
+    if let Some(rect) = tray_rect {
+        if let Ok(monitors) = app.available_monitors() {
+            for mon in &monitors {
+                let Some((rx, ry, rw, rh)) =
+                    extract_usable_tray_rect_physical(rect, mon.scale_factor())
+                else {
+                    break;
+                };
+                let cx = rx + rw / 2.0;
+                let cy = ry + rh / 2.0;
+
+                let mx = f64::from(mon.position().x);
+                let my = f64::from(mon.position().y);
+                let mw = f64::from(mon.size().width);
+                let mh = f64::from(mon.size().height);
+
+                if cx >= mx && cx <= mx + mw && cy >= my && cy <= my + mh {
+                    return Some(mon.clone());
+                }
+            }
+        }
+    }
+
+    app.primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| popover.current_monitor().ok().flatten())
+}
+
+pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Option<tauri::Rect>) {
+    let Some(popover) = app.get_webview_window(POPOVER_WINDOW_LABEL) else {
+        show_main_window(app);
+        return;
+    };
+
+    if popover.is_visible().unwrap_or(false) {
+        let _ = popover.hide();
+        return;
+    }
+
+    let state = app.state::<AppState>();
+    let last_blur = state.popover_last_blur_ms.load(Ordering::SeqCst);
+    if should_suppress_reopen_after_blur(last_blur, monotonic_now_ms()) {
+        return;
+    }
+
+    let is_macos = cfg!(target_os = "macos");
+
+    if let Some(monitor) = select_monitor_for_tray(app, &popover, tray_rect.as_ref()) {
+        let scale = monitor.scale_factor();
+        let valid_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+
+        let (pop_w, pop_h) = match (popover.outer_size(), popover.scale_factor()) {
+            (Ok(sz), Ok(cur_scale))
+                if sz.width > 0 && sz.height > 0 && cur_scale.is_finite() && cur_scale > 0.0 =>
+            {
+                let logical_w = f64::from(sz.width) / cur_scale;
+                let logical_h = f64::from(sz.height) / cur_scale;
+                (logical_w * valid_scale, logical_h * valid_scale)
+            }
+            _ => (
+                POPOVER_LOGICAL_WIDTH * valid_scale,
+                POPOVER_LOGICAL_HEIGHT * valid_scale,
+            ),
+        };
+
+        let mon_x = f64::from(monitor.position().x);
+        let mon_y = f64::from(monitor.position().y);
+        let mon_w = f64::from(monitor.size().width);
+        let mon_h = f64::from(monitor.size().height);
+
+        let fallback_tray = if is_macos {
+            (
+                mon_x + mon_w - 40.0 * valid_scale,
+                mon_y,
+                24.0 * valid_scale,
+                24.0 * valid_scale,
+            )
+        } else {
+            (
+                mon_x + mon_w - 40.0 * valid_scale,
+                mon_y + mon_h - 40.0 * valid_scale,
+                24.0 * valid_scale,
+                40.0 * valid_scale,
+            )
+        };
+        let (tray_x, tray_y, tray_w, tray_h) = tray_rect
+            .as_ref()
+            .and_then(|rect| extract_usable_tray_rect_physical(rect, valid_scale))
+            .unwrap_or(fallback_tray);
+
+        let (x, y) = compute_popover_position(
+            tray_x,
+            tray_y,
+            tray_w,
+            tray_h,
+            pop_w,
+            pop_h,
+            mon_x,
+            mon_y,
+            mon_w,
+            mon_h,
+            valid_scale,
+            is_macos,
+        );
+
+        let _ = popover.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            x, y,
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = popover.set_visible_on_all_workspaces(true);
+    }
+    let _ = popover.set_always_on_top(true);
+    let _ = popover.show();
+    let _ = popover.set_focus();
+    let _ = app.emit_to(POPOVER_WINDOW_LABEL, "popover:shown", ());
 }
 
 fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> String {
@@ -233,10 +485,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                toggle_tray_popover(tray.app_handle(), Some(rect));
             }
         })
         .on_menu_event(|app, event| {
@@ -317,21 +570,23 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
                         show_main_window(&app_handle);
                         if ustate.phase == UpdatePhase::Available {
-                            let _ = app_handle.emit(
-                                "nav:navigate",
-                                NavigateEvent {
+                            emit_navigate_main(
+                                &app_handle,
+                                &NavigateEvent {
                                     view: "settings".to_string(),
                                     tab: Some("updates".to_string()),
                                     open_update_modal: Some(true),
+                                    harness: None,
                                 },
                             );
                         } else {
-                            let _ = app_handle.emit(
-                                "nav:navigate",
-                                NavigateEvent {
+                            emit_navigate_main(
+                                &app_handle,
+                                &NavigateEvent {
                                     view: "settings".to_string(),
                                     tab: Some("updates".to_string()),
                                     open_update_modal: Some(false),
+                                    harness: None,
                                 },
                             );
                             let app_for_emit = app_handle.clone();
@@ -343,12 +598,13 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 .await;
                             if let Ok(st) = checked {
                                 if st.phase == UpdatePhase::Available {
-                                    let _ = app_handle.emit(
-                                        "nav:navigate",
-                                        NavigateEvent {
+                                    emit_navigate_main(
+                                        &app_handle,
+                                        &NavigateEvent {
                                             view: "settings".to_string(),
                                             tab: Some("updates".to_string()),
                                             open_update_modal: Some(true),
+                                            harness: None,
                                         },
                                     );
                                 }

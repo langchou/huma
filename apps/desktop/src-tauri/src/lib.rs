@@ -19,15 +19,44 @@ use crate::config::load_desktop_prefs;
 use crate::daemon::{get_daemon_status_sync, start_daemon};
 use crate::paths::HumaPaths;
 use crate::permissions::should_auto_start_daemon;
-use crate::tray::{refresh_tray_menu, setup_tray, show_main_window};
+use crate::tray::{
+    monotonic_now_ms, refresh_tray_menu, setup_tray, show_main_window, POPOVER_WINDOW_LABEL,
+};
 use crate::types::UpdatePhase;
 use crate::updater::{cleanup_retired_bundles_on_boot, UpdatePreferences, UpdaterManager};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCloseAction {
+    PreventAndHide,
+    AllowClose,
+    QuitApp,
+}
+
+/// Pure close-event policy ensuring `popover` hides on user close while never blocking
+/// full application exit when `main` closes with `close_to_tray == false`.
+pub fn decide_window_close_action(
+    window_label: &str,
+    close_to_tray: bool,
+    explicit_quit: bool,
+) -> WindowCloseAction {
+    if window_label == POPOVER_WINDOW_LABEL {
+        if explicit_quit {
+            WindowCloseAction::AllowClose
+        } else {
+            WindowCloseAction::PreventAndHide
+        }
+    } else if !explicit_quit && close_to_tray {
+        WindowCloseAction::PreventAndHide
+    } else {
+        WindowCloseAction::QuitApp
+    }
+}
 
 pub struct AppState {
     pub paths: HumaPaths,
@@ -35,6 +64,7 @@ pub struct AppState {
     pub updater: Arc<UpdaterManager>,
     pub explicit_quit: Arc<AtomicBool>,
     pub close_to_tray: Arc<AtomicBool>,
+    pub popover_last_blur_ms: Arc<AtomicU64>,
 }
 
 fn spawn_daemon_monitor(app: tauri::AppHandle) {
@@ -114,6 +144,7 @@ pub fn run() {
     let prefs = load_desktop_prefs(&paths);
     let explicit_quit = Arc::new(AtomicBool::new(false));
     let close_to_tray = Arc::new(AtomicBool::new(prefs.close_to_tray));
+    let popover_last_blur_ms = Arc::new(AtomicU64::new(0));
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -143,6 +174,7 @@ pub fn run() {
                 updater,
                 explicit_quit: explicit_quit.clone(),
                 close_to_tray: close_to_tray.clone(),
+                popover_last_blur_ms: popover_last_blur_ms.clone(),
             });
 
             // 2. Setup adaptive system tray icon & menu
@@ -183,20 +215,70 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == POPOVER_WINDOW_LABEL {
+                match event {
+                    WindowEvent::Focused(false) => {
+                        if window.is_visible().unwrap_or(true) {
+                            let state = window.app_handle().state::<AppState>();
+                            state
+                                .popover_last_blur_ms
+                                .store(monotonic_now_ms(), Ordering::SeqCst);
+                            let _ = window.hide();
+                        }
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let state = window.app_handle().state::<AppState>();
+                        let action = decide_window_close_action(
+                            window.label(),
+                            state.close_to_tray.load(Ordering::SeqCst),
+                            state.explicit_quit.load(Ordering::SeqCst),
+                        );
+                        if action == WindowCloseAction::PreventAndHide {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
-                if !state.explicit_quit.load(Ordering::SeqCst)
-                    && state.close_to_tray.load(Ordering::SeqCst)
-                {
-                    api.prevent_close();
-                    #[cfg(target_os = "macos")]
-                    {
-                        if window.is_fullscreen().unwrap_or(false) {
-                            let _ = window.set_fullscreen(false);
+                let action = decide_window_close_action(
+                    window.label(),
+                    state.close_to_tray.load(Ordering::SeqCst),
+                    state.explicit_quit.load(Ordering::SeqCst),
+                );
+                match action {
+                    WindowCloseAction::PreventAndHide => {
+                        api.prevent_close();
+                        #[cfg(target_os = "macos")]
+                        {
+                            if window.is_fullscreen().unwrap_or(false) {
+                                let _ = window.set_fullscreen(false);
+                            }
+                        }
+                        let _ = window.hide();
+                    }
+                    WindowCloseAction::QuitApp => {
+                        // Closing `main` with `close_to_tray == false` must quit cleanly
+                        // rather than leaving the hidden `popover` window stranded as a zombie.
+                        api.prevent_close();
+                        let already_quitting = state.explicit_quit.swap(true, Ordering::SeqCst);
+                        if !already_quitting {
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let st = app_handle.state::<AppState>();
+                                if st.updater.has_staged_update().await {
+                                    let _ = st.updater.apply_staged_update(false).await;
+                                }
+                                app_handle.exit(0);
+                            });
                         }
                     }
-                    let _ = window.hide();
+                    WindowCloseAction::AllowClose => {}
                 }
             }
         })
@@ -264,6 +346,10 @@ pub fn run() {
             commands::pick_directory,
             commands::open_external_url,
             commands::reveal_in_file_manager,
+            // Popover & Window Handoff
+            commands::open_main_window,
+            commands::hide_popover,
+            commands::quit_app,
             // Permissions & Onboarding
             commands::get_permissions_status,
             commands::open_system_permission_settings,

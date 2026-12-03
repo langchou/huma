@@ -734,7 +734,7 @@ pub struct GitOperationStatusEvent {
     pub message: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigateEvent {
     pub view: String,
@@ -742,6 +742,8 @@ pub struct NavigateEvent {
     pub tab: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_update_modal: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

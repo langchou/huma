@@ -20,7 +20,9 @@ use crate::paths::{
 use crate::permissions;
 use crate::remotes::{self, UpsertRemoteParams};
 use crate::sessions;
-use crate::tray::refresh_tray_menu;
+use crate::tray::{
+    emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
+};
 use crate::types::{
     AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
     CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
@@ -28,11 +30,12 @@ use crate::types::{
     DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, GitCommitDetailResponse,
     GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
     InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
-    MountCloudflareOauthResponse, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
-    PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport,
-    RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse, SessionDetailResponse,
-    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
-    StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse, VerifyRemoteResponse,
+    MountCloudflareOauthResponse, NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
+    PermissionPane, PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy,
+    RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
+    SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
+    SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse,
+    VerifyRemoteResponse,
 };
 use crate::AppState;
 use serde_json::{json, Value};
@@ -278,14 +281,18 @@ pub async fn detect_harnesses(state: State<'_, AppState>) -> IpcResult<DetectHar
 
 #[tauri::command]
 pub async fn set_harness_enabled(
+    app: AppHandle,
     state: State<'_, AppState>,
     harness: String,
     enabled: bool,
 ) -> IpcResult<Value> {
     let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || set_harness_enabled_sync(&paths, &harness, enabled))
-        .await
-        .map_err(|e| IpcError::internal(format!("Harness toggle task failed: {e}")))?
+    let updated =
+        tokio::task::spawn_blocking(move || set_harness_enabled_sync(&paths, &harness, enabled))
+            .await
+            .map_err(|e| IpcError::internal(format!("Harness toggle task failed: {e}")))??;
+    let _ = app.emit("harnesses:changed", ());
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -1202,6 +1209,67 @@ pub async fn reveal_in_file_manager(path: String) -> IpcResult<OkResponse> {
 }
 
 // ---------------------------------------------------------------------------
+// 3.7 Popover & Main Window Handoff
+// ---------------------------------------------------------------------------
+
+pub fn build_navigate_event(
+    view: Option<String>,
+    harness: Option<String>,
+    tab: Option<String>,
+    open_update_modal: Option<bool>,
+) -> Option<NavigateEvent> {
+    let raw_view = view?;
+    let trimmed = raw_view.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized_harness = harness
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+    let normalized_tab = tab
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    Some(NavigateEvent {
+        view: trimmed.to_string(),
+        tab: normalized_tab,
+        open_update_modal,
+        harness: normalized_harness,
+    })
+}
+
+#[tauri::command]
+pub async fn open_main_window(
+    app: AppHandle,
+    view: Option<String>,
+    harness: Option<String>,
+    tab: Option<String>,
+    open_update_modal: Option<bool>,
+) -> IpcResult<()> {
+    hide_popover_window(&app);
+    show_main_window(&app);
+    if let Some(payload) = build_navigate_event(view, harness, tab, open_update_modal) {
+        emit_navigate_main(&app, &payload);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn hide_popover(app: AppHandle) -> IpcResult<()> {
+    hide_popover_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> IpcResult<()> {
+    state.explicit_quit.store(true, Ordering::SeqCst);
+    if state.updater.has_staged_update().await {
+        let _ = state.updater.apply_staged_update(false).await;
+    }
+    app.exit(0);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 3.8 Permissions & First-Run Onboarding
 // ---------------------------------------------------------------------------
 
@@ -1326,6 +1394,7 @@ pub async fn complete_onboarding(
         }
     }
 
+    let _ = app.emit("harnesses:changed", ());
     refresh_tray_menu(&app);
 
     Ok(CompleteOnboardingResponse {
