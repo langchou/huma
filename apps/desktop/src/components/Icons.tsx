@@ -383,3 +383,46 @@ export function IconPower({ size = 13, ...rest }: IconProps) {
     </svg>
   );
 }
+
+/**
+ * Official multi-tone Google Drive geometric mark, optically centered inside a
+ * square viewBox so it aligns cleanly with 14px–20px UI labels in Light & Dark modes.
+ */
+export function IconGoogleDrive({ size = 16, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="-2 -6.65 91.3 91.3"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <path
+        d="M6.6 66.85 10.45 73.5c.8 1.4 1.95 2.5 3.3 3.3L27.5 53H0c0 1.55.4 3.1 1.2 4.5z"
+        fill="#0066DA"
+      />
+      <path
+        d="M43.65 25 29.9 1.2c-1.35.8-2.5 1.9-3.3 3.3L1.2 48.5A9.06 9.06 0 0 0 0 53h27.5z"
+        fill="#00AC47"
+      />
+      <path
+        d="M73.55 76.8c1.35-.8 2.5-1.9 3.3-3.3l1.6-2.75L86.1 57.5c.8-1.4 1.2-2.95 1.2-4.5H59.8l5.85 11.5z"
+        fill="#EA4335"
+      />
+      <path
+        d="M43.65 25 57.4 1.2c-1.35-.8-2.9-1.2-4.5-1.2H34.4c-1.6 0-3.15.45-4.5 1.2z"
+        fill="#00832D"
+      />
+      <path
+        d="M59.8 53H27.5L13.75 76.8c1.35.8 2.9 1.2 4.5 1.2h50.8c1.6 0 3.15-.45 4.5-1.2z"
+        fill="#2684FC"
+      />
+      <path
+        d="M73.4 26.5 60.7 4.5c-.8-1.4-1.95-2.5-3.3-3.3L43.65 25 59.8 53h27.45c0-1.55-.4-3.1-1.2-4.5z"
+        fill="#FFBA00"
+      />
+    </svg>
+  );
+}

@@ -10,11 +10,27 @@ export const CLOUDFLARE_R2_FREE_STORAGE_BYTES = 10_000_000_000;
 export const CLOUDFLARE_R2_SAFE_CAP_BYTES = 9_500_000_000;
 export const CLOUDFLARE_R2_FREE_CLASS_A_OPS = 1_000_000;
 export const CLOUDFLARE_R2_FREE_CLASS_B_OPS = 10_000_000;
+export const GOOGLE_DRIVE_FREE_STORAGE_BYTES = 15_000_000_000;
+export const GOOGLE_DRIVE_SAFE_CAP_BYTES = 14_000_000_000;
 export const DECIMAL_GB_BYTES = 1_000_000_000;
 
 export const DEFAULT_R2_FREE_QUOTA_POLICY: RemoteQuotaPolicy = {
   preset: "r2-free",
   maxBytes: CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  warnPercent: 80,
+  onExceed: "rotate",
+  rotate: {
+    compactBundles: true,
+    keepRecentBundles: 2,
+    pruneOrphanBlobs: true,
+    evictOldestBlobs: false,
+    targetPercent: 80,
+  },
+};
+
+export const DEFAULT_GDRIVE_FREE_QUOTA_POLICY: RemoteQuotaPolicy = {
+  preset: "gdrive-free",
+  maxBytes: GOOGLE_DRIVE_SAFE_CAP_BYTES,
   warnPercent: 80,
   onExceed: "rotate",
   rotate: {
@@ -64,10 +80,12 @@ export function isQuotaSupportedRemote(
   return (
     remote.providerHint === "r2" ||
     remote.providerHint === "cf-r2" ||
+    remote.providerHint === "gdrive" ||
     remote.providerHint === "s3" ||
     remote.providerHint === "webdav" ||
     remote.providerHint === "rclone" ||
     remote.kind === "cf-r2" ||
+    remote.kind === "gdrive" ||
     remote.kind === "s3" ||
     remote.kind === "webdav" ||
     remote.kind === "rclone"
@@ -83,6 +101,16 @@ export function isR2Remote(
     remote.kind === "cf-r2" ||
     /^r2:\/\//i.test(remote.url) ||
     /^cf-r2:\/\//i.test(remote.url)
+  );
+}
+
+export function isGdriveRemote(
+  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
+): boolean {
+  return (
+    remote.providerHint === "gdrive" ||
+    remote.kind === "gdrive" ||
+    /^gdrive:\/\//i.test(remote.url)
   );
 }
 
@@ -158,24 +186,35 @@ export interface QuotaEditorDraft {
 
 export function quotaPolicyToDraft(
   policy: RemoteQuotaPolicy | undefined | null,
-  defaultToR2Preset = false,
+  defaultFreePreset: boolean | "r2-free" | "gdrive-free" = false,
 ): QuotaEditorDraft {
   const p = policy ?? {};
+  const fallbackPreset: RemoteQuotaPreset | null =
+    defaultFreePreset === true
+      ? "r2-free"
+      : defaultFreePreset === false
+        ? null
+        : defaultFreePreset;
+
   const preset: RemoteQuotaPreset =
-    p.preset === "r2-free" || p.preset === "custom" || p.preset === "unlimited"
+    p.preset === "r2-free" ||
+    p.preset === "gdrive-free" ||
+    p.preset === "custom" ||
+    p.preset === "unlimited"
       ? p.preset
       : typeof p.maxBytes === "number" && p.maxBytes > 0
-        ? p.maxBytes === CLOUDFLARE_R2_SAFE_CAP_BYTES && defaultToR2Preset
+        ? p.maxBytes === CLOUDFLARE_R2_SAFE_CAP_BYTES && fallbackPreset === "r2-free"
           ? "r2-free"
-          : "custom"
-        : defaultToR2Preset
-          ? "r2-free"
-          : "unlimited";
+          : p.maxBytes === GOOGLE_DRIVE_SAFE_CAP_BYTES && fallbackPreset === "gdrive-free"
+            ? "gdrive-free"
+            : "custom"
+        : fallbackPreset ?? "unlimited";
 
+  const defaultGb = fallbackPreset === "gdrive-free" || preset === "gdrive-free" ? 14 : 9.5;
   const customGbNum =
     typeof p.maxBytes === "number" && p.maxBytes > 0
       ? p.maxBytes / DECIMAL_GB_BYTES
-      : 9.5;
+      : defaultGb;
 
   const r = p.rotate ?? {};
   return {
@@ -197,6 +236,8 @@ export function draftToQuotaPolicy(draft: QuotaEditorDraft): RemoteQuotaPolicy {
   let maxBytes: number | null;
   if (draft.preset === "r2-free") {
     maxBytes = CLOUDFLARE_R2_SAFE_CAP_BYTES;
+  } else if (draft.preset === "gdrive-free") {
+    maxBytes = GOOGLE_DRIVE_SAFE_CAP_BYTES;
   } else if (draft.preset === "custom") {
     const parsedGb = Number(draft.customGb);
     const safeGb = Number.isFinite(parsedGb) && parsedGb > 0 ? parsedGb : 9.5;

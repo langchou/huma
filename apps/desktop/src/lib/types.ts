@@ -42,15 +42,17 @@ export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "upd
 export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
 export type DirectoryAccessStatus = "readable" | "permission_denied" | "not_found";
 export type FullDiskAccessState = "granted" | "not_granted" | "not_applicable";
-export type RemoteKind = "cf-r2" | "s3" | "webdav" | "git" | "rclone";
+export type RemoteKind = "cf-r2" | "gdrive" | "s3" | "webdav" | "git" | "rclone";
 export type RemoteProvider =
   | "r2"
   | "cf-r2"
+  | "gdrive"
   | "s3"
   | "webdav"
   | "git-remote"
   | "local-folder"
   | "rclone";
+export type RemoteProviderPreset = RemoteProvider;
 
 export interface IpcError {
   code: string;
@@ -120,7 +122,7 @@ export interface HarnessConfigEntry {
   detectedAt?: string;
 }
 
-export type RemoteQuotaPreset = "r2-free" | "custom" | "unlimited";
+export type RemoteQuotaPreset = "r2-free" | "gdrive-free" | "custom" | "unlimited";
 export type RemoteQuotaExceedAction = "rotate" | "block" | "warn";
 
 export interface RemoteRotatePolicy {
@@ -140,14 +142,19 @@ export interface RemoteQuotaPolicy {
   rotate?: RemoteRotatePolicy;
 }
 
+export type FreeTierProvider = "cloudflare-r2" | "google-drive";
+
 export interface RemoteFreeTierInfo {
-  provider: string;
+  provider: FreeTierProvider;
   storageLimitBytes: number;
   safeRecommendedCapBytes: number;
-  classALimitMonthly: number;
-  classBLimitMonthly: number;
+  classALimitMonthly?: number;
+  classBLimitMonthly?: number;
   usagePercent: number;
 }
+
+export type FreeTierStatus = RemoteFreeTierInfo;
+export type CloudflareR2FreeTierStatus = RemoteFreeTierInfo;
 
 export interface RemoteQuotaReport {
   remoteName: string;
@@ -811,11 +818,19 @@ export interface UpsertRemoteRequest {
   username?: string;
   password?: string;
   bearerToken?: string;
+  clientId?: string;
+  clientSecret?: string;
+  refreshToken?: string;
+  accessToken?: string;
+  accountEmail?: string;
+  rootFolderId?: string;
   encryptionPassphrase?: string;
   clearEncryption?: boolean;
   initLocalBareRepo?: boolean;
   quota?: RemoteQuotaPolicy;
 }
+
+export type UpsertRemoteInput = UpsertRemoteRequest;
 
 export interface VerifyRemoteResult {
   remote: string;
@@ -836,6 +851,25 @@ export interface MountCloudflareResult {
   bucketCreated: boolean;
   authenticatedViaBrowser: boolean;
   remote: ConfiguredRemote;
+}
+
+export interface MountGoogleDriveOauthInput {
+  remoteName?: string;
+  folder?: string;
+  appData?: boolean;
+  clientId?: string;
+  clientSecret?: string;
+  relogin?: boolean;
+  passphrase?: string;
+  applyFreeTierCap?: boolean;
+}
+
+export interface MountGoogleDriveOauthResponse {
+  remote: ConfiguredRemote;
+  folder: string;
+  accountEmail?: string;
+  authenticatedViaBrowser: boolean;
+  message: string;
 }
 
 export interface ToolAvailability {

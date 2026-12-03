@@ -3,10 +3,14 @@ import { humaApi } from "../ipc.ts";
 import {
   CLOUDFLARE_R2_FREE_STORAGE_BYTES,
   CLOUDFLARE_R2_SAFE_CAP_BYTES,
+  DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
   DEFAULT_R2_FREE_QUOTA_POLICY,
   draftToQuotaPolicy,
   formatQuotaBytes,
   getQuotaMeterSummary,
+  GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+  GOOGLE_DRIVE_SAFE_CAP_BYTES,
+  isGdriveRemote,
   isQuotaSupportedRemote,
   isR2Remote,
   quotaPolicyToDraft,
@@ -72,6 +76,7 @@ describe("remote provider capability detection", () => {
   test("identifies object-store remotes eligible for quota & rotation", () => {
     expect(isQuotaSupportedRemote({ kind: "s3", providerHint: "r2" })).toBe(true);
     expect(isQuotaSupportedRemote({ kind: "cf-r2", providerHint: "cf-r2" })).toBe(true);
+    expect(isQuotaSupportedRemote({ kind: "gdrive", providerHint: "gdrive" })).toBe(true);
     expect(isQuotaSupportedRemote({ kind: "s3", providerHint: "s3" })).toBe(true);
     expect(isQuotaSupportedRemote({ kind: "webdav", providerHint: "webdav" })).toBe(true);
     expect(isQuotaSupportedRemote({ kind: "git", providerHint: "git-remote" })).toBe(false);
@@ -79,10 +84,14 @@ describe("remote provider capability detection", () => {
     expect(isQuotaSupportedRemote({ kind: "rclone", providerHint: "rclone" })).toBe(true);
   });
 
-  test("identifies Cloudflare R2 remotes by provider, kind, or URL scheme", () => {
+  test("identifies Cloudflare R2 and Google Drive remotes by provider, kind, or URL scheme", () => {
     expect(isR2Remote({ kind: "s3", providerHint: "r2", url: "r2://bucket/main" })).toBe(true);
     expect(isR2Remote({ kind: "cf-r2", providerHint: "cf-r2", url: "cf-r2://bucket" })).toBe(true);
     expect(isR2Remote({ kind: "s3", providerHint: "s3", url: "s3://aws-bucket/main" })).toBe(false);
+
+    expect(isGdriveRemote({ kind: "gdrive", providerHint: "gdrive", url: "gdrive://HumaSync" })).toBe(true);
+    expect(isGdriveRemote({ kind: "gdrive", providerHint: "gdrive", url: "gdrive://appDataFolder" })).toBe(true);
+    expect(isGdriveRemote({ kind: "s3", providerHint: "r2", url: "r2://bucket" })).toBe(false);
   });
 });
 
@@ -180,6 +189,29 @@ describe("quota editor draft conversion & clamping", () => {
     });
     expect(unlimitedPolicy.maxBytes).toBeNull();
     expect(unlimitedPolicy.rotate?.maxAgeDays).toBeNull();
+
+    const gdriveDraft = quotaPolicyToDraft(undefined, "gdrive-free");
+    expect(gdriveDraft.preset).toBe("gdrive-free");
+    expect(gdriveDraft.customGb).toBe("14");
+    expect(draftToQuotaPolicy(gdriveDraft).maxBytes).toBe(GOOGLE_DRIVE_SAFE_CAP_BYTES);
+
+    const gdriveSummary = getQuotaMeterSummary(
+      makeReport({
+        remoteUrl: "gdrive://HumaSync",
+        kind: "gdrive",
+        totalUsedBytes: 1_400_000_000,
+        freeTier: {
+          provider: "google-drive",
+          storageLimitBytes: GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+          safeRecommendedCapBytes: GOOGLE_DRIVE_SAFE_CAP_BYTES,
+          usagePercent: 9.33,
+        },
+        policy: DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
+        capUsagePercent: 10,
+      }),
+    );
+    expect(gdriveSummary.capBytes).toBe(GOOGLE_DRIVE_SAFE_CAP_BYTES);
+    expect(gdriveSummary.compactLabel).toBe("1.4 GB / 14 GB");
   });
 });
 
