@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
+import { AgentIcon } from "../components/AgentIcon.tsx";
+import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
   IconAlert,
   IconArrowUpRight,
@@ -7,6 +9,7 @@ import {
   IconCopy,
   IconSearch,
 } from "../components/Icons.tsx";
+import { filterDetectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
 import {
   formatBytes,
   formatRelativeTime,
@@ -61,10 +64,28 @@ const CROSS_IMPORT_TARGETS: HarnessType[] = [
   "antigravity",
   "claude-code",
   "codex",
+  "opencode",
+  "cursor",
   "pi",
   "agy-cli",
   "kimi",
+  "cline",
+  "droid",
+  "qoder",
+  "codebuddy",
+  "workbuddy",
 ];
+
+function formatSessionProjectLabel(projectName: string): string {
+  const shortened = shortenHomePath(projectName);
+  // If a session's project name is still a multi-segment path, display the concise folder name
+  if (shortened.includes("/") || shortened.includes("\\")) {
+    const trimmed = shortened.replace(/[\\/]+$/, "");
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || shortened;
+  }
+  return shortened;
+}
 
 type DetailTab = "merges" | "overview" | "restore";
 type RestoreMode = "native" | "handoff" | "cross";
@@ -167,25 +188,10 @@ export function SessionsView({
     return map;
   }, [allRows]);
 
-  const visibleHarnesses = useMemo(() => {
-    const detectedIds = new Set(harnesses.filter((h) => h.detected).map((h) => h.harness));
-    for (const row of allRows) detectedIds.add(row.harness);
-    const ordered = harnesses.filter((h) => detectedIds.has(h.harness));
-    const known = new Set(ordered.map((h) => h.harness));
-    for (const id of detectedIds) {
-      if (!known.has(id)) {
-        const meta = getHarnessMeta(id);
-        ordered.push({
-          harness: id,
-          displayName: meta.displayName,
-          detected: true,
-          enabled: true,
-          dataDir: null,
-        });
-      }
-    }
-    return ordered;
-  }, [harnesses, allRows]);
+  const visibleHarnesses = useMemo(
+    () => filterDetectedAgents(harnesses, countsByAgent),
+    [harnesses, countsByAgent],
+  );
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -351,59 +357,30 @@ export function SessionsView({
 
   return (
     <div className="sessions-layout">
-      {/* Top Horizontal Agent Filter Pills + Search + Sync-State Filter */}
+      {/* Calm Single-Row Filter Toolbar (Search + Custom AgentSelect + Sync State — ZERO horizontal scroll) */}
       <div className="sessions-toolbar">
-        <div className="agent-filter-row chrome">
-          <button
-            type="button"
-            className={`agent-pill ${selectedAgent === "all" ? "active" : ""}`}
-            onClick={() => onSelectAgent("all")}
-          >
-            <span>{tr.sessions.allAgents}</span>
-            <span className="tabular" style={{ opacity: 0.78 }}>
-              {allRows.length}
-            </span>
-          </button>
-
-          {visibleHarnesses.map((agent) => {
-            const vis = getHarnessMeta(agent.harness);
-            const active = selectedAgent === agent.harness;
-            const cnt = countsByAgent[agent.harness] ?? 0;
-            return (
-              <button
-                key={agent.harness}
-                type="button"
-                className={`agent-pill ${active ? "active" : ""}`}
-                onClick={() => onSelectAgent(agent.harness)}
-              >
-                <span
-                  className="status-dot"
-                  style={{
-                    width: 6,
-                    height: 6,
-                    background: active ? "currentColor" : vis.color,
-                  }}
-                />
-                <span>{agent.displayName || vis.displayName}</span>
-                <span className="tabular" style={{ opacity: 0.78 }}>
-                  {cnt}
-                </span>
-              </button>
-            );
-          })}
+        <div className="search-wrap sessions-search-wrap">
+          <IconSearch size={13} />
+          <input
+            type="text"
+            className="input input-sm"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={tr.sessions.searchPlaceholder}
+          />
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-          <div className="search-wrap" style={{ width: 220 }}>
-            <IconSearch size={13} />
-            <input
-              type="text"
-              className="input input-sm"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={tr.sessions.searchPlaceholder}
-            />
-          </div>
+        <div className="sessions-toolbar-filters">
+          <AgentSelect
+            value={selectedAgent}
+            agents={visibleHarnesses}
+            countsByAgent={countsByAgent}
+            totalCount={allRows.length}
+            allLabel={tr.sessions.allAgents}
+            ariaLabel={tr.sessions.filterByAgent}
+            onChange={onSelectAgent}
+          />
+
           <select
             className="select select-sm"
             value={stateFilter}
@@ -429,6 +406,8 @@ export function SessionsView({
             filtered.map((row) => {
               const vis = getHarnessMeta(row.harness);
               const selected = currentRow?.key === row.key;
+              const projectLabel = formatSessionProjectLabel(row.projectName);
+              const projectTip = shortenHomePath(row.projectName);
               return (
                 <button
                   key={row.key}
@@ -468,14 +447,15 @@ export function SessionsView({
                     }}
                   >
                     <span className="tag-chip">
-                      <span
-                        className="status-dot"
-                        style={{ width: 6, height: 6, background: vis.color }}
-                      />
+                      <AgentIcon harness={row.harness} variant="bare" size={13} />
                       <span>{vis.displayName}</span>
                     </span>
-                    <span className="mono" style={{ color: "var(--muted)" }}>
-                      {row.projectName}
+                    <span
+                      className="mono truncate"
+                      title={projectTip !== projectLabel ? projectTip : undefined}
+                      style={{ color: "var(--muted)", maxWidth: 160 }}
+                    >
+                      {projectLabel}
                     </span>
                     <span className="tabular" style={{ color: "var(--muted)" }}>
                       · {row.turnsCount} {tr.sessions.turnsUnit}
@@ -540,21 +520,15 @@ export function SessionsView({
                     }}
                   >
                     <span className="tag-chip">
-                      <span
-                        className="status-dot"
-                        style={{
-                          width: 6,
-                          height: 6,
-                          background: getHarnessMeta(currentRow.harness).color,
-                        }}
-                      />
+                      <AgentIcon harness={currentRow.harness} variant="bare" size={14} />
                       <span>{getHarnessMeta(currentRow.harness).displayName}</span>
                     </span>
                     <span
-                      className="mono selectable"
-                      style={{ fontSize: 11.5, color: "var(--muted)" }}
+                      className="mono selectable truncate"
+                      title={shortenHomePath(currentRow.projectName)}
+                      style={{ fontSize: 11.5, color: "var(--muted)", maxWidth: 320 }}
                     >
-                      {currentRow.projectName} / {currentRow.slug}
+                      {formatSessionProjectLabel(currentRow.projectName)} / {currentRow.slug}
                     </span>
                     {renderStatePill(currentRow.state)}
                   </div>

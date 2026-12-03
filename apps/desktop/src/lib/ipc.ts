@@ -76,16 +76,34 @@ export function isTauriRuntime(): boolean {
   return Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
 }
 
+// Matches CSI (\x1b[... or 8-bit \u009b...), OSC (\x1b]...BEL/ST), and 2-byte ESC sequences
+const ANSI_ESCAPE_RE =
+  // eslint-disable-next-line no-control-regex
+  /(?:\x1b\[[0-9;?]*[ -/]*[@-~]|\u009b[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/g;
+
+/**
+ * Defensively strips ANSI terminal escape sequences (CSI colors, OSC links, cursor codes)
+ * so GUI toasts and inline notices never surface raw `[31m` terminal artifacts.
+ */
+export function stripAnsi(text: string): string {
+  if (!text) return "";
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
 export function formatIpcError(err: unknown): string {
   if (!err) return "Unknown error";
-  if (typeof err === "string") return err;
+  if (typeof err === "string") return stripAnsi(err).trim() || "Unknown error";
   if (typeof err === "object") {
     const e = err as Partial<IpcError> & { message?: string };
     if (e.message) {
-      return e.detail ? `${e.message} (${e.detail})` : e.message;
+      const cleanMessage = stripAnsi(e.message).trim();
+      const cleanDetail = e.detail ? stripAnsi(e.detail).trim() : "";
+      if (cleanMessage && cleanDetail) return `${cleanMessage} (${cleanDetail})`;
+      if (cleanMessage) return cleanMessage;
+      if (cleanDetail) return cleanDetail;
     }
   }
-  return String(err);
+  return stripAnsi(String(err)).trim() || "Unknown error";
 }
 
 // =============================================================================

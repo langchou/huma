@@ -1,12 +1,20 @@
 import { useEffect, useState } from "react";
+import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   HumaBirdMark,
+  IconChevronDown,
+  IconChevronRight,
   IconExternalLink,
   IconFolder,
   IconLock,
   IconShieldCheck,
   IconSync,
 } from "../components/Icons.tsx";
+import {
+  resolveAuditEntryHarness,
+  shortenHomePath,
+  splitCatalogAgents,
+} from "../lib/agent-icons-data.ts";
 import {
   formatBytes,
   formatSpeed,
@@ -37,6 +45,7 @@ interface SettingsViewProps {
   config: HumaConfig | null;
   autostart: AutostartStatus | null;
   harnesses: DetectedHarnessInfo[];
+  sessionCountsByHarness?: Record<string, number>;
   permissions: PermissionsStatusReport | null;
   checkingPermissions: boolean;
   updateState: DesktopUpdateState | null;
@@ -67,6 +76,7 @@ export function SettingsView({
   config,
   autostart,
   harnesses,
+  sessionCountsByHarness = {},
   permissions,
   checkingPermissions,
   updateState,
@@ -99,6 +109,8 @@ export function SettingsView({
 
   const [daemonLogs, setDaemonLogs] = useState<DaemonLogsResult | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [showOtherAgents, setShowOtherAgents] = useState(false);
+  const [showNotFoundDirs, setShowNotFoundDirs] = useState(false);
 
   useEffect(() => {
     setDeviceName(config?.deviceName ?? "");
@@ -169,6 +181,17 @@ export function SettingsView({
   const isMac = platform === "macos";
   const fdaGranted = permissions?.fullDiskAccess === "granted";
   const dirAudit = summarizeDirectoryAudit(permissions?.directories ?? []);
+  const { detected: detectedAgents, otherSupported: otherSupportedAgents } = splitCatalogAgents(
+    harnesses,
+    sessionCountsByHarness,
+  );
+  const activeAuditDirs = (permissions?.directories ?? []).filter(
+    (entry) => entry.status !== "not_found",
+  );
+  const notFoundAuditDirs = (permissions?.directories ?? []).filter(
+    (entry) => entry.status === "not_found",
+  );
+  const displayHumaHome = shortenHomePath(bootstrap?.humaHome ?? "~/.huma", bootstrap?.humaHome);
 
   const currentVersion = updateState?.currentVersion ?? bootstrap?.appVersion ?? "0.3.0";
   const updatePhase = updateState?.phase ?? "idle";
@@ -418,7 +441,7 @@ export function SettingsView({
                     className="mono selectable"
                     style={{ fontSize: 12, color: "var(--muted)" }}
                   >
-                    {bootstrap?.humaHome ?? "~/.huma"}
+                    {displayHumaHome}
                   </span>
                   <button
                     type="button"
@@ -481,46 +504,87 @@ export function SettingsView({
             </div>
 
             <div className="list">
-              {harnesses.map((agent) => {
-                const vis = getHarnessMeta(agent.harness);
-                return (
-                  <label
-                    key={agent.harness}
-                    className="list-row"
-                    style={{ cursor: "pointer" }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <span
-                        className="status-dot"
-                        style={{ background: agent.detected ? vis.color : "var(--line)" }}
+              {detectedAgents.length === 0 ? (
+                <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                  {tr.settings.noDetectedAgents}
+                </div>
+              ) : (
+                detectedAgents.map((agent) => {
+                  const vis = getHarnessMeta(agent.harness);
+                  const pathTip = agent.dataDir
+                    ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                    : undefined;
+                  return (
+                    <label
+                      key={agent.harness}
+                      className="list-row agent-row-compact"
+                      title={pathTip}
+                      style={{ cursor: "pointer" }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <AgentIcon harness={agent.harness} variant="badge" />
+                        <span className="truncate" style={{ fontWeight: 540 }}>
+                          {agent.displayName || vis.displayName}
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        className="toggle-check"
+                        checked={agent.enabled}
+                        onChange={(e) => void onToggleHarness(agent.harness, e.target.checked)}
                       />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                          <span style={{ fontWeight: 540 }}>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            {otherSupportedAgents.length > 0 && (
+              <div className="list">
+                <button
+                  type="button"
+                  className="list-row list-row-btn disclosure-row chrome"
+                  aria-expanded={showOtherAgents}
+                  onClick={() => setShowOtherAgents((prev) => !prev)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                    {showOtherAgents ? (
+                      <IconChevronDown size={12} />
+                    ) : (
+                      <IconChevronRight size={12} />
+                    )}
+                    <span className="tabular">
+                      {showOtherAgents
+                        ? tr.settings.hideOtherSupportedAgents(otherSupportedAgents.length)
+                        : tr.settings.showOtherSupportedAgents(otherSupportedAgents.length)}
+                    </span>
+                  </span>
+                </button>
+
+                {showOtherAgents &&
+                  otherSupportedAgents.map((agent) => {
+                    const vis = getHarnessMeta(agent.harness);
+                    const pathTip = agent.dataDir
+                      ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                      : undefined;
+                    return (
+                      <div
+                        key={agent.harness}
+                        className="list-row agent-row-compact disclosure-item"
+                        title={pathTip}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                          <AgentIcon harness={agent.harness} variant="badge" />
+                          <span className="truncate" style={{ fontWeight: 500, color: "var(--fg-2)" }}>
                             {agent.displayName || vis.displayName}
                           </span>
-                          <span className={`pill ${agent.detected ? "pill-green" : ""}`}>
-                            {agent.detected ? tr.overview.detected : tr.overview.notDetected}
-                          </span>
                         </div>
-                        <div
-                          className="mono truncate"
-                          style={{ fontSize: 11.5, color: "var(--muted)" }}
-                        >
-                          {agent.dataDir ?? "—"}
-                        </div>
+                        <span className="pill">{tr.overview.notDetected}</span>
                       </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      className="toggle-check"
-                      checked={agent.enabled}
-                      onChange={(e) => void onToggleHarness(agent.harness, e.target.checked)}
-                    />
-                  </label>
-                );
-              })}
-            </div>
+                    );
+                  })}
+              </div>
+            )}
 
             <div className="list">
               <div className="list-row" style={{ flexWrap: "wrap" }}>
@@ -642,7 +706,7 @@ export function SettingsView({
                       {tr.permissions.auditSummary(
                         dirAudit.readable,
                         dirAudit.denied,
-                        dirAudit.notFound,
+                        showNotFoundDirs ? dirAudit.notFound : 0,
                       )}
                     </span>
                   )}
@@ -662,39 +726,94 @@ export function SettingsView({
                   <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
                     {tr.permissions.auditChecking}
                   </div>
-                ) : permissions.directories.length === 0 ? (
+                ) : activeAuditDirs.length === 0 && notFoundAuditDirs.length === 0 ? (
                   <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
                     {tr.permissions.auditEmpty}
                   </div>
                 ) : (
-                  permissions.directories.map((entry) => (
-                    <div key={entry.id} className="list-row" style={{ flexWrap: "wrap" }}>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontWeight: 540 }}>{entry.label}</div>
-                        <div
-                          className="mono selectable truncate"
-                          style={{ fontSize: 11.5, color: "var(--muted)" }}
-                        >
-                          {entry.path}
+                  <>
+                    {(showNotFoundDirs
+                      ? [...activeAuditDirs, ...notFoundAuditDirs]
+                      : activeAuditDirs
+                    ).map((entry) => {
+                      const iconTarget = resolveAuditEntryHarness(entry.id, entry.label);
+                      const shortPath = shortenHomePath(entry.path, bootstrap?.humaHome);
+                      return (
+                        <div key={entry.id} className="list-row" style={{ flexWrap: "wrap" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
+                            <span
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                width: 20,
+                                height: 20,
+                                flexShrink: 0,
+                                color: "var(--fg-2)",
+                              }}
+                              aria-hidden="true"
+                            >
+                              {iconTarget === "huma" ? (
+                                <span className="huma-brand-tile huma-brand-tile-sm" aria-hidden="true">
+                                  <HumaBirdMark size={13} />
+                                </span>
+                              ) : iconTarget ? (
+                                <AgentIcon harness={iconTarget} variant="bare" size={15} />
+                              ) : (
+                                <IconFolder size={14} />
+                              )}
+                            </span>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontWeight: 540 }}>{entry.label}</div>
+                              <div
+                                className="mono selectable truncate"
+                                style={{ fontSize: 11.5, color: "var(--muted)" }}
+                              >
+                                {shortPath}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className={`pill ${
+                              entry.status === "readable"
+                                ? "pill-green"
+                                : entry.status === "permission_denied"
+                                  ? "pill-amber"
+                                  : ""
+                            }`}
+                          >
+                            {entry.status === "readable"
+                              ? tr.permissions.statusReadable
+                              : entry.status === "permission_denied"
+                                ? tr.permissions.statusDenied
+                                : tr.permissions.statusNotFound}
+                          </span>
                         </div>
-                      </div>
-                      <span
-                        className={`pill ${
-                          entry.status === "readable"
-                            ? "pill-green"
-                            : entry.status === "permission_denied"
-                              ? "pill-amber"
-                              : ""
-                        }`}
+                      );
+                    })}
+
+                    {notFoundAuditDirs.length > 0 && (
+                      <button
+                        type="button"
+                        className="list-row list-row-btn disclosure-row chrome"
+                        aria-expanded={showNotFoundDirs}
+                        onClick={() => setShowNotFoundDirs((prev) => !prev)}
                       >
-                        {entry.status === "readable"
-                          ? tr.permissions.statusReadable
-                          : entry.status === "permission_denied"
-                            ? tr.permissions.statusDenied
-                            : tr.permissions.statusNotFound}
-                      </span>
-                    </div>
-                  ))
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                          {showNotFoundDirs ? (
+                            <IconChevronDown size={12} />
+                          ) : (
+                            <IconChevronRight size={12} />
+                          )}
+                          <span className="tabular">
+                            {showNotFoundDirs
+                              ? tr.permissions.hideNotFoundDirs(notFoundAuditDirs.length)
+                              : tr.permissions.showNotFoundDirs(notFoundAuditDirs.length)}
+                          </span>
+                        </span>
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -754,19 +873,8 @@ export function SettingsView({
           <div className="list">
             <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <div
-                  style={{
-                    width: 40,
-                    height: 40,
-                    borderRadius: 10,
-                    background: "var(--pill)",
-                    border: "1px solid var(--line)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <HumaBirdMark size={22} />
+                <div className="huma-brand-tile huma-brand-tile-lg" aria-hidden="true">
+                  <HumaBirdMark size={24} />
                 </div>
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600 }}>

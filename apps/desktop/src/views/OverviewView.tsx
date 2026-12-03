@@ -1,3 +1,4 @@
+import { AgentIcon } from "../components/AgentIcon.tsx";
 import { getDaemonIndicator } from "../components/Sidebar.tsx";
 import {
   IconArrowUpRight,
@@ -7,11 +8,13 @@ import {
   IconSync,
   IconX,
 } from "../components/Icons.tsx";
+import { filterDetectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
 import {
   formatRelativeTime,
   getHarnessMeta,
   type TranslationBundle,
 } from "../lib/i18n.ts";
+import { stripAnsi } from "../lib/ipc.ts";
 import { getQuotaMeterSummary } from "../lib/quota-helpers.ts";
 import type {
   AppBootstrap,
@@ -103,7 +106,10 @@ export function OverviewView({
       ? getQuotaMeterSummary(defaultRemoteQuota)
       : null;
 
-  const detectedCount = harnesses.filter((h) => h.detected).length;
+  const visibleAgents = filterDetectedAgents(harnesses, sessionCountsByHarness);
+  const cleanDaemonError = daemon?.state?.lastError
+    ? stripAnsi(daemon.state.lastError).trim()
+    : "";
 
   return (
     <div className="page-scroll">
@@ -184,9 +190,9 @@ export function OverviewView({
                       · {pendingCommits} {tr.daemon.pendingCommits}
                     </span>
                   )}
-                  {daemon?.state?.lastError && (
+                  {cleanDaemonError && (
                     <span style={{ color: "var(--red)", marginLeft: 6 }}>
-                      · {daemon.state.lastError}
+                      · {cleanDaemonError}
                     </span>
                   )}
                 </div>
@@ -290,66 +296,61 @@ export function OverviewView({
           <section>
             <div className="section-bar">
               <h2 className="section-label tabular">
-                {tr.overview.agentsHeading} ({detectedCount}/{harnesses.length})
+                {tr.overview.agentsHeading} ({visibleAgents.length})
               </h2>
               <span className="section-hint">{tr.overview.agentsSub}</span>
             </div>
             <div className="list">
-              {harnesses.map((agent) => {
-                const vis = getHarnessMeta(agent.harness);
-                const count = sessionCountsByHarness[agent.harness] ?? 0;
-                return (
-                  <button
-                    key={agent.harness}
-                    type="button"
-                    className="list-row list-row-btn"
-                    onClick={() => onOpenAgentSessions(agent.harness)}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <span
-                        className="status-dot"
-                        style={{
-                          background: agent.detected ? vis.color : "var(--line)",
-                        }}
-                      />
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 13, fontWeight: 540 }} className="truncate">
-                          {agent.displayName || vis.displayName}
-                        </div>
-                        <div
-                          className="mono truncate"
-                          style={{ fontSize: 11.5, color: "var(--muted)" }}
-                        >
-                          {agent.dataDir ?? "—"}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      className="tabular"
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        flexShrink: 0,
-                      }}
+              {visibleAgents.length === 0 ? (
+                <div className="empty-state">
+                  <div className="empty-state-title">{tr.overview.noDetectedAgentsTitle}</div>
+                  <div className="empty-state-desc">{tr.overview.noDetectedAgentsDesc}</div>
+                </div>
+              ) : (
+                visibleAgents.map((agent) => {
+                  const vis = getHarnessMeta(agent.harness);
+                  const count = sessionCountsByHarness[agent.harness] ?? 0;
+                  const pathTip = agent.dataDir
+                    ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                    : undefined;
+                  return (
+                    <button
+                      key={agent.harness}
+                      type="button"
+                      className="list-row list-row-btn agent-row-compact"
+                      title={pathTip}
+                      onClick={() => onOpenAgentSessions(agent.harness)}
                     >
-                      {agent.detected ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <AgentIcon harness={agent.harness} variant="badge" />
+                        <span
+                          className="truncate"
+                          style={{ fontSize: 13, fontWeight: 540, color: "var(--fg)" }}
+                        >
+                          {agent.displayName || vis.displayName}
+                        </span>
+                      </div>
+
+                      <div
+                        className="tabular"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8,
+                          flexShrink: 0,
+                        }}
+                      >
                         <span style={{ fontSize: 12, fontWeight: 520, color: "var(--fg-2)" }}>
                           {count} {tr.overview.sessionsUnit}
                         </span>
-                      ) : (
-                        <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                          {tr.overview.notDetected}
+                        <span style={{ color: "var(--muted)", display: "inline-flex" }}>
+                          <IconArrowUpRight size={13} />
                         </span>
-                      )}
-                      <span style={{ color: "var(--muted)", display: "inline-flex" }}>
-                        <IconArrowUpRight size={13} />
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
             </div>
           </section>
 

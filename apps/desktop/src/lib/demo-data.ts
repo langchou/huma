@@ -135,9 +135,11 @@ export function createDemoStore(): DemoStore {
     { harness: "codex", displayName: "Codex", detected: true, enabled: true, dataDir: "~/.codex/sessions" },
     { harness: "pi", displayName: "Pi", detected: true, enabled: true, dataDir: "~/.pi/agent/sessions" },
     { harness: "agy-cli", displayName: "agy-cli", detected: true, enabled: true, dataDir: "~/.gemini/antigravity-cli" },
-    { harness: "kimi", displayName: "Kimi", detected: true, enabled: true, dataDir: "~/.kimi/sessions" },
-    { harness: "zcode", displayName: "ZCode", detected: false, enabled: true, dataDir: "~/.zcode/sessions" },
-    { harness: "workbuddy", displayName: "WorkBuddy", detected: false, enabled: false, dataDir: "~/.workbuddy/sessions" },
+    { harness: "kimi", displayName: "Kimi Code", detected: true, enabled: true, dataDir: "~/.kimi-code/sessions" },
+    { harness: "cursor", displayName: "Cursor", detected: false, enabled: false, dataDir: "~/.cursor/chats" },
+    { harness: "opencode", displayName: "OpenCode", detected: false, enabled: false, dataDir: "~/.local/share/opencode" },
+    { harness: "zcode", displayName: "ZCode", detected: false, enabled: false, dataDir: "~/.zcode/cli/db" },
+    { harness: "workbuddy", displayName: "WorkBuddy", detected: false, enabled: false, dataDir: "~/.workbuddy/projects" },
   ];
 
   const remotes: ConfiguredRemote[] = [

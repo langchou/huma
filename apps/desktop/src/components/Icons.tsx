@@ -304,3 +304,29 @@ export function IconSliders({ size = 13, ...rest }: IconProps) {
     </svg>
   );
 }
+
+export function IconChevronDown({ size = 12, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="6 9 12 15 18 9" />
+    </svg>
+  );
+}
+
+export function IconChevronRight({ size = 12, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="9 6 15 12 9 18" />
+    </svg>
+  );
+}
+
+export function IconLayers({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polygon points="12 2 2 7 12 12 22 7 12 2" />
+      <polyline points="2 12 12 17 22 12" />
+      <polyline points="2 17 12 22 22 17" />
+    </svg>
+  );
+}

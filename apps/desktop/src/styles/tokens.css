@@ -47,6 +47,28 @@
   --c6: #8b5cf6;
   --c7: #64748b;
 
+  /* Harmonized Agent Identity Tokens (Light — >=4.5:1 on #ffffff and own soft fill) */
+  --agent-indigo-fg: #4338ca;
+  --agent-indigo-soft: #eef0fe;
+  --agent-terracotta-fg: #a8431e;
+  --agent-terracotta-soft: #fcf2ed;
+  --agent-emerald-fg: #127044;
+  --agent-emerald-soft: #ebf7f0;
+  --agent-blue-fg: #1d5bbf;
+  --agent-blue-soft: #edf3fc;
+  --agent-violet-fg: #6938c7;
+  --agent-violet-soft: #f3eefe;
+  --agent-amber-fg: #9c5008;
+  --agent-amber-soft: #fbf2e5;
+  --agent-teal-fg: #0f7173;
+  --agent-teal-soft: #eaf6f6;
+  --agent-sky-fg: #0f628f;
+  --agent-sky-soft: #ebf4fa;
+  --agent-rose-fg: #b52b59;
+  --agent-rose-soft: #fbeef3;
+  --agent-slate-fg: #373944;
+  --agent-slate-soft: #eff0f4;
+
   /* Elevation */
   --shadow: 0 16px 44px rgba(20, 22, 30, 0.16), 0 2px 8px rgba(20, 22, 30, 0.06),
     0 0 0 0.5px rgba(20, 22, 30, 0.1);
@@ -101,6 +123,28 @@
   --amber: #f2b544;
   --amber-soft: #3f3220;
 
+  /* Harmonized Agent Identity Tokens (Dark — >=4.5:1 on #232327 and own soft fill) */
+  --agent-indigo-fg: #a5b4fc;
+  --agent-indigo-soft: #2b2d47;
+  --agent-terracotta-fg: #eca07f;
+  --agent-terracotta-soft: #3c2924;
+  --agent-emerald-fg: #6fd99b;
+  --agent-emerald-soft: #1e372a;
+  --agent-blue-fg: #82b4f8;
+  --agent-blue-soft: #212f46;
+  --agent-violet-fg: #bfa4fa;
+  --agent-violet-soft: #32294a;
+  --agent-amber-fg: #e8b25a;
+  --agent-amber-soft: #3b301f;
+  --agent-teal-fg: #67d1cf;
+  --agent-teal-soft: #1d3638;
+  --agent-sky-fg: #76c2ec;
+  --agent-sky-soft: #1f3340;
+  --agent-rose-fg: #f092b0;
+  --agent-rose-soft: #3e2531;
+  --agent-slate-fg: #c8cad4;
+  --agent-slate-soft: #303138;
+
   /* Elevation */
   --shadow: 0 16px 44px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3),
     0 0 0 0.5px rgba(255, 255, 255, 0.1);
@@ -143,6 +187,27 @@
     --red-soft: #45272a;
     --amber: #f2b544;
     --amber-soft: #3f3220;
+
+    --agent-indigo-fg: #a5b4fc;
+    --agent-indigo-soft: #2b2d47;
+    --agent-terracotta-fg: #eca07f;
+    --agent-terracotta-soft: #3c2924;
+    --agent-emerald-fg: #6fd99b;
+    --agent-emerald-soft: #1e372a;
+    --agent-blue-fg: #82b4f8;
+    --agent-blue-soft: #212f46;
+    --agent-violet-fg: #bfa4fa;
+    --agent-violet-soft: #32294a;
+    --agent-amber-fg: #e8b25a;
+    --agent-amber-soft: #3b301f;
+    --agent-teal-fg: #67d1cf;
+    --agent-teal-soft: #1d3638;
+    --agent-sky-fg: #76c2ec;
+    --agent-sky-soft: #1f3340;
+    --agent-rose-fg: #f092b0;
+    --agent-rose-soft: #3e2531;
+    --agent-slate-fg: #c8cad4;
+    --agent-slate-soft: #303138;
 
     --shadow: 0 16px 44px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.3),
       0 0 0 0.5px rgba(255, 255, 255, 0.1);

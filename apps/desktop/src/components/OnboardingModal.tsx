@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { AgentIcon } from "./AgentIcon.tsx";
 import {
   HumaBirdMark,
   IconCheck,
@@ -8,6 +9,7 @@ import {
   IconSync,
   IconX,
 } from "./Icons.tsx";
+import { filterDetectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
 import { getHarnessMeta, type TranslationBundle } from "../lib/i18n.ts";
 import type {
   AppBootstrap,
@@ -101,7 +103,8 @@ export function OnboardingModal({
   const platform = permissions?.platform ?? bootstrap?.platform ?? "macos";
   const isMac = platform === "macos";
   const fdaGranted = permissions?.fullDiskAccess === "granted";
-  const humaHome = bootstrap?.humaHome ?? "~/.huma";
+  const humaHomeRaw = bootstrap?.humaHome ?? "~/.huma";
+  const humaHome = shortenHomePath(humaHomeRaw, humaHomeRaw);
   const initialized = Boolean(bootstrap?.initialized);
   const om = tr.onboardingModal;
 
@@ -153,7 +156,7 @@ export function OnboardingModal({
     }
   };
 
-  const detectedCount = harnesses.filter((h) => h.detected).length;
+  const detectedAgents = filterDetectedAgents(harnesses);
 
   return (
     <div
@@ -207,8 +210,8 @@ export function OnboardingModal({
           {step === 1 && (
             <div className="onboarding-step-content">
               <div className="onboarding-hero">
-                <div className="onboarding-mark">
-                  <HumaBirdMark size={24} />
+                <div className="onboarding-mark huma-brand-tile" aria-hidden="true">
+                  <HumaBirdMark size={26} />
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <h2 id="huma-onboarding-title" className="onboarding-title">
@@ -418,54 +421,44 @@ export function OnboardingModal({
                 </button>
               </div>
 
-              {!scanningAgents && harnesses.length > 0 && (
+              {!scanningAgents && detectedAgents.length > 0 && (
                 <div className="tabular" style={{ fontSize: 12, color: "var(--muted)" }}>
-                  {om.detectedSummary(detectedCount, harnesses.length)}
+                  {om.detectedOnlySummary(detectedAgents.length)}
                 </div>
               )}
 
               <div className="onboard-section-list onboard-agent-list">
-                {scanningAgents && harnesses.length === 0 ? (
+                {scanningAgents && detectedAgents.length === 0 ? (
                   <div className="onboard-row" style={{ justifyContent: "center", padding: "22px 14px" }}>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 8, color: "var(--muted)" }}>
                       <IconSync size={13} className="spin" />
                       <span>{om.scanningAgents}</span>
                     </div>
                   </div>
+                ) : detectedAgents.length === 0 ? (
+                  <div className="onboard-row" style={{ justifyContent: "center", padding: "20px 14px", color: "var(--muted)", fontSize: 12 }}>
+                    {om.noDetectedAgents}
+                  </div>
                 ) : (
-                  harnesses.map((agent) => {
+                  detectedAgents.map((agent) => {
                     const vis = getHarnessMeta(agent.harness);
                     const effectiveEnabled =
                       pendingOverrides[agent.harness] ?? agent.enabled;
+                    const pathTip = agent.dataDir
+                      ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                      : undefined;
                     return (
                       <label
                         key={agent.harness}
                         className="onboard-row"
+                        title={pathTip}
                         style={{ cursor: "pointer" }}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
-                          <span
-                            className="status-dot"
-                            style={{
-                              background: agent.detected ? vis.color : "var(--line)",
-                            }}
-                          />
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                              <span className="onboard-row-title">
-                                {agent.displayName || vis.displayName}
-                              </span>
-                              <span className={`pill ${agent.detected ? "pill-green" : ""}`}>
-                                {agent.detected ? tr.overview.detected : tr.overview.notDetected}
-                              </span>
-                            </div>
-                            <div
-                              className="mono truncate"
-                              style={{ fontSize: 11.5, color: "var(--muted)" }}
-                            >
-                              {agent.dataDir ?? "—"}
-                            </div>
-                          </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                          <AgentIcon harness={agent.harness} variant="badge" />
+                          <span className="onboard-row-title truncate">
+                            {agent.displayName || vis.displayName}
+                          </span>
                         </div>
                         <input
                           type="checkbox"

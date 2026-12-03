@@ -1,33 +1,42 @@
+import {
+  AGENT_VISUAL_REGISTRY,
+  ALL_HARNESS_TYPES,
+  getAgentVisual,
+} from "./agent-icons-data.ts";
 import type { HarnessType, Locale, RemoteProvider } from "./types.ts";
 
 export interface HarnessVisualMeta {
   id: HarnessType;
   displayName: string;
   color: string;
+  softColor: string;
 }
 
-export const HARNESS_META: Record<HarnessType, HarnessVisualMeta> = {
-  antigravity: { id: "antigravity", displayName: "Antigravity", color: "var(--c1)" },
-  "claude-code": { id: "claude-code", displayName: "Claude Code", color: "var(--c2)" },
-  codex: { id: "codex", displayName: "Codex", color: "var(--c3)" },
-  pi: { id: "pi", displayName: "Pi", color: "var(--c4)" },
-  "pi-desktop": { id: "pi-desktop", displayName: "Pi Desktop", color: "var(--c4)" },
-  "agy-cli": { id: "agy-cli", displayName: "agy-cli", color: "var(--c5)" },
-  kimi: { id: "kimi", displayName: "Kimi", color: "var(--c6)" },
-  zcode: { id: "zcode", displayName: "ZCode", color: "var(--c7)" },
-  workbuddy: { id: "workbuddy", displayName: "WorkBuddy", color: "var(--c7)" },
-  "gemini-cli": { id: "gemini-cli", displayName: "Gemini CLI", color: "var(--c2)" },
-  manual: { id: "manual", displayName: "Manual", color: "var(--muted)" },
-};
+export const HARNESS_META: Record<HarnessType, HarnessVisualMeta> = Object.fromEntries(
+  ALL_HARNESS_TYPES.map((id) => {
+    const spec = AGENT_VISUAL_REGISTRY[id];
+    return [
+      id,
+      {
+        id,
+        displayName: spec.displayName,
+        color: spec.fgVar,
+        softColor: spec.softVar,
+      },
+    ];
+  }),
+) as Record<HarnessType, HarnessVisualMeta>;
 
 export function getHarnessMeta(harness: string): HarnessVisualMeta {
-  return (
-    HARNESS_META[harness as HarnessType] ?? {
-      id: "manual",
-      displayName: harness,
-      color: "var(--muted)",
-    }
-  );
+  const existing = HARNESS_META[harness as HarnessType];
+  if (existing) return existing;
+  const fallback = getAgentVisual(harness);
+  return {
+    id: fallback.id,
+    displayName: harness || fallback.displayName,
+    color: fallback.fgVar,
+    softColor: fallback.softVar,
+  };
 }
 
 export const TRANSLATIONS = {
@@ -120,6 +129,8 @@ export const TRANSLATIONS = {
       scanningAgents: "正在扫描本机已安装的 Agent 目录…",
       rescanAgents: "重新扫描",
       detectedSummary: (detected: number, total: number) => `已检测到 ${detected} / ${total} 个工具`,
+      detectedOnlySummary: (detected: number) => `已检测到 ${detected} 个已安装的 Agent`,
+      noDetectedAgents: "暂未检测到已安装的 AI 编程工具，完成后仍可在「设置 › Agent 管理」中随时重新扫描。",
       initWillCreate: (home: string) => `完成时将自动初始化本地 Huma 仓库（${home}）`,
       initAlreadyReady: (home: string) => `已检测到现有本地仓库（${home}），原有历史与配置将完整保留`,
       back: "返回",
@@ -148,10 +159,16 @@ export const TRANSLATIONS = {
       auditHeading: "本地目录可读性检查",
       auditSummary: (readable: number, denied: number, notFound: number) =>
         denied > 0
-          ? `${readable} 可读 · ${denied} 无权限 · ${notFound} 未创建`
-          : `${readable} 可读 · ${notFound} 未创建`,
+          ? notFound > 0
+            ? `${readable} 可读 · ${denied} 无权限 · ${notFound} 未创建`
+            : `${readable} 可读 · ${denied} 无权限`
+          : notFound > 0
+            ? `${readable} 可读 · ${notFound} 未创建`
+            : `${readable} 可读`,
       auditChecking: "正在静默检测本地目录可读性…",
       auditEmpty: "暂无可检测的本地目录。",
+      showNotFoundDirs: (count: number) => `查看未创建的目录 (${count})`,
+      hideNotFoundDirs: (count: number) => `收起未创建的目录 (${count})`,
       statusReadable: "可读",
       statusDenied: "无权限（建议授权）",
       statusNotFound: "未创建",
@@ -197,6 +214,8 @@ export const TRANSLATIONS = {
       statsBranch: "当前分支",
       agentsHeading: "已检测的 Agent",
       agentsSub: "点击任意 Agent 筛选其会话与合并记录",
+      noDetectedAgentsTitle: "暂未检测到本地 Agent",
+      noDetectedAgentsDesc: "安装并运行支持的 AI 编程工具后，点击「设置 › Agent 管理 › 重新检测」即可自动接入。",
       detected: "已检测",
       notDetected: "未安装",
       sessionsUnit: "个会话",
@@ -209,6 +228,7 @@ export const TRANSLATIONS = {
     sessions: {
       title: "会话浏览器",
       allAgents: "全部 Agent",
+      filterByAgent: "按 Agent 筛选",
       searchPlaceholder: "搜索会话标题、项目或 slug…",
       stateAll: "全部状态",
       stateSynced: "已同步",
@@ -458,8 +478,11 @@ export const TRANSLATIONS = {
       refreshLog: "刷新日志",
       copyLog: "复制日志",
       noLogs: "暂无守护进程日志输出。",
-      agentsDesc: "控制哪些本地 AI 编程工具纳入 Huma 自动监听与快照范围",
+      agentsDesc: "控制哪些已安装的本地 AI 编程工具纳入 Huma 自动监听与快照范围",
       rescanAgents: "重新检测",
+      noDetectedAgents: "暂未检测到已安装的本地 Agent，点击右上角「重新检测」扫描或展开下方查看完整支持清单。",
+      showOtherSupportedAgents: (count: number) => `查看其他支持的 Agent (${count})`,
+      hideOtherSupportedAgents: (count: number) => `收起其他支持的 Agent (${count})`,
       agySkill: "Antigravity 集成 Skill",
       agySkillDesc: "在 ~/.gemini/config/skills/huma 安装集成指令，便于 Agent 自动调用 Huma",
       agySkillInstall: "安装 / 校验 Skill",
@@ -616,6 +639,8 @@ export const TRANSLATIONS = {
       scanningAgents: "Scanning local agent directories…",
       rescanAgents: "Re-scan",
       detectedSummary: (detected: number, total: number) => `${detected} of ${total} detected`,
+      detectedOnlySummary: (detected: number) => `${detected} installed ${detected === 1 ? "agent" : "agents"} detected`,
+      noDetectedAgents: "No installed AI coding agents detected yet. You can re-scan anytime under Settings › Agents.",
       initWillCreate: (home: string) => `Will initialize local Huma repository (${home}) on finish`,
       initAlreadyReady: (home: string) =>
         `Existing local repository found (${home}) — history and settings will be preserved`,
@@ -648,10 +673,16 @@ export const TRANSLATIONS = {
       auditHeading: "Local Directory Readability Audit",
       auditSummary: (readable: number, denied: number, notFound: number) =>
         denied > 0
-          ? `${readable} readable · ${denied} denied · ${notFound} not created`
-          : `${readable} readable · ${notFound} not created`,
+          ? notFound > 0
+            ? `${readable} readable · ${denied} denied · ${notFound} not created`
+            : `${readable} readable · ${denied} denied`
+          : notFound > 0
+            ? `${readable} readable · ${notFound} not created`
+            : `${readable} readable`,
       auditChecking: "Checking local directory readability…",
       auditEmpty: "No local directories to audit.",
+      showNotFoundDirs: (count: number) => `Show not created directories (${count})`,
+      hideNotFoundDirs: (count: number) => `Hide not created directories (${count})`,
       statusReadable: "Readable",
       statusDenied: "Permission denied",
       statusNotFound: "Not created",
@@ -698,6 +729,8 @@ export const TRANSLATIONS = {
       statsBranch: "Current Branch",
       agentsHeading: "Detected Agents",
       agentsSub: "Select an agent to inspect its sessions and merge timeline",
+      noDetectedAgentsTitle: "No local agents detected",
+      noDetectedAgentsDesc: "Install a supported AI coding tool and run Re-scan under Settings › Agents to start tracking.",
       detected: "Detected",
       notDetected: "Not found",
       sessionsUnit: "sessions",
@@ -710,6 +743,7 @@ export const TRANSLATIONS = {
     sessions: {
       title: "Sessions",
       allAgents: "All Agents",
+      filterByAgent: "Filter by agent",
       searchPlaceholder: "Search session title, project, or slug…",
       stateAll: "All states",
       stateSynced: "Synced",
@@ -966,8 +1000,11 @@ export const TRANSLATIONS = {
       refreshLog: "Refresh",
       copyLog: "Copy Log",
       noLogs: "No daemon log entries yet.",
-      agentsDesc: "Choose which local AI coding tools Huma monitors and captures",
+      agentsDesc: "Choose which installed local AI coding tools Huma monitors and captures",
       rescanAgents: "Re-scan",
+      noDetectedAgents: "No installed local agents detected yet. Click Re-scan above or expand the supported catalog below.",
+      showOtherSupportedAgents: (count: number) => `Show other supported agents (${count})`,
+      hideOtherSupportedAgents: (count: number) => `Hide other supported agents (${count})`,
       agySkill: "Antigravity Integration Skill",
       agySkillDesc: "Installs the Huma skill at ~/.gemini/config/skills/huma for seamless agent usage",
       agySkillInstall: "Install / Verify Skill",
