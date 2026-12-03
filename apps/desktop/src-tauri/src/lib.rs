@@ -248,6 +248,9 @@ pub fn run() {
             commands::verify_remote,
             commands::clear_remote_credentials,
             commands::mount_cloudflare_oauth,
+            commands::get_remote_quota,
+            commands::set_remote_quota,
+            commands::rotate_remote,
             commands::check_tool_availability,
             // Updates
             commands::update_get_state,

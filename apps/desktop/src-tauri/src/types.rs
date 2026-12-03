@@ -359,6 +359,127 @@ pub struct DeleteBranchResponse {
 // 3.5 Remotes / Upload Destinations & E2EE
 // ---------------------------------------------------------------------------
 
+pub const CLOUDFLARE_R2_FREE_STORAGE_BYTES: u64 = 10_000_000_000;
+pub const CLOUDFLARE_R2_SAFE_CAP_BYTES: u64 = 9_500_000_000;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRotatePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_bundles: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_recent_bundles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_orphan_blobs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evict_oldest_blobs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_percent: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteQuotaPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>, // "r2-free" | "custom" | "unlimited"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_percent: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_exceed: Option<String>, // "rotate" | "block" | "warn"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotate: Option<RemoteRotatePolicy>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFreeTierInfo {
+    pub provider: String,
+    pub storage_limit_bytes: u64,
+    pub safe_recommended_cap_bytes: u64,
+    pub class_a_limit_monthly: u64,
+    pub class_b_limit_monthly: u64,
+    pub usage_percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteQuotaReport {
+    pub remote_name: String,
+    pub remote_url: String,
+    pub kind: String,
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub measured_at: String,
+    #[serde(default)]
+    pub total_used_bytes: u64,
+    #[serde(default)]
+    pub bundles_bytes: u64,
+    #[serde(default)]
+    pub bundle_count: u64,
+    #[serde(default)]
+    pub active_bundles_bytes: u64,
+    #[serde(default)]
+    pub superseded_bundles_bytes: u64,
+    #[serde(default)]
+    pub superseded_bundle_count: u64,
+    #[serde(default)]
+    pub blobs_bytes: u64,
+    #[serde(default)]
+    pub blob_count: u64,
+    #[serde(default)]
+    pub referenced_blobs_bytes: u64,
+    #[serde(default)]
+    pub orphan_blobs_bytes: u64,
+    #[serde(default)]
+    pub orphan_blob_count: u64,
+    #[serde(default)]
+    pub manifest_bytes: u64,
+    #[serde(default)]
+    pub reclaimable_bytes: u64,
+    #[serde(default)]
+    pub active_ref_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_blob_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_bundle_at: Option<String>,
+    #[serde(default)]
+    pub free_tier: Option<RemoteFreeTierInfo>,
+    #[serde(default)]
+    pub policy: RemoteQuotaPolicy,
+    #[serde(default)]
+    pub cap_usage_percent: Option<f64>,
+    #[serde(default)]
+    pub over_warning: bool,
+    #[serde(default)]
+    pub over_cap: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRotateResult {
+    pub remote_name: String,
+    pub dry_run: bool,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub freed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_bundle_key: Option<String>,
+    pub bundles_removed: u64,
+    pub bundles_freed_bytes: u64,
+    pub orphan_blobs_removed: u64,
+    pub orphan_blobs_freed_bytes: u64,
+    pub evicted_blobs_removed: u64,
+    pub evicted_blobs_freed_bytes: u64,
+    #[serde(default)]
+    pub skipped_unfetched_refs: Vec<String>,
+    pub quota_after: RemoteQuotaReport,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfiguredRemote {
@@ -376,6 +497,8 @@ pub struct ConfiguredRemote {
     pub has_encryption_passphrase: bool,
     pub is_default: bool,
     pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<RemoteQuotaPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -22,11 +22,16 @@ use crate::permissions::{
     is_protected_macos_folder, macos_fda_probe_paths, probe_fda_paths, should_auto_start_daemon,
 };
 use crate::remotes::{
-    infer_provider_hint, list_remotes_sync, normalize_remote_url_for_provider, upsert_remote,
-    UpsertRemoteParams,
+    build_remote_quota_args, build_remote_rotate_args, infer_provider_hint, list_remotes_sync,
+    normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote,
+    validate_and_normalize_quota_policy, UpsertRemoteParams,
 };
 use crate::sessions::{get_session_detail, list_projects_sync};
-use crate::types::{ConfigPatch, DesktopPrefs, PermissionGrantState, PermissionPane, UpdatePhase};
+use crate::types::{
+    ConfigPatch, DesktopPrefs, PermissionGrantState, PermissionPane, RemoteQuotaPolicy,
+    RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult, UpdatePhase,
+    CLOUDFLARE_R2_SAFE_CAP_BYTES,
+};
 use crate::updater::{
     aggregate_multi_version_changelog, apply_mirror_prefix, build_linux_appimage_relaunch_script,
     build_updater_http_client, compare_semver, extract_localized_markdown, is_version_newer,
@@ -1299,6 +1304,7 @@ async fn local_folder_remote_refuses_bare_init_on_non_empty_dir() {
             encryption_passphrase: None,
             clear_encryption: None,
             init_local_bare_repo: Some(true),
+            quota: None,
         },
     )
     .await
@@ -1674,4 +1680,286 @@ fn macos_info_plist_contains_only_least_privilege_folder_usage_descriptions() {
         required_keys.len(),
         "Info.plist should declare ONLY the 4 least-privilege folder usage descriptions"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Remote Quota Policy Validation, Persistence, CLI Args & JSON Contract
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_remote_quota_validates_bounds_persists_atomically_and_round_trips_in_list_remotes() {
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+
+    // Initially origin has no quota configured
+    let initial_remotes = list_remotes_sync(&paths).expect("list remotes before quota");
+    assert_eq!(initial_remotes.remotes.len(), 1);
+    assert!(initial_remotes.remotes[0].quota.is_none());
+
+    // Setting preset = "r2-free" resolves default safe cap (9.5 GB) and rotate defaults
+    let r2_free = set_remote_quota_sync(
+        &paths,
+        "origin",
+        &RemoteQuotaPolicy {
+            preset: Some("r2-free".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("set r2-free quota");
+    assert_eq!(r2_free.preset.as_deref(), Some("r2-free"));
+    assert_eq!(r2_free.max_bytes, Some(CLOUDFLARE_R2_SAFE_CAP_BYTES));
+    assert_eq!(r2_free.warn_percent, Some(80));
+    assert_eq!(r2_free.on_exceed.as_deref(), Some("rotate"));
+    let r2_rot = r2_free.rotate.as_ref().expect("r2-free rotate defaults");
+    assert_eq!(r2_rot.compact_bundles, Some(true));
+    assert_eq!(r2_rot.keep_recent_bundles, Some(2));
+    assert_eq!(r2_rot.prune_orphan_blobs, Some(true));
+    assert_eq!(r2_rot.evict_oldest_blobs, Some(false));
+    assert_eq!(r2_rot.target_percent, Some(80));
+
+    // list_remotes_sync round-trips quota and config.json preserves unknown keys & remote fields
+    let listed = list_remotes_sync(&paths).expect("list remotes with quota");
+    assert_eq!(listed.remotes[0].quota.as_ref(), Some(&r2_free));
+    let disk_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+    assert_eq!(disk_cfg["unknownTopLevelObject"]["nestedKey"], 42);
+    assert_eq!(disk_cfg["remotes"]["origin"]["url"], "r2://my-bucket/huma");
+    assert_eq!(
+        disk_cfg["remotes"]["origin"]["quota"]["maxBytes"],
+        CLOUDFLARE_R2_SAFE_CAP_BYTES
+    );
+
+    // Custom policy accepts null optional fields from JS and omits them on disk
+    let js_policy: RemoteQuotaPolicy = serde_json::from_value(json!({
+        "preset": "custom",
+        "maxBytes": 4_000_000_000u64,
+        "warnPercent": 85,
+        "onExceed": "block",
+        "rotate": {
+            "compactBundles": true,
+            "keepRecentBundles": 5,
+            "pruneOrphanBlobs": true,
+            "evictOldestBlobs": true,
+            "maxAgeDays": null,
+            "targetPercent": 75
+        }
+    }))
+    .expect("deserialize JS quota policy with null maxAgeDays");
+    let custom_saved = set_remote_quota_sync(&paths, "origin", &js_policy).expect("set custom");
+    assert_eq!(custom_saved.max_bytes, Some(4_000_000_000));
+    assert_eq!(custom_saved.on_exceed.as_deref(), Some("block"));
+    let disk_custom: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.config_path).unwrap()).unwrap();
+    assert!(disk_custom["remotes"]["origin"]["quota"]["rotate"]
+        .get("maxAgeDays")
+        .is_none());
+
+    // Unlimited preset clears maxBytes cleanly
+    let unlimited = set_remote_quota_sync(
+        &paths,
+        "origin",
+        &RemoteQuotaPolicy {
+            preset: Some("unlimited".to_string()),
+            max_bytes: Some(1_000_000),
+            on_exceed: Some("warn".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("set unlimited");
+    assert!(unlimited.max_bytes.is_none());
+
+    // Remote name & unknown remote guards
+    assert_eq!(
+        set_remote_quota_sync(&paths, "-evil", &RemoteQuotaPolicy::default())
+            .unwrap_err()
+            .code,
+        "INVALID_INPUT"
+    );
+    assert_eq!(
+        set_remote_quota_sync(&paths, "does-not-exist", &RemoteQuotaPolicy::default())
+            .unwrap_err()
+            .code,
+        "NOT_FOUND"
+    );
+
+    // Policy bounds validation
+    let invalid_cases = vec![
+        RemoteQuotaPolicy {
+            preset: Some("invalid-preset".to_string()),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            max_bytes: Some(0),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            warn_percent: Some(9),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            warn_percent: Some(100),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            on_exceed: Some("explode".to_string()),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            rotate: Some(RemoteRotatePolicy {
+                keep_recent_bundles: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            rotate: Some(RemoteRotatePolicy {
+                keep_recent_bundles: Some(51),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            rotate: Some(RemoteRotatePolicy {
+                target_percent: Some(19),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            rotate: Some(RemoteRotatePolicy {
+                target_percent: Some(96),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            rotate: Some(RemoteRotatePolicy {
+                max_age_days: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        RemoteQuotaPolicy {
+            rotate: Some(RemoteRotatePolicy {
+                max_age_days: Some(3651),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ];
+    for bad in invalid_cases {
+        let err = validate_and_normalize_quota_policy(&bad)
+            .expect_err("invalid quota policy must be rejected");
+        assert_eq!(err.code, "INVALID_INPUT");
+    }
+}
+
+#[test]
+fn remote_quota_and_rotate_cli_args_and_json_contract_round_trip() {
+    assert_eq!(
+        build_remote_quota_args(None).unwrap(),
+        vec!["remote", "quota"]
+    );
+    assert_eq!(
+        build_remote_quota_args(Some("r2-main")).unwrap(),
+        vec!["remote", "quota", "r2-main"]
+    );
+    assert!(build_remote_quota_args(Some("--upload-pack=id")).is_err());
+
+    assert_eq!(
+        build_remote_rotate_args(Some("origin"), Some(true), Some(true), Some(30), Some(3), Some(75))
+            .unwrap(),
+        vec![
+            "remote",
+            "rotate",
+            "origin",
+            "--dry-run",
+            "--evict-oldest-blobs",
+            "--max-age-days",
+            "30",
+            "--keep-bundles",
+            "3",
+            "--target-percent",
+            "75",
+        ]
+    );
+    assert!(build_remote_rotate_args(Some("-origin"), None, None, None, None, None).is_err());
+    assert!(build_remote_rotate_args(None, None, None, Some(0), None, None).is_err());
+    assert!(build_remote_rotate_args(None, None, None, None, Some(51), None).is_err());
+    assert!(build_remote_rotate_args(None, None, None, None, None, Some(10)).is_err());
+
+    // Exact shared JSON contract round-trip for RemoteQuotaReport & RemoteRotateResult
+    let report_json = json!({
+        "remoteName": "origin",
+        "remoteUrl": "r2://my-bucket/huma",
+        "kind": "s3",
+        "supported": true,
+        "measuredAt": "2026-12-03T10:00:00.000Z",
+        "totalUsedBytes": 142_600_000u64,
+        "bundlesBytes": 42_000_000u64,
+        "bundleCount": 4,
+        "activeBundlesBytes": 30_000_000u64,
+        "supersededBundlesBytes": 12_000_000u64,
+        "supersededBundleCount": 2,
+        "blobsBytes": 100_500_000u64,
+        "blobCount": 12,
+        "referencedBlobsBytes": 90_000_000u64,
+        "orphanBlobsBytes": 10_500_000u64,
+        "orphanBlobCount": 3,
+        "manifestBytes": 100_000u64,
+        "reclaimableBytes": 22_500_000u64,
+        "activeRefCount": 2,
+        "oldestBlobAt": "2026-11-01T00:00:00.000Z",
+        "newestBundleAt": "2026-12-03T09:59:00.000Z",
+        "freeTier": {
+            "provider": "cloudflare-r2",
+            "storageLimitBytes": 10_000_000_000u64,
+            "safeRecommendedCapBytes": 9_500_000_000u64,
+            "classALimitMonthly": 1_000_000u64,
+            "classBLimitMonthly": 10_000_000u64,
+            "usagePercent": 1.426
+        },
+        "policy": {
+            "preset": "r2-free",
+            "maxBytes": 9_500_000_000u64,
+            "warnPercent": 80,
+            "onExceed": "rotate"
+        },
+        "capUsagePercent": 1.501,
+        "overWarning": false,
+        "overCap": false
+    });
+    let report: RemoteQuotaReport =
+        serde_json::from_value(report_json.clone()).expect("parse RemoteQuotaReport");
+    let reserialized_report = serde_json::to_value(&report).unwrap();
+    assert_eq!(reserialized_report["freeTier"]["classALimitMonthly"], 1_000_000);
+    assert_eq!(reserialized_report["freeTier"]["classBLimitMonthly"], 10_000_000);
+    assert_eq!(reserialized_report["reclaimableBytes"], 22_500_000);
+    assert_eq!(reserialized_report["overCap"], false);
+
+    let rotate_json = json!({
+        "remoteName": "origin",
+        "dryRun": true,
+        "beforeBytes": 142_600_000u64,
+        "afterBytes": 120_100_000u64,
+        "freedBytes": 22_500_000u64,
+        "compactedBundleKey": "bundles/compact-001.bundle",
+        "bundlesRemoved": 2,
+        "bundlesFreedBytes": 12_000_000u64,
+        "orphanBlobsRemoved": 3,
+        "orphanBlobsFreedBytes": 10_500_000u64,
+        "evictedBlobsRemoved": 0,
+        "evictedBlobsFreedBytes": 0,
+        "skippedUnfetchedRefs": ["refs/heads/device/linux/main"],
+        "quotaAfter": report_json
+    });
+    let rotate: RemoteRotateResult =
+        serde_json::from_value(rotate_json).expect("parse RemoteRotateResult");
+    let reserialized_rotate = serde_json::to_value(&rotate).unwrap();
+    assert_eq!(reserialized_rotate["freedBytes"], 22_500_000);
+    assert_eq!(
+        reserialized_rotate["skippedUnfetchedRefs"],
+        json!(["refs/heads/device/linux/main"])
+    );
+    assert_eq!(reserialized_rotate["quotaAfter"]["remoteName"], "origin");
 }

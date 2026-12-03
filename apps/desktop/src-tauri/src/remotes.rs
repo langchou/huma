@@ -1,15 +1,16 @@
 use crate::cli::{run_git_checked, run_huma_json, run_huma_json_allow_nonzero};
 use crate::config::{
     clear_remote_credentials as clear_creds_file, has_remote_credentials, has_remote_encryption,
-    load_config, load_credentials, save_credentials, update_config, CredentialsFile,
-    StoredRemoteCredential,
+    load_config, load_credentials, now_iso_string, read_json_object, save_credentials,
+    update_config, write_json_atomic, CredentialsFile, StoredRemoteCredential,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{expand_tilde, validate_cli_value, validate_remote_name, HumaPaths};
 use crate::types::{
     ClearRemoteCredentialsResponse, ConfigPatch, ConfiguredRemote, ListRemotesResponse,
-    MountCloudflareOauthResponse, RemoveRemoteResponse, SetDefaultRemoteResponse,
-    VerifyRemoteResponse,
+    MountCloudflareOauthResponse, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy,
+    RemoteRotateResult, RemoveRemoteResponse, SetDefaultRemoteResponse, VerifyRemoteResponse,
+    CLOUDFLARE_R2_SAFE_CAP_BYTES,
 };
 use serde_json::Value;
 use std::fs;
@@ -72,6 +73,9 @@ fn build_configured_remote(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let quota = entry
+        .get("quota")
+        .and_then(|v| serde_json::from_value::<RemoteQuotaPolicy>(v.clone()).ok());
 
     let provider_hint = infer_provider_hint(&kind, &url, account_id.as_deref());
 
@@ -87,6 +91,7 @@ fn build_configured_remote(
         has_encryption_passphrase: has_remote_encryption(creds, name),
         is_default: default_remote == Some(name),
         updated_at,
+        quota,
     })
 }
 
@@ -229,6 +234,7 @@ pub struct UpsertRemoteParams {
     pub encryption_passphrase: Option<String>,
     pub clear_encryption: Option<bool>,
     pub init_local_bare_repo: Option<bool>,
+    pub quota: Option<RemoteQuotaPolicy>,
 }
 
 fn trim_opt(opt: Option<String>) -> Option<String> {
@@ -262,6 +268,10 @@ pub async fn upsert_remote(
 
     let provider = params.provider.trim().to_ascii_lowercase();
     let sanitized_url = normalize_remote_url_for_provider(&provider, &params.url)?;
+    let validated_quota = match params.quota {
+        Some(ref policy) => Some(validate_and_normalize_quota_policy(policy)?),
+        None => None,
+    };
 
     // For local-folder remotes: automatically bootstrap bare git repo on empty folders!
     if provider == "local-folder" && params.init_local_bare_repo.unwrap_or(true) {
@@ -462,6 +472,10 @@ pub async fn upsert_remote(
         let _ = update_config(paths, &patch)?;
     }
 
+    if let Some(ref quota_policy) = validated_quota {
+        let _ = set_remote_quota_sync(paths, &name, quota_policy)?;
+    }
+
     let listed = list_remotes_sync(paths)?;
     listed
         .remotes
@@ -586,6 +600,7 @@ pub async fn mount_cloudflare_oauth(
     passphrase: Option<String>,
     relogin: Option<bool>,
     pull_after: Option<bool>,
+    quota: Option<RemoteQuotaPolicy>,
 ) -> IpcResult<MountCloudflareOauthResponse> {
     let trimmed_bucket = bucket.trim();
     if trimmed_bucket.is_empty() || trimmed_bucket.starts_with('-') {
@@ -594,6 +609,10 @@ pub async fn mount_cloudflare_oauth(
     let resolved_remote = match remote_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => validate_remote_name(r)?,
         None => "origin".to_string(),
+    };
+    let validated_quota = match quota {
+        Some(ref policy) => Some(validate_and_normalize_quota_policy(policy)?),
+        None => None,
     };
 
     // Always run mount with --no-pull and WITHOUT passing passphrase on CLI argv!
@@ -622,6 +641,10 @@ pub async fn mount_cloudflare_oauth(
         let mut creds = load_credentials(paths).unwrap_or_default();
         creds.encryption.insert(resolved_remote.clone(), pass);
         save_credentials(paths, &creds)?;
+    }
+
+    if let Some(ref quota_policy) = validated_quota {
+        let _ = set_remote_quota_sync(paths, &resolved_remote, quota_policy)?;
     }
 
     // Perform pull AFTER credentials.json has the passphrase
@@ -659,5 +682,258 @@ pub async fn mount_cloudflare_oauth(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         remote,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Remote Quota Policy, Estimation & 3-Stage Rotation
+// ---------------------------------------------------------------------------
+
+pub fn validate_and_normalize_quota_policy(
+    policy: &RemoteQuotaPolicy,
+) -> IpcResult<RemoteQuotaPolicy> {
+    let preset = match policy.preset.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("r2-free") => Some("r2-free".to_string()),
+        Some("custom") => Some("custom".to_string()),
+        Some("unlimited") => Some("unlimited".to_string()),
+        Some(other) => {
+            return Err(IpcError::invalid_input(format!(
+                "Invalid quota preset \"{other}\". Expected \"r2-free\", \"custom\", or \"unlimited\"."
+            )));
+        }
+        None => None,
+    };
+
+    if let Some(max_bytes) = policy.max_bytes {
+        if max_bytes == 0 {
+            return Err(IpcError::invalid_input("maxBytes must be greater than 0."));
+        }
+    }
+
+    if let Some(warn_percent) = policy.warn_percent {
+        if !(10..=99).contains(&warn_percent) {
+            return Err(IpcError::invalid_input(
+                "warnPercent must be between 10 and 99.",
+            ));
+        }
+    }
+
+    let on_exceed = match policy
+        .on_exceed
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("rotate") => Some("rotate".to_string()),
+        Some("block") => Some("block".to_string()),
+        Some("warn") => Some("warn".to_string()),
+        Some(other) => {
+            return Err(IpcError::invalid_input(format!(
+                "Invalid onExceed policy \"{other}\". Expected \"rotate\", \"block\", or \"warn\"."
+            )));
+        }
+        None => None,
+    };
+
+    let rotate = if let Some(ref rot) = policy.rotate {
+        if let Some(keep) = rot.keep_recent_bundles {
+            if !(1..=50).contains(&keep) {
+                return Err(IpcError::invalid_input(
+                    "keepRecentBundles must be between 1 and 50.",
+                ));
+            }
+        }
+        if let Some(target) = rot.target_percent {
+            if !(20..=95).contains(&target) {
+                return Err(IpcError::invalid_input(
+                    "targetPercent must be between 20 and 95.",
+                ));
+            }
+        }
+        if let Some(days) = rot.max_age_days {
+            if !(1..=3650).contains(&days) {
+                return Err(IpcError::invalid_input(
+                    "maxAgeDays must be between 1 and 3650.",
+                ));
+            }
+        }
+        Some(rot.clone())
+    } else {
+        None
+    };
+
+    let mut normalized = RemoteQuotaPolicy {
+        preset: preset.clone(),
+        max_bytes: policy.max_bytes,
+        warn_percent: policy.warn_percent,
+        on_exceed,
+        rotate,
+    };
+
+    match preset.as_deref() {
+        Some("r2-free") => {
+            if normalized.max_bytes.is_none() {
+                normalized.max_bytes = Some(CLOUDFLARE_R2_SAFE_CAP_BYTES);
+            }
+            if normalized.warn_percent.is_none() {
+                normalized.warn_percent = Some(80);
+            }
+            if normalized.on_exceed.is_none() {
+                normalized.on_exceed = Some("rotate".to_string());
+            }
+            let rot = normalized.rotate.get_or_insert_with(RemoteRotatePolicy::default);
+            rot.compact_bundles.get_or_insert(true);
+            rot.keep_recent_bundles.get_or_insert(2);
+            rot.prune_orphan_blobs.get_or_insert(true);
+            rot.evict_oldest_blobs.get_or_insert(false);
+            rot.target_percent.get_or_insert(80);
+        }
+        Some("unlimited") => {
+            normalized.max_bytes = None;
+        }
+        _ => {}
+    }
+
+    Ok(normalized)
+}
+
+pub fn set_remote_quota_sync(
+    paths: &HumaPaths,
+    remote_name: &str,
+    policy: &RemoteQuotaPolicy,
+) -> IpcResult<RemoteQuotaPolicy> {
+    if !paths.config_path.is_file() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+    let valid_name = validate_remote_name(remote_name)?;
+    let normalized = validate_and_normalize_quota_policy(policy)?;
+
+    let mut root = read_json_object(&paths.config_path)?;
+    let remotes_map = root
+        .get_mut("remotes")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            IpcError::not_found(format!("Remote \"{valid_name}\" is not configured."))
+        })?;
+    let remote_obj = remotes_map
+        .get_mut(&valid_name)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| {
+            IpcError::not_found(format!("Remote \"{valid_name}\" is not configured."))
+        })?;
+
+    let now = now_iso_string();
+    remote_obj.insert("quota".to_string(), serde_json::to_value(&normalized)?);
+    remote_obj.insert("updatedAt".to_string(), Value::String(now.clone()));
+    root.insert("updatedAt".to_string(), Value::String(now));
+
+    write_json_atomic(&paths.config_path, &Value::Object(root), 0o644)?;
+    Ok(normalized)
+}
+
+pub fn build_remote_quota_args(remote_name: Option<&str>) -> IpcResult<Vec<String>> {
+    let mut args = vec!["remote".to_string(), "quota".to_string()];
+    if let Some(raw) = remote_name.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(validate_remote_name(raw)?);
+    }
+    Ok(args)
+}
+
+pub async fn get_remote_quota(
+    paths: &HumaPaths,
+    resource_dir: Option<PathBuf>,
+    remote_name: Option<String>,
+) -> IpcResult<RemoteQuotaReport> {
+    if !paths.is_initialized() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+    let args = build_remote_quota_args(remote_name.as_deref())?;
+    let val = run_huma_json(paths.clone(), resource_dir, args).await?;
+    serde_json::from_value(val).map_err(|e| {
+        IpcError::with_detail(
+            "PARSE_ERROR",
+            "Failed to parse remote quota report from huma CLI",
+            e.to_string(),
+        )
+    })
+}
+
+pub fn build_remote_rotate_args(
+    remote_name: Option<&str>,
+    dry_run: Option<bool>,
+    evict_oldest_blobs: Option<bool>,
+    max_age_days: Option<u64>,
+    keep_bundles: Option<u64>,
+    target_percent: Option<u64>,
+) -> IpcResult<Vec<String>> {
+    let mut args = vec!["remote".to_string(), "rotate".to_string()];
+    if let Some(raw) = remote_name.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(validate_remote_name(raw)?);
+    }
+    if dry_run == Some(true) {
+        args.push("--dry-run".to_string());
+    }
+    if evict_oldest_blobs == Some(true) {
+        args.push("--evict-oldest-blobs".to_string());
+    }
+    if let Some(days) = max_age_days {
+        if !(1..=3650).contains(&days) {
+            return Err(IpcError::invalid_input(
+                "maxAgeDays must be between 1 and 3650.",
+            ));
+        }
+        args.push("--max-age-days".to_string());
+        args.push(days.to_string());
+    }
+    if let Some(keep) = keep_bundles {
+        if !(1..=50).contains(&keep) {
+            return Err(IpcError::invalid_input(
+                "keepBundles must be between 1 and 50.",
+            ));
+        }
+        args.push("--keep-bundles".to_string());
+        args.push(keep.to_string());
+    }
+    if let Some(target) = target_percent {
+        if !(20..=95).contains(&target) {
+            return Err(IpcError::invalid_input(
+                "targetPercent must be between 20 and 95.",
+            ));
+        }
+        args.push("--target-percent".to_string());
+        args.push(target.to_string());
+    }
+    Ok(args)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_remote(
+    paths: &HumaPaths,
+    resource_dir: Option<PathBuf>,
+    remote_name: Option<String>,
+    dry_run: Option<bool>,
+    evict_oldest_blobs: Option<bool>,
+    max_age_days: Option<u64>,
+    keep_bundles: Option<u64>,
+    target_percent: Option<u64>,
+) -> IpcResult<RemoteRotateResult> {
+    if !paths.is_initialized() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+    let args = build_remote_rotate_args(
+        remote_name.as_deref(),
+        dry_run,
+        evict_oldest_blobs,
+        max_age_days,
+        keep_bundles,
+        target_percent,
+    )?;
+    let val = run_huma_json(paths.clone(), resource_dir, args).await?;
+    serde_json::from_value(val).map_err(|e| {
+        IpcError::with_detail(
+            "PARSE_ERROR",
+            "Failed to parse remote rotate result from huma CLI",
+            e.to_string(),
+        )
     })
 }

@@ -29,10 +29,10 @@ use crate::types::{
     GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
     InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
     MountCloudflareOauthResponse, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
-    PermissionsStatusReport, PickDirectoryResponse, RemoveRemoteResponse, ResetOnboardingResponse,
-    SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
-    SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse,
-    VerifyRemoteResponse,
+    PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport,
+    RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse, SessionDetailResponse,
+    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
+    StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse, VerifyRemoteResponse,
 };
 use crate::AppState;
 use serde_json::{json, Value};
@@ -809,6 +809,7 @@ pub async fn upsert_remote(
     encryption_passphrase: Option<String>,
     clear_encryption: Option<bool>,
     init_local_bare_repo: Option<bool>,
+    quota: Option<RemoteQuotaPolicy>,
 ) -> IpcResult<ConfiguredRemote> {
     remotes::upsert_remote(
         &state.paths,
@@ -831,6 +832,7 @@ pub async fn upsert_remote(
             encryption_passphrase,
             clear_encryption,
             init_local_bare_repo,
+            quota,
         },
     )
     .await
@@ -884,6 +886,7 @@ pub async fn mount_cloudflare_oauth(
     passphrase: Option<String>,
     relogin: Option<bool>,
     pull_after: Option<bool>,
+    quota: Option<RemoteQuotaPolicy>,
 ) -> IpcResult<MountCloudflareOauthResponse> {
     remotes::mount_cloudflare_oauth(
         &state.paths,
@@ -894,6 +897,51 @@ pub async fn mount_cloudflare_oauth(
         passphrase,
         relogin,
         pull_after,
+        quota,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_remote_quota(
+    state: State<'_, AppState>,
+    remote_name: Option<String>,
+) -> IpcResult<RemoteQuotaReport> {
+    remotes::get_remote_quota(&state.paths, state.resource_dir.clone(), remote_name).await
+}
+
+#[tauri::command]
+pub async fn set_remote_quota(
+    state: State<'_, AppState>,
+    remote_name: String,
+    policy: RemoteQuotaPolicy,
+) -> IpcResult<RemoteQuotaPolicy> {
+    let paths = state.paths.clone();
+    tokio::task::spawn_blocking(move || remotes::set_remote_quota_sync(&paths, &remote_name, &policy))
+        .await
+        .map_err(|e| IpcError::internal(format!("set_remote_quota task failed: {e}")))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_remote(
+    state: State<'_, AppState>,
+    remote_name: Option<String>,
+    dry_run: Option<bool>,
+    evict_oldest_blobs: Option<bool>,
+    max_age_days: Option<u64>,
+    keep_bundles: Option<u64>,
+    target_percent: Option<u64>,
+) -> IpcResult<RemoteRotateResult> {
+    remotes::rotate_remote(
+        &state.paths,
+        state.resource_dir.clone(),
+        remote_name,
+        dry_run,
+        evict_oldest_blobs,
+        max_age_days,
+        keep_bundles,
+        target_percent,
     )
     .await
 }
