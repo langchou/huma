@@ -367,8 +367,8 @@ fn acceptance_dual_pc_concurrent_conv123_cross_agent_handoff_and_device_affinity
     assert_eq!(hydrated_b.turns.len(), 10);
 
     // First 5 turns are shared identical TurnHashes in the causal DAG!
-    for i in 0..5 {
-        assert_eq!(hydrated_a.turns[i].turn_hash, hydrated_b.turns[i].turn_hash);
+    for (turn_a, turn_b) in hydrated_a.turns[..5].iter().zip(&hydrated_b.turns[..5]) {
+        assert_eq!(turn_a.turn_hash, turn_b.turn_hash);
     }
     // Diverged turns have zero cross-contamination
     assert!(hydrated_a.turns[5..].iter().all(|t| t.content.starts_with("PC1 long-task")));

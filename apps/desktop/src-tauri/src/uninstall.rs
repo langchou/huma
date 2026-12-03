@@ -256,14 +256,9 @@ pub fn is_forbidden_uninstall_path(target: &Path, user_home: &Path) -> bool {
         home.join("AppData").join("Local"),
         home.join("AppData").join("Roaming"),
     ];
-    if forbidden_user_containers
+    forbidden_user_containers
         .iter()
         .any(|dir| path_eq_case_aware(&norm, dir))
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Validates an application bundle / executable removal target.

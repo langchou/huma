@@ -1,11 +1,19 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { shortenHomePath, splitOverviewAgents } from "../agent-icons-data.ts";
 import { parseGdriveRemoteUrl } from "../gdrive.ts";
-import { formatIpcError, humaApi } from "../ipc.ts";
+import { __resetDemoStateForTests, formatIpcError, humaApi } from "../ipc.ts";
 import { isGdriveRemote } from "../quota-helpers.ts";
 import type { DetectedHarnessInfo, HarnessType } from "../types.ts";
+
+beforeEach(() => {
+  __resetDemoStateForTests();
+});
+
+afterEach(() => {
+  __resetDemoStateForTests();
+});
 
 function makeAgent(harness: HarnessType, displayName: string = harness): DetectedHarnessInfo {
   return {

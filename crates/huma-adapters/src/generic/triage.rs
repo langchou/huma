@@ -175,12 +175,9 @@ pub fn is_junk_directory_name(dir_name: &str) -> bool {
     if JUNK_DIRECTORY_NAMES.contains(&lower.as_str()) {
         return true;
     }
-    if let Some(rest) = lower.strip_prefix("task-") {
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return true;
-        }
-    }
-    false
+    lower
+        .strip_prefix("task-")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn lowercase_dot_extension(filename: &str) -> Option<String> {

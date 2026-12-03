@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   buildGdriveRemoteUrl,
   parseGdriveRemoteUrl,
   parseGoogleOAuthClientJson,
 } from "../gdrive.ts";
-import { humaApi } from "../ipc.ts";
+import { __resetDemoStateForTests, humaApi } from "../ipc.ts";
 import {
   GOOGLE_DRIVE_FREE_STORAGE_BYTES,
   GOOGLE_DRIVE_SAFE_CAP_BYTES,
@@ -152,6 +152,14 @@ describe("buildGdriveRemoteUrl & parseGdriveRemoteUrl", () => {
 });
 
 describe("Google Drive browser-preview IPC mocks", () => {
+  beforeEach(() => {
+    __resetDemoStateForTests();
+  });
+
+  afterEach(() => {
+    __resetDemoStateForTests();
+  });
+
   test("mountGoogleDriveOauth mounts gdrive remote with 15 GB free-tier quota & 14 GB safe cap", async () => {
     const mounted = await mountGoogleDriveOauth({
       remoteName: "gdrive-test",

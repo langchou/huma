@@ -72,10 +72,7 @@ impl SseHub {
         let ready = stream::once(async { Ok::<Event, Infallible>(Event::default().comment("ready")) });
 
         let updates = BroadcastStream::new(rx).filter_map(move |item| {
-            let ev = match item {
-                Ok(ev) => ev,
-                Err(_) => return None,
-            };
+            let ev = item.ok()?;
 
             // 1. Strict multi-tenant isolation
             if ev.org_id != principal.org_id {

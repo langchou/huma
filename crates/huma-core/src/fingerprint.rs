@@ -45,6 +45,10 @@ pub struct ResolveProjectOptions {
     pub is_macos: bool,
 }
 
+// Cannot `#[derive(Default)]`: `is_macos` defaults to `true` on macOS and `false` on
+// Linux/Windows, where `cfg!(target_os = "macos")` equals `bool::default()` and triggers
+// `clippy::derivable_impls` on non-macOS targets.
+#[allow(clippy::derivable_impls)]
 impl Default for ResolveProjectOptions {
     fn default() -> Self {
         Self {

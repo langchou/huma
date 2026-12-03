@@ -143,12 +143,8 @@ pub fn is_protected_macos_folder(path: &Path, user_home: &Path) -> bool {
     }
     let norm_path = normalize_lexical(path);
     let norm_home = normalize_lexical(user_home);
-    if let Some(rel_norm) = relative_components_ci(&norm_path, &norm_home) {
-        if starts_with_protected_macos_folder(&rel_norm) {
-            return true;
-        }
-    }
-    false
+    relative_components_ci(&norm_path, &norm_home)
+        .is_some_and(|rel_norm| starts_with_protected_macos_folder(&rel_norm))
 }
 
 const MAX_SYMLINK_HOPS: usize = 16;
@@ -189,15 +185,8 @@ fn join_remaining(base: &Path, remaining: &VecDeque<OwnedComponent>) -> PathBuf 
 }
 
 fn is_protected_against_homes(path: &Path, user_home: &Path, canonical_home: Option<&Path>) -> bool {
-    if is_protected_macos_folder(path, user_home) {
-        return true;
-    }
-    if let Some(canon) = canonical_home {
-        if is_protected_macos_folder(path, canon) {
-            return true;
-        }
-    }
-    false
+    is_protected_macos_folder(path, user_home)
+        || canonical_home.is_some_and(|canon| is_protected_macos_folder(path, canon))
 }
 
 /// Returns `true` if `path` is lexically inside a protected macOS TCC folder OR traverses any

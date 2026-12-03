@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { humaApi } from "../ipc.ts";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { __resetDemoStateForTests, humaApi } from "../ipc.ts";
 import {
   isPermissionDeniedError,
   shouldAutoRefreshPermissionsOnFocus,
@@ -187,6 +187,14 @@ describe("onboarding startup gating and focus refresh logic", () => {
 });
 
 describe("permissions and onboarding browser-preview IPC mocks", () => {
+  beforeEach(() => {
+    __resetDemoStateForTests();
+  });
+
+  afterEach(() => {
+    __resetDemoStateForTests();
+  });
+
   test("round-trips resetOnboarding, getPermissionsStatus, openSystemPermissionSettings, and completeOnboarding", async () => {
     const resetRes = await humaApi.resetOnboarding();
     expect(resetRes.onboardingCompleted).toBe(false);

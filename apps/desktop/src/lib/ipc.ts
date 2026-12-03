@@ -190,6 +190,19 @@ function getDemoStore(): DemoStore {
   return demoStoreInstance;
 }
 
+/**
+ * Reset the in-memory browser-preview demo store, active timers, and event listeners
+ * so unit tests always run against fresh defaults regardless of file execution order.
+ */
+export function __resetDemoStateForTests(): void {
+  if (demoDownloadTimer) {
+    clearInterval(demoDownloadTimer);
+    demoDownloadTimer = null;
+  }
+  demoListeners.clear();
+  demoStoreInstance = null;
+}
+
 function emitDemoEvent<K extends EventName>(event: K, payload: EventPayloadMap[K]): void {
   const listeners = demoListeners.get(event);
   if (!listeners) return;

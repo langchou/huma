@@ -131,15 +131,12 @@ impl Principal {
                 return true;
             }
         }
-        if let Some(grants) = self.project_grants.get(project_id) {
-            if grants.iter().any(|r| r.allows_read()) {
-                return true;
-            }
-        }
         // If no project grants are scoped, org-level ProjectReader/ProjectWriter only applies
         // if explicit wildcard grant was issued; never grant implicit all-project access to
         // scoped roles without a grant!
-        false
+        self.project_grants
+            .get(project_id)
+            .is_some_and(|grants| grants.iter().any(|r| r.allows_read()))
     }
 
     /// Returns `true` if the caller has write permission on `project_id` within `self.org_id`.
@@ -152,12 +149,9 @@ impl Principal {
                 return true;
             }
         }
-        if let Some(grants) = self.project_grants.get(project_id) {
-            if grants.iter().any(|r| r.allows_write()) {
-                return true;
-            }
-        }
-        false
+        self.project_grants
+            .get(project_id)
+            .is_some_and(|grants| grants.iter().any(|r| r.allows_write()))
     }
 
     /// Computes the set of projects readable by this principal within `self.org_id`.

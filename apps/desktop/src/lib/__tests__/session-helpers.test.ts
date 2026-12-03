@@ -1,6 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { TRANSLATIONS } from "../i18n.ts";
-import { humaApi } from "../ipc.ts";
+import { __resetDemoStateForTests, humaApi } from "../ipc.ts";
 import {
   isEnterpriseServerRemote,
   isQuotaSupportedRemote,
@@ -224,6 +224,14 @@ describe("v2 multi-head lineage tree helpers", () => {
 });
 
 describe("v2 IPC contract, zero-CLI removal, Enterprise remotes, Compact/GC & i18n parity", () => {
+  beforeEach(() => {
+    __resetDemoStateForTests();
+  });
+
+  afterEach(() => {
+    __resetDemoStateForTests();
+  });
+
   test("removes installBundledCli per ADR-3 and exposes all 9 new v2 IPC commands", async () => {
     expect("installBundledCli" in humaApi).toBe(false);
 

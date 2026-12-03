@@ -363,10 +363,7 @@ fn validate_openai_key(matched: &str) -> bool {
     let hyphen_count = body.bytes().filter(|&b| b == b'-').count();
     let has_digit = body.bytes().any(|b| b.is_ascii_digit());
     let has_upper = body.bytes().any(|b| b.is_ascii_uppercase());
-    if hyphen_count >= 2 && !has_digit && !has_upper {
-        return false;
-    }
-    true
+    hyphen_count < 2 || has_digit || has_upper
 }
 
 fn validate_google_api_key(matched: &str) -> bool {
@@ -388,12 +385,8 @@ fn validate_db_credentials(creds: &str) -> bool {
         return false;
     }
     // Skip obvious template placeholders like `${DB_PASS}` or `<password>`.
-    if (pass.starts_with("${") && pass.ends_with('}'))
-        || (pass.starts_with('<') && pass.ends_with('>'))
-    {
-        return false;
-    }
-    true
+    !((pass.starts_with("${") && pass.ends_with('}'))
+        || (pass.starts_with('<') && pass.ends_with('>')))
 }
 
 fn validate_bearer_token(tok: &str) -> bool {

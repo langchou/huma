@@ -460,10 +460,7 @@ fn is_excluded_brain_entry(name: &str, is_dir: bool) -> bool {
     if name.ends_with(".metadata.json") {
         return true;
     }
-    if is_dir && is_junk_directory_name(name) {
-        return true;
-    }
-    false
+    is_dir && is_junk_directory_name(name)
 }
 
 fn read_metadata_sidecar_summary(abs_file: &Path) -> Option<String> {

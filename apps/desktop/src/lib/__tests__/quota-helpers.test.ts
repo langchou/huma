@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { humaApi } from "../ipc.ts";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { __resetDemoStateForTests, humaApi } from "../ipc.ts";
 import {
   CLOUDFLARE_R2_FREE_STORAGE_BYTES,
   CLOUDFLARE_R2_SAFE_CAP_BYTES,
@@ -309,6 +309,14 @@ describe("quota editor draft conversion & clamping", () => {
 });
 
 describe("quota & rotate browser-preview IPC mocks", () => {
+  beforeEach(() => {
+    __resetDemoStateForTests();
+  });
+
+  afterEach(() => {
+    __resetDemoStateForTests();
+  });
+
   test("supports getRemoteQuota, setRemoteQuota, dry-run preview, and live rotate", async () => {
     const initial = await humaApi.getRemoteQuota("origin");
     expect(initial.supported).toBe(true);
