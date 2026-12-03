@@ -521,6 +521,7 @@ export function createProgram(): Command {
         relogin: Boolean(options.relogin),
         openBrowser: options.open !== false && !globals.json,
         quiet: Boolean(globals.json),
+        humaHome: repo.paths.home,
         log: globals.json ? () => {} : (line) => console.error(line),
       });
 
@@ -768,7 +769,7 @@ export function createProgram(): Command {
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")
     .option(
       "--harness <harness>",
-      "Filter by harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|manual)",
+      `Filter by harness (all 33 supported AI agents + manual: ${HarnessTypeSchema.options.join("|")})`,
     )
     .option("--live-only", "Show only live harness sessions")
     .option("--repo-only", "Show only sessions already recorded in ~/.huma/repo/")
@@ -841,7 +842,7 @@ export function createProgram(): Command {
     .option("--conversation <id>", "Ingest and commit a specific harness conversation ID (or prefix)")
     .option(
       "--harness <harness>",
-      "Restrict live harness ingestion to a specific harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|manual)",
+      `Restrict live harness ingestion to a specific harness (all 33 supported AI agents + manual: ${HarnessTypeSchema.options.join("|")})`,
     )
     .option("--no-sync", "Do not ingest live harness sessions before committing")
     .option("--include-tool-results", "Include raw tool execution outputs when ingesting transcripts")
@@ -955,7 +956,7 @@ export function createProgram(): Command {
     .description(t("cmd.checkout.desc"))
     .option(
       "--to <harness>",
-      "Target harness (antigravity|agy-cli|claude-code|codex|gemini-cli|kimi|zcode|pi|pi-desktop|workbuddy|handoff)",
+      `Target harness (any of the 33 supported AI agents or "handoff": ${HarnessTypeSchema.options.filter((h) => h !== "manual").join("|")}|handoff)`,
     )
     .option("-s, --session <slug>", "Session slug to restore when <target> is a Git ref")
     .option("-p, --project <fingerprint>", "Explicit project fingerprint")

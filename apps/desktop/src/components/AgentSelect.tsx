@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getHarnessMeta } from "../lib/i18n.ts";
 import type { DetectedHarnessInfo, HarnessType } from "../lib/types.ts";
 import { AgentIcon } from "./AgentIcon.tsx";
@@ -31,9 +31,11 @@ export function AgentSelect({
 }: AgentSelectProps) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [alignRight, setAlignRight] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(false);
   const listboxId = useId();
 
   const options = useMemo<SelectOption[]>(() => {
@@ -63,15 +65,38 @@ export function AgentSelect({
   const selectedOption =
     options.find((opt) => opt.value === value) ?? options[0];
 
-  // Sync highlighted option with current selection whenever menu opens
-  useEffect(() => {
-    if (!open) return;
+  // Reset highlighted option ONLY on open transition (never clobber keyboard navigation during
+  // background daemon polls that refresh `options`), and anchor right when near the right edge.
+  useLayoutEffect(() => {
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!justOpened) return;
+
     const idx = Math.max(
       0,
       options.findIndex((opt) => opt.value === value),
     );
     setActiveIndex(idx);
+
+    const rootEl = rootRef.current;
+    if (rootEl) {
+      const rect = rootEl.getBoundingClientRect();
+      const workspace = rootEl.closest(".workspace");
+      const bounds = workspace?.getBoundingClientRect();
+      const containerRight = bounds ? bounds.right : window.innerWidth;
+      const containerLeft = bounds ? bounds.left : 0;
+      const popoverMaxWidth = 280;
+      const overflowsRight = containerRight - rect.left < popoverMaxWidth;
+      const fitsLeftFromRightEdge = rect.right - containerLeft >= popoverMaxWidth;
+      setAlignRight(overflowsRight && fitsLeftFromRightEdge);
+    }
   }, [open, options, value]);
+
+  // Clamp activeIndex only if options shrink while open
+  useEffect(() => {
+    if (!open) return;
+    setActiveIndex((prev) => (prev >= options.length ? Math.max(0, options.length - 1) : prev));
+  }, [open, options.length]);
 
   // Close cleanly on outside click or Escape key
   useEffect(() => {
@@ -153,6 +178,9 @@ export function AgentSelect({
     }
   };
 
+  const activeOptionId =
+    open && options[activeIndex] ? `${listboxId}-option-${activeIndex}` : undefined;
+
   return (
     <div
       ref={rootRef}
@@ -167,6 +195,7 @@ export function AgentSelect({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={activeOptionId}
         onClick={() => setOpen((prev) => !prev)}
       >
         <span className="agent-select-trigger-main">
@@ -191,14 +220,16 @@ export function AgentSelect({
           id={listboxId}
           role="listbox"
           aria-label={ariaLabel}
-          className="agent-select-popover"
+          className={`agent-select-popover ${alignRight ? "align-right" : "align-left"}`}
         >
           {options.map((opt, idx) => {
             const isSelected = opt.value === value;
             const isActive = idx === activeIndex;
+            const optionId = `${listboxId}-option-${idx}`;
             return (
-              <div key={opt.value}>
+              <div key={opt.value} role="presentation">
                 <button
+                  id={optionId}
                   type="button"
                   role="option"
                   aria-selected={isSelected}

@@ -104,26 +104,78 @@ export class AntigravityAdapter implements HarnessAdapter {
     return dirs;
   }
 
+  private isSafeConversationId(conversationId: string): boolean {
+    return (
+      conversationId.length > 0 &&
+      conversationId !== "." &&
+      conversationId !== ".." &&
+      !conversationId.includes("/") &&
+      !conversationId.includes("\\") &&
+      !conversationId.includes("..") &&
+      !conversationId.includes("\0")
+    );
+  }
+
   /**
    * Resolves which Antigravity root directory (`~/.gemini/antigravity` or
-   * `~/.gemini/antigravity-insiders`) stores `conversationId`.
+   * `~/.gemini/antigravity-insiders`) stores `conversationId`, preferring the
+   * channel with the newer `updatedAt` timestamp if present in both.
    */
   resolveConversationBaseDir(conversationId: string): string {
+    if (!this.isSafeConversationId(conversationId)) {
+      return this.antigravityDir;
+    }
+
+    let bestDir: string | null = null;
+    let bestTimestampMs = -1;
+
     for (const baseDir of this.getBaseDirs()) {
+      if (!existsSync(baseDir)) continue;
       const brainConvDir = join(baseDir, "brain", conversationId);
       const convDbPath = join(baseDir, "conversations", `${conversationId}.db`);
+      const convDbWalPath = `${convDbPath}-wal`;
       const convPbPath = join(baseDir, "conversations", `${conversationId}.pb`);
-      if (existsSync(brainConvDir) || existsSync(convDbPath) || existsSync(convPbPath)) {
-        return baseDir;
-      }
+      const hasFiles = existsSync(brainConvDir) || existsSync(convDbPath) || existsSync(convPbPath);
       const dbRow = readAntigravitySummaries(baseDir).find(
         (r) => r.conversationId === conversationId,
       );
-      if (dbRow) {
-        return baseDir;
+      if (!hasFiles && !dbRow) {
+        continue;
+      }
+
+      let tsMs = 0;
+      if (dbRow?.lastModifiedTime) {
+        const parsed = Date.parse(dbRow.lastModifiedTime);
+        if (Number.isFinite(parsed)) {
+          tsMs = Math.max(tsMs, parsed);
+        }
+      }
+      for (const candidate of [
+        brainConvDir,
+        join(brainConvDir, "transcript.jsonl"),
+        join(brainConvDir, "transcript_full.jsonl"),
+        join(brainConvDir, ".system_generated", "logs", "transcript.jsonl"),
+        join(brainConvDir, ".system_generated", "logs", "transcript_full.jsonl"),
+        convDbPath,
+        convDbWalPath,
+        convPbPath,
+      ]) {
+        if (existsSync(candidate)) {
+          try {
+            tsMs = Math.max(tsMs, statSync(candidate).mtimeMs);
+          } catch {
+            // ignore stat race
+          }
+        }
+      }
+
+      if (bestDir === null || tsMs > bestTimestampMs) {
+        bestDir = baseDir;
+        bestTimestampMs = tsMs;
       }
     }
-    return this.antigravityDir;
+
+    return bestDir ?? this.antigravityDir;
   }
 
   async detect(): Promise<HarnessDetectionResult> {
@@ -294,6 +346,9 @@ export class AntigravityAdapter implements HarnessAdapter {
     conversationId: string,
     options?: ExportSessionOptions,
   ): Promise<ExportedHarnessSession> {
+    if (!this.isSafeConversationId(conversationId)) {
+      throw new Error(`Invalid Antigravity conversation ID "${conversationId}".`);
+    }
     const baseDir = this.resolveConversationBaseDir(conversationId);
     const brainConvDir = join(baseDir, "brain", conversationId);
     const convDbPath = join(baseDir, "conversations", `${conversationId}.db`);

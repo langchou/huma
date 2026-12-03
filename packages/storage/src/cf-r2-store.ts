@@ -39,9 +39,14 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "");
 }
 
+function isFilesystemRoot(absPath: string): boolean {
+  return absPath === "/" || dirname(absPath) === absPath;
+}
+
 function isWritableNonRootDir(dir: string): boolean {
   const abs = resolve(dir);
-  if (abs === "/" || dirname(abs) === "/") {
+  const parent = dirname(abs);
+  if (isFilesystemRoot(abs) || isFilesystemRoot(parent)) {
     return false;
   }
   try {
@@ -69,7 +74,7 @@ export function resolveWranglerWorkDir(humaHomeOverride?: string): string {
     }
   }
   const fallbackTmp = resolve(tmpdir());
-  if (fallbackTmp !== "/") {
+  if (!isFilesystemRoot(fallbackTmp)) {
     try {
       mkdirSync(fallbackTmp, { recursive: true });
     } catch {
@@ -342,7 +347,7 @@ export class CfR2StorageTransport extends ObjectBundleTransport {
     }
     const store = new CfR2ObjectStore(parsed.bucket, parsed.prefix, {
       wranglerCommand: options?.wranglerCommand,
-      wranglerWorkDir: options?.wranglerWorkDir,
+      wranglerWorkDir: options?.wranglerWorkDir ?? resolveWranglerWorkDir(repo.paths.home),
     });
     super(repo, remoteName, parsed.sanitizedUrl, store, options);
   }

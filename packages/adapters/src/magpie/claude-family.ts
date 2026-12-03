@@ -349,6 +349,15 @@ export function createQoderAdapter(options?: AdapterRuntimeOptions): HarnessAdap
           dataDir: existsSync(rootDir) ? rootDir : bin,
         };
       }
+      const macApp = findMacApp(["Qoder.app"], ctx);
+      if (macApp) {
+        return {
+          harness: "qoder",
+          displayName: "Qoder",
+          detected: true,
+          dataDir: existsSync(rootDir) ? rootDir : macApp,
+        };
+      }
       return {
         harness: "qoder",
         displayName: "Qoder",
@@ -388,6 +397,15 @@ export function createQoderCnAdapter(options?: AdapterRuntimeOptions): HarnessAd
           displayName: "Qoder CN",
           detected: true,
           dataDir: existsSync(rootDir) ? rootDir : bin,
+        };
+      }
+      const macApp = findMacApp(["Qoder CN.app"], ctx);
+      if (macApp) {
+        return {
+          harness: "qoder-cn",
+          displayName: "Qoder CN",
+          detected: true,
+          dataDir: existsSync(rootDir) ? rootDir : macApp,
         };
       }
       return {

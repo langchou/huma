@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
   type AppendTurnInput,
   type HistoricalSessionSnapshot,
@@ -409,6 +409,27 @@ function readOpenCodeDbV2(db: Database, options?: ExportSessionOptions): ParsedO
   return results;
 }
 
+function resolveSafeChildDir(rootDir: string, rawId: string): string | null {
+  const id = rawId.trim();
+  if (
+    !id ||
+    id === "." ||
+    id === ".." ||
+    id.includes("/") ||
+    id.includes("\\") ||
+    id.includes("..") ||
+    id.includes("\0")
+  ) {
+    return null;
+  }
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(absRoot, id);
+  if (absTarget === absRoot || !absTarget.startsWith(`${absRoot}${sep}`)) {
+    return null;
+  }
+  return absTarget;
+}
+
 function readLegacyOpenCodeStorage(
   storageDir: string,
   options?: ExportSessionOptions,
@@ -424,14 +445,17 @@ function readLegacyOpenCodeStorage(
   for (const sFile of sessionFiles) {
     let sessObj: Record<string, unknown>;
     try {
-      sessObj = JSON.parse(readFileSync(sFile, "utf-8")) as Record<string, unknown>;
+      const parsed = JSON.parse(readFileSync(sFile, "utf-8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      sessObj = parsed as Record<string, unknown>;
     } catch {
       continue;
     }
     const sessionId = typeof sessObj.id === "string" && sessObj.id.trim() ? sessObj.id.trim() : null;
     if (!sessionId) continue;
 
-    const msgDir = join(messageRoot, sessionId);
+    const msgDir = resolveSafeChildDir(messageRoot, sessionId);
+    if (!msgDir) continue;
     const msgFiles = existsSync(msgDir)
       ? walkFiles(msgDir, (_abs, name) => name.endsWith(".json"), 3)
       : [];
@@ -439,9 +463,11 @@ function readLegacyOpenCodeStorage(
     const parsedMsgs: Array<{ id: string; timeCreated?: unknown; data: RawV1MessageData }> = [];
     for (const mFile of msgFiles) {
       try {
-        const mObj = JSON.parse(readFileSync(mFile, "utf-8")) as RawV1MessageData;
-        if (typeof mObj.id === "string" && mObj.id) {
-          parsedMsgs.push({ id: mObj.id, timeCreated: mObj.time?.created, data: mObj });
+        const parsedMsg = JSON.parse(readFileSync(mFile, "utf-8"));
+        if (!parsedMsg || typeof parsedMsg !== "object" || Array.isArray(parsedMsg)) continue;
+        const mObj = parsedMsg as RawV1MessageData;
+        if (typeof mObj.id === "string" && resolveSafeChildDir(partRoot, mObj.id)) {
+          parsedMsgs.push({ id: mObj.id.trim(), timeCreated: mObj.time?.created, data: mObj });
         }
       } catch {
         // ignore
@@ -455,13 +481,16 @@ function readLegacyOpenCodeStorage(
 
     const partsByMsg = new Map<string, RawV1PartData[]>();
     for (const m of parsedMsgs) {
-      const pDir = join(partRoot, m.id);
-      if (!existsSync(pDir)) continue;
+      const pDir = resolveSafeChildDir(partRoot, m.id);
+      if (!pDir || !existsSync(pDir)) continue;
       const pFiles = walkFiles(pDir, (_abs, name) => name.endsWith(".json"), 2).sort();
       const parts: RawV1PartData[] = [];
       for (const pFile of pFiles) {
         try {
-          parts.push(JSON.parse(readFileSync(pFile, "utf-8")) as RawV1PartData);
+          const parsedPart = JSON.parse(readFileSync(pFile, "utf-8"));
+          if (parsedPart && typeof parsedPart === "object" && !Array.isArray(parsedPart)) {
+            parts.push(parsedPart as RawV1PartData);
+          }
         } catch {
           // ignore
         }

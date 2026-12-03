@@ -90,12 +90,12 @@ Verifies canonical `SHA256SUMS` (and `codesign --verify --deep --strict` on macO
 
 **What's included in Huma Desktop:**
 
-- **Compliant 3-Step Onboarding & Permissions Center**: Guided first-run setup (Welcome & Language -> Permissions & Preferences -> Agent Detection) that never triggers surprise macOS permission popups on launch and gates startup scans, background sync, and tray `Sync Now` until you confirm. Includes silent Full Disk Access detection, allowlisted System Settings deep links, per-agent directory audits, and a dedicated **Settings › Permissions & Privacy** tab.
-- **Overview & System Tray**: Live repository telemetry, compact remote capacity pill, idle-aware background daemon controls (`Start` / `Pause` / `Resume` / `Sync Now`), tray quick actions, and Close-to-Tray.
-- **Sessions by Agent**: Filter tracked and live sessions across all supported AI harnesses, inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
+- **Compliant 3-Step Onboarding & Permissions Center**: Guided first-run setup (Welcome & Language -> Permissions & Preferences -> Agent Detection) that never triggers surprise macOS permission popups on launch and gates startup scans, background sync, and tray `Sync Now` until you confirm. Includes silent Full Disk Access detection, allowlisted System Settings deep links, per-agent directory audits across all 33 agents, and a dedicated **Settings › Permissions & Privacy** tab.
+- **Overview, System Tray & White-on-Black Brand Mark**: Inverted high-contrast black Huma silhouette on a clean white squircle app icon, live repository telemetry, compact remote capacity pill, detected-only agent rows with custom harmonized SVG icons, idle-aware background daemon controls (`Start` / `Pause` / `Resume` / `Sync Now`), tray quick actions, and Close-to-Tray.
+- **Sessions by Agent with Custom Dropdown Filter**: Filter tracked and live sessions across all 33 supported AI agents via a calm single-row keyboard-accessible `AgentSelect` popover dropdown (displaying custom vector agent icons and counts with zero horizontal UI scrollbars), inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
 - **Git Commit History & Dual Diff**: Multi-lane SVG commit DAG graph, branch and checkpoint management, one-click structural 3-way merge, and Semantic Diff / Raw Git Diff inspection with direct session jump links.
-- **7 Visual Upload Destinations with Live Quota & Rotation**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, live Cloudflare R2 10 GB free-tier usage meters, and an inline Quota & Rotation drawer (dry-run preview + one-click rotate).
-- **5-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents, Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
+- **7 Visual Upload Destinations with Live Quota, Rotation & Finder-Safe `cf-r2`**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, guaranteed writable Wrangler work dirs + macOS `scutil --proxy` inheritance for Finder-launched apps, clean ANSI-free diagnostics, live Cloudflare R2 10 GB free-tier usage meters, and an inline Quota & Rotation drawer (dry-run preview + one-click rotate).
+- **5-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents (detected agents upfront + collapsible full 33-agent catalog), Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
 
 > **macOS Gatekeeper & Signing Note**: Official builds sign `Huma.app` inside-out and automatically upgrade to Apple Developer ID signing + notarization whenever `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY`, and Apple notarization secrets (`APPLE_NOTARY_PROFILE`, or `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`) are configured in Release CI. For ad-hoc signed community builds, use the one-line `install-desktop.sh` installer above so `SHA256SUMS` and `codesign` are verified and quarantine flags are cleared cleanly without Gatekeeper warnings.
 
@@ -108,7 +108,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.1 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.2 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build CLI from source (requires Bun >= 1.3)
@@ -216,20 +216,35 @@ huma remote rotate origin                       # Compact bundles & prune orphan
 
 ## Supported Harnesses
 
-`huma` provides native bidirectional transcript ingestion and native resumable writeback (with automatic `.huma-backups/` SQLite backups, `--force` collision protection, and portable `HANDOFF.md` fallback) across 9 AI coding harnesses plus Gemini CLI detection:
+`huma` supports **33 session-backed AI coding agents** (full Magpie catalog parity, plus `manual`) with automatic detection, strictly read-only SQLite + WAL snapshot fallback, bidirectional native writeback (with `.huma-backups/` backups and `--force` collision protection), and portable `HANDOFF.md` cross-agent handoff:
 
-| Harness | `--harness` / `--to` ID | Local Session Store | Native Restore & Resume (`huma checkout --to <id>`) |
+| Harness | `--harness` / `--to` ID | Local Session Store | Restore & Resume (`huma checkout --to <id>`) |
 | :--- | :--- | :--- | :--- |
-| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` sidebar restore (`huma setup antigravity`) or `--mode native` `.db` / `.pb` + SQLite mirror |
+| **Antigravity Desktop (+ Insiders)** | `antigravity` | `~/.gemini/antigravity/` & `antigravity-insiders/` | `ConversationService` sidebar restore (`huma setup antigravity`) or `--mode native` `.db` / `.pb` + SQLite mirror |
 | **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | Isolated CLI `.db` / `.pb` + `brain/` + SQLite mirror (`agy --resume <id>`, cross-portable with Desktop) |
-| **Claude Code** | `claude-code` | `~/.claude/projects/` | Native project JSONL writeback (`claude --resume <id>`) |
+| **Claude Code & Claude Desktop** | `claude-code`, `claude-desktop` | `~/.claude/projects/`, `<AppData>/Claude/` | Native project JSONL writeback (`claude --resume <id>`) |
 | **Codex CLI** | `codex` | `~/.codex/sessions/` | Native rollout JSONL writeback (`codex resume <id>`) |
-| **Kimi CLI** | `kimi` | `~/.kimi/sessions/` | Native `context.jsonl` + `wire.jsonl` + `state.json` (`kimi --work-dir <cwd> --session <id>`) |
+| **Gemini CLI** | `gemini-cli` | `~/.gemini/tmp/*/chats/` | Full `.json`/`.jsonl` session ingestion + portable `HANDOFF.md` launch (`gemini -i ...`) |
+| **OpenCode** | `opencode` | `~/.local/share/opencode/` (`opencode.db` + legacy storage) | Read-only v2 SQLite & legacy JSON ingestion + portable `HANDOFF.md` |
+| **Cursor** | `cursor` | `~/.cursor/chats/` & `<AppData>/Cursor/` | CLI chat SQLite & Editor workspace ingestion + portable `HANDOFF.md` |
+| **Kimi CLI & Kimi Code** | `kimi`, `kimi-code` | `~/.kimi/sessions/`, `~/.kimi-code/` | Native `context.jsonl` + `wire.jsonl` + `state.json` (`kimi --work-dir <cwd> --session <id>`) |
 | **ZCode** | `zcode` | `~/.zcode/cli/db/db.sqlite` | Transactional SQLite `session`/`message`/`part` + v2 task index (`zcode --resume <id>`) |
-| **Pi Coding Agent** | `pi` | `~/.pi/agent/sessions/` | Native v3 tree-structured JSONL writeback (`pi --session <path>`) |
-| **Pi Desktop** | `pi-desktop` | `~/.pi-desktop/pi.sqlite` | Native `sessions/<id>.jsonl` + `pi.sqlite` project/session/turn sync |
-| **WorkBuddy** | `workbuddy` | `~/.workbuddy/` | Native `projects/<cwd>/<id>.jsonl` + `workbuddy.db` workspace/session upsert |
-| **Gemini CLI** | `gemini-cli` | `~/.gemini/` | Auto-detection + portable `HANDOFF.md` launch (`gemini -i ...`) |
+| **Pi, Pi Desktop & Oh My Pi** | `pi`, `pi-desktop`, `omp` | `~/.pi/agent/sessions/`, `~/.pi-desktop/pi.sqlite`, `~/.omp/` | Native v3 tree-structured JSONL & `pi.sqlite` writeback (`pi --session <path>`) |
+| **WorkBuddy, WorkBuddy AI & CodeBuddy** | `workbuddy`, `workbuddy-ai`, `codebuddy` | `~/.workbuddy/`, `~/.workbuddy-ai/`, `~/.codebuddy/` | Native JSONL + SQLite writeback (`workbuddy`) & nested project ingestion |
+
+<details>
+<summary>All 33 Supported Session-Backed AI Agents (Full Magpie Parity)</summary>
+
+- **Google / Antigravity / Gemini**: `antigravity` (Desktop + Insiders), `agy-cli`, `gemini-cli`
+- **Anthropic / Claude Family**: `claude-code`, `claude-desktop`, `qoder`, `qoder-cn`
+- **OpenAI / Codex**: `codex`
+- **OpenCode & Cursor**: `opencode`, `cursor`
+- **Kimi / Moonshot**: `kimi`, `kimi-code`
+- **Pi Tree-JSONL Family**: `pi`, `pi-desktop`, `omp` (Oh My Pi), `stepcode` (StepCode), `raft`, `cindy`
+- **WorkBuddy / CodeBuddy Family**: `workbuddy`, `workbuddy-ai`, `codebuddy`
+- **Independent Coding & Agent Harnesses**: `zcode`, `cline`, `droid` (Factory Droid), `grok` (Grok Build), `dsh` (DeepSeek Harness), `hermes` (Hermes Agent), `devin` (Devin CLI), `minimax-code` (MiniMax Code), `catpaw`, `amp`, `openfang`, `liveagent`, `alma`, `openmausbot`, `dim`
+
+</details>
 
 ---
 
@@ -322,7 +337,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against SHA256SUMS + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.3.1   # Inspect or install a specific release tag
+huma update --version v0.3.2   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -372,7 +387,7 @@ All commands support `-v` / `-V` / `--version`, `--lang <en|zh-CN>` (or `HUMA_LA
 
 ```mermaid
 flowchart LR
-    H["AI Harnesses\n(Antigravity · agy-cli · Claude Code · Codex · Kimi · ZCode · Pi · Pi Desktop · WorkBuddy)"] --> A["@huma/adapters\nBidirectional Transcript & State Adapters"]
+    H["33 Session-Backed AI Harnesses\n(Antigravity · Claude Code · Codex · OpenCode · Cursor · Gemini CLI · Kimi · Pi · ...)"] --> A["@huma/adapters\nBidirectional Transcript & State Adapters"]
     A --> C["@huma/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
     C --> R["~/.huma/repo/\nIsolated Git Repository"]
     R --> S["@huma/storage\nCloudflare R2 OAuth · Native Git · WebDAV · S3/R2 · rclone · E2E Crypto"]

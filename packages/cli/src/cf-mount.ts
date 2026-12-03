@@ -13,6 +13,7 @@ export interface CloudflareMountOptions {
   relogin?: boolean;
   openBrowser?: boolean;
   quiet?: boolean;
+  humaHome?: string;
   log?: (line: string) => void;
 }
 
@@ -84,12 +85,13 @@ export async function prepareCloudflareR2Bucket(
 ): Promise<CloudflareMountResult> {
   const log = options.log ?? ((line: string) => console.error(line));
   const wrangler = resolveWranglerCommand();
+  const workDir = resolveWranglerWorkDir(options.humaHome);
 
   // Step 1: Check Cloudflare OAuth session; open browser login if needed
   let needsLogin = Boolean(options.relogin);
   if (!needsLogin) {
     log(pc.dim(t("mount.cf.checkingAuth")));
-    const who = await execCapture([...wrangler, "whoami"]);
+    const who = await execCapture([...wrangler, "whoami"], { cwd: workDir });
     const combined = `${who.stdout}\n${who.stderr}`;
     if (
       who.exitCode !== 0 ||
@@ -102,7 +104,7 @@ export async function prepareCloudflareR2Bucket(
   let authenticatedViaBrowser = false;
   if (needsLogin) {
     log(pc.cyan(t("mount.cf.openingBrowser")));
-    const loginExit = await execInteractive([...wrangler, "login"], undefined, options.quiet);
+    const loginExit = await execInteractive([...wrangler, "login"], workDir, options.quiet);
     if (loginExit !== 0) {
       throw new Error(t("mount.cf.loginFailed"));
     }
@@ -111,7 +113,9 @@ export async function prepareCloudflareR2Bucket(
 
   // Step 2: Ensure R2 storage bucket exists (creates on 1st device, reuses on 2nd+ devices)
   log(pc.dim(t("mount.cf.ensuringBucket", { bucket: options.bucketName })));
-  const bucketRes = await execCapture([...wrangler, "r2", "bucket", "create", options.bucketName]);
+  const bucketRes = await execCapture([...wrangler, "r2", "bucket", "create", options.bucketName], {
+    cwd: workDir,
+  });
   let bucketCreated = false;
   if (bucketRes.exitCode !== 0) {
     const combined = `${bucketRes.stdout}\n${bucketRes.stderr}`;

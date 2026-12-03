@@ -1098,6 +1098,33 @@ impl RollingSpeedTracker {
 // Proxy Resolution (config.update.proxy > ENV > macOS scutil --proxy)
 // ---------------------------------------------------------------------------
 
+/// Validates and sanitizes a proxy URL for both Reqwest HTTP clients and child process env vars.
+///
+/// Rejects NUL bytes, CR/LF, ASCII control characters, whitespace, non-URL syntax, missing hosts,
+/// and schemes outside the allowlist (`http`, `https`, `socks5`, `socks5h`, `socks4`, `socks4a`).
+pub fn sanitize_proxy_url(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+    ) {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Parses `scutil --proxy` stdout and returns the highest-priority enabled proxy URL
 /// (`HTTPSProxy` -> `HTTPProxy` -> `SOCKSProxy`).
 pub fn parse_macos_scutil_proxy(text: &str) -> Option<String> {
@@ -1116,11 +1143,14 @@ pub fn parse_macos_scutil_proxy(text: &str) -> Option<String> {
         if host.is_empty() || port == 0 {
             return None;
         }
-        if host.contains("://") {
-            Some(host.to_string())
+        let candidate = if host.contains("://") {
+            host.to_string()
+        } else if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+            format!("{scheme}://[{host}]:{port}")
         } else {
-            Some(format!("{scheme}://{host}:{port}"))
-        }
+            format!("{scheme}://{host}:{port}")
+        };
+        sanitize_proxy_url(&candidate)
     };
     build("http", "HTTPSEnable", "HTTPSProxy", "HTTPSPort")
         .or_else(|| build("http", "HTTPEnable", "HTTPProxy", "HTTPPort"))
@@ -1168,14 +1198,13 @@ pub fn discover_macos_system_proxy() -> Option<String> {
 }
 
 pub fn resolve_effective_proxy(config_proxy: Option<&str>) -> Option<String> {
-    if let Some(p) = config_proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(p.to_string());
+    if let Some(p) = config_proxy.and_then(sanitize_proxy_url) {
+        return Some(p);
     }
     for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+            if let Some(sanitized) = sanitize_proxy_url(&val) {
+                return Some(sanitized);
             }
         }
     }

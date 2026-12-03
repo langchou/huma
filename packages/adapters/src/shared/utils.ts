@@ -193,13 +193,19 @@ export function canonicalizePath(p: string): string {
   }
 }
 
+function normalizeComparablePath(p: string): string {
+  const slashNorm = canonicalizePath(p).replace(/\\/g, "/");
+  const trimmed = slashNorm.length > 1 ? slashNorm.replace(/\/+$/, "") : slashNorm;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
 export function pathsMatchProject(
   candidatePath: string | null | undefined,
   targetProjectPath: string,
 ): boolean {
   if (!candidatePath) return false;
-  const candidate = canonicalizePath(candidatePath);
-  const target = canonicalizePath(targetProjectPath);
+  const candidate = normalizeComparablePath(candidatePath);
+  const target = normalizeComparablePath(targetProjectPath);
   return (
     candidate === target ||
     target.startsWith(`${candidate}/`) ||

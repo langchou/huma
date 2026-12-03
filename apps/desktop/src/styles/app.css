@@ -1068,6 +1068,17 @@ a:focus-visible {
   animation: popoverPopIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.sessions-toolbar-filters .agent-select-popover,
+.agent-select-popover.align-right {
+  left: auto;
+  right: 0;
+}
+
+.sessions-toolbar-filters .agent-select-popover.align-left {
+  left: 0;
+  right: auto;
+}
+
 @keyframes popoverPopIn {
   from {
     opacity: 0;

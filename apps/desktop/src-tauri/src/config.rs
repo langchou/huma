@@ -1064,7 +1064,7 @@ pub const HARNESS_DETECTORS: &[HarnessDetectorSpec] = &[
                 suffixes: &["data/sessions", "data"],
             },
         ],
-        audit_rel_dirs: &[".cline/data", ".cline"],
+        audit_rel_dirs: &[".cline/data/sessions", ".cline/data"],
         custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {

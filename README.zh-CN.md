@@ -90,12 +90,12 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-des
 
 **核心功能模块：**
 
-- **合规 macOS 三步首次引导与「设置 › 权限与隐私」中心**：首次启动通过「欢迎与语言 → 权限与偏好 → AI 工具探测」三步完成初始化，在用户确认前绝不冷扫描受保护目录、不弹意外系统权限框，并严格门控后台守护进程自启与系统托盘「立即同步」；内置静默完全磁盘访问权限检测、白名单系统设置深链与各 Agent 目录可读性审计。
-- **概览与系统托盘**：实时仓库状态、远端容量紧凑胶囊、空闲感知后台守护进程控制（启动 / 暂停 / 恢复 / 立即同步）、托盘快捷操作与关闭窗口最小化至托盘。
-- **按 Agent 分类的会话管理**：浏览全部已追踪与实时 AI 会话，查看对话轮次、产物与 `context.md`，展示跨设备快照与合并时间线，并支持本机原生还原与跨工具接力。
+- **合规 macOS 三步首次引导与「设置 › 权限与隐私」中心**：首次启动通过「欢迎与语言 → 权限与偏好 → AI 工具探测」三步完成初始化，在用户确认前绝不冷扫描受保护目录、不弹意外系统权限框，并严格门控后台守护进程自启与系统托盘「立即同步」；内置静默完全磁盘访问权限检测、白名单系统设置深链与全部 33 款 Agent 目录可读性审计。
+- **概览、系统托盘与白底黑鸟高对比品牌标识**：采用全新纯白圆角底衬搭配锐利纯黑 Huma 飞鸟的应用图标；展示实时仓库状态、远端容量紧凑胶囊、带定制矢量图标的已检测 Agent 精简列表、空闲感知后台守护进程控制（启动 / 暂停 / 恢复 / 立即同步）、托盘快捷操作与关闭窗口最小化至托盘。
+- **清爽下拉筛选的 33 款 Agent 会话管理**：通过单行键盘可达的 `AgentSelect` 弹出式下拉菜单按 Agent 筛选已追踪与实时会话（展示 34 套和谐色彩定制矢量图标与计数，全界面零横向滚动条），查看对话轮次、产物与 `context.md`，展示跨设备快照与合并时间线，并支持本机原生还原与跨工具接力。
 - **Git 提交历史与双视图 Diff**：多泳道 SVG 提交 DAG 图谱、分支与里程碑管理、一键结构化三方合并，以及 **语义 Diff** / **原始 Git Diff** 双视图与会话直达跳转。
-- **7 种可视化云端存储目标与实时配额轮转**：向导式配置、连通性校验与热切换 **Cloudflare R2（浏览器 OAuth）**、**Cloudflare R2（S3 密钥）**、**S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件，内置 Cloudflare R2 10 GB 免费额度实时进度条与可展开「配额与轮转」演练/清理抽屉。
-- **五标签设置中心与多版本聚合自更新**：包含通用、同步与守护进程、AI 工具管理、权限与隐私、更新与版本五个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
+- **7 种可视化云端存储目标、实时配额轮转与 Finder 兼容 `cf-r2`**：向导式配置、连通性校验与热切换 **Cloudflare R2（浏览器 OAuth）**、**Cloudflare R2（S3 密钥）**、**S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件；为 Finder 启动自动绑定可写 Wrangler 工作目录并继承 macOS `scutil --proxy` 系统代理、输出纯净无 ANSI 乱码提示，内置 Cloudflare R2 10 GB 免费额度实时进度条与可展开「配额与轮转」演练/清理抽屉。
+- **五标签设置中心与多版本聚合自更新**：包含通用、同步与守护进程、AI 工具管理（默认展示已检测 Agent + 可折叠查看其余 33 款支持列表）、权限与隐私、更新与版本五个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
 
 > **macOS Gatekeeper 与签名说明**：发布流水线采用由内向外（inside-out）签名流程；在仓库 Secrets 中配置 `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGN_IDENTITY` 以及 Apple 公证凭据（`APPLE_NOTARY_PROFILE`，或 `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`）后，会自动启用 Apple Developer ID 正式签名与公证（含 `.dmg` 签名与装订）。对于未公证的临时签名社区构建，推荐使用上方一键 `install-desktop.sh` 脚本安装，自动完成 `SHA256SUMS` 与 `codesign` 校验并清理隔离属性。
 
@@ -108,7 +108,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.1 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.2 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译 CLI（需 Bun >= 1.3）
@@ -221,20 +221,35 @@ huma remote rotate origin                       # 合并增量包并清理孤立
 
 ## 支持的 AI Harness
 
-`huma` 原生支持 9 款主流 AI 编程工具的双向增量摄取与原生可回翻会话写回（内置 SQLite 写入前自动备份 `.huma-backups/`、`--force` 覆盖保护以及跨工具便携 `HANDOFF.md` 兜底），并支持 Gemini CLI 自动探测：
+`huma` 完整支持 **33 款 AI 编程工具的会话摄取与管理**（100% 对齐 Magpie 目录，加 `manual` 共 34 项），内置严格只读 SQLite 与 WAL 快照回退、主流工具双向原生可回翻写回（写入前自动 `.huma-backups/` 备份与 `--force` 覆盖保护），以及跨工具便携 `HANDOFF.md` 接力：
 
-| AI 工具 | `--harness` / `--to` 标识 | 本机存储目录 | 原生写回与续聊（`huma checkout --to <id>`） |
+| AI 工具 | `--harness` / `--to` 标识 | 本机存储目录 | 还原与续聊（`huma checkout --to <id>`） |
 | :--- | :--- | :--- | :--- |
-| **Antigravity Desktop** | `antigravity` | `~/.gemini/antigravity/` | `ConversationService` 侧边栏直通恢复（`huma setup antigravity`）或 `--mode native` `.db` / `.pb` + SQLite 镜像 |
+| **Antigravity Desktop（含 Insiders）** | `antigravity` | `~/.gemini/antigravity/` 与 `antigravity-insiders/` | `ConversationService` 侧边栏直通恢复（`huma setup antigravity`）或 `--mode native` `.db` / `.pb` + SQLite 镜像 |
 | **Antigravity CLI** | `agy-cli` | `~/.gemini/antigravity-cli/` | 独立隔离 CLI `.db` / `.pb` + `brain/` + SQLite 镜像写回（`agy --resume <id>`，与 Desktop 双向互迁） |
-| **Claude Code** | `claude-code` | `~/.claude/projects/` | 原生项目 JSONL 写回（`claude --resume <id>` 直接往回翻） |
+| **Claude Code 与 Claude Desktop** | `claude-code`, `claude-desktop` | `~/.claude/projects/`, `<AppData>/Claude/` | 原生项目 JSONL 写回（`claude --resume <id>` 直接往回翻） |
 | **Codex CLI** | `codex` | `~/.codex/sessions/` | 原生 rollout JSONL 写回（`codex resume <id>` 直接往回翻） |
-| **Kimi CLI** | `kimi` | `~/.kimi/sessions/` | 原生 `context.jsonl` + `wire.jsonl` + `state.json` 写回（`kimi --work-dir <cwd> --session <id>`） |
+| **Gemini CLI** | `gemini-cli` | `~/.gemini/tmp/*/chats/` | 完整 `.json`/`.jsonl` 会话摄取 + 便携 `HANDOFF.md` 一键续聊（`gemini -i ...`） |
+| **OpenCode** | `opencode` | `~/.local/share/opencode/`（`opencode.db` 与旧版存储） | 只读 v2 SQLite 与旧版 JSON 会话摄取 + 便携 `HANDOFF.md` |
+| **Cursor** | `cursor` | `~/.cursor/chats/` 与 `<AppData>/Cursor/` | CLI 对话库与 Editor 工作区会话摄取 + 便携 `HANDOFF.md` |
+| **Kimi CLI 与 Kimi Code** | `kimi`, `kimi-code` | `~/.kimi/sessions/`, `~/.kimi-code/` | 原生 `context.jsonl` + `wire.jsonl` + `state.json` 写回（`kimi --work-dir <cwd> --session <id>`） |
 | **ZCode** | `zcode` | `~/.zcode/cli/db/db.sqlite` | 事务级 SQLite `session`/`message`/`part` + v2 索引同步（`zcode --resume <id>`） |
-| **Pi Coding Agent** | `pi` | `~/.pi/agent/sessions/` | 原生 v3 树状 JSONL 会话写回（`pi --session <path>`） |
-| **Pi Desktop** | `pi-desktop` | `~/.pi-desktop/pi.sqlite` | 原生 `sessions/<id>.jsonl` + `pi.sqlite` 项目/会话/轮次同步 |
-| **WorkBuddy** | `workbuddy` | `~/.workbuddy/` | 原生 `projects/<cwd>/<id>.jsonl` + `workbuddy.db` 工作区与会话写回 |
-| **Gemini CLI** | `gemini-cli` | `~/.gemini/` | 自动探测 + 便携 `HANDOFF.md` 一键续聊（`gemini -i ...`） |
+| **Pi、Pi Desktop 与 Oh My Pi** | `pi`, `pi-desktop`, `omp` | `~/.pi/agent/sessions/`, `~/.pi-desktop/pi.sqlite`, `~/.omp/` | 原生 v3 树状 JSONL 与 `pi.sqlite` 会话写回（`pi --session <path>`） |
+| **WorkBuddy、WorkBuddy AI 与 CodeBuddy** | `workbuddy`, `workbuddy-ai`, `codebuddy` | `~/.workbuddy/`, `~/.workbuddy-ai/`, `~/.codebuddy/` | 原生 JSONL + SQLite 写回（`workbuddy`）与嵌套项目摄取 |
+
+<details>
+<summary>查看全部 33 款支持的 AI Agent（完整对齐 Magpie）</summary>
+
+- **Google / Antigravity / Gemini**：`antigravity`（Desktop + Insiders）、`agy-cli`、`gemini-cli`
+- **Anthropic / Claude 家族**：`claude-code`、`claude-desktop`、`qoder`、`qoder-cn`
+- **OpenAI / Codex**：`codex`
+- **OpenCode 与 Cursor**：`opencode`、`cursor`
+- **Kimi / Moonshot**：`kimi`、`kimi-code`
+- **Pi v3 树状 JSONL 家族**：`pi`、`pi-desktop`、`omp`（Oh My Pi）、`stepcode`（StepCode）、`raft`、`cindy`
+- **WorkBuddy / CodeBuddy 家族**：`workbuddy`、`workbuddy-ai`、`codebuddy`
+- **其他主流 AI 编程与 Agent 工具**：`zcode`、`cline`、`droid`（Factory Droid）、`grok`（Grok Build）、`dsh`（DeepSeek Harness）、`hermes`（Hermes Agent）、`devin`（Devin CLI）、`minimax-code`（MiniMax Code）、`catpaw`、`amp`、`openfang`、`liveagent`、`alma`、`openmausbot`、`dim`
+
+</details>
 
 ---
 
@@ -327,7 +342,7 @@ huma update --check
 # 一键原地升级（强制校验 SHA256SUMS 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.3.1   # 查看或安装指定发布版本
+huma update --version v0.3.2   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -377,7 +392,7 @@ huma lang auto                 # 恢复跟随系统区域自动检测
 
 ```mermaid
 flowchart LR
-    H["AI Harnesses\n(Antigravity · agy-cli · Claude Code · Codex · Kimi · ZCode · Pi · Pi Desktop · WorkBuddy)"] --> A["@huma/adapters\n双向转录与原生状态适配器"]
+    H["33 款 AI Harnesses\n(Antigravity · Claude Code · Codex · OpenCode · Cursor · Gemini CLI · Kimi · Pi · ...)"] --> A["@huma/adapters\n双向转录与原生状态适配器"]
     A --> C["@huma/core\nCanonical IR (Zod) · 项目指纹 · Git 引擎 · 语义 Diff"]
     C --> R["~/.huma/repo/\n独立托管 Git 仓库"]
     R --> S["@huma/storage\nCloudflare R2 OAuth · 原生 Git · WebDAV · S3/R2 · rclone · 端到端加密"]

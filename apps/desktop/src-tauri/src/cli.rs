@@ -124,23 +124,30 @@ fn read_configured_proxy(paths: &HumaPaths) -> Option<String> {
 
 fn has_any_proxy_env(existing_env: &[(String, String)]) -> bool {
     existing_env.iter().any(|(k, v)| {
-        PROXY_ENV_KEYS.contains(&k.as_str()) && !v.trim().is_empty()
+        PROXY_ENV_KEYS
+            .iter()
+            .any(|expected| k.eq_ignore_ascii_case(expected))
+            && !v.trim().is_empty()
     })
 }
 
 fn has_no_proxy_env(existing_env: &[(String, String)]) -> bool {
     existing_env
         .iter()
-        .any(|(k, v)| (k == "NO_PROXY" || k == "no_proxy") && !v.trim().is_empty())
+        .any(|(k, v)| k.eq_ignore_ascii_case("NO_PROXY") && !v.trim().is_empty())
 }
 
 /// Computes proxy environment variables to inject into spawned `huma`/`git` child processes.
 ///
-/// - If any `HTTP(S)_PROXY` / `ALL_PROXY` env var is already set in `existing_env`, returns empty
-///   so explicit shell/process proxy configuration is preserved untouched.
-/// - Otherwise resolves `config_proxy` > `system_proxy` and returns `HTTP_PROXY`/`HTTPS_PROXY`/
-///   `http_proxy`/`https_proxy` (+ `ALL_PROXY`/`all_proxy` for SOCKS URLs) and
-///   `NO_PROXY`/`no_proxy = "127.0.0.1,localhost,::1,.local"` when unset.
+/// - If any `HTTP(S)_PROXY` / `ALL_PROXY` env var is already set in `existing_env`
+///   (case-insensitively for Windows compatibility), returns empty so explicit shell/process proxy
+///   configuration is preserved untouched.
+/// - Otherwise resolves `config_proxy` > `system_proxy` after strict URL validation (rejecting
+///   control characters, whitespace, and disallowed schemes):
+///   - For `http://`/`https://` proxies, injects `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy`.
+///   - For `socks*` proxies, injects ONLY `ALL_PROXY`/`all_proxy` so Node `undici` (used by
+///     `wrangler`) does not choke on SOCKS schemes in `HTTP_PROXY`/`HTTPS_PROXY`.
+///   - Always adds `NO_PROXY`/`no_proxy = "127.0.0.1,localhost,::1,.local"` when unset.
 pub fn compute_child_proxy_env(
     existing_env: &[(String, String)],
     config_proxy: Option<&str>,
@@ -151,24 +158,25 @@ pub fn compute_child_proxy_env(
     }
 
     let Some(proxy_url) = config_proxy
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| system_proxy.map(str::trim).filter(|s| !s.is_empty()))
+        .and_then(crate::updater::sanitize_proxy_url)
+        .or_else(|| system_proxy.and_then(crate::updater::sanitize_proxy_url))
     else {
         return Vec::new();
     };
 
-    let mut injected = vec![
-        ("HTTP_PROXY".to_string(), proxy_url.to_string()),
-        ("HTTPS_PROXY".to_string(), proxy_url.to_string()),
-        ("http_proxy".to_string(), proxy_url.to_string()),
-        ("https_proxy".to_string(), proxy_url.to_string()),
-    ];
-
-    if proxy_url.to_ascii_lowercase().starts_with("socks") {
-        injected.push(("ALL_PROXY".to_string(), proxy_url.to_string()));
-        injected.push(("all_proxy".to_string(), proxy_url.to_string()));
-    }
+    let mut injected = if proxy_url.to_ascii_lowercase().starts_with("socks") {
+        vec![
+            ("ALL_PROXY".to_string(), proxy_url.clone()),
+            ("all_proxy".to_string(), proxy_url),
+        ]
+    } else {
+        vec![
+            ("HTTP_PROXY".to_string(), proxy_url.clone()),
+            ("HTTPS_PROXY".to_string(), proxy_url.clone()),
+            ("http_proxy".to_string(), proxy_url.clone()),
+            ("https_proxy".to_string(), proxy_url),
+        ]
+    };
 
     if !has_no_proxy_env(existing_env) {
         injected.push(("NO_PROXY".to_string(), DEFAULT_NO_PROXY.to_string()));
@@ -190,22 +198,24 @@ fn configure_cmd_env(
         .env("PATH", build_enriched_path(extra_bin_dir));
 
     let current_env: Vec<(String, String)> = std::env::vars().collect();
-    let system_proxy: Option<String> = if !has_any_proxy_env(&current_env)
-        && config_proxy.map(str::trim).filter(|s| !s.is_empty()).is_none()
-    {
-        #[cfg(target_os = "macos")]
-        {
-            crate::updater::discover_macos_system_proxy()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
+    let valid_config_proxy = config_proxy.and_then(crate::updater::sanitize_proxy_url);
+    let system_proxy: Option<String> =
+        if !has_any_proxy_env(&current_env) && valid_config_proxy.is_none() {
+            #[cfg(target_os = "macos")]
+            {
+                crate::updater::discover_macos_system_proxy()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    for (key, val) in compute_child_proxy_env(&current_env, config_proxy, system_proxy.as_deref()) {
+    for (key, val) in
+        compute_child_proxy_env(&current_env, valid_config_proxy.as_deref(), system_proxy.as_deref())
+    {
         cmd.env(key, val);
     }
 

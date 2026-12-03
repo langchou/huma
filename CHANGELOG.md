@@ -2,6 +2,52 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.3.2] - 2026-12-03
+
+<!-- lang:en -->
+### Features
+
+- **Full 33-Agent Session Parity (Magpie Alignment)**: Expanded `@huma/core`, `@huma/adapters`, CLI, Tauri detection/permissions, and Huma Desktop to support all 33 session-backed AI coding agents (plus `manual`): Antigravity (including dual-channel `antigravity-insiders` deduplication), Antigravity CLI, Claude Code, Claude Desktop, Codex CLI, Gemini CLI (full `.json`/`.jsonl` session ingestion with non-false-positive detection), OpenCode (v2 SQLite + legacy JSON storage), Cursor, Kimi CLI, Kimi Code, ZCode, Pi, Pi Desktop, Oh My Pi (`omp`), WorkBuddy, WorkBuddy AI, CodeBuddy, Cline, Droid, Grok Build, Qoder, Qoder CN, DeepSeek Harness (`dsh`), Hermes Agent, Devin CLI, MiniMax Code, StepCode, CatPaw, Amp, OpenFang, LiveAgent, Alma, OpenMausBot, and Dim. All SQLite readers run strictly read-only with WAL snapshot fallback.
+- **Custom Harmonized 34-Agent Vector Icons**: Crafted 34 distinct vector SVG icons (`badge` tinted emblem boxes and `bare` inline glyphs) paired with 10 WCAG-verified Light/Dark harmonized color token pairs, replacing plain colored agent dots across Overview, Sessions, History Semantic Diff, Onboarding, and Settings.
+- **Calm Sessions Dropdown Filter (`AgentSelect`)**: Replaced overflowing horizontal agent filter pills with a single-row, keyboard-accessible popover dropdown displaying only detected/session-backed agents with custom icons and tabular session counts, dynamically aligned so it never clips on narrow viewports.
+
+### Improvements
+
+- **Inverted High-Contrast White-Background / Black-Huma App Icon**: Refreshed all desktop application icon assets (`32x32`, `128x128`, `128x128@2x`, `icon.png`, 10-size macOS `icon.icns`, 6-size Windows `icon.ico`) and in-app brand tiles to a crisp black Huma mark on a clean white squircle while preserving the monochrome menu bar tray icon.
+- **Cleaner Agent Views & Zero UI-Chrome Horizontal Scrollbars**: Hid uninstalled agents by default across Overview, Onboarding, Sessions, and Settings (with collapsible disclosure rows in Settings for the full 33-agent catalog and not-found directories), moved raw filesystem paths into `~`-shortened tooltips, dynamically populated Cross-Import targets with detected installed agents, and eliminated horizontal scrollbars across UI chrome.
+
+### Bug Fixes
+
+- **Fixed Cloudflare R2 (`cf-r2`) `/.wrangler/cache` Failure on macOS Finder Launch & Inherited System Proxy**: Enforced guaranteed writable non-root working directories for both Tauri child processes (`resolve_writable_cwd`) and TypeScript `wrangler` invocations (`resolveWranglerWorkDir` honoring `--home` / `HUMA_HOME`), eliminating `Missing file or directory: /.wrangler/cache` errors when Huma Desktop launches from Finder with `cwd = "/"`. Added cached macOS `scutil --proxy` inheritance for child CLI/Git processes (injecting `ALL_PROXY`-only for SOCKS proxies so Node `undici` inside `wrangler` never fails on SOCKS `HTTP_PROXY`), forced `NO_COLOR=1` / `FORCE_COLOR=0`, and stripped ANSI CSI/OSC escape sequences across storage, Rust IPC, and Desktop error views.
+
+### Security
+
+- **Proxy URL Sanitization & Adapter Path Traversal Hardening**: Added strict proxy URL validation rejecting NUL bytes, CR/LF, control characters, whitespace, and non-allowlisted schemes (`http`, `https`, `socks5`, `socks5h`, `socks4`, `socks4a`) with IPv6 bracketing for `scutil --proxy`; hardened legacy OpenCode storage and Antigravity conversation ID resolution against `../` path traversal and literal `null` JSON/JSONL records; and aligned Windows path root checks and Rust TCC audit directories across all 33 agents.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 新功能
+
+- **33 款 AI Agent 全量会话支持（完整对齐 Magpie 目录）**：全面扩展 `@huma/core`、`@huma/adapters`、CLI、Tauri 探测/权限审计与 Huma Desktop 前端，完整覆盖 33 款主流 AI 编程工具（加 `manual` 共 34 项）：Antigravity（含 `antigravity-insiders` 双通道去重与最新时间戳优先）、Antigravity CLI、Claude Code、Claude Desktop、Codex CLI、Gemini CLI（完整 `.json`/`.jsonl` 会话摄取与防误报探测）、OpenCode（v2 SQLite 与旧版 JSON 存储）、Cursor、Kimi CLI、Kimi Code、ZCode、Pi、Pi Desktop、Oh My Pi（`omp`）、WorkBuddy、WorkBuddy AI、CodeBuddy、Cline、Droid、Grok Build、Qoder、Qoder CN、DeepSeek Harness（`dsh`）、Hermes Agent、Devin CLI、MiniMax Code、StepCode、CatPaw、Amp、OpenFang、LiveAgent、Alma、OpenMausBot 与 Dim；所有 SQLite 读取严格采用只读模式并支持 WAL 快照回退。
+- **34 款 AI Agent 专属矢量图标与和谐色彩体系**：为全部 34 个标识定制专属矢量 SVG 图标（支持 26px 徽章底框与 14px 内联字形双形态）并配套 10 组通过 WCAG 对比度校验的浅色/深色和谐色板，彻底替换概览、会话、历史语义 Diff、首次引导与设置页中的纯色圆点。
+- **清爽会话 Agent 下拉筛选器（`AgentSelect`）**：以单行键盘可达的弹出式下拉菜单取代容易溢出的横向 Agent 胶囊条，仅展示本机已检测或含会话的 Agent 及其图标与会话计数，并自动适配边界对齐防止窄屏裁切。
+
+### 改进与优化
+
+- **全新白底黑鸟高对比 Huma 应用图标**：重绘并打包全部桌面端应用图标（`32x32`、`128x128`、`128x128@2x`、`icon.png`、10 尺寸 macOS `icon.icns`、6 尺寸 Windows `icon.ico`）及应用内品牌徽标，采用纯白圆角底衬搭配锐利纯黑 Huma 飞鸟剪影，同时完整保留单色系统托盘图标。
+- **精简 Agent 展示界面与全界面零横向滚动条**：在概览、首次引导、会话列表与设置页默认隐藏未安装的 Agent（设置页提供可展开折叠栏查看其余支持列表与未找到目录），将原始路径收纳为 `~` 缩写悬停提示，跨工具导入目标自动置顶本机已安装 Agent，并消除所有 UI 外壳区域的横向滚动条。
+
+### 问题修复
+
+- **修复 macOS Finder 启动下 Cloudflare R2（`cf-r2`）`/.wrangler/cache` 报错并支持系统代理继承**：为 Tauri 子进程（`resolve_writable_cwd`）与 TypeScript `wrangler` 调用（`resolveWranglerWorkDir`，支持 `--home` / `HUMA_HOME`）强制绑定可写非根目录作为工作目录，彻底解决从 Finder 启动 `.app`（继承 `cwd = "/"`）时触发 `Missing file or directory: /.wrangler/cache` 的故障；新增带缓存的 macOS `scutil --proxy` 系统代理继承（SOCKS 代理仅注入 `ALL_PROXY`/`all_proxy` 以兼容 `wrangler` 内置 Node `undici`），并全链路强制 `NO_COLOR=1` / `FORCE_COLOR=0` 与 ANSI 色彩转义序列清洗。
+
+### 安全增强
+
+- **代理 URL 严格校验与适配器路径穿越防护**：新增严格代理 URL 校验，拦截 NUL 字节、CR/LF、控制字符、空白符与白名单之外协议，并为 `scutil --proxy` 自动补全 IPv6 方括号；加固旧版 OpenCode 存储与 Antigravity 会话 ID 解析，阻断 `../` 路径穿越并安全跳过 `null` JSON/JSONL 行；同步完善 Windows 盘符根目录判定与 33 款 Agent 的 Rust TCC 权限审计目录。
+<!-- /lang:zh-CN -->
+
 ## [v0.3.1] - 2026-12-03
 
 <!-- lang:en -->

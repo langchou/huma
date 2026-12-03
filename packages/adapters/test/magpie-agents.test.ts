@@ -1044,6 +1044,9 @@ describe("Magpie 33-Agent Session Parity, Gemini CLI & Antigravity Insiders", ()
       "MiniMax Code.app",
       "LiveAgent.app",
       "OpenMausBot.app",
+      "Alma.app",
+      "Qoder.app",
+      "Qoder CN.app",
     ]) {
       mkdirSync(join(appsDir, app), { recursive: true });
     }
@@ -1091,8 +1094,187 @@ describe("Magpie 33-Agent Session Parity, Gemini CLI & Antigravity Insiders", ()
       "minimax-code",
       "liveagent",
       "openmausbot",
+      "alma",
+      "qoder",
+      "qoder-cn",
     ] as const) {
       expect((await regApps.get(slug)!.detect()).detected).toBe(true);
     }
+  });
+
+  test("regression: legacy OpenCode storage blocks path traversal and null JSON without crashing", async () => {
+    const home = createTempDir("huma-opencode-traversal-");
+    const storageDir = join(home, ".local", "share", "opencode", "storage");
+    const sessionDir = join(storageDir, "session");
+    const messageDir = join(storageDir, "message", "safe-sess");
+    const partDir = join(storageDir, "part", "safe-msg");
+    const secretOutsideDir = join(home, "outside-secret");
+
+    mkdirSync(sessionDir, { recursive: true });
+    mkdirSync(messageDir, { recursive: true });
+    mkdirSync(partDir, { recursive: true });
+    mkdirSync(secretOutsideDir, { recursive: true });
+
+    // Secret file outside storageDir that a traversal payload tries to read
+    writeFileSync(
+      join(secretOutsideDir, "leak.json"),
+      JSON.stringify({
+        id: "leaked-msg",
+        role: "user",
+        text: "TOP_SECRET_OUTSIDE_STORAGE",
+        time: { created: 1735689600000 },
+      }),
+      "utf-8",
+    );
+
+    // 1. Literal `null` session JSON file must not crash
+    writeFileSync(join(sessionDir, "null-session.json"), "null", "utf-8");
+
+    // 2. Traversal sessionId (`../../../../outside-secret`) must be ignored
+    writeFileSync(
+      join(sessionDir, "evil-session.json"),
+      JSON.stringify({
+        id: "../../../../outside-secret",
+        title: "Evil Traversal",
+        time: { created: 1735689600000, updated: 1735689601000 },
+      }),
+      "utf-8",
+    );
+
+    // 3. Valid session with one traversal message id + one safe message
+    writeFileSync(
+      join(sessionDir, "safe-session.json"),
+      JSON.stringify({
+        id: "safe-sess",
+        title: "Safe OpenCode Session",
+        time: { created: 1735689600000, updated: 1735689605000 },
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(messageDir, "evil-msg.json"),
+      JSON.stringify({
+        id: "../../../../outside-secret",
+        role: "user",
+        time: { created: 1735689601000 },
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(messageDir, "safe-msg.json"),
+      JSON.stringify({
+        id: "safe-msg",
+        role: "user",
+        time: { created: 1735689602000 },
+      }),
+      "utf-8",
+    );
+    writeFileSync(
+      join(partDir, "p1.json"),
+      JSON.stringify({ type: "text", text: "Hello safe OpenCode" }),
+      "utf-8",
+    );
+    writeFileSync(join(partDir, "p-null.json"), "null", "utf-8");
+
+    const reg = createDefaultAdapterRegistry({
+      homeDir: home,
+      env: {},
+      applicationsDirs: [],
+      platform: "darwin",
+    });
+    const opencode = reg.get("opencode")!;
+    const sessions = await opencode.listSessions!();
+    expect(sessions.map((s) => s.conversationId)).toEqual(["safe-sess"]);
+
+    const exported = await opencode.exportSession!("safe-sess");
+    const allContent = exported.turns.map((t) => t.content).join("\n");
+    expect(allContent).toContain("Hello safe OpenCode");
+    expect(allContent).not.toContain("TOP_SECRET_OUTSIDE_STORAGE");
+  });
+
+  test("regression: Gemini CLI parser tolerates literal null and primitive JSONL/JSON records", async () => {
+    const home = createTempDir("huma-gemini-null-");
+    const chatsDir = join(home, ".gemini", "tmp", "demo-proj", "chats");
+    mkdirSync(chatsDir, { recursive: true });
+
+    writeFileSync(
+      join(chatsDir, "session-null-lines.jsonl"),
+      [
+        "null",
+        "42",
+        "[]",
+        JSON.stringify({ sessionId: "gem-null-safe", summary: "Null-Safe Gemini Session" }),
+        JSON.stringify({ role: "user", content: "Survive null JSONL lines" }),
+        "null",
+        JSON.stringify({ role: "model", content: "Survived cleanly!" }),
+      ].join("\n"),
+      "utf-8",
+    );
+    writeFileSync(join(chatsDir, "session-null-snap.json"), "null", "utf-8");
+
+    const reg = createDefaultAdapterRegistry({
+      homeDir: home,
+      env: {},
+      applicationsDirs: [],
+      platform: "darwin",
+    });
+    const gemini = reg.get("gemini-cli")!;
+    const list = await gemini.listSessions!();
+    expect(list.some((s) => s.conversationId === "gem-null-safe")).toBe(true);
+
+    const exported = await gemini.exportSession!("gem-null-safe");
+    expect(exported.turns.length).toBe(2);
+    expect(exported.turns[0]!.content).toContain("Survive null JSONL lines");
+    expect(exported.turns[1]!.content).toContain("Survived cleanly!");
+  });
+
+  test("regression: Antigravity dual-channel picks newer updatedAt and rejects unsafe conversation IDs", async () => {
+    const home = createTempDir("huma-ag-dual-");
+    const stableBrain = join(home, ".gemini", "antigravity", "brain", "shared-conv", ".system_generated", "logs");
+    const insidersBrain = join(home, ".gemini", "antigravity-insiders", "brain", "shared-conv", ".system_generated", "logs");
+    mkdirSync(stableBrain, { recursive: true });
+    mkdirSync(insidersBrain, { recursive: true });
+
+    const stableTranscript = join(stableBrain, "transcript.jsonl");
+    const insidersTranscript = join(insidersBrain, "transcript.jsonl");
+    writeFileSync(
+      stableTranscript,
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2025-01-01T00:00:00.000Z",
+        content: "<USER_REQUEST>Older stable turn</USER_REQUEST>",
+      }) + "\n",
+      "utf-8",
+    );
+    writeFileSync(
+      insidersTranscript,
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        created_at: "2026-06-01T00:00:00.000Z",
+        content: "<USER_REQUEST>Newer insiders turn</USER_REQUEST>",
+      }) + "\n",
+      "utf-8",
+    );
+    // Explicitly make insiders transcript mtime newer than stable transcript
+    const { utimesSync } = await import("node:fs");
+    utimesSync(stableTranscript, new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
+    utimesSync(join(home, ".gemini", "antigravity", "brain", "shared-conv"), new Date("2025-01-01T00:00:00Z"), new Date("2025-01-01T00:00:00Z"));
+    utimesSync(insidersTranscript, new Date("2026-06-01T00:00:00Z"), new Date("2026-06-01T00:00:00Z"));
+    utimesSync(join(home, ".gemini", "antigravity-insiders", "brain", "shared-conv"), new Date("2026-06-01T00:00:00Z"), new Date("2026-06-01T00:00:00Z"));
+
+    const ag = createDefaultAdapterRegistry({
+      homeDir: home,
+      env: {},
+      applicationsDirs: [],
+      platform: "darwin",
+    }).get("antigravity")!;
+
+    const exported = await ag.exportSession!("shared-conv");
+    expect(exported.turns.some((t) => t.content.includes("Newer insiders turn"))).toBe(true);
+    expect(exported.meta.metadata?.antigravityChannel).toBe("insiders");
+
+    await expect(ag.exportSession!("../escape")).rejects.toThrow("Invalid Antigravity conversation ID");
   });
 });

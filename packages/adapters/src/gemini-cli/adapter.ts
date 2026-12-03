@@ -319,28 +319,31 @@ export function parseGeminiCliSessionFile(
 
   if (ext === ".json") {
     try {
-      const snap = JSON.parse(rawText) as RawGeminiSessionSnapshot;
-      if (typeof snap.sessionId === "string" && snap.sessionId.trim()) {
-        sessionId = snap.sessionId.trim();
-      } else if (typeof snap.id === "string" && snap.id.trim()) {
-        sessionId = snap.id.trim();
-      }
-      if (typeof snap.cwd === "string" && snap.cwd.trim()) {
-        cwd = snap.cwd.trim();
-      } else if (typeof snap.projectRoot === "string" && snap.projectRoot.trim()) {
-        cwd = snap.projectRoot.trim();
-      } else if (typeof snap.workspacePath === "string" && snap.workspacePath.trim()) {
-        cwd = snap.workspacePath.trim();
-      }
-      if (typeof snap.summary === "string" && snap.summary.trim()) {
-        explicitTitle = snap.summary.trim();
-      } else if (typeof snap.title === "string" && snap.title.trim()) {
-        explicitTitle = snap.title.trim();
-      }
-      metaStart = normalizeTimestamp(snap.startTime);
-      metaEnd = normalizeTimestamp(snap.lastUpdated);
-      if (Array.isArray(snap.messages)) {
-        rawMessages.push(...snap.messages);
+      const parsedSnap = JSON.parse(rawText);
+      if (parsedSnap && typeof parsedSnap === "object" && !Array.isArray(parsedSnap)) {
+        const snap = parsedSnap as RawGeminiSessionSnapshot;
+        if (typeof snap.sessionId === "string" && snap.sessionId.trim()) {
+          sessionId = snap.sessionId.trim();
+        } else if (typeof snap.id === "string" && snap.id.trim()) {
+          sessionId = snap.id.trim();
+        }
+        if (typeof snap.cwd === "string" && snap.cwd.trim()) {
+          cwd = snap.cwd.trim();
+        } else if (typeof snap.projectRoot === "string" && snap.projectRoot.trim()) {
+          cwd = snap.projectRoot.trim();
+        } else if (typeof snap.workspacePath === "string" && snap.workspacePath.trim()) {
+          cwd = snap.workspacePath.trim();
+        }
+        if (typeof snap.summary === "string" && snap.summary.trim()) {
+          explicitTitle = snap.summary.trim();
+        } else if (typeof snap.title === "string" && snap.title.trim()) {
+          explicitTitle = snap.title.trim();
+        }
+        metaStart = normalizeTimestamp(snap.startTime);
+        metaEnd = normalizeTimestamp(snap.lastUpdated);
+        if (Array.isArray(snap.messages)) {
+          rawMessages.push(...snap.messages);
+        }
       }
     } catch {
       // Malformed JSON snapshot yields empty turns
@@ -349,12 +352,16 @@ export function parseGeminiCliSessionFile(
     for (const line of rawText.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      let rec: Record<string, unknown>;
+      let parsedLine: unknown;
       try {
-        rec = JSON.parse(trimmed) as Record<string, unknown>;
+        parsedLine = JSON.parse(trimmed);
       } catch {
         continue;
       }
+      if (!parsedLine || typeof parsedLine !== "object" || Array.isArray(parsedLine)) {
+        continue;
+      }
+      const rec = parsedLine as Record<string, unknown>;
 
       if (typeof rec.sessionId === "string" && rec.sessionId.trim()) {
         sessionId = rec.sessionId.trim();

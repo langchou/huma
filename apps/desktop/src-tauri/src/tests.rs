@@ -2272,20 +2272,28 @@ fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
     assert_eq!(map_cfg.get("NO_PROXY").map(String::as_str), Some(DEFAULT_NO_PROXY));
     assert_eq!(map_cfg.get("no_proxy").map(String::as_str), Some(DEFAULT_NO_PROXY));
 
-    // 3. No config proxy -> falls back to macOS system proxy (and sets ALL_PROXY for socks)
+    // 3. No config proxy -> falls back to macOS system proxy (SOCKS injects ONLY ALL_PROXY/all_proxy)
     let injected_socks = compute_child_proxy_env(&[], None, Some("socks5h://127.0.0.1:1080"));
     let map_socks: HashMap<String, String> = injected_socks.into_iter().collect();
-    assert_eq!(
-        map_socks.get("HTTPS_PROXY").map(String::as_str),
-        Some("socks5h://127.0.0.1:1080")
-    );
+    assert!(!map_socks.contains_key("HTTP_PROXY"));
+    assert!(!map_socks.contains_key("HTTPS_PROXY"));
+    assert!(!map_socks.contains_key("http_proxy"));
+    assert!(!map_socks.contains_key("https_proxy"));
     assert_eq!(
         map_socks.get("ALL_PROXY").map(String::as_str),
         Some("socks5h://127.0.0.1:1080")
     );
+    assert_eq!(
+        map_socks.get("all_proxy").map(String::as_str),
+        Some("socks5h://127.0.0.1:1080")
+    );
+    assert_eq!(
+        map_socks.get("NO_PROXY").map(String::as_str),
+        Some(DEFAULT_NO_PROXY)
+    );
 
-    // 4. Existing NO_PROXY is preserved (not overwritten)
-    let existing_no_proxy = vec![("NO_PROXY".to_string(), "corp.internal".to_string())];
+    // 4. Existing NO_PROXY is preserved (case-insensitively for Windows compatibility)
+    let existing_no_proxy = vec![("No_Proxy".to_string(), "corp.internal".to_string())];
     let injected_preserve_np =
         compute_child_proxy_env(&existing_no_proxy, None, Some("http://127.0.0.1:7890"));
     let map_np: HashMap<String, String> = injected_preserve_np.into_iter().collect();
@@ -2293,14 +2301,17 @@ fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
     assert!(!map_np.contains_key("NO_PROXY"));
     assert!(!map_np.contains_key("no_proxy"));
 
-    // 5. Existing process proxy env MUST NOT be overwritten
+    // 5. Existing process proxy env MUST NOT be overwritten (including mixed-case Windows keys)
     for key in [
         "HTTPS_PROXY",
         "https_proxy",
+        "Https_Proxy",
         "HTTP_PROXY",
         "http_proxy",
+        "Http_Proxy",
         "ALL_PROXY",
         "all_proxy",
+        "All_Proxy",
     ] {
         let existing = vec![(key.to_string(), "http://10.0.0.1:3128".to_string())];
         let result = compute_child_proxy_env(
@@ -2313,6 +2324,65 @@ fn child_proxy_env_injection_and_macos_scutil_proxy_parser() {
             "existing {key} must suppress automatic proxy injection"
         );
     }
+
+    // 6. Strict proxy URL sanitization: reject NUL, CR/LF, control chars, whitespace, disallowed schemes
+    for bad in [
+        "http://127.0.0.1:7890\0evil",
+        "http://127.0.0.1:7890\r\nX-Injected: 1",
+        "http://127.0.0.1:7890\n",
+        "http://127.0.0.1:7890 extra",
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:21",
+        "javascript:alert(1)",
+        "not-a-url",
+    ] {
+        assert_eq!(
+            crate::updater::sanitize_proxy_url(bad),
+            None,
+            "malformed proxy URL must be rejected: {bad:?}"
+        );
+        assert!(
+            compute_child_proxy_env(&[], Some(bad), None).is_empty(),
+            "compute_child_proxy_env must reject invalid config proxy: {bad:?}"
+        );
+    }
+    // Invalid config_proxy falls back cleanly to valid system_proxy
+    let fallback_map: HashMap<String, String> = compute_child_proxy_env(
+        &[],
+        Some("http://127.0.0.1:7890\0bad"),
+        Some("http://127.0.0.1:7891"),
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        fallback_map.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:7891")
+    );
+
+    // 7. IPv6 bare host bracketing and strict validation when scutil host contains "://"
+    let scutil_ipv6 = r#"<dictionary> {
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : ::1
+}"#;
+    assert_eq!(
+        parse_macos_scutil_proxy(scutil_ipv6).as_deref(),
+        Some("http://[::1]:7891")
+    );
+    let scutil_bad_scheme = r#"<dictionary> {
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : file:///etc/passwd
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : http://127.0.0.1:7890
+}"#;
+    assert_eq!(
+        parse_macos_scutil_proxy(scutil_bad_scheme).as_deref(),
+        Some("http://127.0.0.1:7890")
+    );
+    let scutil_nul = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7891\n  HTTPSProxy : http://127.0.0.1:7891\0bad\n}";
+    assert_eq!(parse_macos_scutil_proxy(scutil_nul), None);
 }
 
 #[test]
@@ -2357,11 +2427,10 @@ fn gemini_cli_non_false_positive_detection_and_accurate_triggers() {
         .find(|h| h.harness == "gemini-cli")
         .unwrap();
     assert!(gemini_chats.detected);
-    assert!(gemini_chats
-        .data_dir
-        .as_deref()
-        .unwrap_or("")
-        .ends_with(".gemini/tmp"));
+    assert!(std::path::Path::new(
+        gemini_chats.data_dir.as_deref().unwrap_or("")
+    )
+    .ends_with(std::path::Path::new(".gemini").join("tmp")));
 
     let audited_after = audit_agent_directories_in_home(&paths, &fake_home, &fake_home);
     assert_eq!(

@@ -60,12 +60,13 @@ interface SessionsViewProps {
   refreshToken: number;
 }
 
-const CROSS_IMPORT_TARGETS: HarnessType[] = [
+const POPULAR_CROSS_IMPORT_TARGETS: HarnessType[] = [
   "antigravity",
   "claude-code",
   "codex",
   "opencode",
   "cursor",
+  "gemini-cli",
   "pi",
   "agy-cli",
   "kimi",
@@ -192,6 +193,24 @@ export function SessionsView({
     () => filterDetectedAgents(harnesses, countsByAgent),
     [harnesses, countsByAgent],
   );
+
+  const crossImportTargets = useMemo<HarnessType[]>(() => {
+    const seen = new Set<HarnessType>();
+    const ordered: HarnessType[] = [];
+    for (const h of harnesses) {
+      if (h.detected && h.harness !== "manual" && !seen.has(h.harness)) {
+        seen.add(h.harness);
+        ordered.push(h.harness);
+      }
+    }
+    for (const h of POPULAR_CROSS_IMPORT_TARGETS) {
+      if (!seen.has(h)) {
+        seen.add(h);
+        ordered.push(h);
+      }
+    }
+    return ordered;
+  }, [harnesses]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -880,7 +899,7 @@ export function SessionsView({
                             value={crossTarget}
                             onChange={(e) => setCrossTarget(e.target.value as HarnessType)}
                           >
-                            {CROSS_IMPORT_TARGETS.map((h) => (
+                            {crossImportTargets.map((h) => (
                               <option key={h} value={h}>
                                 {getHarnessMeta(h).displayName}
                               </option>

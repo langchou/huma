@@ -658,6 +658,10 @@ export function createAlmaAdapter(options?: AdapterRuntimeOptions): HarnessAdapt
           return { harness: "alma", displayName: "Alma", detected: true, dataDir: dir };
         }
       }
+      const macApp = findMacApp(["Alma.app"], ctx);
+      if (macApp) {
+        return { harness: "alma", displayName: "Alma", detected: true, dataDir: macApp };
+      }
       return { harness: "alma", displayName: "Alma", detected: false, dataDir: null };
     },
   });
