@@ -2,7 +2,9 @@ use crate::cli::{
     compute_child_proxy_env, install_bundled_cli_atomic, resolve_writable_cwd,
     resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, DEFAULT_NO_PROXY,
 };
-use crate::commands::{canonicalize_reveal_target, validate_external_http_url};
+use crate::commands::{
+    build_navigate_event, canonicalize_reveal_target, validate_external_http_url,
+};
 use crate::config::{
     apply_harness_overrides, clear_remote_credentials, detect_harnesses_in_home,
     detect_harnesses_with_context, has_remote_credentials, has_remote_encryption, load_config,
@@ -28,9 +30,10 @@ use crate::permissions::{
     probe_fda_paths, should_auto_start_daemon,
 };
 use crate::tray::{
-    compute_popover_position, is_tray_sync_enabled, should_suppress_reopen_after_blur,
-    POPOVER_BLUR_DEBOUNCE_MS,
+    compute_popover_position, extract_usable_tray_rect_physical, is_tray_sync_enabled,
+    should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS, POPOVER_WINDOW_LABEL,
 };
+use crate::{decide_window_close_action, WindowCloseAction};
 use crate::remotes::{
     build_remote_quota_args, build_remote_rotate_args, infer_provider_hint, list_remotes_sync,
     normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote,
@@ -2799,5 +2802,183 @@ fn navigate_event_serialization_preserves_backward_compat_and_harness() {
     assert_eq!(
         val2,
         json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
+
+    // Verify `build_navigate_event` supports `"agents"`, `tab`, and `open_update_modal`
+    let agents_ev = build_navigate_event(Some(" agents ".to_string()), None, None, None)
+        .expect("agents nav event");
+    assert_eq!(agents_ev.view, "agents");
+    assert_eq!(agents_ev.harness, None);
+    assert_eq!(agents_ev.tab, None);
+    assert_eq!(agents_ev.open_update_modal, None);
+
+    let update_ev = build_navigate_event(
+        Some("settings".to_string()),
+        Some("  ".to_string()),
+        Some(" updates ".to_string()),
+        Some(true),
+    )
+    .expect("settings updates nav event");
+    assert_eq!(
+        serde_json::to_value(&update_ev).unwrap(),
+        json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
+
+    assert_eq!(build_navigate_event(None, None, None, None), None);
+    assert_eq!(
+        build_navigate_event(Some("   ".to_string()), None, Some("updates".to_string()), None),
+        None
+    );
+}
+
+#[test]
+fn window_close_policy_prevents_zombie_popover_and_preserves_tray_hide() {
+    // Popover hides on user close, allows close on explicit quit
+    assert_eq!(
+        decide_window_close_action(POPOVER_WINDOW_LABEL, true, false),
+        WindowCloseAction::PreventAndHide
+    );
+    assert_eq!(
+        decide_window_close_action(POPOVER_WINDOW_LABEL, false, false),
+        WindowCloseAction::PreventAndHide
+    );
+    assert_eq!(
+        decide_window_close_action(POPOVER_WINDOW_LABEL, false, true),
+        WindowCloseAction::AllowClose
+    );
+
+    // Main window hides when close_to_tray is enabled, quits cleanly when disabled or explicit_quit
+    assert_eq!(
+        decide_window_close_action("main", true, false),
+        WindowCloseAction::PreventAndHide
+    );
+    assert_eq!(
+        decide_window_close_action("main", false, false),
+        WindowCloseAction::QuitApp
+    );
+    assert_eq!(
+        decide_window_close_action("main", true, true),
+        WindowCloseAction::QuitApp
+    );
+}
+
+#[test]
+fn tray_rect_guard_rejects_zero_sized_rects_and_scales_logical_rects() {
+    // Default / zero-sized rects fall through to corner fallback
+    assert_eq!(
+        extract_usable_tray_rect_physical(&tauri::Rect::default(), 2.0),
+        None
+    );
+    let zero_phys = tauri::Rect {
+        position: tauri::Position::Physical(tauri::PhysicalPosition::new(100, 0)),
+        size: tauri::Size::Physical(tauri::PhysicalSize::new(0, 0)),
+    };
+    assert_eq!(extract_usable_tray_rect_physical(&zero_phys, 1.0), None);
+
+    // Valid physical rect is preserved without double-scaling
+    let valid_phys = tauri::Rect {
+        position: tauri::Position::Physical(tauri::PhysicalPosition::new(2200, 0)),
+        size: tauri::Size::Physical(tauri::PhysicalSize::new(56, 48)),
+    };
+    assert_eq!(
+        extract_usable_tray_rect_physical(&valid_phys, 2.0),
+        Some((2200.0, 0.0, 56.0, 48.0))
+    );
+
+    // Valid logical rect scales cleanly by monitor scale factor
+    let valid_logical = tauri::Rect {
+        position: tauri::Position::Logical(tauri::LogicalPosition::new(1100.0, 0.0)),
+        size: tauri::Size::Logical(tauri::LogicalSize::new(28.0, 24.0)),
+    };
+    assert_eq!(
+        extract_usable_tray_rect_physical(&valid_logical, 2.0),
+        Some((2200.0, 0.0, 56.0, 48.0))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bundle_icon_cache_refresh_touches_bundle_and_runs_lsregister() {
+    use crate::updater::{
+        macos_swap_helper_script, refresh_macos_bundle_icon_cache_with_lsregister,
+        MACOS_LSREGISTER_PATH,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Detached macOS swap helper must touch the replaced bundle and call lsregister -f
+    //    immediately after atomic swap and before relaunching via `open -n`.
+    let script = macos_swap_helper_script();
+    let swap_idx = script
+        .find(r#"mv -- "$STAGED" "$TARGET""#)
+        .expect("swap move in helper script");
+    let touch_idx = script
+        .find(r#"/usr/bin/touch -- "$TARGET""#)
+        .expect("bundle touch in helper script");
+    let lsreg_idx = script
+        .find(MACOS_LSREGISTER_PATH)
+        .expect("lsregister path in helper script");
+    let lsreg_flag_idx = script
+        .find(r#""$LSREGISTER" -f "$TARGET""#)
+        .expect("lsregister -f invocation in helper script");
+    let open_idx = script
+        .rfind(r#"if [ "$NO_RELAUNCH" != "--no-relaunch" ]; then"#)
+        .expect("relaunch block in helper script");
+    assert!(swap_idx < touch_idx);
+    assert!(touch_idx < lsreg_idx);
+    assert!(lsreg_idx < lsreg_flag_idx);
+    assert!(lsreg_flag_idx < open_idx);
+
+    // 2. Rust helper updates bundle mtime and invokes lsregister -f <bundle> non-fatally.
+    let tmp = TempDir::new().expect("tempdir");
+    let app_bundle = tmp.path().join("Huma.app");
+    fs::create_dir_all(app_bundle.join("Contents")).unwrap();
+
+    // Set an older mtime via `touch -t` so we can verify mtime advances cleanly.
+    let status = std::process::Command::new("/usr/bin/touch")
+        .args(["-t", "202001010000", app_bundle.to_str().unwrap()])
+        .status()
+        .expect("backdate mtime");
+    assert!(status.success());
+    let before_mtime = fs::metadata(&app_bundle).unwrap().modified().unwrap();
+
+    let log_file = tmp.path().join("lsregister-args.log");
+    let fake_lsregister = tmp.path().join("fake-lsregister");
+    fs::write(
+        &fake_lsregister,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", log_file.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_lsregister, fs::Permissions::from_mode(0o755)).unwrap();
+
+    refresh_macos_bundle_icon_cache_with_lsregister(&app_bundle, &fake_lsregister);
+
+    let after_mtime = fs::metadata(&app_bundle).unwrap().modified().unwrap();
+    assert!(
+        after_mtime > before_mtime,
+        "expected bundle mtime to advance after refresh"
+    );
+    let logged = fs::read_to_string(&log_file).expect("fake lsregister log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(lines, vec!["-f", app_bundle.to_str().unwrap()]);
+
+    // 3. Missing lsregister, non-existent path, and symlinks must be safely ignored (non-fatal).
+    let missing_lsregister = tmp.path().join("does-not-exist");
+    refresh_macos_bundle_icon_cache_with_lsregister(&app_bundle, &missing_lsregister);
+    refresh_macos_bundle_icon_cache_with_lsregister(&tmp.path().join("NoSuch.app"), &fake_lsregister);
+
+    let symlink_bundle = tmp.path().join("Symlink.app");
+    std::os::unix::fs::symlink(&app_bundle, &symlink_bundle).unwrap();
+    let sym_log = tmp.path().join("sym-lsregister.log");
+    let sym_lsregister = tmp.path().join("sym-lsregister");
+    fs::write(
+        &sym_lsregister,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", sym_log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&sym_lsregister, fs::Permissions::from_mode(0o755)).unwrap();
+    refresh_macos_bundle_icon_cache_with_lsregister(&symlink_bundle, &sym_lsregister);
+    assert!(
+        !sym_log.exists(),
+        "symlink app bundle must be refused by icon cache refresh"
     );
 }

@@ -31,6 +31,33 @@ use std::time::Duration;
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCloseAction {
+    PreventAndHide,
+    AllowClose,
+    QuitApp,
+}
+
+/// Pure close-event policy ensuring `popover` hides on user close while never blocking
+/// full application exit when `main` closes with `close_to_tray == false`.
+pub fn decide_window_close_action(
+    window_label: &str,
+    close_to_tray: bool,
+    explicit_quit: bool,
+) -> WindowCloseAction {
+    if window_label == POPOVER_WINDOW_LABEL {
+        if explicit_quit {
+            WindowCloseAction::AllowClose
+        } else {
+            WindowCloseAction::PreventAndHide
+        }
+    } else if !explicit_quit && close_to_tray {
+        WindowCloseAction::PreventAndHide
+    } else {
+        WindowCloseAction::QuitApp
+    }
+}
+
 pub struct AppState {
     pub paths: HumaPaths,
     pub resource_dir: Option<PathBuf>,
@@ -200,8 +227,16 @@ pub fn run() {
                         }
                     }
                     WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        let _ = window.hide();
+                        let state = window.app_handle().state::<AppState>();
+                        let action = decide_window_close_action(
+                            window.label(),
+                            state.close_to_tray.load(Ordering::SeqCst),
+                            state.explicit_quit.load(Ordering::SeqCst),
+                        );
+                        if action == WindowCloseAction::PreventAndHide {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
                     }
                     _ => {}
                 }
@@ -211,17 +246,39 @@ pub fn run() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
                 let state = app.state::<AppState>();
-                if !state.explicit_quit.load(Ordering::SeqCst)
-                    && state.close_to_tray.load(Ordering::SeqCst)
-                {
-                    api.prevent_close();
-                    #[cfg(target_os = "macos")]
-                    {
-                        if window.is_fullscreen().unwrap_or(false) {
-                            let _ = window.set_fullscreen(false);
+                let action = decide_window_close_action(
+                    window.label(),
+                    state.close_to_tray.load(Ordering::SeqCst),
+                    state.explicit_quit.load(Ordering::SeqCst),
+                );
+                match action {
+                    WindowCloseAction::PreventAndHide => {
+                        api.prevent_close();
+                        #[cfg(target_os = "macos")]
+                        {
+                            if window.is_fullscreen().unwrap_or(false) {
+                                let _ = window.set_fullscreen(false);
+                            }
+                        }
+                        let _ = window.hide();
+                    }
+                    WindowCloseAction::QuitApp => {
+                        // Closing `main` with `close_to_tray == false` must quit cleanly
+                        // rather than leaving the hidden `popover` window stranded as a zombie.
+                        api.prevent_close();
+                        let already_quitting = state.explicit_quit.swap(true, Ordering::SeqCst);
+                        if !already_quitting {
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let st = app_handle.state::<AppState>();
+                                if st.updater.has_staged_update().await {
+                                    let _ = st.updater.apply_staged_update(false).await;
+                                }
+                                app_handle.exit(0);
+                            });
                         }
                     }
-                    let _ = window.hide();
+                    WindowCloseAction::AllowClose => {}
                 }
             }
         })

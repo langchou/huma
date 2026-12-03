@@ -127,6 +127,31 @@ pub fn emit_navigate_main(app: &AppHandle, payload: &NavigateEvent) {
     let _ = app.emit_to("main", "nav:navigate", payload);
 }
 
+/// Extracts physical tray icon bounds `(x, y, width, height)` when `rect` has positive
+/// dimensions; returns `None` for zero-sized/degenerate rects (such as `Rect::default()`
+/// on platforms that don't report tray geometry) so callers fall back to monitor-corner anchoring.
+pub fn extract_usable_tray_rect_physical(
+    rect: &tauri::Rect,
+    scale_factor: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let valid_scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let pos = rect.position.to_physical::<f64>(valid_scale);
+    let sz = rect.size.to_physical::<f64>(valid_scale);
+    if !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !sz.width.is_finite()
+        || !sz.height.is_finite()
+        || (sz.width <= 0.0 && sz.height <= 0.0)
+    {
+        return None;
+    }
+    Some((pos.x, pos.y, sz.width.max(0.0), sz.height.max(0.0)))
+}
+
 fn select_monitor_for_tray(
     app: &AppHandle,
     popover: &tauri::WebviewWindow,
@@ -135,16 +160,13 @@ fn select_monitor_for_tray(
     if let Some(rect) = tray_rect {
         if let Ok(monitors) = app.available_monitors() {
             for mon in &monitors {
-                let scale = mon.scale_factor();
-                let valid_scale = if scale.is_finite() && scale > 0.0 {
-                    scale
-                } else {
-                    1.0
+                let Some((rx, ry, rw, rh)) =
+                    extract_usable_tray_rect_physical(rect, mon.scale_factor())
+                else {
+                    break;
                 };
-                let pos = rect.position.to_physical::<f64>(valid_scale);
-                let size = rect.size.to_physical::<f64>(valid_scale);
-                let cx = pos.x + size.width / 2.0;
-                let cy = pos.y + size.height / 2.0;
+                let cx = rx + rw / 2.0;
+                let cy = ry + rh / 2.0;
 
                 let mx = f64::from(mon.position().x);
                 let my = f64::from(mon.position().y);
@@ -210,11 +232,7 @@ pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Option<tauri::Rect>) {
         let mon_w = f64::from(monitor.size().width);
         let mon_h = f64::from(monitor.size().height);
 
-        let (tray_x, tray_y, tray_w, tray_h) = if let Some(rect) = tray_rect {
-            let pos = rect.position.to_physical::<f64>(valid_scale);
-            let sz = rect.size.to_physical::<f64>(valid_scale);
-            (pos.x, pos.y, sz.width, sz.height)
-        } else if is_macos {
+        let fallback_tray = if is_macos {
             (
                 mon_x + mon_w - 40.0 * valid_scale,
                 mon_y,
@@ -229,6 +247,10 @@ pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Option<tauri::Rect>) {
                 40.0 * valid_scale,
             )
         };
+        let (tray_x, tray_y, tray_w, tray_h) = tray_rect
+            .as_ref()
+            .and_then(|rect| extract_usable_tray_rect_physical(rect, valid_scale))
+            .unwrap_or(fallback_tray);
 
         let (x, y) = compute_popover_position(
             tray_x,
