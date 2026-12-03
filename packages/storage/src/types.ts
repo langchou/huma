@@ -531,6 +531,8 @@ export interface StorageSyncOptions {
   encryptionKey?: string | Uint8Array;
   /** Bounded worker-pool concurrency for parallel blob & bundle transfers (default 6 or HUMA_SYNC_CONCURRENCY). */
   concurrency?: number;
+  /** Optional gentle sleep (ms) between blob transfers during background daemon syncs (default: 0). */
+  pacingDelayMs?: number;
 }
 
 export interface StorageSyncResult {

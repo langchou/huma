@@ -29,6 +29,11 @@ export function resolveSyncConcurrency(explicit?: number): number {
   return DEFAULT_SYNC_CONCURRENCY;
 }
 
+export interface RunWithConcurrencyOptions {
+  /** Optional gentle sleep (ms) between items per worker for low-impact background transfers (default: 0). */
+  pacingDelayMs?: number;
+}
+
 /**
  * Runs an async worker over `items` with bounded concurrency, preserving output order
  * and stopping new dispatches on the first error.
@@ -37,11 +42,18 @@ export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   fn: (item: T, index: number) => Promise<R>,
+  options?: RunWithConcurrencyOptions,
 ): Promise<R[]> {
   if (items.length === 0) {
     return [];
   }
   const limit = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length));
+  const pacingDelayMs =
+    typeof options?.pacingDelayMs === "number" &&
+    Number.isFinite(options.pacingDelayMs) &&
+    options.pacingDelayMs > 0
+      ? Math.floor(options.pacingDelayMs)
+      : 0;
   const results = new Array<R>(items.length);
   let nextIndex = 0;
   let aborted = false;
@@ -59,6 +71,9 @@ export async function runWithConcurrency<T, R>(
         aborted = true;
         throw err;
       }
+      if (pacingDelayMs > 0 && !aborted && nextIndex < items.length) {
+        await Bun.sleep(pacingDelayMs);
+      }
     }
   });
 
@@ -73,6 +88,8 @@ export interface ReferencedBlob {
 
 export interface SyncBlobsOptions {
   concurrency?: number;
+  /** Optional gentle pacing sleep (ms) between blob transfers (default: 0). */
+  pacingDelayMs?: number;
 }
 
 export interface UploadedBlobRecord {
@@ -164,42 +181,47 @@ export async function syncBlobsUp(
   const confirmedExistingBlobs: ConfirmedBlobRecord[] = [];
   const missingLocal: string[] = [];
 
-  await runWithConcurrency(refs, concurrency, async ({ pointer }) => {
-    const existsRemote = await blobStore.has(pointer.sha256);
-    if (existsRemote) {
-      blobsSkippedExisting += 1;
-      confirmedExistingBlobs.push({
+  await runWithConcurrency(
+    refs,
+    concurrency,
+    async ({ pointer }) => {
+      const existsRemote = await blobStore.has(pointer.sha256);
+      if (existsRemote) {
+        blobsSkippedExisting += 1;
+        confirmedExistingBlobs.push({
+          sha256: pointer.sha256,
+          sizeBytes: pointer.sizeBytes,
+        });
+        return;
+      }
+
+      const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
+      if (!existsSync(localAbs)) {
+        missingLocal.push(pointer.sha256);
+        return;
+      }
+
+      const bytes = new Uint8Array(await readFile(localAbs));
+      let wireBytes = bytes.byteLength;
+      if (blobStore.putWithMetrics) {
+        const metrics = await blobStore.putWithMetrics(pointer.sha256, bytes);
+        wireBytes = metrics.wireBytes;
+      } else {
+        await blobStore.put(pointer.sha256, bytes);
+      }
+
+      uploaded += 1;
+      rawBytesUploaded += bytes.byteLength;
+      wireBytesUploaded += wireBytes;
+      uploadedBlobs.push({
         sha256: pointer.sha256,
-        sizeBytes: pointer.sizeBytes,
+        sizeBytes: bytes.byteLength,
+        wireBytes,
+        uploadedAt: new Date().toISOString(),
       });
-      return;
-    }
-
-    const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
-    if (!existsSync(localAbs)) {
-      missingLocal.push(pointer.sha256);
-      return;
-    }
-
-    const bytes = new Uint8Array(await readFile(localAbs));
-    let wireBytes = bytes.byteLength;
-    if (blobStore.putWithMetrics) {
-      const metrics = await blobStore.putWithMetrics(pointer.sha256, bytes);
-      wireBytes = metrics.wireBytes;
-    } else {
-      await blobStore.put(pointer.sha256, bytes);
-    }
-
-    uploaded += 1;
-    rawBytesUploaded += bytes.byteLength;
-    wireBytesUploaded += wireBytes;
-    uploadedBlobs.push({
-      sha256: pointer.sha256,
-      sizeBytes: bytes.byteLength,
-      wireBytes,
-      uploadedAt: new Date().toISOString(),
-    });
-  });
+    },
+    { pacingDelayMs: options?.pacingDelayMs },
+  );
 
   return {
     uploaded,
@@ -247,27 +269,32 @@ export async function syncBlobsDownForRefs(
   let skippedLocal = 0;
   const missingRemote: string[] = [];
 
-  await runWithConcurrency(dedupedPointers, concurrency, async ({ pointer }) => {
-    const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
-    if (existsSync(localAbs)) {
-      skippedLocal += 1;
-      return;
-    }
-    const bytes = await blobStore.get(pointer.sha256);
-    if (!bytes) {
-      missingRemote.push(pointer.sha256);
-      return;
-    }
-    const actualSha = sha256Hex(bytes);
-    if (actualSha !== pointer.sha256) {
-      throw new CiphertextIntegrityError(
-        `Downloaded blob "${pointer.sha256}" failed SHA-256 integrity verification (got "${actualSha}").`,
-      );
-    }
-    await mkdir(dirname(localAbs), { recursive: true });
-    await writeFile(localAbs, bytes);
-    downloaded += 1;
-  });
+  await runWithConcurrency(
+    dedupedPointers,
+    concurrency,
+    async ({ pointer }) => {
+      const localAbs = getBlobCacheAbsPath(repo.paths, pointer.sha256);
+      if (existsSync(localAbs)) {
+        skippedLocal += 1;
+        return;
+      }
+      const bytes = await blobStore.get(pointer.sha256);
+      if (!bytes) {
+        missingRemote.push(pointer.sha256);
+        return;
+      }
+      const actualSha = sha256Hex(bytes);
+      if (actualSha !== pointer.sha256) {
+        throw new CiphertextIntegrityError(
+          `Downloaded blob "${pointer.sha256}" failed SHA-256 integrity verification (got "${actualSha}").`,
+        );
+      }
+      await mkdir(dirname(localAbs), { recursive: true });
+      await writeFile(localAbs, bytes);
+      downloaded += 1;
+    },
+    { pacingDelayMs: options?.pacingDelayMs },
+  );
 
   return {
     downloaded,

@@ -567,6 +567,7 @@ export async function syncWithRemote(
     encryptionPassphrase: options?.encryptionPassphrase,
     encryptionKey: options?.encryptionKey,
     concurrency: options?.concurrency,
+    pacingDelayMs: options?.pacingDelayMs,
   });
 
   const push = await transport.push({
@@ -577,6 +578,7 @@ export async function syncWithRemote(
     encryptionPassphrase: options?.encryptionPassphrase,
     encryptionKey: options?.encryptionKey,
     concurrency: options?.concurrency,
+    pacingDelayMs: options?.pacingDelayMs,
   });
 
   return {

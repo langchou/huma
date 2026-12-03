@@ -10,12 +10,16 @@ import {
 } from "@huma/core";
 import {
   buildGoogleOAuthUrl,
+  buildRcloneEnv,
   exchangeGoogleOAuthCode,
+  findRcloneBinary,
   generatePkcePair,
   GoogleDriveObjectStore,
   parseGoogleDesktopClientJson,
   parseRemoteUrl,
+  RcloneRunner,
   resolveGoogleDriveScope,
+  resolveRcloneWorkDir,
   stripAnsi,
 } from "@huma/storage";
 import { openBrowserUrl } from "./browser.ts";
@@ -23,6 +27,9 @@ import { t } from "./i18n.ts";
 
 const DEFAULT_OAUTH_TIMEOUT_MS = 180_000;
 const OAUTH_CALLBACK_PATH = "/oauth2/callback";
+export const HUMA_RCLONE_GDRIVE_REMOTE = "huma-gdrive";
+
+export type GoogleDriveAuthMethod = "native-oauth" | "rclone-oauth";
 
 export interface GoogleDriveMountOptions {
   repo: HumaRepository;
@@ -34,7 +41,13 @@ export interface GoogleDriveMountOptions {
   clientJsonPath?: string;
   relogin?: boolean;
   openBrowser?: boolean;
+  quiet?: boolean;
   timeoutMs?: number;
+  rcloneBin?: string;
+  /** Optional env override (primarily for tests). */
+  env?: Record<string, string | undefined>;
+  /** Restrict rclone binary lookup strictly to `env.PATH` (primarily for tests). */
+  searchOnlyEnvPath?: boolean;
   authBaseUrl?: string;
   tokenUrl?: string;
   apiBaseUrl?: string;
@@ -49,10 +62,34 @@ export interface GoogleDriveMountResult {
   remoteUrl: string;
   folder: string;
   space: "drive" | "appDataFolder";
+  authMethod: GoogleDriveAuthMethod;
   accountEmail?: string;
   authenticatedViaBrowser: boolean;
   verifyMessage?: string;
-  credential: GdriveCredential;
+  credential?: GdriveCredential;
+}
+
+/**
+ * Resolves optional build-time default Google Drive OAuth Client credentials
+ * (injected via `scripts/build-binary.ts` when `HUMA_DEFAULT_GDRIVE_CLIENT_ID` is configured).
+ */
+export function resolveDefaultGdriveOauthClient(
+  envOverride?: Record<string, string | undefined>,
+): { clientId?: string; clientSecret?: string } {
+  const rawId =
+    envOverride !== undefined
+      ? envOverride.HUMA_DEFAULT_GDRIVE_CLIENT_ID
+      : process.env.HUMA_DEFAULT_GDRIVE_CLIENT_ID;
+  const rawSecret =
+    envOverride !== undefined
+      ? envOverride.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET
+      : process.env.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET;
+  const clientId = rawId?.trim() || undefined;
+  const clientSecret = rawSecret?.trim() || undefined;
+  return {
+    ...(clientId ? { clientId } : {}),
+    ...(clientId && clientSecret ? { clientSecret } : {}),
+  };
 }
 
 function escapeHtml(value: string): string {
@@ -466,9 +503,214 @@ function waitForOAuthCallback(options: {
   });
 }
 
+async function runRcloneInteractiveCreate(input: {
+  rcloneBin: string;
+  remoteName: string;
+  scope: "drive.file" | "drive.appfolder";
+  workDir: string;
+  env: Record<string, string | undefined>;
+  timeoutMs: number;
+  quiet?: boolean;
+}): Promise<{ exitCode: number; output: string }> {
+  const proc = Bun.spawn(
+    [input.rcloneBin, "config", "create", input.remoteName, "drive", "scope", input.scope],
+    {
+      cwd: input.workDir,
+      env: input.env,
+      stdin: "ignore",
+      // Route all rclone stdout/stderr to stderr so `--json` stdout stays pure!
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }, input.timeoutMs);
+
+  const chunks: string[] = [];
+  const decoder = new TextDecoder();
+  const drainToStderr = async (stream: ReadableStream<Uint8Array> | null) => {
+    if (!stream) return;
+    const reader = stream.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const text = decoder.decode(value, { stream: true });
+        chunks.push(text);
+        if (!input.quiet) {
+          process.stderr.write(value);
+        }
+      }
+    }
+  };
+
+  let exitCode: number;
+  try {
+    const [, , code] = await Promise.all([
+      drainToStderr(proc.stdout as ReadableStream<Uint8Array>),
+      drainToStderr(proc.stderr as ReadableStream<Uint8Array>),
+      proc.exited,
+    ]);
+    exitCode = code;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (timedOut) {
+    throw new Error(
+      t("mount.gdrive.timeout", { seconds: Math.round(input.timeoutMs / 1000) }),
+    );
+  }
+
+  return {
+    exitCode,
+    output: stripAnsi(chunks.join("")).trim(),
+  };
+}
+
+function buildTargetRcloneGdriveUrl(target: {
+  space: "drive" | "appDataFolder";
+  folderPath: string;
+}): string {
+  if (target.space === "appDataFolder") {
+    return target.folderPath
+      ? `rclone://${HUMA_RCLONE_GDRIVE_REMOTE}/${target.folderPath}`
+      : `rclone://${HUMA_RCLONE_GDRIVE_REMOTE}`;
+  }
+  const folder = target.folderPath || "HumaSync";
+  return `rclone://${HUMA_RCLONE_GDRIVE_REMOTE}/${folder}`;
+}
+
+async function prepareRcloneGoogleDriveMount(options: {
+  rcloneBin: string;
+  humaHome: string;
+  target: ReturnType<typeof buildTargetGdriveUrl>;
+  relogin?: boolean;
+  quiet?: boolean;
+  timeoutMs: number;
+  env: Record<string, string | undefined>;
+  log: (line: string) => void;
+}): Promise<GoogleDriveMountResult> {
+  const rcloneScope: "drive.file" | "drive.appfolder" =
+    options.target.space === "appDataFolder" ? "drive.appfolder" : "drive.file";
+  const rcloneUrl = buildTargetRcloneGdriveUrl(options.target);
+  const workDir = resolveRcloneWorkDir(options.humaHome);
+  const runner = new RcloneRunner(options.rcloneBin, {
+    workDir,
+    humaHome: options.humaHome,
+  });
+
+  let alreadyAuthorized = false;
+  if (!options.relogin) {
+    options.log(pc.dim(t("mount.gdrive.rcloneCheckingAuth")));
+    const listRes = await runner.exec(["listremotes"], {
+      allowFailure: true,
+      env: options.env,
+      timeoutMs: 15_000,
+    });
+    const remotes = listRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim().replace(/:$/, ""))
+      .filter(Boolean);
+
+    if (listRes.exitCode === 0 && remotes.includes(HUMA_RCLONE_GDRIVE_REMOTE)) {
+      // Confirm existing rclone scope matches requested mode (if `config show` reports a scope)
+      let scopeMatches = true;
+      const showRes = await runner.exec(["config", "show", HUMA_RCLONE_GDRIVE_REMOTE], {
+        allowFailure: true,
+        env: options.env,
+        timeoutMs: 10_000,
+      });
+      if (showRes.exitCode === 0) {
+        const scopeMatch = /^\s*scope\s*=\s*(\S+)/im.exec(showRes.stdout);
+        if (scopeMatch?.[1] && scopeMatch[1].trim() !== rcloneScope) {
+          scopeMatches = false;
+        }
+      }
+
+      if (scopeMatches) {
+        const aboutRes = await runner.exec(
+          ["about", `${HUMA_RCLONE_GDRIVE_REMOTE}:`, "--json"],
+          {
+            allowFailure: true,
+            env: options.env,
+            timeoutMs: 20_000,
+          },
+        );
+        if (aboutRes.exitCode === 0) {
+          alreadyAuthorized = true;
+        }
+      }
+    }
+  }
+
+  let authenticatedViaBrowser = false;
+  if (!alreadyAuthorized) {
+    options.log(pc.cyan(t("mount.gdrive.rcloneOpeningBrowser")));
+    const createRes = await runRcloneInteractiveCreate({
+      rcloneBin: options.rcloneBin,
+      remoteName: HUMA_RCLONE_GDRIVE_REMOTE,
+      scope: rcloneScope,
+      workDir,
+      env: buildRcloneEnv(options.env),
+      timeoutMs: options.timeoutMs,
+      quiet: options.quiet,
+    });
+    if (createRes.exitCode !== 0) {
+      throw new Error(
+        t("mount.gdrive.rcloneAuthFailed", {
+          detail: createRes.output || `exit code ${createRes.exitCode}`,
+        }),
+      );
+    }
+
+    // Verify the newly created rclone remote works cleanly
+    const verifyRes = await runner.exec(
+      ["about", `${HUMA_RCLONE_GDRIVE_REMOTE}:`, "--json"],
+      {
+        allowFailure: true,
+        env: options.env,
+        timeoutMs: 20_000,
+      },
+    );
+    if (verifyRes.exitCode !== 0) {
+      const detail = stripAnsi(verifyRes.stderr.trim() || verifyRes.stdout.trim());
+      throw new Error(
+        t("mount.gdrive.rcloneAuthFailed", {
+          detail: detail || `rclone about exited with code ${verifyRes.exitCode}`,
+        }),
+      );
+    }
+
+    authenticatedViaBrowser = true;
+  }
+
+  return {
+    remoteUrl: rcloneUrl,
+    folder: options.target.folderLabel,
+    space: options.target.space,
+    authMethod: "rclone-oauth",
+    authenticatedViaBrowser,
+    verifyMessage: t("mount.gdrive.rcloneVerified", {
+      folder: options.target.folderLabel,
+    }),
+  };
+}
+
 /**
- * Authenticates with Google Drive via pure OAuth 2.0 PKCE loopback server (`127.0.0.1:0`),
- * verifies Drive API access, and persists credentials atomically into `0600` `credentials.json`.
+ * Authenticates with Google Drive:
+ * - Priority 1: Native OAuth 2.0 PKCE loopback server (`127.0.0.1:0`) whenever a Client ID is
+ *   supplied (CLI flag, Desktop JSON, `HUMA_GDRIVE_CLIENT_ID`, stored cred, or build-time default).
+ * - Priority 2: 1-click zero-form browser sign-in via `rclone` (`rclone://huma-gdrive/...`)
+ *   requiring ZERO Client ID, ZERO Secret, and ZERO manual forms.
  */
 export async function prepareGoogleDriveMount(
   options: GoogleDriveMountOptions,
@@ -476,6 +718,8 @@ export async function prepareGoogleDriveMount(
   const log = options.log ?? ((line: string) => console.error(line));
   const target = buildTargetGdriveUrl(options.folder, options.appData);
   const scope = resolveGoogleDriveScope(target.space);
+  const effectiveEnv = options.env ?? process.env;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS;
 
   const stored = getRemoteCredential(options.repo.paths, options.remoteName);
   const existingGdrive: GdriveCredential | null = stored?.kind === "gdrive" ? stored : null;
@@ -487,11 +731,17 @@ export async function prepareGoogleDriveMount(
     jsonClient = parseGoogleDesktopClientJson(raw);
   }
 
-  // Resolution priority: explicit flags > --client-json > env vars > previously stored credentials.json
+  const builtInClient = resolveDefaultGdriveOauthClient(options.env);
+
+  // Resolution priority: explicit flags > --client-json > env vars > stored credentials.json > build-time default
   const explicitClientId = options.clientId?.trim() || jsonClient?.clientId;
   const resolvedInputClientId =
-    explicitClientId || process.env.HUMA_GDRIVE_CLIENT_ID?.trim() || undefined;
-  const clientId = resolvedInputClientId || existingGdrive?.clientId?.trim() || undefined;
+    explicitClientId || effectiveEnv.HUMA_GDRIVE_CLIENT_ID?.trim() || undefined;
+  const clientId =
+    resolvedInputClientId ||
+    existingGdrive?.clientId?.trim() ||
+    builtInClient.clientId ||
+    undefined;
 
   // Reuse existing verified credentials only when not forcing `--relogin` and clientId did not change
   const clientIdChanged =
@@ -499,11 +749,18 @@ export async function prepareGoogleDriveMount(
     Boolean(existingGdrive?.clientId) &&
     resolvedInputClientId !== existingGdrive?.clientId;
 
+  const usingBuiltInClient =
+    Boolean(builtInClient.clientId) &&
+    clientId === builtInClient.clientId &&
+    !resolvedInputClientId &&
+    !existingGdrive?.clientId;
+
   const clientSecret =
     options.clientSecret?.trim() ||
     jsonClient?.clientSecret ||
-    process.env.HUMA_GDRIVE_CLIENT_SECRET?.trim() ||
+    effectiveEnv.HUMA_GDRIVE_CLIENT_SECRET?.trim() ||
     (clientIdChanged ? undefined : existingGdrive?.clientSecret?.trim()) ||
+    (usingBuiltInClient ? builtInClient.clientSecret : undefined) ||
     undefined;
 
   if (
@@ -547,6 +804,7 @@ export async function prepareGoogleDriveMount(
         remoteUrl: target.remoteUrl,
         folder: target.folderLabel,
         space: target.space,
+        authMethod: "native-oauth",
         accountEmail: mergedCred.accountEmail,
         authenticatedViaBrowser: false,
         verifyMessage: verified.message,
@@ -555,14 +813,32 @@ export async function prepareGoogleDriveMount(
     }
   }
 
+  // Priority 2: When no OAuth Client ID is available, fall back seamlessly to 1-click zero-form rclone Google OAuth!
   if (!clientId) {
+    const rcloneBin = findRcloneBinary({
+      explicitBin: options.rcloneBin,
+      env: effectiveEnv,
+      searchOnlyEnvPath: options.searchOnlyEnvPath,
+    });
+    if (rcloneBin) {
+      return prepareRcloneGoogleDriveMount({
+        rcloneBin,
+        humaHome: options.repo.paths.home,
+        target,
+        relogin: options.relogin,
+        quiet: options.quiet,
+        timeoutMs,
+        env: effectiveEnv,
+        log,
+      });
+    }
     throw new Error(t("mount.gdrive.missingClientId"));
   }
 
   const callback = await waitForOAuthCallback({
     clientId,
     scope,
-    timeoutMs: options.timeoutMs ?? DEFAULT_OAUTH_TIMEOUT_MS,
+    timeoutMs,
     openBrowser: options.openBrowser !== false,
     authBaseUrl: options.authBaseUrl,
     log,
@@ -633,6 +909,7 @@ export async function prepareGoogleDriveMount(
     remoteUrl: target.remoteUrl,
     folder: target.folderLabel,
     space: target.space,
+    authMethod: "native-oauth",
     accountEmail: finalCred.accountEmail,
     authenticatedViaBrowser: true,
     verifyMessage: verifyRes.message,

@@ -18,6 +18,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   type AppendTurnInput,
   type HistoricalSessionSnapshot,
+  isMacOsTccProtectedPath,
   materializeHandoffBundle,
   type TokenUsage,
   type ToolCall,
@@ -157,6 +158,9 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 function canonicalizePath(p: string): string {
   const abs = resolve(p);
+  if (isMacOsTccProtectedPath(abs)) {
+    return abs;
+  }
   try {
     return realpathSync(abs);
   } catch {

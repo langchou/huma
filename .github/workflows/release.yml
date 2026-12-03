@@ -49,6 +49,9 @@ jobs:
           bun-version: latest
       - run: bun install --frozen-lockfile || bun install
       - name: Cross-compile standalone binaries (macOS, Linux & Windows)
+        env:
+          HUMA_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_ID }}
+          HUMA_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           mkdir -p dist-cli
@@ -169,6 +172,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          HUMA_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_ID }}
+          HUMA_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           OUT_DIR="dist/desktop-macos-${ARCH}"
@@ -242,6 +247,8 @@ jobs:
         shell: bash
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          HUMA_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_ID }}
+          HUMA_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           bun run scripts/build-desktop.ts \
@@ -314,6 +321,8 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
           NO_STRIP: "true"
+          HUMA_DEFAULT_GDRIVE_CLIENT_ID: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_ID }}
+          HUMA_DEFAULT_GDRIVE_CLIENT_SECRET: ${{ secrets.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET }}
         run: |
           set -euo pipefail
           bun run scripts/build-desktop.ts \

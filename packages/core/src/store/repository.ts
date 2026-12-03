@@ -1,8 +1,11 @@
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -11,6 +14,7 @@ import { hostname } from "node:os";
 import { dirname, join, normalize, posix } from "node:path";
 import { computeSemanticDiff, type SemanticDiffResult } from "../diff/index.ts";
 import {
+  isMacOsTccProtectedPath,
   type ProjectIdentity,
   resolveProjectIdentity,
 } from "../fingerprint/index.ts";
@@ -549,10 +553,13 @@ export class HumaRepository {
   getProject(fingerprint: string): ProjectMeta | null {
     this.ensureInitialized();
     const metaAbs = toRepoAbsPath(this.paths, getProjectMetaRelPath(fingerprint));
-    if (!existsSync(metaAbs)) {
+    let raw: string;
+    try {
+      raw = readFileSync(metaAbs, "utf-8");
+    } catch {
       return null;
     }
-    return parseYamlWithSchema(readFileSync(metaAbs, "utf-8"), ProjectMetaSchema);
+    return parseYamlWithSchema(raw, ProjectMetaSchema);
   }
 
   listProjects(): ProjectSummary[] {
@@ -754,39 +761,130 @@ export class HumaRepository {
     };
   }
 
+  listSessionArtifacts(projectFingerprint: string, sessionSlug: string): string[] {
+    this.ensureInitialized();
+    const artifactsAbs = toRepoAbsPath(
+      this.paths,
+      getSessionArtifactsRelDir(projectFingerprint, sessionSlug),
+    );
+    return listFilesRecursive(artifactsAbs);
+  }
+
   listSessions(options?: { projectFingerprint?: string; all?: boolean }): SessionSummary[] {
     this.ensureInitialized();
-    const projects = this.listProjects();
-    const targetProjects =
-      options?.projectFingerprint && !options.all
-        ? projects.filter((p) => p.meta.fingerprint === options.projectFingerprint)
-        : projects;
+
+    const targetProjects: Array<{ fingerprint: string; name: string; projectAbsDir: string }> = [];
+    const readProjectMetaDirect = (projDir: string): ProjectMeta | null => {
+      try {
+        return parseYamlWithSchema(readFileSync(join(projDir, "project.yaml"), "utf-8"), ProjectMetaSchema);
+      } catch {
+        return null;
+      }
+    };
+
+    if (options?.projectFingerprint && !options.all) {
+      const projAbs = join(this.paths.projectsDir, options.projectFingerprint);
+      const meta = readProjectMetaDirect(projAbs);
+      if (meta) {
+        targetProjects.push({
+          fingerprint: meta.fingerprint,
+          name: meta.name,
+          projectAbsDir: projAbs,
+        });
+      }
+    } else {
+      let projEntries;
+      try {
+        projEntries = readdirSync(this.paths.projectsDir, { withFileTypes: true });
+      } catch {
+        projEntries = null;
+      }
+      if (projEntries) {
+        for (const projEntry of projEntries) {
+          if (!projEntry.isDirectory()) {
+            continue;
+          }
+          const projAbs = join(this.paths.projectsDir, projEntry.name);
+          const meta = readProjectMetaDirect(projAbs);
+          if (meta) {
+            targetProjects.push({
+              fingerprint: meta.fingerprint,
+              name: meta.name,
+              projectAbsDir: projAbs,
+            });
+          }
+        }
+      }
+    }
 
     const summaries: SessionSummary[] = [];
     for (const proj of targetProjects) {
-      const fp = proj.meta.fingerprint;
-      const sessionsAbs = toRepoAbsPath(this.paths, posix.join(getProjectRelDir(fp), "sessions"));
-      if (!existsSync(sessionsAbs)) {
+      const fp = proj.fingerprint;
+      const sessionsAbs = join(proj.projectAbsDir, "sessions");
+      let sessionEntries;
+      try {
+        sessionEntries = readdirSync(sessionsAbs, { withFileTypes: true });
+      } catch {
         continue;
       }
 
-      for (const entry of readdirSync(sessionsAbs, { withFileTypes: true })) {
+      for (const entry of sessionEntries) {
         if (!entry.isDirectory()) {
           continue;
         }
-        const detail = this.getSession(fp, entry.name);
-        if (!detail) {
+        const sessionAbs = join(sessionsAbs, entry.name);
+        let metaRaw: string;
+        try {
+          metaRaw = readFileSync(join(sessionAbs, "meta.yaml"), "utf-8");
+        } catch {
           continue;
         }
-        const lastTurn = detail.turns[detail.turns.length - 1];
+        const meta = parseYamlWithSchema(metaRaw, SessionMetaSchema);
+
+        const turnsAbs = join(sessionAbs, "turns");
+        let turnCount = 0;
+        let lastTurnFile: string | null = null;
+        try {
+          for (const file of readdirSync(turnsAbs)) {
+            if (!file.endsWith(".json")) {
+              continue;
+            }
+            turnCount += 1;
+            if (lastTurnFile === null || compareTurnFilenames(file, lastTurnFile) > 0) {
+              lastTurnFile = file;
+            }
+          }
+        } catch {
+          // turns directory absent or unreadable
+        }
+
+        const lastTurnAt =
+          lastTurnFile !== null
+            ? (peekTurnCreatedAt(join(turnsAbs, lastTurnFile)) ?? meta.updatedAt)
+            : null;
+
+        const artifactCount = countFilesRecursive(join(sessionAbs, "artifacts"));
+
+        const mergesAbs = join(sessionAbs, "merges");
+        let mergeCount = 0;
+        try {
+          for (const file of readdirSync(mergesAbs)) {
+            if (file.endsWith(".json") || file.endsWith(".yaml") || file.endsWith(".yml")) {
+              mergeCount += 1;
+            }
+          }
+        } catch {
+          // merges directory absent
+        }
+
         summaries.push({
           projectFingerprint: fp,
-          projectName: proj.meta.name,
-          meta: detail.meta,
-          turnCount: detail.turns.length,
-          artifactCount: detail.artifacts.length,
-          mergeCount: detail.merges.length,
-          lastTurnAt: lastTurn?.createdAt ?? null,
+          projectName: proj.name,
+          meta,
+          turnCount,
+          artifactCount,
+          mergeCount,
+          lastTurnAt,
         });
       }
     }
@@ -1552,7 +1650,8 @@ export class HumaRepository {
     this.ensureInitialized();
     const config = this.loadConfig();
 
-    // If the live session's recorded project path no longer exists on disk (e.g. directory renamed),
+    // If the live session's recorded project path no longer exists on disk (e.g. directory renamed)
+    // or sits inside a macOS TCC-protected folder (which we must never probe via `existsSync`),
     // reuse an already-tracked project for this exact (sourceHarness, sourceConversationId) instead
     // of creating a duplicate directory-hash project.
     let targetProjectFingerprint = input.projectFingerprint;
@@ -1560,7 +1659,7 @@ export class HumaRepository {
       !targetProjectFingerprint &&
       input.sourceConversationId &&
       input.cwd &&
-      !existsSync(input.cwd)
+      (isMacOsTccProtectedPath(input.cwd) || !existsSync(input.cwd))
     ) {
       const relocated = this.findSessionBySourceAcrossProjects(
         input.sourceHarness,
@@ -2004,6 +2103,70 @@ function sanitizeArtifactRelativePath(input: string): string {
     throw new Error(`Invalid artifact relative path: "${input}"`);
   }
   return normalized;
+}
+
+const TURN_CREATED_AT_PEEK_BYTES = 512;
+const turnPeekBuffer = Buffer.allocUnsafe(TURN_CREATED_AT_PEEK_BYTES);
+const TURN_CREATED_AT_RE = /"createdAt"\s*:\s*"([^"]+)"/;
+
+function peekTurnCreatedAt(filePath: string): string | null {
+  try {
+    const fd = openSync(filePath, "r");
+    let bytesRead = 0;
+    try {
+      bytesRead = readSync(fd, turnPeekBuffer, 0, TURN_CREATED_AT_PEEK_BYTES, 0);
+    } finally {
+      closeSync(fd);
+    }
+    if (bytesRead <= 0) {
+      return null;
+    }
+    const head = turnPeekBuffer.toString("utf-8", 0, bytesRead);
+    const match = TURN_CREATED_AT_RE.exec(head);
+    if (match?.[1] && match[1].trim().length > 0) {
+      return match[1];
+    }
+    if (bytesRead < TURN_CREATED_AT_PEEK_BYTES) {
+      return null;
+    }
+    const parsed = JSON.parse(readFileSync(filePath, "utf-8")) as { createdAt?: unknown };
+    return typeof parsed?.createdAt === "string" && parsed.createdAt.trim().length > 0
+      ? parsed.createdAt
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function compareTurnFilenames(a: string, b: string): number {
+  const matchA = /^(\d+)_/.exec(a);
+  const matchB = /^(\d+)_/.exec(b);
+  if (matchA?.[1] && matchB?.[1]) {
+    const seqA = Number.parseInt(matchA[1], 10);
+    const seqB = Number.parseInt(matchB[1], 10);
+    if (seqA !== seqB) {
+      return seqA - seqB;
+    }
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function countFilesRecursive(rootDir: string): number {
+  let entries;
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let count = 0;
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      count += countFilesRecursive(join(rootDir, entry.name));
+    } else if (entry.isFile()) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 function listFilesRecursive(rootDir: string, prefix = ""): string[] {

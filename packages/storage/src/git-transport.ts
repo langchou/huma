@@ -109,7 +109,10 @@ export class GitStorageTransport implements StorageTransport {
     let blobsUploaded = 0;
     let missingLocalBlobs: string[] = [];
     if (this.blobStore) {
-      const up = await syncBlobsUp(this.repo, localCommit, this.blobStore);
+      const up = await syncBlobsUp(this.repo, localCommit, this.blobStore, {
+        concurrency: options?.concurrency,
+        pacingDelayMs: options?.pacingDelayMs,
+      });
       blobsUploaded = up.uploaded;
       missingLocalBlobs = up.missingLocal;
     }
@@ -235,7 +238,10 @@ export class GitStorageTransport implements StorageTransport {
         ...Object.values(remoteRefMap),
       ];
       if (allRemoteShas.length > 0) {
-        const down = await syncBlobsDownForRefs(this.repo, allRemoteShas, this.blobStore);
+        const down = await syncBlobsDownForRefs(this.repo, allRemoteShas, this.blobStore, {
+          concurrency: options?.concurrency,
+          pacingDelayMs: options?.pacingDelayMs,
+        });
         blobsDownloaded = down.downloaded;
         missingRemoteBlobs = down.missingRemote;
       }

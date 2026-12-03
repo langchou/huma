@@ -3,7 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  clearProjectIdentityCache,
   computeProjectFingerprint,
+  getProjectIdentityCacheStats,
+  inspectGitProject,
+  isMacOsTccProtectedPath,
   normalizeGitRemoteUrl,
   resolveProjectIdentity,
 } from "../src/fingerprint/index.ts";
@@ -130,5 +134,114 @@ describe("Project fingerprinting", () => {
     const globalId = await resolveProjectIdentity(null);
     expect(globalId.kind).toBe("global");
     expect(globalId.fingerprint).toBe(GLOBAL_PROJECT_FINGERPRINT);
+  });
+
+  test("isMacOsTccProtectedPath detects Desktop/Documents/Downloads/iCloud lexically without syscalls", () => {
+    const home = "/Users/jonty";
+
+    // Protected paths on darwin (including case-insensitive, ~, .. normalization, APFS firmlink)
+    expect(isMacOsTccProtectedPath("/Users/jonty/Documents", home, "darwin")).toBe(true);
+    expect(isMacOsTccProtectedPath("/Users/jonty/Documents/Codex/app", home, "darwin")).toBe(true);
+    expect(isMacOsTccProtectedPath("/Users/jonty/documents/codex/app", home, "darwin")).toBe(true);
+    expect(isMacOsTccProtectedPath("/Users/jonty/Desktop/demo", home, "darwin")).toBe(true);
+    expect(isMacOsTccProtectedPath("/Users/jonty/Downloads/archive", home, "darwin")).toBe(true);
+    expect(
+      isMacOsTccProtectedPath(
+        "/Users/jonty/Library/Mobile Documents/com~apple~CloudDocs/proj",
+        home,
+        "darwin",
+      ),
+    ).toBe(true);
+    expect(isMacOsTccProtectedPath("~/Documents/Codex/session", home, "darwin")).toBe(true);
+    expect(isMacOsTccProtectedPath("/Users/jonty/code/../Documents/Codex", home, "darwin")).toBe(
+      true,
+    );
+    expect(
+      isMacOsTccProtectedPath("/System/Volumes/Data/Users/jonty/Documents/Codex", home, "darwin"),
+    ).toBe(true);
+
+    // Non-protected paths on darwin (must not false-positive)
+    expect(isMacOsTccProtectedPath("/Users/jonty/code/huma", home, "darwin")).toBe(false);
+    expect(isMacOsTccProtectedPath("/Users/jonty/Documents2/app", home, "darwin")).toBe(false);
+    expect(isMacOsTccProtectedPath("/Users/jonty/Documents/../code/app", home, "darwin")).toBe(
+      false,
+    );
+    expect(isMacOsTccProtectedPath("/Users/jonty/.huma/repo", home, "darwin")).toBe(false);
+    expect(isMacOsTccProtectedPath("/Users/other/Documents/app", home, "darwin")).toBe(false);
+
+    // Non-macOS platforms never trigger macOS TCC guard
+    expect(isMacOsTccProtectedPath("/Users/jonty/Documents/Codex", home, "linux")).toBe(false);
+    expect(isMacOsTccProtectedPath("/Users/jonty/Documents/Codex", home, "win32")).toBe(false);
+  });
+
+  test("resolveProjectIdentity and inspectGitProject never probe git or filesystem inside macOS TCC-protected folders", async () => {
+    clearProjectIdentityCache();
+    const fakeHome = createTempDir("huma-tcc-home-");
+    const docsGitRepo = join(fakeHome, "Documents", "Codex", "secret-repo");
+    mkdirSync(docsGitRepo, { recursive: true });
+    await runGit(docsGitRepo, ["init", "-b", "main"]);
+    await runGit(docsGitRepo, ["config", "user.name", "Alice"]);
+    await runGit(docsGitRepo, ["config", "user.email", "alice@example.com"]);
+    writeFileSync(join(docsGitRepo, "README.md"), "# Secret\n");
+    await runGit(docsGitRepo, ["add", "."]);
+    await runGit(docsGitRepo, ["commit", "-m", "initial"]);
+
+    // On darwin, inspectGitProject MUST short-circuit and return null without running git
+    const macGitInfo = await inspectGitProject(docsGitRepo, {
+      homeDir: fakeHome,
+      platform: "darwin",
+    });
+    expect(macGitInfo).toBeNull();
+
+    // On darwin, resolveProjectIdentity MUST return deterministic lexical directory identity (no git probe!)
+    const macIdentity = await resolveProjectIdentity(docsGitRepo, {
+      homeDir: fakeHome,
+      platform: "darwin",
+    });
+    expect(macIdentity.kind).toBe("directory");
+    expect(macIdentity.name).toBe("secret-repo");
+    expect(macIdentity.gitRootCommit).toBeNull();
+    expect(macIdentity.gitRemoteUrl).toBeNull();
+    expect(macIdentity.codeCommitSha).toBeNull();
+    expect(macIdentity.fingerprint).toBe(
+      computeProjectFingerprint({
+        name: "secret-repo",
+        localPath: macIdentity.rootPath,
+      }),
+    );
+
+    // On linux, the exact same real git repo resolves as kind="git"
+    const linuxIdentity = await resolveProjectIdentity(docsGitRepo, {
+      homeDir: fakeHome,
+      platform: "linux",
+    });
+    expect(linuxIdentity.kind).toBe("git");
+    expect(linuxIdentity.gitRootCommit).toBeTruthy();
+  });
+
+  test("resolveProjectIdentity caches results with TTL and deduplicates concurrent in-flight probes", async () => {
+    clearProjectIdentityCache();
+    const dir = createTempDir("huma-fp-cache-");
+
+    // Fire 5 concurrent resolutions -> should perform only 1 computation via in-flight dedup
+    const concurrent = await Promise.all([
+      resolveProjectIdentity(dir),
+      resolveProjectIdentity(dir),
+      resolveProjectIdentity(dir),
+      resolveProjectIdentity(dir),
+      resolveProjectIdentity(dir),
+    ]);
+    expect(new Set(concurrent.map((c) => c.fingerprint)).size).toBe(1);
+    expect(getProjectIdentityCacheStats().computations).toBe(1);
+
+    // Subsequent call within TTL hits memory cache (still 1 computation)
+    const cached = await resolveProjectIdentity(dir);
+    expect(cached.fingerprint).toBe(concurrent[0]!.fingerprint);
+    expect(getProjectIdentityCacheStats().computations).toBe(1);
+
+    // Explicit bypassCache recomputes cleanly
+    const refreshed = await resolveProjectIdentity(dir, { bypassCache: true });
+    expect(refreshed.fingerprint).toBe(concurrent[0]!.fingerprint);
+    expect(getProjectIdentityCacheStats().computations).toBe(2);
   });
 });

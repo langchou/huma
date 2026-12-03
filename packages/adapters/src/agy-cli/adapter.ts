@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url";
 import {
   type AppendTurnInput,
   type HistoricalSessionSnapshot,
+  isMacOsTccProtectedPath,
   materializeHandoffBundle,
   sha256Hex,
   type Turn,
@@ -86,6 +87,9 @@ interface AgyCliMetadataFile {
 
 function canonicalizePath(p: string): string {
   const abs = resolve(p);
+  if (isMacOsTccProtectedPath(abs)) {
+    return abs;
+  }
   try {
     return realpathSync(abs);
   } catch {

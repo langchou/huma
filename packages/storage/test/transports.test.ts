@@ -13,10 +13,17 @@ import { join } from "node:path";
 import { HumaRepository } from "@huma/core";
 import {
   addRemote,
+  buildRcloneEnv,
+  computeGoogleDriveFreeTierStatus,
   createStorageTransport,
+  findRcloneBinary,
+  isGoogleDriveRemote,
   listConfiguredRemotes,
   OptimisticLockConflictError,
+  RcloneRunner,
   RcloneStorageTransport,
+  resolveRcloneWorkDir,
+  runWithConcurrency,
   setRemoteUrl,
   syncWithRemote,
 } from "../src/index.ts";
@@ -381,5 +388,116 @@ describe("Storage Transports (Native Git + rclone Bundle Transport)", () => {
     expect(readFileSync(join(mock.cloudRoot, "gdrive", "huma", "manifest.json"), "utf-8")).toContain(
       '"generation": 1',
     );
+  });
+
+  test("runWithConcurrency supports optional pacingDelayMs while keeping default 0 fast", async () => {
+    const items = [1, 2, 3, 4];
+    const tFast0 = Date.now();
+    const fastRes = await runWithConcurrency(items, 2, async (n) => n * 10);
+    const fastElapsed = Date.now() - tFast0;
+    expect(fastRes).toEqual([10, 20, 30, 40]);
+    expect(fastElapsed).toBeLessThan(150);
+
+    const tPaced0 = Date.now();
+    const pacedRes = await runWithConcurrency(items, 1, async (n) => n * 10, {
+      pacingDelayMs: 25,
+    });
+    const pacedElapsed = Date.now() - tPaced0;
+    expect(pacedRes).toEqual([10, 20, 30, 40]);
+    // 4 sequential items => 3 inter-item sleeps of 25ms (~75ms minimum)
+    expect(pacedElapsed).toBeGreaterThanOrEqual(55);
+  });
+
+  test("RcloneRunner enforces guaranteed-writable non-root cwd, enriches PATH/proxy/NO_COLOR, and strips ANSI errors", async () => {
+    const root = createTempDir("huma-rclone-harden-");
+    const binPath = join(root, "mock-rclone-ansi");
+    writeFileSync(
+      binPath,
+      `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (args[0] === "envcheck") {
+  console.log(JSON.stringify({
+    cwd: process.cwd(),
+    noColor: process.env.NO_COLOR,
+    httpsProxy: process.env.HTTPS_PROXY,
+    hasBrewPath: (process.env.PATH || "").includes("/opt/homebrew/bin"),
+  }));
+  process.exit(0);
+}
+if (args[0] === "ansifail") {
+  console.error("\\x1b[31mERROR:\\x1b[0m token expired for \\x1b[1mhuma-gdrive\\x1b[0m");
+  process.exit(1);
+}
+process.exit(0);
+`,
+      "utf-8",
+    );
+    chmodSync(binPath, 0o755);
+
+    const workDir = resolveRcloneWorkDir(root);
+    expect(workDir).not.toBe("/");
+    expect(existsSync(workDir)).toBe(true);
+
+    const env = buildRcloneEnv(
+      { PATH: "/usr/bin", HTTPS_PROXY: "http://127.0.0.1:7890" },
+      { platform: "darwin", homeDir: root },
+    );
+    expect(env.NO_COLOR).toBe("1");
+    expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:7890");
+    expect(env.PATH).toContain("/opt/homebrew/bin");
+    expect(env.PATH).toContain("/usr/local/bin");
+
+    expect(findRcloneBinary({ explicitBin: binPath })).toBe(binPath);
+    expect(findRcloneBinary({ explicitBin: "" })).toBeNull();
+    expect(
+      findRcloneBinary({
+        env: { PATH: "/nonexistent-dir-only" },
+        searchOnlyEnvPath: true,
+      }),
+    ).toBeNull();
+
+    const runner = new RcloneRunner(binPath, { humaHome: root });
+    // Even if caller passes root "/", RcloneRunner must fall back to a writable non-root cwd
+    const checkRes = await runner.exec(["envcheck"], {
+      cwd: "/",
+      env: { ...process.env, HTTPS_PROXY: "http://127.0.0.1:7890" },
+    });
+    const parsed = JSON.parse(checkRes.stdout) as {
+      cwd: string;
+      noColor: string;
+      httpsProxy: string;
+    };
+    expect(parsed.cwd).not.toBe("/");
+    expect(parsed.noColor).toBe("1");
+    expect(parsed.httpsProxy).toBe("http://127.0.0.1:7890");
+
+    // ANSI escape codes MUST be stripped from thrown error messages
+    await expect(runner.exec(["ansifail"])).rejects.toThrow(/ERROR: token expired for huma-gdrive/);
+    try {
+      await runner.exec(["ansifail"]);
+    } catch (err) {
+      expect(String(err)).not.toContain("\x1b[");
+    }
+  });
+
+  test("isGoogleDriveRemote recognizes rclone://huma-gdrive and gdrive-free quota preset for 15 GB free tier", () => {
+    expect(isGoogleDriveRemote("gdrive", "gdrive://HumaSync")).toBe(true);
+    expect(isGoogleDriveRemote("rclone", "rclone://huma-gdrive/HumaSync")).toBe(true);
+    expect(isGoogleDriveRemote("rclone", "rclone://huma-gdrive")).toBe(true);
+    expect(isGoogleDriveRemote("rclone", "rclone://other-remote/HumaSync")).toBe(false);
+    expect(
+      isGoogleDriveRemote("rclone", "rclone://other-remote/HumaSync", { preset: "gdrive-free" }),
+    ).toBe(true);
+
+    const ft = computeGoogleDriveFreeTierStatus(
+      "rclone",
+      "rclone://huma-gdrive/HumaSync",
+      1_500_000_000,
+    );
+    expect(ft).not.toBeNull();
+    expect(ft!.provider).toBe("google-drive");
+    expect(ft!.storageLimitBytes).toBe(15_000_000_000);
+    expect(ft!.safeRecommendedCapBytes).toBe(14_000_000_000);
+    expect(ft!.usagePercent).toBeCloseTo(10, 4);
   });
 });

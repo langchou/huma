@@ -36,11 +36,22 @@ export function isCloudflareR2Remote(kind: RemoteKind, url: string): boolean {
   return lower.startsWith("cf-r2://") || lower.startsWith("r2://");
 }
 
-export function isGoogleDriveRemote(kind: RemoteKind, url: string): boolean {
+export function isGoogleDriveRemote(
+  kind: RemoteKind,
+  url: string,
+  quotaPolicy?: Pick<RemoteQuotaPolicyInput, "preset"> | null,
+): boolean {
   if (kind === "gdrive") {
     return true;
   }
-  return url.trim().toLowerCase().startsWith("gdrive://");
+  if (quotaPolicy?.preset === "gdrive-free") {
+    return true;
+  }
+  const lower = url.trim().toLowerCase();
+  if (lower.startsWith("gdrive://")) {
+    return true;
+  }
+  return /^rclone:\/\/huma-gdrive(?:[:/]|$)/.test(lower);
 }
 
 export function createR2FreeQuotaPolicy(
@@ -164,8 +175,9 @@ export function computeGoogleDriveFreeTierStatus(
   kind: RemoteKind,
   url: string,
   totalUsedBytes: number,
+  quotaPolicy?: Pick<RemoteQuotaPolicyInput, "preset"> | null,
 ): GoogleDriveFreeTierStatus | null {
-  if (!isGoogleDriveRemote(kind, url)) {
+  if (!isGoogleDriveRemote(kind, url, quotaPolicy)) {
     return null;
   }
   return {
@@ -180,10 +192,11 @@ export function computeRemoteFreeTierStatus(
   kind: RemoteKind,
   url: string,
   totalUsedBytes: number,
+  quotaPolicy?: Pick<RemoteQuotaPolicyInput, "preset"> | null,
 ): RemoteFreeTierStatus | null {
   return (
     computeCloudflareR2FreeTierStatus(kind, url, totalUsedBytes) ??
-    computeGoogleDriveFreeTierStatus(kind, url, totalUsedBytes)
+    computeGoogleDriveFreeTierStatus(kind, url, totalUsedBytes, quotaPolicy)
   );
 }
 
@@ -197,6 +210,7 @@ export function computeStorageQuotaStatus(input: {
     input.transportKind,
     input.url,
     input.totalUsedBytes,
+    input.policy,
   );
   const maxBytes = input.policy.maxBytes;
   const capUsagePercent = maxBytes !== null ? (input.totalUsedBytes / maxBytes) * 100 : null;
@@ -355,7 +369,7 @@ export async function computeRemoteQuotaFromManifest(input: {
   const measuredAt = new Date().toISOString();
   const manifest = input.manifest;
   if (!manifest) {
-    const freeTier = computeRemoteFreeTierStatus(input.transportKind, input.url, 0);
+    const freeTier = computeRemoteFreeTierStatus(input.transportKind, input.url, 0, policy);
     return {
       remoteName: input.remoteName,
       remoteUrl: input.url,
@@ -463,6 +477,7 @@ export async function computeRemoteQuotaFromManifest(input: {
     input.transportKind,
     input.url,
     totalUsedBytes,
+    policy,
   );
   const status = computeStorageQuotaStatus({
     totalUsedBytes,

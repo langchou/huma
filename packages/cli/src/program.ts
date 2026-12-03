@@ -14,13 +14,17 @@ import {
 import {
   DEFAULT_DAEMON_IDLE_SECONDS,
   deleteRemoteCredential,
+  getResourceProfileTuning,
   GLOBAL_PROJECT_FINGERPRINT,
   type HarnessType,
   HarnessTypeSchema,
+  HumaConfigSchema,
   reconcileBranches,
   RemoteQuotaOnExceedSchema,
   type RemoteQuotaPreset,
   RemoteQuotaPresetSchema,
+  type ResourceProfile,
+  ResourceProfileSchema,
   resolveProjectIdentity,
   HumaRepository,
   TurnRoleSchema,
@@ -150,11 +154,8 @@ export function sanitizeCheckoutResultForJson(result: CheckoutActionResult): unk
 }
 
 function emitOutput(data: unknown, text: string, asJson?: boolean): void {
-  if (asJson) {
-    console.log(JSON.stringify(data, jsonSafeReplacer, 2));
-  } else {
-    console.log(text);
-  }
+  const payload = asJson ? `${JSON.stringify(data, jsonSafeReplacer, 2)}\n` : `${text}\n`;
+  process.stdout.write(payload);
 }
 
 function renderQuotaProgressBar(percent: number, width = 20): string {
@@ -1448,6 +1449,7 @@ export function createProgram(): Command {
         clientJsonPath: options.clientJson,
         relogin: Boolean(options.relogin),
         openBrowser,
+        quiet: Boolean(globals.json && openBrowser),
         log: logFn,
       });
 
@@ -1457,20 +1459,32 @@ export function createProgram(): Command {
           : undefined) ??
         (process.env.HUMA_REMOTE_PASSPHRASE?.trim() || undefined);
 
+      const cred = prepared.credential;
       let remote = await setRemoteUrl(repo, String(options.name || "origin"), prepared.remoteUrl, {
-        clientId: prepared.credential.clientId,
-        clientSecret: prepared.credential.clientSecret,
-        refreshToken: prepared.credential.refreshToken,
-        accessToken: prepared.credential.accessToken,
-        accessTokenExpiresAt: prepared.credential.accessTokenExpiresAt,
-        accountEmail: prepared.credential.accountEmail,
-        rootFolderId: prepared.credential.rootFolderId,
+        ...(cred
+          ? {
+              clientId: cred.clientId,
+              clientSecret: cred.clientSecret,
+              refreshToken: cred.refreshToken,
+              accessToken: cred.accessToken,
+              accessTokenExpiresAt: cred.accessTokenExpiresAt,
+              accountEmail: cred.accountEmail,
+              rootFolderId: cred.rootFolderId,
+            }
+          : {}),
         passphrase: effectivePassphrase,
       });
 
+      const effectivePreset: RemoteQuotaPreset | undefined =
+        preset !== undefined
+          ? preset
+          : prepared.authMethod === "rclone-oauth"
+            ? "gdrive-free"
+            : undefined;
+
       let appliedQuotaCap: string | null = null;
-      if (preset !== undefined) {
-        const quotaRes = setRemoteQuota(repo, remote.name, { preset });
+      if (effectivePreset !== undefined) {
+        const quotaRes = setRemoteQuota(repo, remote.name, { preset: effectivePreset });
         remote = {
           ...remote,
           quota: quotaRes.policy,
@@ -1485,17 +1499,18 @@ export function createProgram(): Command {
       const encSuffix = remote.hasEncryptionPassphrase ? pc.green(t("remotes.encrypted")) : "";
       const summaryMessage =
         prepared.verifyMessage ?? `${t("mount.gdrive.success")} (${prepared.folder})`;
+      const badge = prepared.authMethod === "rclone-oauth" ? "[gdrive/rclone]" : "[gdrive]";
 
       const lines = [
         "",
         pc.green(pc.bold(t("mount.gdrive.success"))),
-        `${t("mount.remote")}${pc.bold(remote.name)} ${pc.green("[gdrive]")} → ${remote.url}${encSuffix}`,
+        `${t("mount.remote")}${pc.bold(remote.name)} ${pc.green(badge)} → ${remote.url}${encSuffix}`,
         `${t("mount.gdrive.folder")}${prepared.folder}`,
         ...(prepared.accountEmail
           ? [`${t("mount.gdrive.account")}${pc.cyan(prepared.accountEmail)}`]
           : []),
-        ...(preset && appliedQuotaCap
-          ? [t("mount.gdrive.quotaPreset", { preset, cap: appliedQuotaCap })]
+        ...(effectivePreset && appliedQuotaCap
+          ? [t("mount.gdrive.quotaPreset", { preset: effectivePreset, cap: appliedQuotaCap })]
           : []),
         "",
         pc.bold(t("common.nextSteps")),
@@ -1507,8 +1522,10 @@ export function createProgram(): Command {
         {
           provider: "gdrive",
           remote,
+          url: remote.url,
           folder: prepared.folder,
           space: prepared.space,
+          authMethod: prepared.authMethod,
           ...(prepared.accountEmail ? { accountEmail: prepared.accountEmail } : {}),
           authenticatedViaBrowser: prepared.authenticatedViaBrowser,
           message: summaryMessage,
@@ -1933,29 +1950,59 @@ export function createProgram(): Command {
     .command("daemon")
     .description(t("cmd.daemon.desc"));
 
+  const parseResourceProfileOption = (rawValue: string | undefined): ResourceProfile | undefined => {
+    if (rawValue === undefined) {
+      return undefined;
+    }
+    const parsed = ResourceProfileSchema.safeParse(rawValue.trim());
+    if (!parsed.success) {
+      throw new Error(
+        t("common.invalidOptionValue", {
+          option: "--profile",
+          value: String(rawValue),
+        }),
+      );
+    }
+    return parsed.data;
+  };
+
   daemonCmd
     .command("start")
     .description(t("cmd.daemon.start.desc"))
-    .option("-i, --interval <seconds>", "Polling interval in seconds", "30")
+    .option("-i, --interval <seconds>", "Polling interval in seconds")
     .option(
       "--idle-seconds <seconds>",
       "Idle wait threshold in seconds before auto-uploading to remote (default: 60; 0 disables idle deferral)",
     )
+    .option("--profile <profile>", "Background resource profile (eco|balanced|fast)")
     .option("-r, --remote <name>", "Remote name to sync with automatically")
     .option("--no-push", "Only auto-snapshot locally without pushing to remote")
     .option("--foreground", "Run daemon in the foreground instead of detaching")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const seconds = Number.parseFloat(options.interval);
-      if (!Number.isFinite(seconds) || seconds <= 0) {
-        throw new Error(
-          t("common.invalidOptionValue", {
-            option: "--interval",
-            value: String(options.interval),
-          }),
-        );
+      const explicitProfile = parseResourceProfileOption(options.profile);
+      const effectiveProfile: ResourceProfile =
+        explicitProfile ??
+        (repo.isInitialized() ? (repo.loadConfig().resourceProfile ?? "balanced") : "balanced");
+      const profileTuning = getResourceProfileTuning(effectiveProfile);
+
+      let seconds: number;
+      if (options.interval !== undefined) {
+        seconds = Number.parseFloat(options.interval);
+        if (!Number.isFinite(seconds) || seconds <= 0) {
+          throw new Error(
+            t("common.invalidOptionValue", {
+              option: "--interval",
+              value: String(options.interval),
+            }),
+          );
+        }
+      } else {
+        const configInterval = repo.isInitialized() ? repo.loadConfig().intervalSeconds : undefined;
+        seconds = configInterval ?? profileTuning.pollIntervalMs / 1000;
       }
+
       const intervalMs = Math.round(seconds * 1000);
       const idleSeconds = parseIdleSecondsOption(options.idleSeconds, seconds);
       const harnessHome = globals.harnessHome ?? process.env.HUMA_HARNESS_HOME;
@@ -1966,6 +2013,7 @@ export function createProgram(): Command {
         await runDaemonForeground(repo, getRegistry(globals), {
           intervalMs,
           idleSeconds,
+          resourceProfile: explicitProfile,
           remoteName: options.remote,
           autoPush: options.push !== false,
         });
@@ -1977,6 +2025,7 @@ export function createProgram(): Command {
         harnessHome: resolvedHarnessHome,
         intervalMs,
         idleSeconds,
+        resourceProfile: explicitProfile,
         remoteName: options.remote,
         autoPush: options.push !== false,
       });
@@ -2207,14 +2256,25 @@ export function createProgram(): Command {
   // Hidden internal worker entrypoint for detached `huma daemon start` and LaunchAgent
   daemonCmd
     .command("_run", { hidden: true })
-    .option("--interval-ms <ms>", "Polling interval in ms", "30000")
+    .option("--interval-ms <ms>", "Polling interval in ms")
     .option("--idle-seconds <seconds>", "Idle wait threshold in seconds")
+    .option("--profile <profile>", "Background resource profile (eco|balanced|fast)")
     .option("-r, --remote <name>", "Remote name")
     .option("--no-push", "Disable remote sync")
     .action(async (options, cmd) => {
       const globals = getGlobalOptions(cmd);
       const repo = getRepo(globals);
-      const intervalMs = Number.parseInt(options.intervalMs, 10) || 30_000;
+      const explicitProfile = parseResourceProfileOption(options.profile);
+      const effectiveProfile: ResourceProfile =
+        explicitProfile ??
+        (repo.isInitialized() ? (repo.loadConfig().resourceProfile ?? "balanced") : "balanced");
+      const profileTuning = getResourceProfileTuning(effectiveProfile);
+      const parsedIntervalMs =
+        options.intervalMs !== undefined ? Number.parseInt(options.intervalMs, 10) : Number.NaN;
+      const intervalMs =
+        Number.isFinite(parsedIntervalMs) && parsedIntervalMs > 0
+          ? parsedIntervalMs
+          : profileTuning.pollIntervalMs;
       const parsedIdle =
         options.idleSeconds !== undefined ? Number.parseFloat(options.idleSeconds) : undefined;
       const idleSeconds =
@@ -2224,6 +2284,7 @@ export function createProgram(): Command {
       await runDaemonForeground(repo, getRegistry(globals), {
         intervalMs,
         idleSeconds,
+        resourceProfile: explicitProfile,
         remoteName: options.remote,
         autoPush: options.push !== false,
       });
@@ -2473,6 +2534,57 @@ export function createProgram(): Command {
     .description(t("cmd.lang.desc"))
     .option("--reset", "Clear saved language preference and return to auto-detection")
     .action(handleLangAction);
+
+  configCmd
+    .command("profile")
+    .argument("[profile]", "Background resource profile (eco|balanced|fast)")
+    .description(t("cmd.config.profile.desc"))
+    .action((rawProfile, _options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      repo.ensureInitialized();
+      const config = repo.loadConfig();
+
+      if (rawProfile === undefined) {
+        const currentProfile: ResourceProfile = config.resourceProfile ?? "balanced";
+        const tuning = getResourceProfileTuning(currentProfile);
+        emitOutput(
+          { resourceProfile: currentProfile, tuning },
+          t("config.profile.current", {
+            profile: currentProfile,
+            pollSeconds: String(Math.round(tuning.pollIntervalMs / 1000)),
+            harnessesPerPoll: String(tuning.harnessesPerPoll),
+            concurrency: String(tuning.uploadConcurrency),
+          }),
+          globals.json,
+        );
+        return;
+      }
+
+      const parsed = ResourceProfileSchema.safeParse(String(rawProfile).trim());
+      if (!parsed.success) {
+        throw new Error(
+          t("common.invalidOptionValue", {
+            option: "profile",
+            value: String(rawProfile),
+          }),
+        );
+      }
+
+      const nextProfile = parsed.data;
+      const updated = HumaConfigSchema.parse({
+        ...config,
+        resourceProfile: nextProfile,
+        updatedAt: new Date().toISOString(),
+      });
+      repo.saveConfig(updated);
+      const tuning = getResourceProfileTuning(nextProfile);
+      emitOutput(
+        { resourceProfile: nextProfile, tuning },
+        pc.green(t("config.profile.saved", { profile: nextProfile })),
+        globals.json,
+      );
+    });
 
   // Support `-V` alongside `-v, --version` at the root level, AND allow
   // `huma update --version <tag>` (and `upgrade`) without root `--version` intercepting it,

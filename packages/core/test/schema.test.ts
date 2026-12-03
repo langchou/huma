@@ -3,12 +3,14 @@ import {
   BlobPointerSchema,
   computeTurnId,
   formatTurnFilename,
+  getResourceProfileTuning,
   HumaConfigSchema,
   LocaleSchema,
   MergeRecordSchema,
   parseTurnFilename,
   parseYamlWithSchema,
   ProjectMetaSchema,
+  ResourceProfileSchema,
   SessionMetaSchema,
   stringifyYaml,
   TurnSchema,
@@ -179,5 +181,61 @@ describe("Canonical IR schemas", () => {
     expect(parsed.idleSeconds).toBe(90);
     expect(parsed.intervalSeconds).toBe(15);
     expect((parsed as Record<string, unknown>).futureDesktopSetting).toBe("keep-me");
+  });
+
+  test("validates ResourceProfileSchema and returns exact pacing knobs from getResourceProfileTuning", () => {
+    expect(ResourceProfileSchema.parse(undefined)).toBe("balanced");
+    expect(ResourceProfileSchema.parse("eco")).toBe("eco");
+    expect(ResourceProfileSchema.parse("balanced")).toBe("balanced");
+    expect(ResourceProfileSchema.parse("fast")).toBe("fast");
+    expect(() => ResourceProfileSchema.parse("turbo")).toThrow();
+
+    expect(getResourceProfileTuning("eco")).toEqual({
+      profile: "eco",
+      startupDelayMs: 5000,
+      pollIntervalMs: 90_000,
+      harnessesPerPoll: 1,
+      maxSessionsPerWave: 15,
+      yieldBetweenItemsMs: 35,
+      uploadConcurrency: 1,
+      uploadPacingMs: 120,
+      osQos: "background",
+    });
+
+    expect(getResourceProfileTuning("balanced")).toEqual({
+      profile: "balanced",
+      startupDelayMs: 3000,
+      pollIntervalMs: 60_000,
+      harnessesPerPoll: 2,
+      maxSessionsPerWave: 25,
+      yieldBetweenItemsMs: 15,
+      uploadConcurrency: 2,
+      uploadPacingMs: 45,
+      osQos: "utility",
+    });
+
+    expect(getResourceProfileTuning(undefined)).toEqual(getResourceProfileTuning("balanced"));
+
+    expect(getResourceProfileTuning("fast")).toEqual({
+      profile: "fast",
+      startupDelayMs: 500,
+      pollIntervalMs: 30_000,
+      harnessesPerPoll: 99,
+      maxSessionsPerWave: 0,
+      yieldBetweenItemsMs: 0,
+      uploadConcurrency: 4,
+      uploadPacingMs: 0,
+      osQos: "normal",
+    });
+
+    const now = "2026-12-03T08:00:00.000Z";
+    const configWithProfile = HumaConfigSchema.parse({
+      deviceId: "mac-a",
+      deviceName: "MacBook Pro",
+      resourceProfile: "eco",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(configWithProfile.resourceProfile).toBe("eco");
   });
 });

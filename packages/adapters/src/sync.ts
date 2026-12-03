@@ -7,6 +7,7 @@ import {
   type HarnessType,
   type HistoricalSessionSnapshot,
   type ImportSessionResult,
+  isMacOsTccProtectedPath,
   type LightweightSessionRecord,
   type ProjectIdentity,
   resolveProjectIdentity,
@@ -52,6 +53,10 @@ export interface DiscoverLiveSessionsOptions {
   projectFingerprint?: string;
   all?: boolean;
   harness?: HarnessType;
+  /** Optional round-robin subset of harnesses to scan (respects disabled harnesses). */
+  harnesses?: HarnessType[];
+  /** Optional cooperative sleep (ms) between harnesses and every 8 sessions to keep background scans low-impact. */
+  yieldMs?: number;
   includeSubagents?: boolean;
   /** Include harnesses explicitly disabled (`enabled: false`) in `~/.huma/config.json` (default: `false`). */
   includeDisabled?: boolean;
@@ -63,6 +68,8 @@ export interface IngestLiveSessionsOptions extends DiscoverLiveSessionsOptions {
   includeSystemMessages?: boolean;
   /** Force re-exporting and re-ingesting sessions even when they appear unchanged. */
   forceReingest?: boolean;
+  /** Cap newly changed/untracked sessions ingested in a single wave (`0` or omitted = unlimited). */
+  maxSessions?: number;
   /** Include bloated `.huma-native/<harness>/transcript_full.jsonl` files (or set HUMA_SYNC_FULL_TRANSCRIPT=1). */
   includeFullTranscript?: boolean;
   /** Include non-essential artifacts exceeding `maxArtifactBytes`. */
@@ -81,6 +88,19 @@ export interface IngestLiveSessionsResult {
   totalTurnsAdded: number;
   totalArtifactsWritten: number;
   artifactsSkipped: number;
+  /** Remaining eligible sessions deferred to subsequent waves when `maxSessions` cap was hit. */
+  deferred?: number;
+  /** True when ingestion stopped early due to `maxSessions` wave cap. */
+  truncatedByWaveCap?: boolean;
+}
+
+async function cooperativeYield(yieldMs: number): Promise<void> {
+  if (yieldMs <= 0) {
+    return;
+  }
+  await new Promise<void>((resolveTimer) => {
+    setTimeout(resolveTimer, yieldMs);
+  });
 }
 
 function resolveDisabledHarnesses(
@@ -126,8 +146,18 @@ export async function discoverLiveSessions(
   };
 
   const disabledHarnesses = resolveDisabledHarnesses(repo, options);
+  const harnessSubset =
+    options?.harnesses && options.harnesses.length > 0 ? new Set(options.harnesses) : null;
+  const yieldMs =
+    typeof options?.yieldMs === "number" && Number.isFinite(options.yieldMs) && options.yieldMs > 0
+      ? Math.floor(options.yieldMs)
+      : 0;
+
   const adapters = registry.list().filter((adapter) => {
     if (options?.harness && adapter.id !== options.harness) {
+      return false;
+    }
+    if (harnessSubset && !harnessSubset.has(adapter.id)) {
       return false;
     }
     if (disabledHarnesses.has(adapter.id)) {
@@ -160,7 +190,12 @@ export async function discoverLiveSessions(
 
   const results: LiveSessionStatus[] = [];
 
-  for (const adapter of adapters) {
+  for (let adapterIdx = 0; adapterIdx < adapters.length; adapterIdx += 1) {
+    const adapter = adapters[adapterIdx]!;
+    if (yieldMs > 0 && adapterIdx > 0) {
+      await cooperativeYield(yieldMs);
+    }
+
     const detection = await adapter.detect();
     if (!detection.detected || !adapter.listSessions) {
       continue;
@@ -170,7 +205,11 @@ export async function discoverLiveSessions(
       includeSubagents: options?.includeSubagents,
     });
 
-    for (const summary of rawSessions) {
+    for (let sessIdx = 0; sessIdx < rawSessions.length; sessIdx += 1) {
+      if (yieldMs > 0 && sessIdx > 0 && sessIdx % 8 === 0) {
+        await cooperativeYield(yieldMs);
+      }
+      const summary = rawSessions[sessIdx]!;
       const identity = await resolveCached(summary.projectPath);
       let effectiveFingerprint = identity.fingerprint;
       let effectiveProjectName = identity.name;
@@ -181,13 +220,14 @@ export async function discoverLiveSessions(
           ) ?? null)
         : null;
 
-      // If the session's recorded local directory no longer exists (e.g. directory renamed),
+      // If the session's recorded local directory no longer exists (e.g. directory renamed)
+      // or sits in a macOS TCC-protected folder (never probe via existsSync!),
       // map back to an already-tracked project for this (sourceHarness, sourceConversationId).
       if (
         !tracked &&
         repo.isInitialized() &&
         summary.projectPath &&
-        !existsSync(summary.projectPath)
+        (isMacOsTccProtectedPath(summary.projectPath) || !existsSync(summary.projectPath))
       ) {
         const relocated =
           trackedBySource.get(`${adapter.id}\0${summary.conversationId}`) ?? null;
@@ -359,11 +399,6 @@ function canFastSkipUnchangedSession(
     return false;
   }
 
-  const tracked = repo.getSession(item.projectFingerprint, item.trackedSlug);
-  if (!tracked) {
-    return false;
-  }
-
   const metaAbsPath = toRepoAbsPath(
     repo.paths,
     getSessionMetaRelPath(item.projectFingerprint, item.trackedSlug),
@@ -384,6 +419,10 @@ function canFastSkipUnchangedSession(
       item.summary.conversationId,
     );
     if (baseDir) {
+      const trackedArtifacts = repo.listSessionArtifacts(
+        item.projectFingerprint,
+        item.trackedSlug,
+      );
       const convId = item.summary.conversationId;
       const pbPath = join(baseDir, "conversations", `${convId}.pb`);
       const dbPath = join(baseDir, "conversations", `${convId}.db`);
@@ -396,7 +435,7 @@ function canFastSkipUnchangedSession(
       const hasDiskPb = existsSync(pbPath);
 
       if (hasDiskDb) {
-        const hasTrackedDb = tracked.artifacts.some(
+        const hasTrackedDb = trackedArtifacts.some(
           (a) =>
             a.startsWith(".huma-native/") &&
             (a.endsWith("/conversation.db") || a.endsWith("/conversation.db.huma-blob.json")),
@@ -405,7 +444,7 @@ function canFastSkipUnchangedSession(
           return false;
         }
       } else if (hasDiskPb) {
-        const hasTrackedPb = tracked.artifacts.some(
+        const hasTrackedPb = trackedArtifacts.some(
           (a) =>
             a.startsWith(".huma-native/") &&
             (a.endsWith("/conversation.pb") || a.endsWith("/conversation.pb.huma-blob.json")),
@@ -416,7 +455,7 @@ function canFastSkipUnchangedSession(
       }
 
       if ((hasDiskDb || hasDiskPb) && existsSync(annotationsPath)) {
-        const hasTrackedAnnotations = tracked.artifacts.some(
+        const hasTrackedAnnotations = trackedArtifacts.some(
           (a) =>
             a.startsWith(".huma-native/") &&
             (a.endsWith("/annotations.pbtxt") || a.endsWith("/annotations.pbtxt.huma-blob.json")),
@@ -427,7 +466,7 @@ function canFastSkipUnchangedSession(
       }
 
       if (hasDiskDb || hasDiskPb) {
-        const hasTrackedRawSummary = tracked.artifacts.some(
+        const hasTrackedRawSummary = trackedArtifacts.some(
           (a) =>
             a.startsWith(".huma-native/") &&
             (a.endsWith("/raw_summary.pb") || a.endsWith("/raw_summary.pb.huma-blob.json")),
@@ -477,6 +516,8 @@ export async function ingestLiveSessions(
     projectFingerprint: options?.projectFingerprint,
     all: options?.all || Boolean(options?.conversationId),
     harness: options?.harness,
+    harnesses: options?.harnesses,
+    yieldMs: options?.yieldMs,
     includeSubagents: options?.includeSubagents,
     includeDisabled: options?.includeDisabled,
   });
@@ -512,6 +553,17 @@ export async function ingestLiveSessions(
   };
   const resolvedTriagePolicy = resolveTriagePolicy(effectiveTriagePolicy);
 
+  const maxSessions =
+    typeof options?.maxSessions === "number" &&
+    Number.isFinite(options.maxSessions) &&
+    options.maxSessions > 0
+      ? Math.floor(options.maxSessions)
+      : 0;
+  const yieldMs =
+    typeof options?.yieldMs === "number" && Number.isFinite(options.yieldMs) && options.yieldMs > 0
+      ? Math.floor(options.yieldMs)
+      : 0;
+
   const imported: ImportSessionResult[] = [];
   let created = 0;
   let updated = 0;
@@ -519,6 +571,8 @@ export async function ingestLiveSessions(
   let totalTurnsAdded = 0;
   let totalArtifactsWritten = 0;
   let artifactsSkipped = 0;
+  let waveProcessed = 0;
+  let deferred = 0;
 
   for (const item of candidates) {
     if (disabledHarnesses.has(item.summary.harness)) {
@@ -532,6 +586,15 @@ export async function ingestLiveSessions(
     if (canFastSkipUnchangedSession(repo, adapter, item, resolvedTriagePolicy, options)) {
       unchanged += 1;
       continue;
+    }
+
+    if (maxSessions > 0 && waveProcessed >= maxSessions) {
+      deferred += 1;
+      continue;
+    }
+
+    if (yieldMs > 0 && waveProcessed > 0 && waveProcessed % 8 === 0) {
+      await cooperativeYield(yieldMs);
     }
 
     const exported = await adapter.exportSession(item.summary.conversationId, {
@@ -558,6 +621,7 @@ export async function ingestLiveSessions(
     });
 
     imported.push(result);
+    waveProcessed += 1;
     if (result.action === "created") created += 1;
     else if (result.action === "updated") updated += 1;
     else unchanged += 1;
@@ -574,6 +638,7 @@ export async function ingestLiveSessions(
     totalTurnsAdded,
     totalArtifactsWritten,
     artifactsSkipped,
+    ...(deferred > 0 ? { deferred, truncatedByWaveCap: true } : {}),
   };
 }
 

@@ -1,7 +1,18 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { HumaRepository } from "@huma/core";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, join, resolve } from "node:path";
+import { type HumaRepository, resolveHumaHome } from "@huma/core";
+import { stripAnsi } from "./cf-r2-store.ts";
 import {
   type BundleManifest,
   type BundleManifestEntry,
@@ -31,41 +42,267 @@ export interface RcloneExecResult {
 
 export interface RcloneTransportOptions extends ObjectBundleTransportOptions {
   rcloneBin?: string;
+  /** Optional writable working directory override for rclone child processes. */
+  rcloneWorkDir?: string;
   /** Optional client-side AES-256-GCM encryption passphrase (inherited from ObjectBundleTransportOptions). */
   passphrase?: string;
 }
 
-export class RcloneRunner {
-  readonly bin: string;
+function isFilesystemRoot(absPath: string): boolean {
+  return absPath === "/" || dirname(absPath) === absPath;
+}
 
-  constructor(bin?: string) {
-    this.bin = bin ?? process.env.HUMA_RCLONE_BIN ?? "rclone";
+function isWritableNonRootDir(dir: string): boolean {
+  const abs = resolve(dir);
+  const parent = dirname(abs);
+  if (isFilesystemRoot(abs) || isFilesystemRoot(parent)) {
+    return false;
+  }
+  try {
+    mkdirSync(abs, { recursive: true });
+    accessSync(abs, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves and ensures a writable non-root working directory for `rclone` subprocesses.
+ * macOS Finder launches `.app` bundles with `cwd = "/"`, which can break relative paths or
+ * tool caches. This always resolves a guaranteed-writable non-root directory.
+ */
+export function resolveRcloneWorkDir(humaHomeOverride?: string): string {
+  const candidates = [
+    join(resolveHumaHome(humaHomeOverride), ".rclone-work"),
+    join(tmpdir(), "huma-rclone-work"),
+  ];
+  for (const candidate of candidates) {
+    if (isWritableNonRootDir(candidate)) {
+      return resolve(candidate);
+    }
+  }
+  const fallbackTmp = resolve(tmpdir());
+  if (!isFilesystemRoot(fallbackTmp)) {
+    try {
+      mkdirSync(fallbackTmp, { recursive: true });
+    } catch {
+      // ignore
+    }
+  }
+  return fallbackTmp;
+}
+
+function buildEnrichedPathDirs(
+  baseEnv: Record<string, string | undefined>,
+  homeDirOverride?: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const dirs: string[] = [];
+  const pushUnique = (dir: string | undefined) => {
+    const trimmed = dir?.trim();
+    if (trimmed && !dirs.includes(trimmed)) {
+      dirs.push(trimmed);
+    }
+  };
+
+  const rawPath = baseEnv.PATH ?? baseEnv.Path ?? "";
+  for (const part of rawPath.split(delimiter)) {
+    pushUnique(part);
   }
 
-  async exec(args: string[], options?: { allowFailure?: boolean }): Promise<RcloneExecResult> {
+  const effectiveHome = homeDirOverride?.trim() || baseEnv.HOME?.trim() || homedir();
+  pushUnique(join(effectiveHome, ".local", "bin"));
+  pushUnique(join(effectiveHome, ".bun", "bin"));
+  if (platform === "darwin") {
+    pushUnique("/opt/homebrew/bin");
+    pushUnique("/opt/homebrew/sbin");
+    pushUnique("/usr/local/bin");
+    pushUnique("/usr/bin");
+    pushUnique("/bin");
+  } else if (platform !== "win32") {
+    pushUnique("/usr/local/bin");
+    pushUnique("/usr/bin");
+    pushUnique("/bin");
+  }
+
+  return dirs;
+}
+
+/**
+ * Builds a clean, proxy-aware environment for `rclone` with enriched PATH (for Finder-launched
+ * macOS `.app` bundles where `/opt/homebrew/bin` & `/usr/local/bin` are omitted) and ANSI disabled.
+ */
+export function buildRcloneEnv(
+  baseEnv: Record<string, string | undefined> = process.env,
+  options?: { homeDir?: string; platform?: NodeJS.Platform },
+): Record<string, string | undefined> {
+  const platform = options?.platform ?? process.platform;
+  const enrichedPath = buildEnrichedPathDirs(baseEnv, options?.homeDir, platform).join(delimiter);
+  return {
+    ...baseEnv,
+    PATH: enrichedPath,
+    NO_COLOR: "1",
+    FORCE_COLOR: "0",
+  };
+}
+
+function isExecutableFile(absPath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = statSync(absPath);
+    if (!st.isFile()) {
+      return false;
+    }
+    if (platform === "win32") {
+      return true;
+    }
+    accessSync(absPath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface FindRcloneBinaryOptions {
+  explicitBin?: string;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  /** Disable standard host directories (e.g. `/opt/homebrew/bin`) when testing missing-rclone behavior. */
+  searchOnlyEnvPath?: boolean;
+}
+
+/**
+ * Resolves the `rclone` binary across explicit override, `HUMA_RCLONE_BIN`, and enriched PATH
+ * (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, etc.). Returns `null` if unavailable.
+ */
+export function findRcloneBinary(options?: FindRcloneBinaryOptions): string | null {
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const rawOverride =
+    options?.explicitBin !== undefined
+      ? options.explicitBin.trim()
+      : env.HUMA_RCLONE_BIN?.trim();
+
+  if (options?.explicitBin !== undefined && rawOverride === "") {
+    return null;
+  }
+
+  const candidateName = rawOverride && rawOverride.length > 0 ? rawOverride : "rclone";
+  if (candidateName.includes("/") || candidateName.includes("\\")) {
+    const abs = resolve(candidateName);
+    return isExecutableFile(abs, platform) ? abs : null;
+  }
+
+  const searchDirs = options?.searchOnlyEnvPath
+    ? (env.PATH ?? env.Path ?? "")
+        .split(delimiter)
+        .map((d) => d.trim())
+        .filter(Boolean)
+    : buildEnrichedPathDirs(env, options?.homeDir, platform);
+
+  const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
+  for (const dir of searchDirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${candidateName}${ext}`);
+      if (isExecutableFile(candidate, platform)) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface RcloneExecOptions {
+  allowFailure?: boolean;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  timeoutMs?: number;
+}
+
+export class RcloneRunner {
+  readonly bin: string;
+  private readonly workDir?: string;
+  private readonly humaHome?: string;
+
+  constructor(bin?: string, options?: { workDir?: string; humaHome?: string }) {
+    const explicit = bin?.trim() || process.env.HUMA_RCLONE_BIN?.trim();
+    this.bin = explicit || findRcloneBinary() || "rclone";
+    this.workDir = options?.workDir;
+    this.humaHome = options?.humaHome;
+  }
+
+  resolveWorkDir(overrideCwd?: string): string {
+    if (overrideCwd && isWritableNonRootDir(overrideCwd)) {
+      return resolve(overrideCwd);
+    }
+    if (this.workDir && isWritableNonRootDir(this.workDir)) {
+      return resolve(this.workDir);
+    }
+    return resolveRcloneWorkDir(this.humaHome);
+  }
+
+  async exec(args: string[], options?: RcloneExecOptions): Promise<RcloneExecResult> {
+    const cwd = this.resolveWorkDir(options?.cwd);
+    const env = buildRcloneEnv(options?.env ?? process.env);
+
     let proc: ReturnType<typeof Bun.spawn>;
     try {
       proc = Bun.spawn([this.bin, ...args], {
+        cwd,
+        env,
+        stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = stripAnsi(err instanceof Error ? err.message : String(err));
       throw new Error(
-        `Failed to execute rclone binary "${this.bin}": ${msg}. Install rclone (e.g. "brew install rclone") or use native webdav:// / s3:// / r2:// remotes instead.`,
+        `Failed to execute rclone binary "${this.bin}": ${msg}. Install rclone (e.g. "brew install rclone") or use native webdav:// / s3:// / r2:// / gdrive:// remotes instead.`,
       );
     }
 
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout as ReadableStream).text(),
-      new Response(proc.stderr as ReadableStream).text(),
-      proc.exited,
-    ]);
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    let timedOut = false;
+    if (typeof options?.timeoutMs === "number" && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        try {
+          proc.kill();
+        } catch {
+          // ignore
+        }
+      }, options.timeoutMs);
+    }
+
+    let rawStdout: string;
+    let rawStderr: string;
+    let exitCode: number;
+    try {
+      [rawStdout, rawStderr, exitCode] = await Promise.all([
+        new Response(proc.stdout as ReadableStream).text(),
+        new Response(proc.stderr as ReadableStream).text(),
+        proc.exited,
+      ]);
+    } finally {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+      }
+    }
+
+    const stdout = stripAnsi(rawStdout);
+    const stderr = stripAnsi(rawStderr);
+
+    if (timedOut) {
+      throw new Error(
+        `rclone ${args.join(" ")} timed out after ${Math.round((options?.timeoutMs ?? 0) / 1000)}s.`,
+      );
+    }
 
     if (exitCode !== 0 && !options?.allowFailure) {
-      throw new Error(
-        `rclone ${args.join(" ")} failed (exit ${exitCode}): ${stderr.trim() || stdout.trim()}`,
-      );
+      const detail = stripAnsi(stderr.trim() || stdout.trim());
+      throw new Error(`rclone ${args.join(" ")} failed (exit ${exitCode}): ${detail}`);
     }
 
     return { exitCode, stdout, stderr };
@@ -112,11 +349,17 @@ export class RcloneObjectStore implements RemoteObjectStore {
   readonly url: string;
   private readonly runner: RcloneRunner;
 
-  constructor(rcloneRemoteName: string, rcloneRemotePath: string, url: string, rcloneBin?: string) {
+  constructor(
+    rcloneRemoteName: string,
+    rcloneRemotePath: string,
+    url: string,
+    rcloneBin?: string,
+    options?: { workDir?: string; humaHome?: string },
+  ) {
     this.rcloneRemoteName = rcloneRemoteName;
     this.rcloneRemotePath = rcloneRemotePath;
     this.url = url;
-    this.runner = new RcloneRunner(rcloneBin);
+    this.runner = new RcloneRunner(rcloneBin, options);
   }
 
   private target(key: string): string {
@@ -218,6 +461,10 @@ export class RcloneStorageTransport extends ObjectBundleTransport {
       parsed.remotePath,
       parsed.sanitizedUrl,
       options?.rcloneBin,
+      {
+        workDir: options?.rcloneWorkDir,
+        humaHome: repo.paths.home,
+      },
     );
     super(repo, remoteName, parsed.sanitizedUrl, store, options);
     this.rcloneRemoteName = parsed.remoteName;

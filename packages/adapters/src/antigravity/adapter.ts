@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import type { HistoricalSessionSnapshot } from "@huma/core";
+import { type HistoricalSessionSnapshot, isMacOsTccProtectedPath } from "@huma/core";
 import type {
   ExportedHarnessSession,
   ExportSessionOptions,
@@ -32,6 +32,9 @@ export interface AntigravityAdapterOptions {
 
 function canonicalizePath(p: string): string {
   const abs = resolve(p);
+  if (isMacOsTccProtectedPath(abs)) {
+    return abs;
+  }
   try {
     return realpathSync(abs);
   } catch {

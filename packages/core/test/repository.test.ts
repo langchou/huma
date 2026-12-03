@@ -489,4 +489,116 @@ describe("HumaRepository core lifecycle", () => {
     expect(reinit.config.harnesses.kimi?.enabled).toBe(true);
     expect(reinit.config.harnesses["claude-code"]?.enabled).toBe(true);
   });
+
+  test("fast metadata-only listSessions() matches getSession() counts and lastTurnAt without reading earlier turns, context.md, or merge JSON", async () => {
+    const humaHome = createTempDir("huma-fast-list-home-");
+    const repo = new HumaRepository({ humaHome });
+    await repo.init({ deviceId: "mac-fast" });
+
+    // Session A: 0 turns, 0 artifacts, 0 merges -> lastTurnAt must be null
+    const emptyMeta = await repo.createSession({
+      projectFingerprint: GLOBAL_PROJECT_FINGERPRINT,
+      title: "Empty Session",
+      slug: "empty-session",
+      sourceHarness: "manual",
+    });
+
+    // Session B: 3 turns, nested artifacts, and 2 merge records (.json + .yaml)
+    const richMeta = await repo.createSession({
+      projectFingerprint: GLOBAL_PROJECT_FINGERPRINT,
+      title: "Rich Session",
+      slug: "rich-session",
+      sourceHarness: "codex",
+    });
+    const t1 = await repo.appendTurn(GLOBAL_PROJECT_FINGERPRINT, richMeta.slug, {
+      role: "user",
+      content: "Turn 1",
+      createdAt: "2026-12-03T01:00:00.000Z",
+    });
+    await repo.appendTurn(GLOBAL_PROJECT_FINGERPRINT, richMeta.slug, {
+      role: "assistant",
+      content: "Turn 2",
+      createdAt: "2026-12-03T01:01:00.000Z",
+    });
+    const t3 = await repo.appendTurn(GLOBAL_PROJECT_FINGERPRINT, richMeta.slug, {
+      role: "user",
+      content: "Turn 3",
+      createdAt: "2026-12-03T01:05:30.000Z",
+    });
+    await repo.writeArtifact(GLOBAL_PROJECT_FINGERPRINT, richMeta.slug, "notes/design.md", "# Design\n");
+    await repo.writeArtifact(GLOBAL_PROJECT_FINGERPRINT, richMeta.slug, "plan.md", "# Plan\n");
+
+    const sessionBase = join(
+      repo.paths.projectsDir,
+      GLOBAL_PROJECT_FINGERPRINT,
+      "sessions",
+      richMeta.slug,
+    );
+    writeFileSync(
+      join(sessionBase, "merges", "001_merge.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        id: "m1",
+        mergedAt: "2026-12-03T01:06:00.000Z",
+        baseCommit: "aaa",
+        oursBranch: "main",
+        oursCommit: "bbb",
+        theirsBranch: "device/b",
+        theirsCommit: "ccc",
+        strategy: "structural",
+        llmProvider: null,
+        conflictsResolved: [],
+        summary: "ok",
+      }),
+      "utf-8",
+    );
+    writeFileSync(join(sessionBase, "merges", "002_merge.yaml"), "NOT_VALID_MERGE_SCHEMA: true\n", "utf-8");
+    // Corrupt earlier turn #1 AND verify listSessions NEVER parses earlier turns or merges!
+    writeFileSync(join(sessionBase, "turns", t1.filename), "{INVALID JSON EARLIER TURN", "utf-8");
+
+    // Session C: corrupted last turn JSON -> falls back gracefully to meta.updatedAt
+    const corruptLastMeta = await repo.createSession({
+      projectFingerprint: GLOBAL_PROJECT_FINGERPRINT,
+      title: "Corrupt Last Turn Session",
+      slug: "corrupt-last-session",
+      sourceHarness: "claude-code",
+    });
+    const tc = await repo.appendTurn(GLOBAL_PROJECT_FINGERPRINT, corruptLastMeta.slug, {
+      role: "user",
+      content: "Will corrupt",
+      createdAt: "2026-12-03T02:00:00.000Z",
+    });
+    const corruptSessionBase = join(
+      repo.paths.projectsDir,
+      GLOBAL_PROJECT_FINGERPRINT,
+      "sessions",
+      corruptLastMeta.slug,
+    );
+    writeFileSync(join(corruptSessionBase, "turns", tc.filename), "{NOT VALID JSON", "utf-8");
+
+    const summaries = repo.listSessions({ all: true });
+    expect(summaries).toHaveLength(3);
+
+    const bySlug = new Map(summaries.map((s) => [s.meta.slug, s]));
+    const emptySummary = bySlug.get(emptyMeta.slug)!;
+    expect(emptySummary.turnCount).toBe(0);
+    expect(emptySummary.artifactCount).toBe(0);
+    expect(emptySummary.mergeCount).toBe(0);
+    expect(emptySummary.lastTurnAt).toBeNull();
+
+    const richSummary = bySlug.get(richMeta.slug)!;
+    expect(richSummary.turnCount).toBe(3);
+    expect(richSummary.artifactCount).toBe(2);
+    expect(richSummary.mergeCount).toBe(2);
+    expect(richSummary.lastTurnAt).toBe(t3.turn.createdAt);
+
+    const corruptSummary = bySlug.get(corruptLastMeta.slug)!;
+    expect(corruptSummary.turnCount).toBe(1);
+    expect(corruptSummary.lastTurnAt).toBe(corruptSummary.meta.updatedAt);
+
+    // Filtered listSessions({ projectFingerprint }) matches identical counts
+    const filtered = repo.listSessions({ projectFingerprint: GLOBAL_PROJECT_FINGERPRINT });
+    expect(filtered).toHaveLength(3);
+    expect(filtered.find((s) => s.meta.slug === richMeta.slug)?.lastTurnAt).toBe(t3.turn.createdAt);
+  });
 });

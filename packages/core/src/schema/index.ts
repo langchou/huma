@@ -279,6 +279,69 @@ export type CredentialsFile = z.infer<typeof CredentialsFileSchema>;
 export const LocaleSchema = z.enum(["en", "zh-CN"]);
 export type HumaLocale = z.infer<typeof LocaleSchema>;
 
+export const ResourceProfileSchema = z.enum(["eco", "balanced", "fast"]).default("balanced");
+export type ResourceProfile = z.infer<typeof ResourceProfileSchema>;
+
+export type ResourceOsQos = "background" | "utility" | "normal";
+
+export interface ResourceProfileTuning {
+  profile: ResourceProfile;
+  startupDelayMs: number;
+  pollIntervalMs: number;
+  harnessesPerPoll: number;
+  maxSessionsPerWave: number;
+  yieldBetweenItemsMs: number;
+  uploadConcurrency: number;
+  uploadPacingMs: number;
+  osQos: ResourceOsQos;
+}
+
+export function getResourceProfileTuning(
+  profile?: ResourceProfile | null,
+): ResourceProfileTuning {
+  const resolved: ResourceProfile =
+    profile === "eco" || profile === "fast" ? profile : "balanced";
+  switch (resolved) {
+    case "eco":
+      return {
+        profile: "eco",
+        startupDelayMs: 5000,
+        pollIntervalMs: 90_000,
+        harnessesPerPoll: 1,
+        maxSessionsPerWave: 15,
+        yieldBetweenItemsMs: 35,
+        uploadConcurrency: 1,
+        uploadPacingMs: 120,
+        osQos: "background",
+      };
+    case "fast":
+      return {
+        profile: "fast",
+        startupDelayMs: 500,
+        pollIntervalMs: 30_000,
+        harnessesPerPoll: 99,
+        maxSessionsPerWave: 0,
+        yieldBetweenItemsMs: 0,
+        uploadConcurrency: 4,
+        uploadPacingMs: 0,
+        osQos: "normal",
+      };
+    case "balanced":
+    default:
+      return {
+        profile: "balanced",
+        startupDelayMs: 3000,
+        pollIntervalMs: 60_000,
+        harnessesPerPoll: 2,
+        maxSessionsPerWave: 25,
+        yieldBetweenItemsMs: 15,
+        uploadConcurrency: 2,
+        uploadPacingMs: 45,
+        osQos: "utility",
+      };
+  }
+}
+
 export const HumaUpdateConfigSchema = z
   .object({
     mirror: z.string().nullable().optional(),
@@ -304,6 +367,7 @@ export const HumaConfigSchema = z
     update: HumaUpdateConfigSchema.optional(),
     idleSeconds: z.number().int().nonnegative().optional(),
     intervalSeconds: z.number().int().positive().optional(),
+    resourceProfile: ResourceProfileSchema.optional(),
     harnesses: z.record(HarnessTypeSchema, HarnessConfigEntrySchema).default({}),
     remotes: z.record(z.string(), RemoteConfigEntrySchema).default({}),
     createdAt: z.string().datetime(),
@@ -380,10 +444,28 @@ export function parseTurnFilename(filename: string): ParsedTurnFilename | null {
   };
 }
 
+const nativeBunYamlParse: ((content: string) => unknown) | null =
+  typeof Bun !== "undefined" &&
+  typeof (Bun as unknown as { YAML?: { parse?: (s: string) => unknown } }).YAML?.parse ===
+    "function"
+    ? (Bun as unknown as { YAML: { parse: (s: string) => unknown } }).YAML.parse
+    : null;
+
 export function parseYamlWithSchema<T extends z.ZodTypeAny>(
   content: string,
   schema: T,
 ): z.infer<T> {
+  if (nativeBunYamlParse) {
+    try {
+      const fastParsed = nativeBunYamlParse(content);
+      const checked = schema.safeParse(fastParsed);
+      if (checked.success) {
+        return checked.data;
+      }
+    } catch {
+      // Fall through to full YAML 1.2 parser
+    }
+  }
   const parsed = YAML.parse(content);
   return schema.parse(parsed);
 }

@@ -25,9 +25,13 @@ import {
   uninstallLaunchAgentAutostart,
 } from "../src/autostart.ts";
 import {
+  buildProcessQosCommands,
+  buildTaskpolicyWrapperPrefix,
   evaluateUploadEligibility,
   getSystemIdleSeconds,
   parseMacOsHidIdleSeconds,
+  selectRoundRobinHarnesses,
+  shouldDeferBackgroundPoll,
 } from "../src/daemon.ts";
 import {
   formatAutostartStatusOutput,
@@ -656,5 +660,122 @@ describe("Idle daemon formatting & legacy CLI subcommand cleanup", () => {
       cwd: projectDir,
     });
     expect(menubarRes.exitCode).not.toBe(0);
+  });
+
+  test("daemon resource profile helpers handle OS QoS commands, round-robin cursors, poll deferral, and config profile CLI", async () => {
+    // OS QoS commands
+    expect(buildProcessQosCommands("background", 1234, "darwin")).toEqual([
+      ["/usr/sbin/taskpolicy", "-b", "-p", "1234"],
+    ]);
+    expect(buildProcessQosCommands("utility", 1234, "darwin")).toEqual([
+      ["/usr/sbin/taskpolicy", "-B", "-t", "3", "-l", "3", "-p", "1234"],
+    ]);
+    expect(buildProcessQosCommands("normal", 1234, "darwin")).toEqual([]);
+    expect(buildProcessQosCommands("normal", 1234, "darwin", "background")).toEqual([
+      ["/usr/sbin/taskpolicy", "-B", "-t", "0", "-l", "0", "-p", "1234"],
+    ]);
+    expect(buildProcessQosCommands("utility", 1234, "linux")).toEqual([
+      ["renice", "-n", "15", "-p", "1234"],
+      ["ionice", "-c", "3", "-p", "1234"],
+    ]);
+    expect(buildTaskpolicyWrapperPrefix("normal", "darwin")).toEqual([]);
+    if (process.platform === "darwin" && existsSync("/usr/sbin/taskpolicy")) {
+      expect(buildTaskpolicyWrapperPrefix("utility", "darwin")).toEqual([
+        "/usr/sbin/taskpolicy",
+        "-c",
+        "utility",
+        "-d",
+        "throttle",
+      ]);
+      expect(buildTaskpolicyWrapperPrefix("background", "darwin")).toEqual([
+        "/usr/sbin/taskpolicy",
+        "-c",
+        "background",
+        "-d",
+        "throttle",
+      ]);
+    }
+
+    // Round-robin harness cursor
+    const allHarnesses = ["antigravity", "codex", "claude-code", "cursor", "kimi"] as const;
+    const r1 = selectRoundRobinHarnesses(allHarnesses, 0, 2);
+    expect(r1).toEqual({ selected: ["antigravity", "codex"], nextCursor: 2 });
+    const r2 = selectRoundRobinHarnesses(allHarnesses, r1.nextCursor, 2);
+    expect(r2).toEqual({ selected: ["claude-code", "cursor"], nextCursor: 4 });
+    const r3 = selectRoundRobinHarnesses(allHarnesses, r2.nextCursor, 2);
+    expect(r3).toEqual({ selected: ["kimi", "antigravity"], nextCursor: 1 });
+    expect(selectRoundRobinHarnesses(allHarnesses, 0, 99).selected).toEqual([...allHarnesses]);
+
+    // User-activity background poll deferral
+    expect(
+      shouldDeferBackgroundPoll({
+        trigger: "poll",
+        forceSyncNow: false,
+        profile: "balanced",
+        intervalMs: 60_000,
+        systemIdleSeconds: 3,
+        consecutiveDeferrals: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldDeferBackgroundPoll({
+        trigger: "poll",
+        forceSyncNow: false,
+        profile: "balanced",
+        intervalMs: 60_000,
+        systemIdleSeconds: 15,
+        consecutiveDeferrals: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferBackgroundPoll({
+        trigger: "poll",
+        forceSyncNow: true,
+        profile: "eco",
+        intervalMs: 90_000,
+        systemIdleSeconds: 1,
+        consecutiveDeferrals: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferBackgroundPoll({
+        trigger: "poll",
+        forceSyncNow: false,
+        profile: "fast",
+        intervalMs: 30_000,
+        systemIdleSeconds: 1,
+        consecutiveDeferrals: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldDeferBackgroundPoll({
+        trigger: "poll",
+        forceSyncNow: false,
+        profile: "eco",
+        intervalMs: 90_000,
+        systemIdleSeconds: 1,
+        consecutiveDeferrals: 3,
+      }),
+    ).toBe(false);
+
+    // CLI `huma config profile` persistence
+    const projectDir = createTempDir("huma-profile-proj-");
+    const humaHome = createTempDir("huma-profile-home-");
+    const harnessHome = createTempDir("huma-profile-harness-");
+    const ctx = { humaHome, harnessHome, cwd: projectDir };
+    expect((await runHuma(["init", "--device-id", "mac-profile"], ctx)).exitCode).toBe(0);
+
+    const getDefault = await runHuma(["config", "profile", "--json"], ctx);
+    expect(getDefault.exitCode).toBe(0);
+    expect(JSON.parse(getDefault.stdout).resourceProfile).toBe("balanced");
+
+    const setEco = await runHuma(["config", "profile", "eco", "--json"], ctx);
+    expect(setEco.exitCode).toBe(0);
+    expect(JSON.parse(setEco.stdout).resourceProfile).toBe("eco");
+    expect(JSON.parse(setEco.stdout).tuning.osQos).toBe("background");
+
+    const verifyEco = await runHuma(["config", "profile", "--json"], ctx);
+    expect(verifyEco.exitCode).toBe(0);
+    expect(JSON.parse(verifyEco.stdout).resourceProfile).toBe("eco");
   });
 });

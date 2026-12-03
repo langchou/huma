@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createConnection } from "node:net";
@@ -859,5 +859,183 @@ describe("Google Drive CLI OAuth Mount & Commands", () => {
     } finally {
       captured.spareSocket?.destroy();
     }
+  });
+
+  test("1-click zero-form Google Drive OAuth via rclone (fresh auth, reuse, --app-data, --relogin, CLI JSON, and missing-tool fallback)", async () => {
+    const root = createTempDir("huma-rclone-gdrive-");
+    const home = join(root, "huma-home");
+    const harnessHome = join(root, "harness-home");
+    const stateFile = join(root, "mock-rclone-state.json");
+    const logFile = join(root, "mock-rclone-log.jsonl");
+    const mockRcloneBin = join(root, "mock-rclone");
+
+    mkdirSync(harnessHome, { recursive: true });
+    writeFileSync(stateFile, JSON.stringify({ remotes: {} }), "utf-8");
+
+    writeFileSync(
+      mockRcloneBin,
+      `#!/usr/bin/env bun
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+const STATE = ${JSON.stringify(stateFile)};
+const LOG = ${JSON.stringify(logFile)};
+const args = process.argv.slice(2);
+appendFileSync(LOG, JSON.stringify({ args, cwd: process.cwd(), noColor: process.env.NO_COLOR }) + "\\n");
+const load = () => JSON.parse(readFileSync(STATE, "utf-8"));
+const save = (s) => writeFileSync(STATE, JSON.stringify(s), "utf-8");
+
+if (args[0] === "listremotes") {
+  const s = load();
+  for (const name of Object.keys(s.remotes)) console.log(name + ":");
+  process.exit(0);
+}
+if (args[0] === "config" && args[1] === "show") {
+  const s = load();
+  const r = s.remotes[args[2]];
+  if (!r) process.exit(1);
+  console.log("[" + args[2] + "]\\ntype = drive\\nscope = " + r.scope);
+  process.exit(0);
+}
+if (args[0] === "config" && args[1] === "create") {
+  const name = args[2];
+  const type = args[3];
+  const scopeIdx = args.indexOf("scope");
+  const scope = scopeIdx >= 0 ? args[scopeIdx + 1] : "drive.file";
+  if (type !== "drive") process.exit(2);
+  console.log("If your browser doesn't open automatically go to http://127.0.0.1:53682/auth");
+  const s = load();
+  s.remotes[name] = { scope, authorized: true };
+  save(s);
+  process.exit(0);
+}
+if (args[0] === "about") {
+  const remoteName = (args[1] || "").replace(/:$/, "");
+  const s = load();
+  if (!s.remotes[remoteName]?.authorized) {
+    console.error("token expired");
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ total: 15000000000, used: 123456, free: 14999876544 }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+      "utf-8",
+    );
+    chmodSync(mockRcloneBin, 0o755);
+
+    const repo = new HumaRepository({ humaHome: home });
+    await repo.init({ deviceId: "mac-rclone-gdrive" });
+
+    // 1. Fresh zero-form mount (ZERO clientId, ZERO secret!) -> opens rclone browser auth
+    const first = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      folder: "HumaSync",
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(first.authMethod).toBe("rclone-oauth");
+    expect(first.remoteUrl).toBe("rclone://huma-gdrive/HumaSync");
+    expect(first.folder).toBe("HumaSync");
+    expect(first.space).toBe("drive");
+    expect(first.authenticatedViaBrowser).toBe(true);
+    expect(first.credential).toBeUndefined();
+
+    // 2. Second call reuses already-authorized huma-gdrive without calling `config create` again
+    const reused = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      folder: "HumaSync",
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(reused.authMethod).toBe("rclone-oauth");
+    expect(reused.authenticatedViaBrowser).toBe(false);
+
+    // 3. --app-data switches scope to drive.appfolder and mounts rclone://huma-gdrive
+    const appDataMount = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      appData: true,
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(appDataMount.authMethod).toBe("rclone-oauth");
+    expect(appDataMount.remoteUrl).toBe("rclone://huma-gdrive");
+    expect(appDataMount.space).toBe("appDataFolder");
+    expect(appDataMount.authenticatedViaBrowser).toBe(true);
+
+    // 4. --relogin forces fresh rclone config create even when already authorized
+    const relogged = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      appData: true,
+      relogin: true,
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(relogged.authenticatedViaBrowser).toBe(true);
+
+    // 5. Missing BOTH clientId AND rclone throws ONE concise bilingual message guiding brew install rclone
+    await expect(
+      prepareGoogleDriveMount({
+        repo,
+        remoteName: "origin",
+        rcloneBin: "",
+        log: () => {},
+        env: { PATH: "/nonexistent-only", HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+        searchOnlyEnvPath: true,
+      }),
+    ).rejects.toThrow(/brew install rclone/);
+
+    // 6. End-to-end CLI `huma remote mount-gdrive --json` with ZERO flags -> pure JSON stdout + 14 GB cap!
+    const cliHome = createTempDir("huma-cli-rclone-gdrive-");
+    const proc = Bun.spawn(
+      ["bun", "run", CLI_ENTRY, "--home", cliHome, "--harness-home", harnessHome, "remote", "mount-gdrive", "--json"],
+      {
+        cwd: root,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          HUMA_RCLONE_BIN: mockRcloneBin,
+          HUMA_GDRIVE_CLIENT_ID: "",
+          HUMA_DEFAULT_GDRIVE_CLIENT_ID: "",
+          HUMA_NO_UPDATE_CHECK: "1",
+          NO_COLOR: "1",
+        },
+      },
+    );
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(exitCode).toBe(0);
+    // Pure JSON stdout (no rclone browser URL noise leaked onto stdout!)
+    const cliJson = JSON.parse(stdout) as {
+      provider: string;
+      url: string;
+      folder: string;
+      authMethod: string;
+      authenticatedViaBrowser: boolean;
+      remote: { kind: string; url: string; quota?: { preset?: string; maxBytes?: number } };
+    };
+    expect(cliJson.provider).toBe("gdrive");
+    expect(cliJson.authMethod).toBe("rclone-oauth");
+    expect(cliJson.url).toBe("rclone://huma-gdrive/HumaSync");
+    expect(cliJson.folder).toBe("HumaSync");
+    expect(cliJson.remote.kind).toBe("rclone");
+    expect(cliJson.remote.quota?.preset).toBe("gdrive-free");
+    expect(cliJson.remote.quota?.maxBytes).toBe(GOOGLE_DRIVE_SAFE_CAP_BYTES);
+    expect(stderr).not.toContain("SyntaxError");
   });
 });

@@ -75,7 +75,7 @@ const enMessages = {
   "cmd.remote.remove.desc": "Remove a configured storage remote",
   "cmd.remote.verify.desc": "Verify connectivity to the configured storage remote",
   "cmd.remote.mountGdrive.desc":
-    "Mount a Google Drive folder directly via browser OAuth 2.0 PKCE (zero external binaries)",
+    "Mount Google Drive with 1-click browser sign-in (rclone OAuth or native PKCE OAuth 2.0)",
   "cmd.remote.quota.desc": "Inspect remote storage usage, free-tier headroom, and quota policy",
   "cmd.remote.quota.show.desc": "Show current storage usage, free-tier headroom, and active quota policy",
   "cmd.remote.quota.set.desc": "Configure per-remote storage quota caps and rotation policy",
@@ -106,6 +106,7 @@ const enMessages = {
   "cmd.session.show.desc": "Show detailed session metadata, turns, and artifacts",
   "cmd.lang.desc": "Show or persist the CLI display language (en|zh-CN|auto)",
   "cmd.config.desc": "View and update persistent ~/.huma/config.json settings",
+  "cmd.config.profile.desc": "Show or set background daemon resource profile (eco|balanced|fast)",
   "cmd.update.desc":
     "Check for and install the latest huma release with release notes and SHA-256 verification",
 
@@ -461,12 +462,17 @@ const enMessages = {
   "mount.gdrive.checkingAuth": "Checking saved Google Drive credentials...",
   "mount.gdrive.openingBrowser":
     "Opening your browser to sign in with Google Drive via OAuth 2.0 PKCE...",
+  "mount.gdrive.rcloneCheckingAuth": "Checking existing rclone Google Drive authorization...",
+  "mount.gdrive.rcloneOpeningBrowser":
+    "Opening your browser to sign in with Google Drive (zero-config rclone OAuth)...",
+  "mount.gdrive.rcloneAuthFailed": "Google Drive browser sign-in via rclone failed: {{detail}}",
+  "mount.gdrive.rcloneVerified": "Mounted Google Drive ({{folder}}) via 1-click browser sign-in",
   "mount.gdrive.manualUrlHint": "If the browser does not open automatically, visit: {{url}}",
   "mount.gdrive.openUrlPrompt": "Open this URL in your browser to authorize Google Drive:",
   "mount.gdrive.exchangingCode": "Exchanging Google OAuth authorization code for tokens...",
   "mount.gdrive.verifyingAccess": "Verifying Google Drive folder access...",
   "mount.gdrive.missingClientId":
-    "Missing Google OAuth Client ID. Pass --client-id <id>, --client-json <path>, or set HUMA_GDRIVE_CLIENT_ID.",
+    'Google Drive 1-click sign-in requires rclone ("brew install rclone") or a custom OAuth Client ID (--client-id / Advanced OAuth).',
   "mount.gdrive.stateMismatch":
     "OAuth state verification failed (possible CSRF or stale callback). Please try signing in again.",
   "mount.gdrive.oauthDenied": "Google OAuth sign-in was cancelled or denied: {{detail}}",
@@ -477,6 +483,8 @@ const enMessages = {
   "mount.gdrive.account": "  Account:   ",
   "mount.gdrive.quotaPreset": "  Quota:     {{preset}} (cap {{cap}})",
   "mount.gdrive.next.sync": "  huma sync                        # Sync local sessions with Google Drive",
+  "config.profile.current": "Resource profile: {{profile}} (poll {{pollSeconds}}s, {{harnessesPerPoll}} harness/tick, concurrency {{concurrency}})",
+  "config.profile.saved": "Saved background resource profile: {{profile}}",
 
   "logout.cleared": "Cleared saved credentials",
   "logout.forRemote": "for remote",
@@ -587,7 +595,7 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.remote.remove.desc": "移除已配置的存储远端",
   "cmd.remote.verify.desc": "验证存储远端的连通性",
   "cmd.remote.mountGdrive.desc":
-    "通过浏览器 OAuth 2.0 PKCE 直接挂载 Google Drive 文件夹（无需任何外部二进制工具）",
+    "通过一键浏览器登录挂载 Google Drive（支持免配置 rclone OAuth 与原生 PKCE OAuth 2.0）",
   "cmd.remote.quota.desc": "查看远端存储用量、免费额度余量与配额策略",
   "cmd.remote.quota.show.desc": "查看当前远端存储用量、免费额度余量与生效配额策略",
   "cmd.remote.quota.set.desc": "配置指定远端的容量上限与自动轮换策略",
@@ -614,6 +622,7 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.session.show.desc": "查看会话详细元数据、对话轮次与产物",
   "cmd.lang.desc": "查看或保存 CLI 显示语言（en|zh-CN|auto）",
   "cmd.config.desc": "查看和修改 ~/.huma/config.json 持久化配置",
+  "cmd.config.profile.desc": "查看或设置后台守护进程资源占用模式（eco|balanced|fast）",
   "cmd.update.desc": "检查并安装最新 huma 版本（展示更新内容并校验 SHA-256）",
 
   // Update command & self-update messages
@@ -962,12 +971,17 @@ const zhCNMessages: Record<MessageKey, string> = {
   "mount.cf.createdBucket": '已创建 R2 存储桶 "{{bucket}}"。',
   "mount.gdrive.checkingAuth": "正在检查已保存的 Google Drive 凭据...",
   "mount.gdrive.openingBrowser": "正在打开浏览器通过 OAuth 2.0 PKCE 登录 Google Drive...",
+  "mount.gdrive.rcloneCheckingAuth": "正在检查已有的 rclone Google Drive 授权状态...",
+  "mount.gdrive.rcloneOpeningBrowser":
+    "正在打开浏览器一键登录 Google Drive（免填 Client ID，通过 rclone OAuth）...",
+  "mount.gdrive.rcloneAuthFailed": "通过 rclone 浏览器登录 Google Drive 失败：{{detail}}",
+  "mount.gdrive.rcloneVerified": "已通过一键浏览器登录挂载 Google Drive（{{folder}}）",
   "mount.gdrive.manualUrlHint": "如浏览器未自动打开，请手动访问：{{url}}",
   "mount.gdrive.openUrlPrompt": "请在浏览器中打开以下链接以授权 Google Drive：",
   "mount.gdrive.exchangingCode": "正在使用 Google OAuth 授权码换取访问令牌...",
   "mount.gdrive.verifyingAccess": "正在验证 Google Drive 文件夹访问权限...",
   "mount.gdrive.missingClientId":
-    "缺少 Google OAuth Client ID。请传入 --client-id <id>、--client-json <path>，或设置 HUMA_GDRIVE_CLIENT_ID 环境变量。",
+    "一键登录 Google Drive 需要安装 rclone（运行 brew install rclone），或在“高级”选项中填写自定义 Google OAuth Client ID（--client-id）。",
   "mount.gdrive.stateMismatch": "OAuth state 校验失败（可能存在 CSRF 或过期回调），请重新发起登录。",
   "mount.gdrive.oauthDenied": "Google OAuth 登录已取消或被拒绝：{{detail}}",
   "mount.gdrive.missingCode": "Google OAuth 回调未包含授权码。",
@@ -977,6 +991,8 @@ const zhCNMessages: Record<MessageKey, string> = {
   "mount.gdrive.account": "  账号：    ",
   "mount.gdrive.quotaPreset": "  配额策略：{{preset}}（上限 {{cap}}）",
   "mount.gdrive.next.sync": "  huma sync                        # 与 Google Drive 双向同步本地会话",
+  "config.profile.current": "后台资源模式：{{profile}}（轮询 {{pollSeconds}} 秒，每次 {{harnessesPerPoll}} 个 Agent，上传并发 {{concurrency}}）",
+  "config.profile.saved": "已保存后台资源占用模式：{{profile}}",
 
   "logout.cleared": "已清除保存的凭据",
   "logout.forRemote": "，远端：",

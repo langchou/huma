@@ -17,6 +17,7 @@ import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   type HistoricalSessionSnapshot,
+  isMacOsTccProtectedPath,
   materializeHandoffBundle,
 } from "@huma/core";
 import type {
@@ -101,6 +102,9 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 
 function canonicalizeFsPath(p: string): string {
   const abs = resolve(p);
+  if (isMacOsTccProtectedPath(abs)) {
+    return abs;
+  }
   try {
     return realpathSync(abs);
   } catch {

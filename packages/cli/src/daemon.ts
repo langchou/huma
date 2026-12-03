@@ -17,11 +17,15 @@ import {
   type DaemonSyncSummary,
   DEFAULT_DAEMON_IDLE_SECONDS,
   getDaemonStatus,
+  getResourceProfileTuning,
+  type HarnessType,
   type HumaPaths,
   type HumaRepository,
   isProcessAlive,
   readDaemonControl,
   readDaemonState,
+  type ResourceOsQos,
+  type ResourceProfile,
   stopDaemonProcess,
   updateDaemonControl,
   writeDaemonPid,
@@ -69,6 +73,12 @@ export function resolveHumaInvocation(options?: {
   };
 }
 
+export interface LocalSnapshotOptions {
+  harnesses?: HarnessType[];
+  maxSessions?: number;
+  yieldMs?: number;
+}
+
 export interface LocalSnapshotResult {
   at: string;
   ingestedCreated: number;
@@ -78,6 +88,8 @@ export interface LocalSnapshotResult {
   committed: boolean;
   commitSha: string | null;
   trackedSessionsCount: number;
+  deferredSessions?: number;
+  hasMorePendingSessions?: boolean;
 }
 
 export interface RemoteUploadResult {
@@ -93,6 +105,8 @@ export interface DaemonTickOptions {
   autoPush?: boolean;
   rcloneBin?: string;
   skipRemoteUpload?: boolean;
+  concurrency?: number;
+  pacingDelayMs?: number;
 }
 
 export interface DaemonLoopOptions extends DaemonTickOptions {
@@ -100,6 +114,8 @@ export interface DaemonLoopOptions extends DaemonTickOptions {
   debounceMs?: number;
   idleSeconds?: number;
   periodicPullIntervalMs?: number;
+  resourceProfile?: ResourceProfile;
+  startupDelayMs?: number;
   getSystemIdleSeconds?: () => Promise<number | null>;
   now?: () => number;
   signal?: AbortSignal;
@@ -112,6 +128,7 @@ export interface StartDetachedDaemonOptions {
   idleSeconds?: number;
   remoteName?: string | null;
   autoPush: boolean;
+  resourceProfile?: ResourceProfile;
   entryScript?: string;
 }
 
@@ -293,6 +310,153 @@ function sendControlWakeSignal(pid: number): boolean {
   }
 }
 
+export const ACTIVE_USER_DEFER_IDLE_SECONDS = 10;
+export const MAX_CONSECUTIVE_POLL_DEFERRALS = 3;
+
+export function buildProcessQosCommands(
+  qos: ResourceOsQos,
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+  previousQos?: ResourceOsQos,
+): string[][] {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return [];
+  }
+  const pidStr = String(pid);
+  if (platform === "darwin") {
+    // Note: macOS `taskpolicy -p <pid>` accepts `[-b|-B] [-t tier] [-l tier] -p <pid>`
+    // (`-c <clamp> -d throttle` is only valid in wrapper mode when launching a child command).
+    if (qos === "background") {
+      return [["/usr/sbin/taskpolicy", "-b", "-p", pidStr]];
+    }
+    if (qos === "utility") {
+      return [["/usr/sbin/taskpolicy", "-B", "-t", "3", "-l", "3", "-p", pidStr]];
+    }
+    if (qos === "normal" && previousQos && previousQos !== "normal") {
+      return [["/usr/sbin/taskpolicy", "-B", "-t", "0", "-l", "0", "-p", pidStr]];
+    }
+    return [];
+  }
+  if (platform === "linux") {
+    if (qos === "background" || qos === "utility") {
+      return [
+        ["renice", "-n", "15", "-p", pidStr],
+        ["ionice", "-c", "3", "-p", pidStr],
+      ];
+    }
+    return [];
+  }
+  return [];
+}
+
+export function buildTaskpolicyWrapperPrefix(
+  qos: ResourceOsQos,
+  platform: NodeJS.Platform = process.platform,
+  taskpolicyPath = "/usr/sbin/taskpolicy",
+): string[] {
+  if (platform !== "darwin" || qos === "normal") {
+    return [];
+  }
+  if (!existsSync(taskpolicyPath)) {
+    return [];
+  }
+  const clamp = qos === "background" ? "background" : "utility";
+  return [taskpolicyPath, "-c", clamp, "-d", "throttle"];
+}
+
+export async function applyProcessBackgroundQos(
+  qos: ResourceOsQos,
+  options?: {
+    pid?: number;
+    platform?: NodeJS.Platform;
+    previousQos?: ResourceOsQos;
+  },
+): Promise<boolean> {
+  const pid = options?.pid ?? process.pid;
+  const platform = options?.platform ?? process.platform;
+  const commands = buildProcessQosCommands(qos, pid, platform, options?.previousQos);
+  if (commands.length === 0) {
+    return false;
+  }
+
+  let anyApplied = false;
+  for (const cmd of commands) {
+    const bin = cmd[0]!;
+    if (bin.startsWith("/")) {
+      if (!existsSync(bin)) {
+        continue;
+      }
+    } else if (!Bun.which(bin)) {
+      continue;
+    }
+
+    try {
+      const proc = Bun.spawn(cmd, {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const exitCode = await proc.exited;
+      if (exitCode === 0) {
+        anyApplied = true;
+      }
+    } catch {
+      // Best-effort OS QoS hint — never fail daemon startup
+    }
+  }
+  return anyApplied;
+}
+
+export function selectRoundRobinHarnesses(
+  allHarnesses: readonly HarnessType[],
+  cursor: number,
+  count: number,
+): { selected: HarnessType[]; nextCursor: number } {
+  if (allHarnesses.length === 0) {
+    return { selected: [], nextCursor: 0 };
+  }
+  if (count <= 0 || count >= allHarnesses.length) {
+    return { selected: [...allHarnesses], nextCursor: 0 };
+  }
+  const start = ((cursor % allHarnesses.length) + allHarnesses.length) % allHarnesses.length;
+  const selected: HarnessType[] = [];
+  for (let i = 0; i < count; i += 1) {
+    selected.push(allHarnesses[(start + i) % allHarnesses.length]!);
+  }
+  return {
+    selected,
+    nextCursor: (start + count) % allHarnesses.length,
+  };
+}
+
+export interface BackgroundPollDeferralInput {
+  trigger: string;
+  forceSyncNow: boolean;
+  profile: ResourceProfile;
+  intervalMs: number;
+  systemIdleSeconds: number | null;
+  consecutiveDeferrals: number;
+  maxConsecutiveDeferrals?: number;
+}
+
+export function shouldDeferBackgroundPoll(input: BackgroundPollDeferralInput): boolean {
+  if (input.forceSyncNow || input.trigger !== "poll") {
+    return false;
+  }
+  if (input.profile === "fast" || input.intervalMs < 5000) {
+    return false;
+  }
+  const maxDeferrals = input.maxConsecutiveDeferrals ?? MAX_CONSECUTIVE_POLL_DEFERRALS;
+  if (input.consecutiveDeferrals >= maxDeferrals) {
+    return false;
+  }
+  return (
+    input.systemIdleSeconds !== null &&
+    Number.isFinite(input.systemIdleSeconds) &&
+    input.systemIdleSeconds < ACTIVE_USER_DEFER_IDLE_SECONDS
+  );
+}
+
 /**
  * Phase A: Fast local incremental snapshot — ingests only new/updated sessions and commits locally
  * to `~/.huma/repo/` with zero network blocking.
@@ -300,9 +464,15 @@ function sendControlWakeSignal(pid: number): boolean {
 export async function runLocalSnapshotPhase(
   repo: HumaRepository,
   registry: AdapterRegistry,
+  options?: LocalSnapshotOptions,
 ): Promise<LocalSnapshotResult> {
   const at = new Date().toISOString();
-  const ingestion = await ingestLiveSessions(registry, repo, { all: true });
+  const ingestion = await ingestLiveSessions(registry, repo, {
+    all: true,
+    harnesses: options?.harnesses,
+    maxSessions: options?.maxSessions,
+    yieldMs: options?.yieldMs,
+  });
 
   const commitRes = await repo.commit({
     all: true,
@@ -323,6 +493,8 @@ export async function runLocalSnapshotPhase(
     committed: commitRes.committed,
     commitSha: commitRes.sha,
     trackedSessionsCount,
+    deferredSessions: ingestion.deferred ?? 0,
+    hasMorePendingSessions: Boolean(ingestion.truncatedByWaveCap),
   };
 }
 
@@ -331,7 +503,7 @@ export async function runLocalSnapshotPhase(
  */
 export async function runRemoteUploadPhase(
   repo: HumaRepository,
-  options?: Pick<DaemonTickOptions, "remoteName" | "rcloneBin">,
+  options?: Pick<DaemonTickOptions, "remoteName" | "rcloneBin" | "concurrency" | "pacingDelayMs">,
 ): Promise<RemoteUploadResult> {
   const resolvedRemote = resolveTargetRemote(repo, options?.remoteName);
   if (!resolvedRemote) {
@@ -346,6 +518,8 @@ export async function runRemoteUploadPhase(
   const syncRes = await syncWithRemote(repo, {
     remoteName: resolvedRemote,
     autoForkOnDiverge: true,
+    concurrency: options?.concurrency,
+    pacingDelayMs: options?.pacingDelayMs,
     rcloneOptions: options?.rcloneBin ? { rcloneBin: options.rcloneBin } : undefined,
   });
 
@@ -465,11 +639,37 @@ export async function runDaemonForeground(
     lastSyncNowNonce: lastHandledSyncNowNonce,
   });
 
+  const resolveActiveProfile = (): ResourceProfile => {
+    if (options.resourceProfile) {
+      return options.resourceProfile;
+    }
+    try {
+      return repo.loadConfig().resourceProfile ?? "balanced";
+    } catch {
+      return "balanced";
+    }
+  };
+
+  let activeProfile: ResourceProfile = resolveActiveProfile();
+  let activeTuning = getResourceProfileTuning(activeProfile);
+  let lastAppliedQos: ResourceOsQos | undefined;
+  const qosApplied = await applyProcessBackgroundQos(activeTuning.osQos);
+  if (qosApplied) {
+    lastAppliedQos = activeTuning.osQos;
+  }
+
+  const startupDelayMs =
+    options.startupDelayMs !== undefined
+      ? Math.max(0, options.startupDelayMs)
+      : intervalMs < 5000
+        ? 0
+        : activeTuning.startupDelayMs;
+
   writeDaemonPid(paths, process.pid);
   appendDaemonLog(
     paths.daemonLogPath,
     "INFO",
-    `huma daemon started (pid=${process.pid}, intervalMs=${intervalMs}, idleSeconds=${idleSeconds}, remote=${state.remoteName ?? "none"}, autoPush=${state.autoPush}, paused=${state.paused})`,
+    `huma daemon started (pid=${process.pid}, profile=${activeProfile}, qos=${activeTuning.osQos}, startupDelayMs=${startupDelayMs}, intervalMs=${intervalMs}, idleSeconds=${idleSeconds}, remote=${state.remoteName ?? "none"}, autoPush=${state.autoPush}, paused=${state.paused})`,
   );
 
   let ticking = false;
@@ -477,10 +677,17 @@ export async function runDaemonForeground(
   let queuedRunPhaseA = false;
   let queuedForceSyncNow = false;
   let queuedSyncNowNonce: string | null = null;
+  let queuedHarnesses: HarnessType[] | undefined;
   let stopping = false;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let idleUploadTimer: ReturnType<typeof setTimeout> | null = null;
+  let startupTimer: ReturnType<typeof setTimeout> | null = null;
+  let waveTimer: ReturnType<typeof setTimeout> | null = null;
   let lastActivityStateWriteAt = 0;
+  let harnessCursor = 0;
+  let consecutivePollDeferrals = 0;
+  let detectedHarnesses: HarnessType[] = [];
+  const pendingFsHarnesses = new Set<HarnessType>();
   const watchers: FSWatcher[] = [];
 
   const persistState = (patch: Partial<DaemonState>): DaemonState => {
@@ -493,6 +700,41 @@ export async function runDaemonForeground(
       clearTimeout(idleUploadTimer);
       idleUploadTimer = null;
     }
+  };
+
+  const clearWaveTimer = () => {
+    if (waveTimer) {
+      clearTimeout(waveTimer);
+      waveTimer = null;
+    }
+  };
+
+  const clearStartupTimer = () => {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+  };
+
+  const refreshActiveProfileIfChanged = async () => {
+    const nextProfile = resolveActiveProfile();
+    if (nextProfile === activeProfile) {
+      return;
+    }
+    const prevQos = lastAppliedQos ?? activeTuning.osQos;
+    activeProfile = nextProfile;
+    activeTuning = getResourceProfileTuning(activeProfile);
+    const updatedQos = await applyProcessBackgroundQos(activeTuning.osQos, {
+      previousQos: prevQos,
+    });
+    if (updatedQos || activeTuning.osQos === "normal") {
+      lastAppliedQos = activeTuning.osQos;
+    }
+    appendDaemonLog(
+      paths.daemonLogPath,
+      "INFO",
+      `resource profile changed to ${activeProfile} (qos=${activeTuning.osQos}, harnessesPerPoll=${activeTuning.harnessesPerPoll}, maxSessionsPerWave=${activeTuning.maxSessionsPerWave})`,
+    );
   };
 
   const scheduleIdleUploadCheck = () => {
@@ -551,6 +793,7 @@ export async function runDaemonForeground(
       );
       if (control.paused) {
         clearIdleUploadTimer();
+        clearWaveTimer();
       } else {
         scheduleIdleUploadCheck();
       }
@@ -572,12 +815,29 @@ export async function runDaemonForeground(
     };
   };
 
+  const scheduleContinuationWave = (targetHarnesses?: HarnessType[]) => {
+    clearWaveTimer();
+    if (stopping || state.paused) {
+      return;
+    }
+    const baseCooldownMs = activeProfile === "eco" ? 8000 : 4000;
+    const delayMs = intervalMs < 5000 ? Math.min(1000, intervalMs) : baseCooldownMs;
+    waveTimer = setTimeout(() => {
+      waveTimer = null;
+      void executeCycle("wave", {
+        runPhaseA: true,
+        targetHarnesses,
+      });
+    }, delayMs);
+  };
+
   const executeCycle = async (
     trigger: string,
     cycleOpts?: {
       runPhaseA?: boolean;
       forceSyncNow?: boolean;
       syncNowNonce?: string | null;
+      targetHarnesses?: HarnessType[];
     },
   ): Promise<void> => {
     if (stopping) return;
@@ -587,8 +847,14 @@ export async function runDaemonForeground(
     const syncNowNonce = cycleOpts?.syncNowNonce ?? controlEvent.syncNowNonce ?? null;
     const runPhaseA = cycleOpts?.runPhaseA ?? true;
 
+    if (forceSyncNow) {
+      clearStartupTimer();
+      clearWaveTimer();
+    }
+
     if (state.paused && !forceSyncNow) {
       clearIdleUploadTimer();
+      clearWaveTimer();
       return;
     }
 
@@ -597,28 +863,101 @@ export async function runDaemonForeground(
       queuedRunPhaseA = queuedRunPhaseA || runPhaseA || forceSyncNow;
       if (forceSyncNow) {
         queuedForceSyncNow = true;
+        queuedHarnesses = undefined;
         if (syncNowNonce) {
           queuedSyncNowNonce = syncNowNonce;
         }
+      } else if (cycleOpts?.targetHarnesses && cycleOpts.targetHarnesses.length > 0) {
+        queuedHarnesses = queuedHarnesses
+          ? Array.from(new Set([...queuedHarnesses, ...cycleOpts.targetHarnesses]))
+          : [...cycleOpts.targetHarnesses];
       }
       return;
     }
 
     ticking = true;
     clearIdleUploadTimer();
+    if (trigger === "wave") {
+      clearWaveTimer();
+    }
+
+    let waveContinuationHarnesses: HarnessType[] | undefined;
+    let shouldScheduleWaveContinuation = false;
 
     try {
+      await refreshActiveProfileIfChanged();
       const targetRemote = resolveTargetRemote(repo, options.remoteName);
       let snapshot: LocalSnapshotResult | null = null;
+      let cachedSystemIdleSeconds: number | null | undefined;
+
+      // User-activity awareness: during periodic background poll (never sync-now or fs events),
+      // gently defer full sweeps while the user is actively typing/clicking (< 10s idle).
+      let deferPollPhaseA = false;
+      if ((runPhaseA || forceSyncNow) && !forceSyncNow && trigger === "poll" && activeProfile !== "fast" && intervalMs >= 5000) {
+        cachedSystemIdleSeconds = await idleReader();
+        deferPollPhaseA = shouldDeferBackgroundPoll({
+          trigger,
+          forceSyncNow,
+          profile: activeProfile,
+          intervalMs,
+          systemIdleSeconds: cachedSystemIdleSeconds,
+          consecutiveDeferrals: consecutivePollDeferrals,
+        });
+        if (deferPollPhaseA) {
+          consecutivePollDeferrals += 1;
+          appendDaemonLog(
+            paths.daemonLogPath,
+            "INFO",
+            `poll deferred (user active, idle=${cachedSystemIdleSeconds?.toFixed(1) ?? "unknown"}s, deferrals=${consecutivePollDeferrals}/${MAX_CONSECUTIVE_POLL_DEFERRALS})`,
+          );
+        } else {
+          consecutivePollDeferrals = 0;
+        }
+      } else if (runPhaseA || forceSyncNow) {
+        consecutivePollDeferrals = 0;
+      }
 
       // Phase A: Fast local incremental ingest + commit (zero network blocking)
-      if (runPhaseA || forceSyncNow) {
+      if ((runPhaseA || forceSyncNow) && !deferPollPhaseA) {
         persistState({
           phase: "snapshotting",
           remoteName: targetRemote,
         });
 
-        snapshot = await runLocalSnapshotPhase(repo, registry);
+        let selectedHarnesses: HarnessType[] | undefined;
+        let maxSessions: number | undefined;
+        let yieldMs: number | undefined;
+
+        if (!forceSyncNow) {
+          if (cycleOpts?.targetHarnesses && cycleOpts.targetHarnesses.length > 0) {
+            selectedHarnesses = cycleOpts.targetHarnesses;
+          } else if (detectedHarnesses.length > 0 && activeTuning.harnessesPerPoll < detectedHarnesses.length) {
+            const rr = selectRoundRobinHarnesses(
+              detectedHarnesses,
+              harnessCursor,
+              activeTuning.harnessesPerPoll,
+            );
+            selectedHarnesses = rr.selected;
+            harnessCursor = rr.nextCursor;
+          }
+          if (activeTuning.maxSessionsPerWave > 0) {
+            maxSessions = activeTuning.maxSessionsPerWave;
+          }
+          if (activeTuning.yieldBetweenItemsMs > 0) {
+            yieldMs = activeTuning.yieldBetweenItemsMs;
+          }
+        }
+
+        snapshot = await runLocalSnapshotPhase(repo, registry, {
+          harnesses: selectedHarnesses,
+          maxSessions,
+          yieldMs,
+        });
+
+        if (!forceSyncNow && snapshot.hasMorePendingSessions) {
+          shouldScheduleWaveContinuation = true;
+          waveContinuationHarnesses = selectedHarnesses;
+        }
 
         if (snapshot.committed) {
           pendingUploadCommits += 1;
@@ -642,11 +981,11 @@ export async function runDaemonForeground(
           trackedSessionsCount: snapshot.trackedSessionsCount,
         });
 
-        if (snapshot.committed) {
+        if (snapshot.committed || snapshot.hasMorePendingSessions) {
           appendDaemonLog(
             paths.daemonLogPath,
             "INFO",
-            `phaseA(${trigger}): +${snapshot.turnsAdded} turns, committed=${snapshot.commitSha?.slice(0, 7) ?? "ok"}, pendingUploads=${pendingUploadCommits}`,
+            `phaseA(${trigger}): +${snapshot.turnsAdded} turns, committed=${snapshot.commitSha?.slice(0, 7) ?? "none"}, pendingUploads=${pendingUploadCommits}${snapshot.deferredSessions ? `, deferredWave=${snapshot.deferredSessions}` : ""}`,
           );
         }
       }
@@ -668,7 +1007,8 @@ export async function runDaemonForeground(
         (pendingUploadCommits > 0 || periodicPullDue) &&
         harnessQuietSeconds >= Math.min(idleSeconds, 15)
       ) {
-        systemIdleSeconds = await idleReader();
+        systemIdleSeconds =
+          cachedSystemIdleSeconds !== undefined ? cachedSystemIdleSeconds : await idleReader();
       }
 
       const eligibility = evaluateUploadEligibility({
@@ -697,9 +1037,13 @@ export async function runDaemonForeground(
           remoteName: targetRemote,
         });
 
+        // Manual `sync-now` uses crisp fast concurrency with zero pacing delay;
+        // background auto-upload respects the active ResourceProfile's upload concurrency & pacing.
         upload = await runRemoteUploadPhase(repo, {
           remoteName: targetRemote,
           rcloneBin: options.rcloneBin,
+          concurrency: forceSyncNow ? options.concurrency : (options.concurrency ?? activeTuning.uploadConcurrency),
+          pacingDelayMs: forceSyncNow ? 0 : (options.pacingDelayMs ?? activeTuning.uploadPacingMs),
         });
         uploadedNow = true;
         pendingUploadCommits = 0;
@@ -772,16 +1116,22 @@ export async function runDaemonForeground(
           const nextRunPhaseA = queuedRunPhaseA;
           const nextForceSyncNow = queuedForceSyncNow;
           const nextNonce = queuedSyncNowNonce;
+          const nextHarnesses = queuedHarnesses;
           queuedTrigger = null;
           queuedRunPhaseA = false;
           queuedForceSyncNow = false;
           queuedSyncNowNonce = null;
+          queuedHarnesses = undefined;
           void executeCycle(nextTrigger, {
             runPhaseA: nextRunPhaseA,
             forceSyncNow: nextForceSyncNow,
             syncNowNonce: nextNonce,
+            targetHarnesses: nextHarnesses,
           });
         } else {
+          if (shouldScheduleWaveContinuation) {
+            scheduleContinuationWave(waveContinuationHarnesses);
+          }
           scheduleIdleUploadCheck();
         }
       }
@@ -790,6 +1140,9 @@ export async function runDaemonForeground(
 
   // Attach fs.watch on detected harness directories for low-latency local snapshots
   const { results: detections } = await registry.detectAll();
+  detectedHarnesses = detections
+    .filter((det) => det.detected)
+    .map((det) => det.harness);
   for (const det of detections) {
     if (!det.detected || !det.dataDir || !existsSync(det.dataDir)) {
       continue;
@@ -810,10 +1163,17 @@ export async function runDaemonForeground(
 
         if (state.paused) return;
 
+        pendingFsHarnesses.add(det.harness);
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => {
           debounceTimer = null;
-          void executeCycle(`fs:${det.harness}`, { runPhaseA: true });
+          const changed = Array.from(pendingFsHarnesses);
+          pendingFsHarnesses.clear();
+          const triggerLabel = changed.length === 1 ? `fs:${changed[0]}` : `fs:${changed.join(",")}`;
+          void executeCycle(triggerLabel, {
+            runPhaseA: true,
+            targetHarnesses: changed,
+          });
         }, debounceMs);
       });
       w.on("error", () => {
@@ -848,8 +1208,15 @@ export async function runDaemonForeground(
     // SIGUSR1 may not be supported on non-POSIX platforms; polling fallback still reads daemon-control.json
   }
 
-  // Run initial cycle immediately (respecting paused state)
-  await executeCycle("startup", { runPhaseA: true });
+  // Staggered startup delay keeps desktop/login launch crisp and responsive
+  if (startupDelayMs > 0) {
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      void executeCycle("startup", { runPhaseA: true });
+    }, startupDelayMs);
+  } else {
+    await executeCycle("startup", { runPhaseA: true });
+  }
 
   // Periodic polling interval
   const pollTimer = setInterval(() => {
@@ -862,6 +1229,8 @@ export async function runDaemonForeground(
       stopping = true;
       clearInterval(pollTimer);
       clearIdleUploadTimer();
+      clearStartupTimer();
+      clearWaveTimer();
       if (debounceTimer) clearTimeout(debounceTimer);
       if (sigusr1Attached) {
         process.off("SIGUSR1", onControlSignal);
@@ -1090,7 +1459,13 @@ export async function startDetachedDaemon(
   mkdirSync(dirname(repo.paths.daemonLogPath), { recursive: true });
   const logFd = openSync(repo.paths.daemonLogPath, "a");
 
+  const profile: ResourceProfile =
+    options.resourceProfile ?? repo.loadConfig().resourceProfile ?? "balanced";
+  const tuning = getResourceProfileTuning(profile);
+  const taskpolicyPrefix = buildTaskpolicyWrapperPrefix(tuning.osQos);
+
   const args = [
+    ...taskpolicyPrefix,
     ...invocation.argv,
     "--home",
     options.humaHome,
@@ -1100,6 +1475,7 @@ export async function startDetachedDaemon(
     "--interval-ms",
     String(options.intervalMs),
     ...(options.idleSeconds !== undefined ? ["--idle-seconds", String(options.idleSeconds)] : []),
+    ...(options.resourceProfile ? ["--profile", options.resourceProfile] : []),
     ...(options.remoteName ? ["--remote", options.remoteName] : []),
     ...(options.autoPush ? [] : ["--no-push"]),
   ];

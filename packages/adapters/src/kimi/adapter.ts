@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import {
   type AppendTurnInput,
   type HistoricalSessionSnapshot,
+  isMacOsTccProtectedPath,
   materializeHandoffBundle,
   type TokenUsage,
   type ToolCall,
@@ -119,6 +120,9 @@ export interface ParsedKimiSession {
 
 function canonicalizePath(p: string): string {
   const abs = resolve(p);
+  if (isMacOsTccProtectedPath(abs)) {
+    return abs;
+  }
   try {
     return realpathSync(abs);
   } catch {

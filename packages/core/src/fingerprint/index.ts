@@ -1,8 +1,97 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, resolve } from "node:path";
+import { basename, posix, resolve } from "node:path";
 import { shortHash, slugify } from "../utils/hash.ts";
 import { GLOBAL_PROJECT_FINGERPRINT } from "../utils/paths.ts";
+
+export const PROJECT_IDENTITY_CACHE_TTL_MS = 60_000;
+
+const MACOS_TCC_PROTECTED_SUBDIRS = [
+  "Desktop",
+  "Documents",
+  "Downloads",
+  "Library/Mobile Documents",
+] as const;
+
+function normalizeMacLexicalPath(input: string, normalizedHome: string): string {
+  const trimmed = input.trim().replace(/\\/g, "/");
+  if (!trimmed) {
+    return "";
+  }
+  let expanded = trimmed;
+  if (expanded === "~") {
+    expanded = normalizedHome;
+  } else if (expanded.startsWith("~/")) {
+    expanded = `${normalizedHome}/${expanded.slice(2)}`;
+  }
+
+  let abs: string;
+  if (expanded.startsWith("/")) {
+    abs = expanded;
+  } else {
+    const cwdPosix = process.cwd().replace(/\\/g, "/");
+    abs = posix.resolve(cwdPosix.startsWith("/") ? cwdPosix : `/${cwdPosix}`, expanded);
+  }
+
+  let normalized = posix.normalize(abs);
+  if (normalized.toLowerCase().startsWith("/system/volumes/data/")) {
+    normalized = normalized.slice("/system/volumes/data".length);
+  }
+  if (normalized.length > 1 && normalized.endsWith("/")) {
+    normalized = normalized.replace(/\/+$/, "");
+  }
+  return normalized;
+}
+
+/**
+ * Pure lexical check (ZERO filesystem syscalls) determining whether `targetPath` lies inside
+ * a macOS TCC-protected user folder (`~/Desktop`, `~/Documents`, `~/Downloads`, or
+ * `~/Library/Mobile Documents`).
+ *
+ * Probing these directories via `existsSync`, `realpathSync`, `stat`, `readdir`, or `git -C`
+ * triggers macOS TCC permission popups (e.g. `"Huma.app wants to access files in your Documents folder"`).
+ */
+export function isMacOsTccProtectedPath(
+  targetPath: string,
+  homeDir?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform !== "darwin") {
+    return false;
+  }
+  if (!targetPath || targetPath.trim().length === 0) {
+    return false;
+  }
+
+  const rawHome = (homeDir ?? homedir()).trim().replace(/\\/g, "/");
+  if (!rawHome) {
+    return false;
+  }
+  let normalizedHome = posix.normalize(rawHome.startsWith("/") ? rawHome : `/${rawHome}`);
+  if (normalizedHome.toLowerCase().startsWith("/system/volumes/data/")) {
+    normalizedHome = normalizedHome.slice("/system/volumes/data".length);
+  }
+  if (normalizedHome.length > 1 && normalizedHome.endsWith("/")) {
+    normalizedHome = normalizedHome.replace(/\/+$/, "");
+  }
+
+  const normalizedTarget = normalizeMacLexicalPath(targetPath, normalizedHome);
+  if (!normalizedTarget) {
+    return false;
+  }
+
+  const lowerTarget = normalizedTarget.toLowerCase();
+  const lowerHome = normalizedHome.toLowerCase();
+
+  for (const subdir of MACOS_TCC_PROTECTED_SUBDIRS) {
+    const lowerProtected = `${lowerHome}/${subdir.toLowerCase()}`;
+    if (lowerTarget === lowerProtected || lowerTarget.startsWith(`${lowerProtected}/`)) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 export interface GitProjectInfo {
   repoRoot: string;
@@ -159,7 +248,21 @@ async function runGitProbe(cwd: string, args: string[]): Promise<string | null> 
   }
 }
 
-export async function inspectGitProject(dir: string): Promise<GitProjectInfo | null> {
+export interface InspectGitProjectOptions {
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+}
+
+export async function inspectGitProject(
+  dir: string,
+  options?: InspectGitProjectOptions,
+): Promise<GitProjectInfo | null> {
+  const effectivePlatform = options?.platform ?? process.platform;
+  const effectiveHome = options?.homeDir ?? homedir();
+  if (isMacOsTccProtectedPath(dir, effectiveHome, effectivePlatform)) {
+    return null;
+  }
+
   if (!existsSync(dir)) {
     return null;
   }
@@ -170,6 +273,9 @@ export async function inspectGitProject(dir: string): Promise<GitProjectInfo | n
   }
 
   let repoRoot = resolve(repoRootRaw);
+  if (isMacOsTccProtectedPath(repoRoot, effectiveHome, effectivePlatform)) {
+    return null;
+  }
   try {
     repoRoot = realpathSync(repoRoot);
   } catch {
@@ -217,13 +323,77 @@ export async function inspectGitProject(dir: string): Promise<GitProjectInfo | n
   };
 }
 
-export async function resolveProjectIdentity(cwd?: string | null): Promise<ProjectIdentity> {
-  if (!cwd) {
+export interface ResolveProjectIdentityOptions {
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  /** Cache TTL in milliseconds (default: 60_000). Set to `0` to bypass cache reads. */
+  ttlMs?: number;
+  /** Force bypass of the in-memory identity cache. */
+  bypassCache?: boolean;
+}
+
+interface CachedIdentityEntry {
+  identity: ProjectIdentity;
+  expiresAt: number;
+}
+
+const projectIdentityCache = new Map<string, CachedIdentityEntry>();
+const inFlightProjectIdentities = new Map<string, Promise<ProjectIdentity>>();
+let projectIdentityComputeCount = 0;
+
+/** Clears the in-memory `resolveProjectIdentity` TTL cache (useful in tests). */
+export function clearProjectIdentityCache(): void {
+  projectIdentityCache.clear();
+  inFlightProjectIdentities.clear();
+  projectIdentityComputeCount = 0;
+}
+
+/** Exposes internal cache metrics for diagnostics and unit tests. */
+export function getProjectIdentityCacheStats(): {
+  cachedEntries: number;
+  inFlight: number;
+  computations: number;
+} {
+  return {
+    cachedEntries: projectIdentityCache.size,
+    inFlight: inFlightProjectIdentities.size,
+    computations: projectIdentityComputeCount,
+  };
+}
+
+function resolveLexicalCwdForPlatform(
+  cwd: string,
+  homeDir: string,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === "darwin") {
+    const normalizedHome = homeDir.trim().replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+    return normalizeMacLexicalPath(cwd, normalizedHome);
+  }
+  return resolve(cwd);
+}
+
+async function computeProjectIdentityUncached(
+  cwd: string,
+  effectiveHome: string,
+  effectivePlatform: NodeJS.Platform,
+): Promise<ProjectIdentity> {
+  projectIdentityComputeCount += 1;
+
+  const lexicalCwd = resolveLexicalCwdForPlatform(cwd, effectiveHome, effectivePlatform);
+
+  // macOS TCC guard: NEVER call existsSync, realpathSync, or `git -C` on Desktop/Documents/Downloads/iCloud Drive!
+  if (isMacOsTccProtectedPath(lexicalCwd, effectiveHome, effectivePlatform)) {
+    const name = extractProjectName({ rootPath: lexicalCwd });
+    const fingerprint = computeProjectFingerprint({
+      name,
+      localPath: lexicalCwd,
+    });
     return {
-      fingerprint: GLOBAL_PROJECT_FINGERPRINT,
-      name: "Global Sessions",
-      kind: "global",
-      rootPath: null,
+      fingerprint,
+      name,
+      kind: "directory",
+      rootPath: lexicalCwd,
       gitRootCommit: null,
       gitRemoteUrl: null,
       rawGitRemoteUrl: null,
@@ -241,14 +411,37 @@ export async function resolveProjectIdentity(cwd?: string | null): Promise<Proje
     }
   }
 
-  let home = resolve(homedir());
+  // Re-check after symlink resolution in case a non-TCC symlink pointed into a TCC-protected folder
+  if (isMacOsTccProtectedPath(resolvedCwd, effectiveHome, effectivePlatform)) {
+    const name = extractProjectName({ rootPath: resolvedCwd });
+    const fingerprint = computeProjectFingerprint({
+      name,
+      localPath: resolvedCwd,
+    });
+    return {
+      fingerprint,
+      name,
+      kind: "directory",
+      rootPath: resolvedCwd,
+      gitRootCommit: null,
+      gitRemoteUrl: null,
+      rawGitRemoteUrl: null,
+      codeCommitSha: null,
+      codeBranch: null,
+    };
+  }
+
+  let home = resolve(effectiveHome);
   try {
     home = realpathSync(home);
   } catch {
     // Keep resolved home
   }
 
-  const gitInfo = await inspectGitProject(resolvedCwd);
+  const gitInfo = await inspectGitProject(resolvedCwd, {
+    homeDir: effectiveHome,
+    platform: effectivePlatform,
+  });
   if (gitInfo) {
     const name = extractProjectName({
       normalizedRemoteUrl: gitInfo.normalizedRemoteUrl,
@@ -306,4 +499,63 @@ export async function resolveProjectIdentity(cwd?: string | null): Promise<Proje
     codeCommitSha: null,
     codeBranch: null,
   };
+}
+
+export async function resolveProjectIdentity(
+  cwd?: string | null,
+  options?: ResolveProjectIdentityOptions,
+): Promise<ProjectIdentity> {
+  if (!cwd) {
+    return {
+      fingerprint: GLOBAL_PROJECT_FINGERPRINT,
+      name: "Global Sessions",
+      kind: "global",
+      rootPath: null,
+      gitRootCommit: null,
+      gitRemoteUrl: null,
+      rawGitRemoteUrl: null,
+      codeCommitSha: null,
+      codeBranch: null,
+    };
+  }
+
+  const effectivePlatform = options?.platform ?? process.platform;
+  const effectiveHome = options?.homeDir ?? homedir();
+  const ttlMs = options?.ttlMs ?? PROJECT_IDENTITY_CACHE_TTL_MS;
+  const lexicalCwd = resolveLexicalCwdForPlatform(cwd, effectiveHome, effectivePlatform);
+  const cacheKey = `${effectivePlatform}\0${effectiveHome}\0${lexicalCwd}`;
+
+  if (!options?.bypassCache && ttlMs > 0) {
+    const cached = projectIdentityCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.identity;
+    }
+
+    const inFlight = inFlightProjectIdentities.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+  }
+
+  const pending = computeProjectIdentityUncached(cwd, effectiveHome, effectivePlatform)
+    .then((identity) => {
+      if (ttlMs > 0) {
+        projectIdentityCache.set(cacheKey, {
+          identity,
+          expiresAt: Date.now() + ttlMs,
+        });
+      }
+      return identity;
+    })
+    .finally(() => {
+      if (inFlightProjectIdentities.get(cacheKey) === pending) {
+        inFlightProjectIdentities.delete(cacheKey);
+      }
+    });
+
+  if (!options?.bypassCache && ttlMs > 0) {
+    inFlightProjectIdentities.set(cacheKey, pending);
+  }
+
+  return pending;
 }

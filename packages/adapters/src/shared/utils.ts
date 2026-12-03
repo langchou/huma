@@ -16,6 +16,7 @@ import {
   type AppendTurnInput,
   type HarnessType,
   type HistoricalSessionSnapshot,
+  isMacOsTccProtectedPath,
   materializeHandoffBundle,
   type TokenUsage,
 } from "@huma/core";
@@ -186,6 +187,9 @@ export function findMacApp(appBundleNames: string[], ctx: ResolvedAdapterEnv): s
 
 export function canonicalizePath(p: string): string {
   const abs = resolve(p);
+  if (isMacOsTccProtectedPath(abs)) {
+    return abs;
+  }
   try {
     return realpathSync(abs);
   } catch {

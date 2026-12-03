@@ -27,6 +27,20 @@ if (import.meta.main) {
   if (target) {
     args.push(`--target=${target}`);
   }
+  const defaultGdriveClientId = process.env.HUMA_DEFAULT_GDRIVE_CLIENT_ID?.trim();
+  if (defaultGdriveClientId) {
+    args.push(
+      "--define",
+      `process.env.HUMA_DEFAULT_GDRIVE_CLIENT_ID=${JSON.stringify(defaultGdriveClientId)}`,
+    );
+    const defaultGdriveClientSecret = process.env.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET?.trim();
+    if (defaultGdriveClientSecret) {
+      args.push(
+        "--define",
+        `process.env.HUMA_DEFAULT_GDRIVE_CLIENT_SECRET=${JSON.stringify(defaultGdriveClientSecret)}`,
+      );
+    }
+  }
   const proc = Bun.spawnSync(args, {
     cwd: ROOT,
     stdout: "inherit",

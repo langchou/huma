@@ -120,6 +120,8 @@ export interface ObjectBundleTransportOptions {
   encryptionKey?: EncryptionSecretInput;
   /** Bounded concurrency for parallel blob/bundle transfers (default 6 or HUMA_SYNC_CONCURRENCY). */
   concurrency?: number;
+  /** Optional gentle sleep (ms) between blob transfers during low-impact background syncs (default: 0). */
+  pacingDelayMs?: number;
   /** Optional per-remote quota & rotation policy (auto-loaded from config when omitted). */
   quotaPolicy?: RemoteQuotaPolicyInput | null;
 }
@@ -289,6 +291,7 @@ export class ObjectBundleTransport implements StorageTransport {
   protected readonly compress: boolean;
   protected readonly explicitSecret?: EncryptionSecretInput;
   protected readonly concurrency?: number;
+  protected readonly pacingDelayMs?: number;
   protected readonly quotaPolicy?: RemoteQuotaPolicyInput | null;
   private activeSyncOptions?: StorageSyncOptions;
 
@@ -308,6 +311,7 @@ export class ObjectBundleTransport implements StorageTransport {
     this.explicitSecret =
       options?.encryptionKey ?? options?.encryptionPassphrase ?? options?.passphrase;
     this.concurrency = options?.concurrency;
+    this.pacingDelayMs = options?.pacingDelayMs;
     this.quotaPolicy = options?.quotaPolicy;
     this.blobStore = new ObjectBlobStore(store, {
       compress: this.compress,
@@ -1291,24 +1295,31 @@ export class ObjectBundleTransport implements StorageTransport {
       let wireBytesUploaded = 0;
       const uploadedBlobs: UploadedBlobRecord[] = [];
 
+      const pacingDelayMs = options?.pacingDelayMs ?? this.pacingDelayMs ?? 0;
+
       const uploadPendingBlobsOnce = async (): Promise<void> => {
         if (blobsAlreadyUploaded) {
           return;
         }
         const encodedList = await ensurePendingBlobsEncoded();
         if (encodedList.length > 0) {
-          await runWithConcurrency(encodedList, concurrency, async (item) => {
-            await this.blobStore.putEncoded(item.sha256, item.encoded);
-            blobsUploaded += 1;
-            rawBytesUploaded += item.rawBytes;
-            wireBytesUploaded += item.encoded.byteLength;
-            uploadedBlobs.push({
-              sha256: item.sha256,
-              sizeBytes: item.rawBytes,
-              wireBytes: item.encoded.byteLength,
-              uploadedAt: new Date().toISOString(),
-            });
-          });
+          await runWithConcurrency(
+            encodedList,
+            concurrency,
+            async (item) => {
+              await this.blobStore.putEncoded(item.sha256, item.encoded);
+              blobsUploaded += 1;
+              rawBytesUploaded += item.rawBytes;
+              wireBytesUploaded += item.encoded.byteLength;
+              uploadedBlobs.push({
+                sha256: item.sha256,
+                sizeBytes: item.rawBytes,
+                wireBytes: item.encoded.byteLength,
+                uploadedAt: new Date().toISOString(),
+              });
+            },
+            { pacingDelayMs },
+          );
         }
         blobsAlreadyUploaded = true;
       };
@@ -2004,11 +2015,12 @@ export class ObjectBundleTransport implements StorageTransport {
         }
       }
 
+      const pacingDelayMs = options?.pacingDelayMs ?? this.pacingDelayMs ?? 0;
       const down = await syncBlobsDownForRefs(
         this.repo,
         blobSyncCommitShas,
         this.blobStore,
-        { concurrency },
+        { concurrency, pacingDelayMs },
       );
       const blobsDownloaded = down.downloaded;
       const missingRemoteExtra =
@@ -2200,8 +2212,12 @@ export class ObjectBundleTransport implements StorageTransport {
         this.blobStore.seedKnownPresent(Object.keys(manifest.blobs));
       }
 
+      const pacingDelayMs = options?.pacingDelayMs ?? this.pacingDelayMs ?? 0;
       const resolved = (await this.repo.git.resolveRef(ref)) ?? ref;
-      const down = await syncBlobsDown(this.repo, resolved, this.blobStore, { concurrency });
+      const down = await syncBlobsDown(this.repo, resolved, this.blobStore, {
+        concurrency,
+        pacingDelayMs,
+      });
       return {
         downloaded: down.downloaded,
         skippedLocal: down.skippedLocal,
