@@ -61,6 +61,111 @@ export const TRANSLATIONS = {
       action: "初始化 Huma",
       initializing: "初始化中…",
     },
+    onboardingModal: {
+      steps: {
+        welcome: "欢迎与隐私",
+        permissions: "系统权限引导",
+        agents: "选择 Agent",
+      },
+      welcomeTitle: "欢迎使用 Huma",
+      welcomeDesc:
+        "本地优先的 AI 编程会话版本库。无任何 Huma 中心服务器，上传前在本地以端到端加密打包，仅读取你明确启用的本地 Agent 会话目录。",
+      languageLabel: "界面语言",
+      languageHint: "立即生效并与 CLI 配置实时同步",
+      readsHeading: "Huma 仅读取以下内容",
+      readsItems: [
+        "你明确启用的本地 AI Agent 会话目录（如 ~/.claude、~/.gemini、~/.codex、~/.pi）",
+        "本地 Huma 版本库（~/.huma）及你主动选择的同步目录",
+      ],
+      neverHeading: "Huma 绝不请求的权限",
+      neverItems: [
+        "辅助功能（Accessibility）",
+        "屏幕录制（Screen Recording）",
+        "输入监控（Input Monitoring）",
+        "AppleScript / 自动化控制（Automation）",
+      ],
+      zeroServerNote: "零中心服务器、零遥测上报，所有加密密钥与会话数据仅由你掌控。",
+      permTitle: "系统权限与后台偏好",
+      permSubtitleMac:
+        "按需授权，首次启动不强制弹出系统权限框，也不冷扫描个人文件夹。所有选项随时可在设置中修改。",
+      permSubtitleOther:
+        "确认 Huma 的本地目录访问方式，并按需选择后台增量同步与开机自启动偏好。",
+      fdaTitle: "完全磁盘访问权限",
+      fdaOptionalBadge: "可选推荐",
+      fdaGranted: "已授权",
+      fdaNotGranted: "未授权（可选）",
+      fdaRecheck: "重新检测",
+      fdaRechecking: "检测中…",
+      fdaExplain:
+        "主目录下的 ~/.claude、~/.gemini、~/.codex、~/.pi 通常无需此权限即可正常读取。授予完全磁盘访问权限可避免读取 ~/Library/... 下的桌面 Agent 容器，或挂载 iCloud Drive / 文稿 / 桌面目录时被系统拒绝访问。",
+      fdaSteps: [
+        "点击下方按钮，直达系统设置中的「隐私与安全性 › 完全磁盘访问权限」。",
+        "在列表中开启 Huma 开关（若未列出，可点击左下角 + 添加 /Applications/Huma.app）。",
+        "返回 Huma 窗口，授权状态会自动刷新。",
+      ],
+      fdaOpenBtn: "打开系统设置 → 完全磁盘访问权限",
+      fdaReopenNote:
+        "提示：在 macOS 中切换开关后，系统可能会提示重新打开 Huma；重新进入后会继续停留在当前引导。",
+      nonMacStorageTitle: "本地只读访问与独立仓库",
+      nonMacStorageDesc:
+        "Huma 仅以当前用户权限读取你启用的本地 AI Agent 会话目录，并将版本库与加密凭据保存在 ~/.huma 中，无需管理员或额外辅助权限。",
+      optInHeading: "可选运行偏好",
+      optStartDaemon: "完成后启动后台增量同步",
+      optStartDaemonDesc: "静默监听已启用 Agent 的新对话，本地快照并在系统空闲后增量上传",
+      optAutostart: "开机自启动（登录项）",
+      optAutostartDesc: "登录系统后自动在托盘运行 Huma（默认关闭，按需开启）",
+      agentsTitle: "选择要追踪的本地 Agent",
+      agentsDesc:
+        "进入此步骤后才开始扫描本机 AI 编程工具。你可逐个决定启用或关闭，后续随时可在设置中调整。",
+      scanningAgents: "正在扫描本机已安装的 Agent 目录…",
+      rescanAgents: "重新扫描",
+      detectedSummary: (detected: number, total: number) => `已检测到 ${detected} / ${total} 个工具`,
+      initWillCreate: (home: string) => `完成时将自动初始化本地 Huma 仓库（${home}）`,
+      initAlreadyReady: (home: string) => `已检测到现有本地仓库（${home}），原有历史与配置将完整保留`,
+      back: "返回",
+      continueBtn: "继续",
+      skipAuth: "跳过授权，稍后再说",
+      finishRemotes: "完成并配置上传目的地",
+      finishOverview: "完成并进入总览",
+      finishing: "正在完成…",
+    },
+    permissions: {
+      bannerTitle: "部分本地目录读取被系统拒绝",
+      bannerDesc: "系统拒绝了读取部分本地目录，前往权限引导查看受限路径并按需授予访问权限。",
+      bannerCountDesc: (count: number) =>
+        `检测到 ${count} 个本地目录当前无读取权限，前往权限引导查看详情并按需授权。`,
+      bannerAction: "前往权限引导",
+      bannerDismiss: "关闭提示",
+      deniedToast: "读取本地目录时权限不足，请前往「设置 › 权限与隐私」查看权限引导。",
+      settingsFdaTitle: "完全磁盘访问权限",
+      settingsFdaDesc:
+        "主目录下的 ~/.claude、~/.gemini、~/.codex、~/.pi 通常无需此权限；授予后可避免读取 ~/Library/... 桌面 Agent 容器或挂载 iCloud Drive / 文稿 / 桌面目录时出现权限拒绝。",
+      openSystemSettings: "打开系统设置",
+      recheck: "重新检测",
+      loginItemsTitle: "开机自启动与后台运行",
+      loginItemsDesc: "由你主动控制登录系统时是否启动 Huma，也可直接打开系统登录项设置管理。",
+      openLoginItems: "打开登录项设置",
+      auditHeading: "本地目录可读性检查",
+      auditSummary: (readable: number, denied: number, notFound: number) =>
+        denied > 0
+          ? `${readable} 可读 · ${denied} 无权限 · ${notFound} 未创建`
+          : `${readable} 可读 · ${notFound} 未创建`,
+      auditChecking: "正在静默检测本地目录可读性…",
+      auditEmpty: "暂无可检测的本地目录。",
+      statusReadable: "可读",
+      statusDenied: "无权限（建议授权）",
+      statusNotFound: "未创建",
+      guaranteeTitle: "最小权限与隐私保障",
+      guaranteeDesc:
+        "Huma 为纯本地优先架构，不请求辅助功能（Accessibility）、屏幕录制（Screen Recording）、输入监控（Input Monitoring）或 AppleScript 自动化权限，也不会在启动时冷扫描桌面、文稿或下载文件夹。",
+      zeroAuxBadge: "0 项高危辅助权限",
+      openPrivacySecurity: "打开隐私与安全性",
+      reopenOnboardingTitle: "首次使用权限引导",
+      reopenOnboardingDesc: "随时重新打开 3 步新手引导，复核隐私说明、权限状态与监听的 Agent 列表。",
+      reopenOnboardingBtn: "重新打开新手引导",
+      openedSettingsToast: "已打开系统设置，返回 Huma 后将自动刷新授权状态",
+      nonMacSettingsToast: "当前平台无需前往 macOS 系统设置",
+    },
     daemon: {
       synced: "后台同步运行中 · 已同步",
       watching: "监听会话变更中",
@@ -261,6 +366,7 @@ export const TRANSLATIONS = {
         general: "常规",
         daemon: "同步与后台",
         agents: "Agent 管理",
+        permissions: "权限与隐私",
         updates: "更新与关于",
       },
       deviceName: "本机设备名称",
@@ -390,6 +496,116 @@ export const TRANSLATIONS = {
       desc: "Initialize ~/.huma to start tracking local AI coding sessions across your installed tools.",
       action: "Initialize Huma",
       initializing: "Initializing…",
+    },
+    onboardingModal: {
+      steps: {
+        welcome: "Welcome",
+        permissions: "Permissions",
+        agents: "Agents",
+      },
+      welcomeTitle: "Welcome to Huma",
+      welcomeDesc:
+        "Local-first version control for AI coding sessions. Zero Huma servers, end-to-end encrypted object bundles before upload, and reads only the local agent directories you explicitly enable.",
+      languageLabel: "Language",
+      languageHint: "Applies immediately and stays in sync with the CLI",
+      readsHeading: "What Huma reads",
+      readsItems: [
+        "Local AI agent session directories you enable (such as ~/.claude, ~/.gemini, ~/.codex, ~/.pi)",
+        "Your local Huma repository (~/.huma) and any sync folder you explicitly choose",
+      ],
+      neverHeading: "What Huma never requests",
+      neverItems: [
+        "Accessibility",
+        "Screen Recording",
+        "Input Monitoring",
+        "AppleScript / Automation",
+      ],
+      zeroServerNote: "Zero Huma servers, zero telemetry. Your encryption keys and history remain yours.",
+      permTitle: "System Permissions & Preferences",
+      permSubtitleMac:
+        "Grant permissions only when needed. Huma never triggers surprise OS dialogs on launch or cold-scans protected folders.",
+      permSubtitleOther:
+        "Review how Huma accesses local storage and choose optional background sync and login preferences.",
+      fdaTitle: "Full Disk Access",
+      fdaOptionalBadge: "Optional",
+      fdaGranted: "Granted",
+      fdaNotGranted: "Not granted (optional)",
+      fdaRecheck: "Re-check",
+      fdaRechecking: "Checking…",
+      fdaExplain:
+        "Standard ~/.claude, ~/.gemini, ~/.codex, and ~/.pi folders usually work without it. Granting Full Disk Access prevents macOS permission denials when accessing desktop agent containers under ~/Library/... or mounting local folders inside iCloud Drive, Documents, or Desktop.",
+      fdaSteps: [
+        "Click the button below to open System Settings › Privacy & Security › Full Disk Access.",
+        "Toggle Huma on in the list (click + to add /Applications/Huma.app if not listed).",
+        "Return to Huma — permission status refreshes automatically.",
+      ],
+      fdaOpenBtn: "Open System Settings → Full Disk Access",
+      fdaReopenNote:
+        "Note: macOS may ask to reopen Huma after toggling the switch. Huma will resume right here.",
+      nonMacStorageTitle: "Local Read-Only Access & Storage",
+      nonMacStorageDesc:
+        "Huma reads only the local AI agent session directories you enable under your regular user account and stores its repository in ~/.huma, with no elevated privileges required.",
+      optInHeading: "Optional Preferences",
+      optStartDaemon: "Start background incremental sync after setup",
+      optStartDaemonDesc: "Watch enabled agents silently, snapshot locally, and upload when idle",
+      optAutostart: "Launch at login (Login Items)",
+      optAutostartDesc: "Start Huma automatically when you sign in (off by default)",
+      agentsTitle: "Choose Local Agents to Track",
+      agentsDesc:
+        "Scanning begins only now that you reached this step. Toggle individual agents below or adjust anytime in Settings.",
+      scanningAgents: "Scanning local agent directories…",
+      rescanAgents: "Re-scan",
+      detectedSummary: (detected: number, total: number) => `${detected} of ${total} detected`,
+      initWillCreate: (home: string) => `Will initialize local Huma repository (${home}) on finish`,
+      initAlreadyReady: (home: string) =>
+        `Existing local repository found (${home}) — history and settings will be preserved`,
+      back: "Back",
+      continueBtn: "Continue",
+      skipAuth: "Skip for now",
+      finishRemotes: "Finish & Configure Remotes",
+      finishOverview: "Finish & Open Overview",
+      finishing: "Finishing…",
+    },
+    permissions: {
+      bannerTitle: "Local directory read access denied",
+      bannerDesc:
+        "Your system denied read access to one or more local directories. Open the Permissions guide to inspect paths and grant access.",
+      bannerCountDesc: (count: number) =>
+        `Read access is denied for ${count} local ${count === 1 ? "directory" : "directories"}. Open the Permissions guide to review or grant access.`,
+      bannerAction: "Open Permissions Guide",
+      bannerDismiss: "Dismiss notice",
+      deniedToast:
+        "Permission denied reading a local directory. Open Settings › Permissions to review access.",
+      settingsFdaTitle: "Full Disk Access",
+      settingsFdaDesc:
+        "Standard ~/.claude, ~/.gemini, ~/.codex, and ~/.pi folders usually work without it. Granting access prevents denials for ~/Library/... containers and folders in iCloud Drive, Documents, or Desktop.",
+      openSystemSettings: "Open System Settings",
+      recheck: "Re-check",
+      loginItemsTitle: "Login Items & Background Run",
+      loginItemsDesc:
+        "Choose whether Huma starts automatically when you sign in, or manage it in system Login Items.",
+      openLoginItems: "Open Login Items",
+      auditHeading: "Local Directory Readability Audit",
+      auditSummary: (readable: number, denied: number, notFound: number) =>
+        denied > 0
+          ? `${readable} readable · ${denied} denied · ${notFound} not created`
+          : `${readable} readable · ${notFound} not created`,
+      auditChecking: "Checking local directory readability…",
+      auditEmpty: "No local directories to audit.",
+      statusReadable: "Readable",
+      statusDenied: "Permission denied",
+      statusNotFound: "Not created",
+      guaranteeTitle: "Least-Privilege & Privacy Guarantee",
+      guaranteeDesc:
+        "Huma is strictly local-first with zero Huma servers. It requests zero auxiliary permissions — no Accessibility, Screen Recording, Input Monitoring, or AppleScript Automation — and never cold-scans Desktop, Documents, or Downloads on launch.",
+      zeroAuxBadge: "0 auxiliary permissions",
+      openPrivacySecurity: "Open Privacy & Security",
+      reopenOnboardingTitle: "First-Run Setup Guide",
+      reopenOnboardingDesc:
+        "Reopen the 3-step onboarding walkthrough to review privacy transparency, permissions, and enabled agents.",
+      reopenOnboardingBtn: "Reopen Setup Guide",
+      openedSettingsToast: "Opened System Settings — status refreshes automatically when you return",
+      nonMacSettingsToast: "System Settings deep links are only available on macOS",
     },
     daemon: {
       synced: "Daemon Active · Synced",
@@ -595,6 +811,7 @@ export const TRANSLATIONS = {
         general: "General",
         daemon: "Sync & Daemon",
         agents: "Agents",
+        permissions: "Permissions",
         updates: "Updates & About",
       },
       deviceName: "Device Name",

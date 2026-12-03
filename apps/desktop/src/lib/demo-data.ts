@@ -11,6 +11,7 @@ import type {
   HumaConfig,
   ListSessionsResult,
   Locale,
+  PermissionsStatusReport,
   RecentReleaseEntry,
   SessionDetail,
   StatusReport,
@@ -102,6 +103,7 @@ export interface DemoStore {
   daemon: DaemonStatusReport;
   daemonLogs: string[];
   autostart: AutostartStatus;
+  permissions: PermissionsStatusReport;
   sessionsData: ListSessionsResult;
   sessionDetails: Record<string, SessionDetail>;
   gitRefs: GitRefsResult;
@@ -115,9 +117,15 @@ export interface DemoStore {
 
 export function createDemoStore(): DemoStore {
   const defaultLocale: Locale =
-    typeof navigator !== "undefined" && navigator.language.toLowerCase().startsWith("zh")
+    typeof navigator !== "undefined" &&
+    typeof navigator.language === "string" &&
+    navigator.language.toLowerCase().startsWith("zh")
       ? "zh-CN"
       : "zh-CN";
+  const forceOnboarding =
+    typeof window !== "undefined" &&
+    typeof window.location?.search === "string" &&
+    new URLSearchParams(window.location.search).get("onboarding") === "1";
 
   const harnesses: DetectedHarnessInfo[] = [
     { harness: "antigravity", displayName: "Antigravity", detected: true, enabled: true, dataDir: "~/.gemini/antigravity" },
@@ -1127,6 +1135,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
   return {
     bootstrap: {
       initialized: true,
+      onboardingCompleted: !forceOnboarding,
       humaHome: "~/.huma",
       repoDir: "~/.huma/repo",
       appVersion: "0.2.7",
@@ -1253,6 +1262,24 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       daemonLaunchAgentSupported: true,
       daemonLaunchAgentInstalled: true,
       daemonLaunchAgentLoaded: true,
+    },
+    permissions: {
+      platform: "macos",
+      onboardingCompleted: !forceOnboarding,
+      fullDiskAccess: "not_granted",
+      loginItemEnabled: true,
+      anyDirectoryDenied: false,
+      directories: [
+        { id: "huma", label: "Huma", path: "~/.huma", status: "readable" },
+        { id: "gemini", label: "Antigravity / Gemini", path: "~/.gemini", status: "readable" },
+        { id: "claude", label: "Claude Code", path: "~/.claude", status: "readable" },
+        { id: "codex", label: "Codex", path: "~/.codex", status: "readable" },
+        { id: "pi", label: "Pi", path: "~/.pi", status: "readable" },
+        { id: "kimi", label: "Kimi", path: "~/.kimi", status: "readable" },
+        { id: "zcode", label: "ZCode", path: "~/.zcode", status: "not_found" },
+        { id: "workbuddy", label: "WorkBuddy", path: "~/.workbuddy", status: "not_found" },
+      ],
+      requestedAuxiliaryPermissions: [],
     },
     sessionsData,
     sessionDetails,

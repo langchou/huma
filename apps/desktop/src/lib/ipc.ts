@@ -9,6 +9,8 @@ import type {
   CheckoutResult,
   CheckpointResult,
   ClearRemoteCredentialsResult,
+  CompleteOnboardingRequest,
+  CompleteOnboardingResponse,
   ConfigPatch,
   ConfiguredRemote,
   DaemonLogsResult,
@@ -33,10 +35,14 @@ import type {
   Locale,
   MountCloudflareResult,
   NavNavigateEvent,
+  OpenPermissionSettingsResponse,
+  PermissionPane,
+  PermissionsStatusReport,
   ReconcileBranchesResult,
   RemoteKind,
   RemoteProvider,
   RemotesListResult,
+  ResetOnboardingResponse,
   SemanticDiffResult,
   SessionDetail,
   SetupAntigravitySkillResult,
@@ -1118,6 +1124,68 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     case "reveal_in_file_manager":
       return { ok: true } as T;
 
+    case "get_permissions_status": {
+      s.permissions.onboardingCompleted = s.bootstrap.onboardingCompleted;
+      s.permissions.loginItemEnabled = s.autostart.appAutostartEnabled;
+      s.permissions.anyDirectoryDenied = s.permissions.directories.some(
+        (entry) => entry.status === "permission_denied",
+      );
+      return clone(s.permissions) as T;
+    }
+
+    case "open_system_permission_settings": {
+      const pane = String(args.pane ?? "privacySecurity");
+      const opened = s.permissions.platform === "macos";
+      return {
+        opened,
+        pane,
+        ...(opened ? {} : { message: "System Settings deep links are macOS-only." }),
+      } satisfies OpenPermissionSettingsResponse as T;
+    }
+
+    case "complete_onboarding": {
+      const initIfNeeded = Boolean(args.initIfNeeded);
+      const startDaemon = args.startDaemon !== false;
+      const enableAutostart = Boolean(args.enableAutostart);
+
+      if (initIfNeeded && !s.bootstrap.initialized) {
+        s.bootstrap.initialized = true;
+      }
+      s.bootstrap.onboardingCompleted = true;
+      s.permissions.onboardingCompleted = true;
+
+      if (enableAutostart) {
+        s.autostart.appAutostartEnabled = true;
+        s.permissions.loginItemEnabled = true;
+      }
+
+      let daemonStarted = false;
+      if (startDaemon && s.bootstrap.initialized) {
+        s.daemon.running = true;
+        s.daemon.pid = s.daemon.pid ?? 48291;
+        if (s.daemon.state) {
+          s.daemon.state.status = "running";
+          s.daemon.state.paused = false;
+          s.daemon.state.phase = "idle";
+        }
+        daemonStarted = true;
+        emitDemoEvent("daemon:state-changed", s.daemon);
+      }
+
+      return {
+        onboardingCompleted: true,
+        initialized: s.bootstrap.initialized,
+        daemonStarted,
+        autostartEnabled: s.autostart.appAutostartEnabled,
+      } satisfies CompleteOnboardingResponse as T;
+    }
+
+    case "reset_onboarding": {
+      s.bootstrap.onboardingCompleted = false;
+      s.permissions.onboardingCompleted = false;
+      return { onboardingCompleted: false } satisfies ResetOnboardingResponse as T;
+    }
+
     default:
       throw { code: "UNKNOWN_COMMAND", message: `Unsupported demo command: ${cmd}` };
   }
@@ -1311,4 +1379,18 @@ export const humaApi = {
     invokeCommand<{ ok: boolean }>("open_external_url", { url }),
   revealInFileManager: (path: string) =>
     invokeCommand<{ ok: boolean }>("reveal_in_file_manager", { path }),
+
+  // 3.7 Permissions & Onboarding
+  getPermissionsStatus: () =>
+    invokeCommand<PermissionsStatusReport>("get_permissions_status"),
+  openSystemPermissionSettings: (pane: PermissionPane) =>
+    invokeCommand<OpenPermissionSettingsResponse>("open_system_permission_settings", { pane }),
+  completeOnboarding: (args?: CompleteOnboardingRequest) =>
+    invokeCommand<CompleteOnboardingResponse>("complete_onboarding", {
+      startDaemon: args?.startDaemon,
+      enableAutostart: args?.enableAutostart,
+      initIfNeeded: args?.initIfNeeded,
+    }),
+  resetOnboarding: () =>
+    invokeCommand<ResetOnboardingResponse>("reset_onboarding"),
 };

@@ -15,7 +15,10 @@ export type Locale = "en" | "zh-CN";
 export type LanguagePreference = Locale | "auto";
 export type ThemePreference = "system" | "light" | "dark";
 export type NavView = "overview" | "sessions" | "history" | "remotes" | "settings";
-export type SettingsTab = "general" | "daemon" | "agents" | "updates";
+export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "updates";
+export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
+export type DirectoryAccessStatus = "readable" | "permission_denied" | "not_found";
+export type FullDiskAccessState = "granted" | "not_granted" | "not_applicable";
 export type RemoteKind = "cf-r2" | "s3" | "webdav" | "git" | "rclone";
 export type RemoteProvider =
   | "r2"
@@ -34,6 +37,7 @@ export interface IpcError {
 
 export interface AppBootstrap {
   initialized: boolean;
+  onboardingCompleted: boolean;
   humaHome: string;
   repoDir: string;
   appVersion: string;
@@ -43,6 +47,46 @@ export interface AppBootstrap {
   locale: Locale;
   savedLanguage: Locale | null;
   closeToTray?: boolean;
+}
+
+export interface DirectoryAccessEntry {
+  id: string;
+  label: string;
+  path: string;
+  status: DirectoryAccessStatus;
+}
+
+export interface PermissionsStatusReport {
+  platform: "macos" | "windows" | "linux";
+  onboardingCompleted: boolean;
+  fullDiskAccess: FullDiskAccessState;
+  loginItemEnabled: boolean;
+  anyDirectoryDenied: boolean;
+  directories: DirectoryAccessEntry[];
+  requestedAuxiliaryPermissions: string[];
+}
+
+export interface OpenPermissionSettingsResponse {
+  opened: boolean;
+  pane: string;
+  message?: string | null;
+}
+
+export interface CompleteOnboardingRequest {
+  startDaemon?: boolean;
+  enableAutostart?: boolean;
+  initIfNeeded?: boolean;
+}
+
+export interface CompleteOnboardingResponse {
+  onboardingCompleted: boolean;
+  initialized: boolean;
+  daemonStarted: boolean;
+  autostartEnabled: boolean;
+}
+
+export interface ResetOnboardingResponse {
+  onboardingCompleted: boolean;
 }
 
 export interface HarnessConfigEntry {

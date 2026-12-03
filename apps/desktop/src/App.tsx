@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { IconAlert, IconX } from "./components/Icons.tsx";
+import {
+  OnboardingModal,
+  type OnboardingFinishOptions,
+} from "./components/OnboardingModal.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { TitleBar } from "./components/TitleBar.tsx";
 import { Toast, type ToastMessage } from "./components/Toast.tsx";
 import { UpdateModal } from "./components/UpdateModal.tsx";
 import { getTranslations } from "./lib/i18n.ts";
 import { formatIpcError, humaApi, subscribeEvent } from "./lib/ipc.ts";
+import {
+  isPermissionDeniedError,
+  shouldAutoRefreshPermissionsOnFocus,
+  shouldGateStartupScan,
+  shouldShowPermissionBanner,
+  summarizeDirectoryAudit,
+} from "./lib/permissions-helper.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -21,6 +33,8 @@ import type {
   ListSessionsResult,
   Locale,
   NavView,
+  PermissionPane,
+  PermissionsStatusReport,
   SettingsTab,
   StatusReport,
   ThemePreference,
@@ -70,16 +84,21 @@ export function App() {
   const [remotes, setRemotes] = useState<ConfiguredRemote[]>([]);
   const [tools, setTools] = useState<ToolAvailability | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
+  const [permissions, setPermissions] = useState<PermissionsStatusReport | null>(null);
 
-  // Cross-view selection state
+  // Cross-view selection & modal state
   const [selectedAgent, setSelectedAgent] = useState<HarnessType | "all">("all");
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null);
   const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [permissionBannerDismissed, setPermissionBannerDismissed] = useState(false);
+  const [runtimePermissionDenied, setRuntimePermissionDenied] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
 
   // Busy flags
   const [initializing, setInitializing] = useState(false);
+  const [checkingPermissions, setCheckingPermissions] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [snapshotting, setSnapshotting] = useState(false);
   const [daemonOp, setDaemonOp] = useState(false);
@@ -90,12 +109,54 @@ export function App() {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const tr = useMemo(() => getTranslations(locale), [locale]);
+  const trRef = useRef(tr);
+  trRef.current = tr;
 
-  const notify = useCallback((text: string, tone: "info" | "success" | "error" = "info") => {
-    setToast({ id: Date.now(), text, tone });
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToast(null), 3200);
+  const refreshPermissions = useCallback(async (): Promise<PermissionsStatusReport | null> => {
+    setCheckingPermissions(true);
+    try {
+      const report = await humaApi.getPermissionsStatus();
+      setPermissions(report);
+      if (!report.anyDirectoryDenied) {
+        setRuntimePermissionDenied(false);
+      }
+      return report;
+    } catch {
+      return null;
+    } finally {
+      setCheckingPermissions(false);
+    }
   }, []);
+
+  const notify = useCallback(
+    (text: string, tone: "info" | "success" | "error" = "info") => {
+      let displayText = text;
+      if (tone === "error" && isPermissionDeniedError(text)) {
+        setRuntimePermissionDenied(true);
+        setPermissionBannerDismissed(false);
+        void refreshPermissions();
+        displayText = trRef.current.permissions.deniedToast;
+      }
+      setToast({ id: Date.now(), text: displayText, tone });
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = setTimeout(() => setToast(null), 3400);
+    },
+    [refreshPermissions],
+  );
+
+  const notifyError = useCallback(
+    (err: unknown) => {
+      if (isPermissionDeniedError(err)) {
+        setRuntimePermissionDenied(true);
+        setPermissionBannerDismissed(false);
+        void refreshPermissions();
+        notify(trRef.current.permissions.deniedToast, "error");
+        return;
+      }
+      notify(formatIpcError(err), "error");
+    },
+    [notify, refreshPermissions],
+  );
 
   // Apply theme attribute to document root
   useEffect(() => {
@@ -125,6 +186,11 @@ export function App() {
       setCommits(log.value.entries);
       setHasMoreCommits(log.value.hasMore);
     }
+    const results = [st, sess, refs, log];
+    if (results.some((r) => r.status === "rejected" && isPermissionDeniedError(r.reason))) {
+      setRuntimePermissionDenied(true);
+      setPermissionBannerDismissed(false);
+    }
     setRefreshToken((n) => n + 1);
   }, []);
 
@@ -140,7 +206,28 @@ export function App() {
       setLocale(boot.locale);
       setLanguagePref(boot.savedLanguage ?? "auto");
 
+      // Zero cold scanning on first launch before onboarding completes
+      if (shouldGateStartupScan(boot)) {
+        setOnboardingOpen(true);
+        const [permRes, cfgRes, autoRes, updRes, remRes] = await Promise.allSettled([
+          humaApi.getPermissionsStatus(),
+          boot.initialized ? humaApi.getConfig() : Promise.resolve(null),
+          humaApi.getAutostartStatus(),
+          humaApi.updateGetState(),
+          humaApi.listRemotes(),
+        ]);
+
+        if (permRes.status === "fulfilled") setPermissions(permRes.value);
+        if (cfgRes.status === "fulfilled" && cfgRes.value) setConfig(cfgRes.value);
+        if (autoRes.status === "fulfilled") setAutostart(autoRes.value);
+        if (updRes.status === "fulfilled") setUpdateState(updRes.value);
+        if (remRes.status === "fulfilled") setRemotes(remRes.value.remotes);
+        return;
+      }
+
+      setOnboardingOpen(false);
       const [
+        permRes,
         cfgRes,
         harRes,
         daeRes,
@@ -149,6 +236,7 @@ export function App() {
         toolRes,
         updRes,
       ] = await Promise.allSettled([
+        humaApi.getPermissionsStatus(),
         humaApi.getConfig(),
         humaApi.detectHarnesses(),
         humaApi.getDaemonStatus(),
@@ -158,6 +246,7 @@ export function App() {
         humaApi.updateGetState(),
       ]);
 
+      if (permRes.status === "fulfilled") setPermissions(permRes.value);
       if (cfgRes.status === "fulfilled") setConfig(cfgRes.value);
       if (harRes.status === "fulfilled") setHarnesses(harRes.value.harnesses);
       if (daeRes.status === "fulfilled") setDaemon(daeRes.value);
@@ -170,13 +259,42 @@ export function App() {
         await refreshGitAndSessions();
       }
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
-  }, [notify, refreshGitAndSessions]);
+  }, [notifyError, refreshGitAndSessions]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // Auto-refresh permissions status on window focus when OnboardingModal or Settings › Permissions is active
+  useEffect(() => {
+    if (!shouldAutoRefreshPermissionsOnFocus({ onboardingOpen, nav, settingsTab })) {
+      return;
+    }
+    const refreshOnReturn = () => {
+      void refreshPermissions();
+      void humaApi.getAutostartStatus().then(setAutostart).catch(() => {});
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshOnReturn();
+      }
+    };
+    window.addEventListener("focus", refreshOnReturn);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("focus", refreshOnReturn);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [onboardingOpen, nav, settingsTab, refreshPermissions]);
+
+  // Refresh permissions whenever navigating to Settings › Permissions
+  useEffect(() => {
+    if (nav === "settings" && settingsTab === "permissions") {
+      void refreshPermissions();
+    }
+  }, [nav, settingsTab, refreshPermissions]);
 
   // Subscribe to Tauri v2 push events
   useEffect(() => {
@@ -203,6 +321,7 @@ export function App() {
             payload.tab === "general" ||
             payload.tab === "daemon" ||
             payload.tab === "agents" ||
+            payload.tab === "permissions" ||
             payload.tab === "updates"
           ) {
             setSettingsTab(payload.tab);
@@ -257,7 +376,7 @@ export function App() {
       await loadAll();
       notify(tr.toasts.initialized, "success");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     } finally {
       setInitializing(false);
     }
@@ -276,7 +395,7 @@ export function App() {
       await refreshRemotes();
       notify(tr.toasts.syncDone, "success");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     } finally {
       setSyncing(false);
       setGitBusyOp(null);
@@ -296,7 +415,7 @@ export function App() {
         notify(res.reason || tr.toasts.snapshotNoChanges, "info");
       }
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     } finally {
       setSnapshotting(false);
       setGitBusyOp(null);
@@ -318,7 +437,7 @@ export function App() {
         notify(res.reason || tr.toasts.snapshotNoChanges, "info");
       }
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
   };
 
@@ -469,7 +588,7 @@ export function App() {
       }
       notify(tr.toasts.configSaved, "success");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
   };
 
@@ -486,9 +605,10 @@ export function App() {
               daemonLaunchAgentLoaded: null,
             },
       );
+      setPermissions((prev) => (prev ? { ...prev, loginItemEnabled: res.enabled } : prev));
       notify(tr.toasts.configSaved, "success");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
   };
 
@@ -503,7 +623,7 @@ export function App() {
         : res.targetPath;
       notify(label, "success");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
   };
 
@@ -515,7 +635,7 @@ export function App() {
         prev.map((h) => (h.harness === harness ? { ...h, enabled } : h)),
       );
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
   };
 
@@ -525,7 +645,75 @@ export function App() {
       setHarnesses(res.harnesses);
       notify(tr.toasts.configSaved, "info");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
+    }
+  };
+
+  const handleScanHarnessesForOnboarding = useCallback(async (): Promise<DetectedHarnessInfo[]> => {
+    try {
+      const res = await humaApi.detectHarnesses();
+      setHarnesses(res.harnesses);
+      return res.harnesses;
+    } catch (err) {
+      notifyError(err);
+      return [];
+    }
+  }, [notifyError]);
+
+  const handleOpenPermissionSettings = useCallback(
+    async (pane: PermissionPane) => {
+      try {
+        const res = await humaApi.openSystemPermissionSettings(pane);
+        if (res.opened) {
+          notify(trRef.current.permissions.openedSettingsToast, "info");
+        } else {
+          notify(res.message || trRef.current.permissions.nonMacSettingsToast, "info");
+        }
+      } catch (err) {
+        notifyError(err);
+      }
+    },
+    [notify, notifyError],
+  );
+
+  const handleCompleteOnboarding = async (options: OnboardingFinishOptions) => {
+    try {
+      await humaApi.completeOnboarding({
+        startDaemon: options.startDaemon,
+        enableAutostart: options.enableAutostart,
+        initIfNeeded: !bootstrap?.initialized,
+      });
+
+      const overrides = Object.entries(options.pendingHarnessOverrides) as Array<
+        [HarnessType, boolean | undefined]
+      >;
+      for (const [harness, enabled] of overrides) {
+        if (typeof enabled === "boolean") {
+          try {
+            await humaApi.setHarnessEnabled(harness, enabled);
+          } catch {
+            // best-effort; user can adjust in Settings › Agents
+          }
+        }
+      }
+
+      setOnboardingOpen(false);
+      setNav(options.destination);
+      await loadAll();
+    } catch (err) {
+      notifyError(err);
+    }
+  };
+
+  const handleReopenOnboarding = async () => {
+    try {
+      await humaApi.resetOnboarding();
+      setBootstrap((prev) => (prev ? { ...prev, onboardingCompleted: false } : prev));
+      setPermissions((prev) => (prev ? { ...prev, onboardingCompleted: false } : prev));
+      setOnboardingOpen(true);
+      void refreshPermissions();
+    } catch (err) {
+      notifyError(err);
     }
   };
 
@@ -534,7 +722,7 @@ export function App() {
       const res = await humaApi.setupAntigravitySkill(uninstall);
       notify(`${res.action}: ${res.skillPath}`, "success");
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     }
   };
 
@@ -609,6 +797,15 @@ export function App() {
   const defaultRemoteName =
     remotes.find((r) => r.isDefault)?.name ?? config?.defaultRemote ?? null;
 
+  const showPermissionBanner = shouldShowPermissionBanner({
+    onboardingOpen,
+    dismissed: permissionBannerDismissed,
+    permissions,
+    runtimePermissionDenied,
+    onPermissionsPage: nav === "settings" && settingsTab === "permissions",
+  });
+  const deniedDirsCount = summarizeDirectoryAudit(permissions?.directories ?? []).denied;
+
   return (
     <div className="app-shell">
       <TitleBar
@@ -643,6 +840,46 @@ export function App() {
         />
 
         <main className="workspace">
+          {showPermissionBanner && (
+            <div className="permission-banner-wrap">
+              <div className="permission-banner" role="status">
+                <div className="permission-banner-copy">
+                  <span className="permission-banner-icon" aria-hidden="true">
+                    <IconAlert size={14} />
+                  </span>
+                  <div style={{ minWidth: 0 }}>
+                    <span className="permission-banner-title">{tr.permissions.bannerTitle}</span>
+                    <span className="permission-banner-desc">
+                      {deniedDirsCount > 0
+                        ? tr.permissions.bannerCountDesc(deniedDirsCount)
+                        : tr.permissions.bannerDesc}
+                    </span>
+                  </div>
+                </div>
+                <div className="permission-banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary chrome"
+                    onClick={() => {
+                      setNav("settings");
+                      setSettingsTab("permissions");
+                    }}
+                  >
+                    {tr.permissions.bannerAction}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn plain chrome"
+                    aria-label={tr.permissions.bannerDismiss}
+                    onClick={() => setPermissionBannerDismissed(true)}
+                  >
+                    <IconX size={11} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {nav === "overview" && (
             <OverviewView
               bootstrap={bootstrap}
@@ -749,6 +986,8 @@ export function App() {
               config={config}
               autostart={autostart}
               harnesses={harnesses}
+              permissions={permissions}
+              checkingPermissions={checkingPermissions}
               updateState={updateState}
               languagePref={languagePref}
               theme={theme}
@@ -762,6 +1001,11 @@ export function App() {
               onToggleHarness={handleToggleHarness}
               onRescanHarnesses={handleRescanHarnesses}
               onSetupAntigravitySkill={handleSetupAntigravitySkill}
+              onRefreshPermissions={async () => {
+                await refreshPermissions();
+              }}
+              onOpenPermissionSettings={handleOpenPermissionSettings}
+              onReopenOnboarding={handleReopenOnboarding}
               onCheckUpdates={handleCheckUpdates}
               onOpenUpdateModal={() => setUpdateModalOpen(true)}
               onCopyText={handleCopyText}
@@ -770,6 +1014,21 @@ export function App() {
           )}
         </main>
       </div>
+
+      <OnboardingModal
+        open={onboardingOpen}
+        bootstrap={bootstrap}
+        permissions={permissions}
+        harnesses={harnesses}
+        locale={locale}
+        tr={tr}
+        onChangeLanguage={(loc) => handleChangeLanguage(loc)}
+        onRefreshPermissions={refreshPermissions}
+        onOpenPermissionSettings={handleOpenPermissionSettings}
+        onScanHarnesses={handleScanHarnessesForOnboarding}
+        onToggleHarness={handleToggleHarness}
+        onFinish={handleCompleteOnboarding}
+      />
 
       <UpdateModal
         open={updateModalOpen}
