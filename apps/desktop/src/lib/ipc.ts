@@ -999,6 +999,13 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
 
     case "upsert_remote": {
       const req = args as unknown as UpsertRemoteRequest;
+      if (req.provider === "git-remote") {
+        throw {
+          code: "INVALID_INPUT",
+          message:
+            "Git repositories are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, WebDAV, rclone, or a Local Folder instead.",
+        };
+      }
       const nowIso = new Date().toISOString();
       const existingIdx = s.remotes.findIndex((r) => r.name === req.name);
       const prev = existingIdx >= 0 ? s.remotes[existingIdx] : null;
@@ -1033,7 +1040,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         accountId: req.accountId || undefined,
         quota: req.quota ?? prev?.quota,
         hasStoredCredentials: hasNewCreds || Boolean(prev?.hasStoredCredentials),
-        hasEncryptionPassphrase: req.provider === "git-remote" ? false : hasEncryption,
+        hasEncryptionPassphrase: hasEncryption,
         isDefault,
         updatedAt: nowIso,
       };

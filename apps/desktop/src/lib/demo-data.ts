@@ -194,16 +194,6 @@ export function createDemoStore(): DemoStore {
       updatedAt: minsAgo(2),
     },
     {
-      name: "github-private",
-      url: "git@github.com:langchou/huma-sessions.git",
-      kind: "git",
-      providerHint: "git-remote",
-      hasStoredCredentials: false,
-      hasEncryptionPassphrase: false,
-      isDefault: false,
-      updatedAt: hoursAgo(14),
-    },
-    {
       name: "icloud-backup",
       url: "~/Library/Mobile Documents/com~apple~CloudDocs/HumaRepo",
       kind: "git",

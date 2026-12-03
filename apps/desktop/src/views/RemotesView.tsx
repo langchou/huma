@@ -7,14 +7,17 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconChevronUp,
+  IconCloudflare,
   IconFolder,
   IconGoogleDrive,
-  IconLayers,
+  IconLocalFolderColor,
   IconLock,
   IconPlus,
-  IconRemotes,
+  IconRclone,
+  IconS3Bucket,
   IconSliders,
   IconSync,
+  IconWebDavNas,
 } from "../components/Icons.tsx";
 import {
   buildGdriveRemoteUrl,
@@ -58,33 +61,41 @@ interface RemotesViewProps {
   onNotify: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-const PROVIDER_ORDER: RemoteProvider[] = [
-  "r2",
-  "cf-r2",
+type WizardProviderCardId =
+  | "cloudflare-r2"
+  | "gdrive"
+  | "s3"
+  | "webdav"
+  | "local-folder"
+  | "rclone";
+
+const WIZARD_PROVIDER_CARDS: readonly WizardProviderCardId[] = [
+  "cloudflare-r2",
   "gdrive",
   "s3",
   "webdav",
-  "git-remote",
   "local-folder",
   "rclone",
 ];
 
-function renderProviderIcon(pid: RemoteProvider) {
+function renderProviderIcon(pid: RemoteProvider | WizardProviderCardId, size = 17) {
   switch (pid) {
-    case "gdrive":
-      return <IconGoogleDrive size={17} />;
+    case "cloudflare-r2":
     case "r2":
     case "cf-r2":
-      return <IconRemotes size={16} />;
+      return <IconCloudflare size={size + 1} />;
+    case "gdrive":
+      return <IconGoogleDrive size={size} />;
     case "s3":
+      return <IconS3Bucket size={size} />;
     case "webdav":
-      return <IconLayers size={15} />;
-    case "git-remote":
-      return <IconBranch size={15} />;
+      return <IconWebDavNas size={size} />;
     case "local-folder":
-      return <IconFolder size={15} />;
+      return <IconLocalFolderColor size={size} />;
     case "rclone":
-      return <IconSliders size={15} />;
+      return <IconRclone size={size} />;
+    case "git-remote":
+      return <IconBranch size={Math.max(12, size - 2)} />;
   }
 }
 
@@ -153,7 +164,7 @@ interface WizardFormState {
 function emptyWizard(): WizardFormState {
   return {
     mode: "add",
-    provider: "r2",
+    provider: "cf-r2",
     name: "",
     bucket: "huma-storage",
     prefix: "",
@@ -499,6 +510,7 @@ export function RemotesView({
   };
 
   const openEditWizard = (remote: ConfiguredRemote) => {
+    if (remote.providerHint === "git-remote") return;
     setForm(wizardFromRemote(remote));
     setWizardError(null);
     setAdvancedGdriveOpen(false);
@@ -748,59 +760,74 @@ export function RemotesView({
                 </button>
               </div>
 
-              {/* Visual Provider Card Grid (Alabaster / Obsidian Bento) */}
+              {/* Visual Provider Card Grid (Symmetrical 3x2 Official Brand Bento) */}
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <span className="field-label">{tr.remotes.providerLabel}</span>
                 <div className="provider-card-grid" role="radiogroup" aria-label={tr.remotes.providerLabel}>
-                  {PROVIDER_ORDER.map((pid) => {
-                    const active = form.provider === pid;
+                  {WIZARD_PROVIDER_CARDS.map((cardId) => {
+                    const active =
+                      cardId === "cloudflare-r2"
+                        ? form.provider === "cf-r2" || form.provider === "r2"
+                        : form.provider === cardId;
                     const freeBadge =
-                      pid === "gdrive"
+                      cardId === "gdrive"
                         ? { label: tr.remotes.providerBadgeGdriveFree, green: true }
-                        : pid === "r2" || pid === "cf-r2"
+                        : cardId === "cloudflare-r2"
                           ? { label: tr.remotes.providerBadgeR2Free, green: false }
                           : null;
+                    const cardLabel =
+                      cardId === "cloudflare-r2"
+                        ? tr.remotes.providerCardR2
+                        : tr.remotes.providers[cardId];
                     return (
                       <button
-                        key={pid}
+                        key={cardId}
                         type="button"
                         role="radio"
                         aria-checked={active}
                         className={`provider-card chrome ${active ? "active" : ""}`}
                         onClick={() => {
                           setWizardError(null);
-                          if (pid === "gdrive") {
+                          if (cardId === "gdrive") {
                             setAdvancedGdriveOpen(false);
                             resetGdriveJsonHelper(false);
                           }
                           setForm((prev) => {
+                            const targetProvider: RemoteProvider =
+                              cardId === "cloudflare-r2"
+                                ? prev.provider === "r2" || prev.provider === "cf-r2"
+                                  ? prev.provider
+                                  : "cf-r2"
+                                : cardId;
                             const isAutoName =
                               prev.mode === "add" &&
                               (!prev.name.trim() ||
                                 prev.name === defaultRemoteNameForProvider(remotes, prev.provider));
                             return {
                               ...prev,
-                              provider: pid,
+                              provider: targetProvider,
                               name: isAutoName
-                                ? defaultRemoteNameForProvider(remotes, pid)
+                                ? defaultRemoteNameForProvider(remotes, targetProvider)
                                 : prev.name,
-                              gdriveAuthMode: pid === "gdrive" ? "oauth" : prev.gdriveAuthMode,
-                              region: pid === "r2" ? "auto" : prev.region || "us-east-1",
+                              gdriveAuthMode:
+                                targetProvider === "gdrive" ? "oauth" : prev.gdriveAuthMode,
+                              region:
+                                targetProvider === "r2" || targetProvider === "cf-r2"
+                                  ? "auto"
+                                  : prev.region || "us-east-1",
                             };
                           });
                         }}
                       >
                         <div className="provider-card-top">
-                          <span className="provider-card-icon">{renderProviderIcon(pid)}</span>
+                          <span className="provider-card-icon">{renderProviderIcon(cardId)}</span>
                           {freeBadge && (
                             <span className={`pill ${freeBadge.green ? "pill-green" : ""}`}>
                               {freeBadge.label}
                             </span>
                           )}
                         </div>
-                        <span className="provider-card-name truncate">
-                          {tr.remotes.providers[pid]}
-                        </span>
+                        <span className="provider-card-name truncate">{cardLabel}</span>
                       </button>
                     );
                   })}
@@ -824,7 +851,7 @@ export function RemotesView({
                       setForm((p) => ({ ...p, name: e.target.value }));
                     }}
                     placeholder="origin"
-                    required={form.provider !== "gdrive"}
+                    required={form.provider !== "gdrive" && form.provider !== "cf-r2"}
                   />
                 </label>
 
@@ -889,7 +916,137 @@ export function RemotesView({
                   </>
                 )}
 
-                {(form.provider === "r2" || form.provider === "cf-r2" || form.provider === "s3") && (
+                {(form.provider === "r2" || form.provider === "cf-r2") && (
+                  <>
+                    <label className="field">
+                      <span className="field-label">{tr.remotes.bucket}</span>
+                      <input
+                        className="input mono"
+                        value={form.bucket}
+                        onChange={(e) => setForm((p) => ({ ...p, bucket: e.target.value }))}
+                        placeholder="huma-storage"
+                        required
+                      />
+                    </label>
+
+                    <div className="span-2 gdrive-controls-row">
+                      <div className="gdrive-control-group">
+                        <span className="field-label">{tr.remotes.authMode}</span>
+                        <div
+                          className="segmented chrome"
+                          role="tablist"
+                          aria-label={tr.remotes.authMode}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={form.provider === "cf-r2"}
+                            className={`seg-btn ${form.provider === "cf-r2" ? "active" : ""}`}
+                            onClick={() => {
+                              setWizardError(null);
+                              setForm((p) => ({ ...p, provider: "cf-r2", region: "auto" }));
+                            }}
+                          >
+                            {tr.remotes.r2ModeOauth}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={form.provider === "r2"}
+                            className={`seg-btn ${form.provider === "r2" ? "active" : ""}`}
+                            onClick={() => {
+                              setWizardError(null);
+                              setForm((p) => ({ ...p, provider: "r2", region: "auto" }));
+                            }}
+                          >
+                            {tr.remotes.r2ModeApiKey}
+                          </button>
+                        </div>
+                      </div>
+
+                      <code className="mono gdrive-url-code selectable">
+                        {buildRemoteUrl(form)}
+                      </code>
+                    </div>
+
+                    {form.provider === "cf-r2" ? (
+                      <>
+                        <label className="field span-2">
+                          <span className="field-label">{tr.remotes.prefix}</span>
+                          <input
+                            className="input mono"
+                            value={form.prefix}
+                            onChange={(e) => setForm((p) => ({ ...p, prefix: e.target.value }))}
+                            placeholder="main"
+                          />
+                        </label>
+                        {tools && !tools.wrangler ? (
+                          <div className="span-2 notice-box notice-amber">
+                            <IconAlert size={14} />
+                            <span>{tr.remotes.oauthMissingWrangler}</span>
+                          </div>
+                        ) : (
+                          <div className="span-2 gdrive-status-hint">
+                            <IconCloudflare size={15} />
+                            <span>{tr.remotes.oauthHint}</span>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <label className="field">
+                          <span className="field-label">{tr.remotes.prefix}</span>
+                          <input
+                            className="input mono"
+                            value={form.prefix}
+                            onChange={(e) => setForm((p) => ({ ...p, prefix: e.target.value }))}
+                            placeholder="main"
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">{tr.remotes.accountId}</span>
+                          <input
+                            className="input mono"
+                            value={form.accountId}
+                            onChange={(e) => setForm((p) => ({ ...p, accountId: e.target.value }))}
+                            placeholder="32-char Cloudflare Account ID"
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">{tr.remotes.accessKey}</span>
+                          <input
+                            className="input mono"
+                            value={form.accessKeyId}
+                            onChange={(e) =>
+                              setForm((p) => ({ ...p, accessKeyId: e.target.value }))
+                            }
+                            placeholder={
+                              form.mode === "edit" ? tr.remotes.keepSecretPlaceholder : ""
+                            }
+                          />
+                        </label>
+                        <label className="field">
+                          <span className="field-label">{tr.remotes.secretKey}</span>
+                          <input
+                            type="password"
+                            className="input mono"
+                            value={form.secretAccessKey}
+                            onChange={(e) =>
+                              setForm((p) => ({ ...p, secretAccessKey: e.target.value }))
+                            }
+                            placeholder={
+                              form.mode === "edit"
+                                ? tr.remotes.keepSecretPlaceholder
+                                : "••••••••••••••••"
+                            }
+                          />
+                        </label>
+                      </>
+                    )}
+                  </>
+                )}
+
+                {form.provider === "s3" && (
                   <>
                     <label className="field">
                       <span className="field-label">{tr.remotes.bucket}</span>
@@ -910,46 +1067,6 @@ export function RemotesView({
                         placeholder="main"
                       />
                     </label>
-                  </>
-                )}
-
-                {form.provider === "r2" && (
-                  <>
-                    <label className="field">
-                      <span className="field-label">{tr.remotes.accountId}</span>
-                      <input
-                        className="input mono"
-                        value={form.accountId}
-                        onChange={(e) => setForm((p) => ({ ...p, accountId: e.target.value }))}
-                        placeholder="32-char Cloudflare Account ID"
-                      />
-                    </label>
-                    <label className="field">
-                      <span className="field-label">{tr.remotes.accessKey}</span>
-                      <input
-                        className="input mono"
-                        value={form.accessKeyId}
-                        onChange={(e) => setForm((p) => ({ ...p, accessKeyId: e.target.value }))}
-                        placeholder={form.mode === "edit" ? tr.remotes.keepSecretPlaceholder : ""}
-                      />
-                    </label>
-                    <label className="field">
-                      <span className="field-label">{tr.remotes.secretKey}</span>
-                      <input
-                        type="password"
-                        className="input mono"
-                        value={form.secretAccessKey}
-                        onChange={(e) =>
-                          setForm((p) => ({ ...p, secretAccessKey: e.target.value }))
-                        }
-                        placeholder={form.mode === "edit" ? tr.remotes.keepSecretPlaceholder : "••••••••••••••••"}
-                      />
-                    </label>
-                  </>
-                )}
-
-                {form.provider === "s3" && (
-                  <>
                     <label className="field">
                       <span className="field-label">{tr.remotes.endpoint}</span>
                       <input
@@ -1065,27 +1182,6 @@ export function RemotesView({
                   </>
                 )}
 
-                {form.provider === "git-remote" && (
-                  <>
-                    <label className="field span-2">
-                      <span className="field-label">{tr.remotes.gitUrl}</span>
-                      <input
-                        className="input mono"
-                        value={form.gitUrl}
-                        onChange={(e) => setForm((p) => ({ ...p, gitUrl: e.target.value }))}
-                        placeholder="git@github.com:org/huma-sessions.git"
-                        required
-                      />
-                    </label>
-                    <div
-                      className="span-2"
-                      style={{ fontSize: 11.5, color: "var(--muted)" }}
-                    >
-                      {tr.remotes.gitE2eeNote}
-                    </div>
-                  </>
-                )}
-
                 {form.provider === "local-folder" && (
                   <div className="field span-2">
                     <span className="field-label">{tr.remotes.localPath}</span>
@@ -1143,32 +1239,7 @@ export function RemotesView({
                   </>
                 )}
 
-                {form.provider === "cf-r2" && (
-                  <div className="span-2">
-                    {tools && !tools.wrangler ? (
-                      <div className="notice-box notice-amber">
-                        <IconAlert size={14} />
-                        <span>{tr.remotes.oauthMissingWrangler}</span>
-                      </div>
-                    ) : (
-                      <div
-                        style={{
-                          padding: "9px 12px",
-                          borderRadius: 8,
-                          background: "var(--bg)",
-                          border: "1px solid var(--line)",
-                          fontSize: 12,
-                          color: "var(--muted)",
-                        }}
-                      >
-                        {tr.remotes.oauthHint}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {form.provider !== "git-remote" && (
-                  <label className="field span-2">
+                <label className="field span-2">
                     <span className="field-label">
                       <IconLock size={11} />
                       <span>{tr.remotes.e2eeLabel}</span>
@@ -1201,7 +1272,6 @@ export function RemotesView({
                         </label>
                       )}
                   </label>
-                )}
 
                 {form.mode === "add" && (form.provider === "r2" || form.provider === "cf-r2") && (
                   <div className="field span-2 wizard-quota-opt">
@@ -1594,7 +1664,10 @@ export function RemotesView({
                         <span>{tr.remotes.gdriveOauthAction}</span>
                       </>
                     ) : form.provider === "cf-r2" && form.mode === "add" ? (
-                      tr.remotes.oauthAction
+                      <>
+                        <IconCloudflare size={15} />
+                        <span>{tr.remotes.oauthAction}</span>
+                      </>
                     ) : (
                       tr.remotes.wizardSave
                     )}
@@ -1676,7 +1749,7 @@ export function RemotesView({
                       <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 600 }}>{r.name}</span>
                         <span className="tag-chip">
-                          {gdriveRemote && <IconGoogleDrive size={13} />}
+                          {renderProviderIcon(gdriveRemote ? "gdrive" : r.providerHint, 13)}
                           <span>{tr.remotes.providers[r.providerHint] ?? r.kind}</span>
                         </span>
                         {r.isDefault && (
@@ -1747,14 +1820,16 @@ export function RemotesView({
                       >
                         {tr.remotes.syncThis}
                       </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm chrome"
-                        onClick={() => openEditWizard(r)}
-                        disabled={busyRemote === r.name}
-                      >
-                        {tr.remotes.edit}
-                      </button>
+                      {r.providerHint !== "git-remote" && (
+                        <button
+                          type="button"
+                          className="btn btn-sm chrome"
+                          onClick={() => openEditWizard(r)}
+                          disabled={busyRemote === r.name}
+                        >
+                          {tr.remotes.edit}
+                        </button>
+                      )}
                       {(r.hasStoredCredentials || r.hasEncryptionPassphrase) && (
                         <button
                           type="button"

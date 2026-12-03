@@ -426,3 +426,161 @@ export function IconGoogleDrive({ size = 16, ...rest }: IconProps) {
     </svg>
   );
 }
+
+/**
+ * Official two-tone Cloudflare cloud brand mark (#F38020 primary cloud + #FAAE40 right lobe).
+ */
+export function IconCloudflare({ size = 18, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <path
+        d="M16.58 17.5H4.15a2.65 2.65 0 0 1-.42-5.27 4.78 4.78 0 0 1 9.25-2.07 3.45 3.45 0 0 1 3.74 2.13c.08.22.02.47-.16.62l-.18.14a2.24 2.24 0 0 1 .2 4.45Z"
+        fill="#F38020"
+      />
+      <path
+        d="M17.28 11.42a2.62 2.62 0 0 1 2.52 1.72h.56a2.18 2.18 0 0 1 0 4.36h-2.98a.35.35 0 0 1-.33-.46c.35-1.08.28-2.36-.34-3.42a2.2 2.2 0 0 1 .57-2.2Z"
+        fill="#FAAE40"
+      />
+    </svg>
+  );
+}
+
+/**
+ * Authentic multi-tone S3 object-storage bucket mark (#E25A3C body + #F08A5D rim).
+ */
+export function IconS3Bucket({ size = 17, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <path
+        d="M7.5 6.8a4.5 4.5 0 0 1 9 0"
+        stroke="#C94429"
+        strokeWidth="1.7"
+        strokeLinecap="round"
+      />
+      <path
+        d="M5 8.1h14l-1.35 10.65a2.2 2.2 0 0 1-2.18 1.92H8.53a2.2 2.2 0 0 1-2.18-1.92L5 8.1Z"
+        fill="#E25A3C"
+      />
+      <path
+        d="M12 8.1h7l-1.35 10.65a2.2 2.2 0 0 1-2.18 1.92H12V8.1Z"
+        fill="#C94429"
+        fillOpacity="0.42"
+      />
+      <ellipse cx="12" cy="8.1" rx="7" ry="2.25" fill="#F08A5D" />
+      <ellipse cx="12" cy="8.1" rx="4.7" ry="1.15" fill="#C94429" fillOpacity="0.45" />
+    </svg>
+  );
+}
+
+/**
+ * Multi-tone WebDAV / NAS network storage enclosure mark (#0284C7 / #38BDF8).
+ */
+export function IconWebDavNas({ size = 17, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <rect x="3.5" y="4" width="17" height="6.8" rx="2.1" fill="#38BDF8" />
+      <rect x="3.5" y="13.2" width="17" height="6.8" rx="2.1" fill="#0284C7" />
+      <circle cx="7.1" cy="7.4" r="1.05" fill="#FFFFFF" />
+      <rect x="10.2" y="6.6" width="7.2" height="1.6" rx="0.8" fill="#E0F2FE" fillOpacity="0.9" />
+      <circle cx="7.1" cy="16.6" r="1.05" fill="#7DD3FC" />
+      <rect x="10.2" y="15.8" width="7.2" height="1.6" rx="0.8" fill="#BAE6FD" fillOpacity="0.75" />
+    </svg>
+  );
+}
+
+/**
+ * macOS Finder-inspired multi-tone blue local folder mark (#2997EE / #38A3F1 / #64BFFC).
+ */
+export function IconLocalFolderColor({ size = 17, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <path
+        d="M3.2 7.2A2.2 2.2 0 0 1 5.4 5h4.05c.56 0 1.09.24 1.46.66l1.14 1.29c.23.26.56.41.9.41h5.65a2.2 2.2 0 0 1 2.2 2.2v1.6H3.2V7.2Z"
+        fill="#2997EE"
+      />
+      <rect x="2.6" y="8.6" width="18.8" height="11.1" rx="2.3" fill="#38A3F1" />
+      <path
+        d="M4.9 8.6h14.2a2.3 2.3 0 0 1 2.3 2.3v.45H2.6v-.45a2.3 2.3 0 0 1 2.3-2.3Z"
+        fill="#64BFFC"
+      />
+    </svg>
+  );
+}
+
+/**
+ * Official rclone dual-tone swirling arrows mark (#38BDF8 cyan + #2563EB royal blue).
+ */
+export function IconRclone({ size = 17, ...rest }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <path
+        d="M18.6 8.3A7.2 7.2 0 0 0 6.2 7.6L4.6 9.2"
+        stroke="#38BDF8"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M15.4 9.1h4.1V5"
+        stroke="#38BDF8"
+        strokeWidth="2.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M5.4 15.7a7.2 7.2 0 0 0 12.4.7l1.6-1.6"
+        stroke="#2563EB"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8.6 14.9H4.5V19"
+        stroke="#2563EB"
+        strokeWidth="2.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}

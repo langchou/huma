@@ -113,7 +113,7 @@ export function isGdriveRemote(
     remote.providerHint === "gdrive" ||
     remote.kind === "gdrive" ||
     /^gdrive:\/\//i.test(remote.url) ||
-    /^rclone:\/\/huma-gdrive(?:\/|$)/i.test(remote.url) ||
+    /^rclone:\/\/huma-gdrive(?:[:/]|$)/i.test(remote.url) ||
     remote.quota?.preset === "gdrive-free"
   );
 }

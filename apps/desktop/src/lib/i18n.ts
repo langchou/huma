@@ -440,13 +440,13 @@ export const TRANSLATIONS = {
       clearEncryptionLabel: "清除已保存的加密口令",
       setAsDefaultCheck: "设为默认上传目的地",
       oauthHint: "通过本地 wrangler 一键打开浏览器授权 Cloudflare 账号，无需手动创建 API Token。",
-      oauthMissingWrangler: "未检测到 wrangler / bunx / npx，请先安装或改用上方「Cloudflare R2 (API Key)」预设。",
+      oauthMissingWrangler: "未检测到 wrangler / bunx / npx，请先安装或切换至上方「API Key」认证模式。",
       oauthAction: "打开浏览器授权并挂载",
       rcloneMissing: "未检测到 rclone 命令，请先安装并配置 rclone。",
       localInitHint: "若所选目录尚无 Git 仓库，Huma 将自动执行 git init --bare 初始化。",
-      gitE2eeNote: "标准 Git 协议推送不启用对象包加密；如需端到端加密，推荐使用 Cloudflare R2、Google Drive、S3、WebDAV 或本地目录。",
+      gitE2eeNote: "标准 Git 协议推送不启用对象包加密；推荐使用 Cloudflare R2、Google Drive、S3、WebDAV、rclone 或本地目录。",
       emptyTitle: "尚未挂载任何上传目的地",
-      emptyDesc: "点击右上角「挂载新上游」，选择 Cloudflare R2、Google Drive、S3、WebDAV、Git 仓库或本地网盘目录即可开启跨设备同步。",
+      emptyDesc: "点击右上角「挂载新上游」，选择 Cloudflare R2、Google Drive、S3、WebDAV、rclone 或本地目录即可开启跨设备同步。",
       keepSecretPlaceholder: "留空保持现有凭据不变",
       wizardR2FreeCapCheck: "限制在 R2 免费额度内 (9.5 GB) 并启用自动 Rotate",
       wizardR2FreeCapHint:
@@ -454,6 +454,9 @@ export const TRANSLATIONS = {
       wizardGdriveFreeCapCheck: "限制在 Google Drive 15 GB 免费额度内 (14 GB 安全上限，自动 Rotate)",
       wizardGdriveFreeCapHint:
         "Google 账号包含 15 GB 免费云空间，默认预留 1 GB 缓冲并在超额前自动压缩增量包与清理孤立文件。",
+      providerCardR2: "Cloudflare R2",
+      r2ModeOauth: "浏览器 OAuth 登录",
+      r2ModeApiKey: "API Key",
       providerBadgeR2Free: "10 GB 免费",
       providerBadgeGdriveFree: "15 GB 免费",
       gdriveModeOauth: "自定义 OAuth 应用",
@@ -652,7 +655,7 @@ export const TRANSLATIONS = {
       uninstallPurgeDataLabel: "同时删除本地会话仓库与凭据 (~/.huma/)",
       uninstallPurgeDataSafeHint: "默认不勾选，将保留 ~/.huma/ 本地会话历史与凭据，重装后可直接恢复。",
       uninstallPurgeDataWarning:
-        "勾选后将永久删除 ~/.huma/ 中尚未上传的本地会话历史、Git 提交记录与 credentials.json 凭据文件；已同步至远端云存储（R2、Google Drive、S3、Git 等）的备份不受影响。",
+        "勾选后将永久删除 ~/.huma/ 中尚未上传的本地会话历史、Git 提交记录与 credentials.json 凭据文件；已同步至远端云存储（R2、Google Drive、S3、WebDAV 等）的备份不受影响。",
       uninstallPreviewHeading: "将要清理的项目",
       uninstallLocalDataBadge: (size: string) => `本地仓库 ${size}`,
       uninstallLoadingPreview: "正在计算待清理项目…",
@@ -1129,15 +1132,15 @@ export const TRANSLATIONS = {
       setAsDefaultCheck: "Set as default upload destination",
       oauthHint: "Opens Cloudflare OAuth via local wrangler without creating API tokens manually.",
       oauthMissingWrangler:
-        "wrangler / bunx / npx was not detected. Install wrangler or use the Cloudflare R2 (API Key) preset.",
+        "wrangler / bunx / npx was not detected. Install wrangler or switch to API Key mode above.",
       oauthAction: "Authorize in Browser & Mount",
       rcloneMissing: "rclone binary was not detected in PATH.",
       localInitHint: "Automatically initializes a bare Git repo if the chosen directory is empty.",
       gitE2eeNote:
-        "Standard Git remotes use native Git transport without object-bundle E2EE. Use R2, Google Drive, S3, WebDAV, or Local Folder for E2EE.",
+        "Standard Git remotes are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, WebDAV, rclone, or a Local Folder instead.",
       emptyTitle: "No upload destinations configured",
       emptyDesc:
-        "Click Mount Destination to configure Cloudflare R2, Google Drive, S3, WebDAV, Git Remote, Local Folder, or rclone.",
+        "Click Mount Destination to configure Cloudflare R2, Google Drive, S3, WebDAV, rclone, or a Local Folder.",
       keepSecretPlaceholder: "Leave empty to keep stored credentials",
       wizardR2FreeCapCheck: "Stay within R2 Free Tier (9.5 GB) with auto-Rotate",
       wizardR2FreeCapHint:
@@ -1145,6 +1148,9 @@ export const TRANSLATIONS = {
       wizardGdriveFreeCapCheck: "Cap within Google Drive 15 GB free tier (14 GB safe cap, auto-rotate)",
       wizardGdriveFreeCapHint:
         "Google accounts include 15 GB free storage. Leaves 1 GB headroom and auto-compacts superseded bundles & orphan blobs before hitting the cap.",
+      providerCardR2: "Cloudflare R2",
+      r2ModeOauth: "Browser OAuth",
+      r2ModeApiKey: "API Key",
       providerBadgeR2Free: "10 GB Free",
       providerBadgeGdriveFree: "15 GB Free",
       gdriveModeOauth: "Custom OAuth App",
@@ -1351,7 +1357,7 @@ export const TRANSLATIONS = {
       uninstallPurgeDataSafeHint:
         "Unchecked by default — preserves ~/.huma/ history and credentials so reinstalling resumes seamlessly.",
       uninstallPurgeDataWarning:
-        "Permanently deletes local unsynced session history, Git commits, and credentials.json under ~/.huma/. Backups already synced to cloud remotes (R2, Google Drive, S3, Git) remain safe.",
+        "Permanently deletes local unsynced session history, Git commits, and credentials.json under ~/.huma/. Backups already synced to cloud remotes (R2, Google Drive, S3, WebDAV, etc.) remain safe.",
       uninstallPreviewHeading: "Items to be removed",
       uninstallLocalDataBadge: (size: string) => `Local data ${size}`,
       uninstallLoadingPreview: "Preparing uninstall plan…",

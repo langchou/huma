@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { shortenHomePath, splitOverviewAgents } from "../agent-icons-data.ts";
+import { parseGdriveRemoteUrl } from "../gdrive.ts";
 import { formatIpcError, humaApi } from "../ipc.ts";
 import { isGdriveRemote } from "../quota-helpers.ts";
 import type { DetectedHarnessInfo, HarnessType } from "../types.ts";
@@ -183,12 +184,19 @@ describe("formatIpcError deduplication", () => {
 });
 
 describe("v0.3.4 rclone Google Drive detection and resourceProfile config", () => {
-  test("recognizes 1-click rclone://huma-gdrive remotes as Google Drive", () => {
+  test("recognizes 1-click rclone://huma-gdrive remotes as Google Drive and round-trips edit URL parsing", () => {
     expect(
       isGdriveRemote({
         kind: "rclone",
         providerHint: "rclone",
         url: "rclone://huma-gdrive/HumaSync",
+      }),
+    ).toBe(true);
+    expect(
+      isGdriveRemote({
+        kind: "rclone",
+        providerHint: "rclone",
+        url: "rclone://huma-gdrive:HumaSync",
       }),
     ).toBe(true);
     expect(
@@ -206,6 +214,24 @@ describe("v0.3.4 rclone Google Drive detection and resourceProfile config", () =
         url: "rclone://dropbox/Huma",
       }),
     ).toBe(false);
+
+    // Regression for auditor-034 P1 #2: editing a 1-click rclone://huma-gdrive remote
+    expect(parseGdriveRemoteUrl("rclone://huma-gdrive/HumaSync")).toEqual({
+      appData: false,
+      folder: "HumaSync",
+    });
+    expect(parseGdriveRemoteUrl("rclone://huma-gdrive:Backups/Huma")).toEqual({
+      appData: false,
+      folder: "Backups/Huma",
+    });
+    expect(parseGdriveRemoteUrl("rclone://huma-gdrive")).toEqual({
+      appData: false,
+      folder: "HumaSync",
+    });
+    expect(parseGdriveRemoteUrl("rclone://huma-gdrive/appDataFolder/vault")).toEqual({
+      appData: true,
+      folder: "vault",
+    });
   });
 
   test("persists resourceProfile updates via updateConfig IPC", async () => {
@@ -275,5 +301,26 @@ describe("uninstall preview & execute IPC mocks", () => {
     await humaApi.daemonStart();
     await humaApi.setAppAutostart(true);
     await humaApi.installBundledCli();
+  });
+
+  test("rejects git-remote in upsertRemote while keeping local-folder supported", async () => {
+    await expect(
+      humaApi.upsertRemote({
+        name: "bad-git",
+        mode: "add",
+        provider: "git-remote",
+        url: "git@github.com:user/huma-sessions.git",
+      }),
+    ).rejects.toThrow();
+
+    const local = await humaApi.upsertRemote({
+      name: "tmp-local-folder",
+      mode: "add",
+      provider: "local-folder",
+      url: "/tmp/huma-local-sync",
+      initLocalBareRepo: true,
+    });
+    expect(local.providerHint).toBe("local-folder");
+    await humaApi.removeRemote("tmp-local-folder");
   });
 });
