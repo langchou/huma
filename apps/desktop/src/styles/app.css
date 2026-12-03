@@ -621,6 +621,42 @@ a:focus-visible {
   flex-shrink: 0;
 }
 
+/* Inverted Huma App Logo Tiles (Pure White Squircle + Pure Black Huma Bird) */
+.huma-brand-tile {
+  background: #ffffff;
+  color: #111216;
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.huma-brand-tile-sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+}
+
+.huma-brand-tile-lg {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+
+:root[data-theme="dark"] .huma-brand-tile {
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .huma-brand-tile,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .huma-brand-tile {
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42), 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  }
+}
+
 .section-bar {
   display: flex;
   align-items: baseline;
@@ -1974,12 +2010,13 @@ a:focus-visible {
   width: 42px;
   height: 42px;
   border-radius: 10px;
-  background: var(--pill);
-  border: 1px solid var(--line);
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.1);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--mark);
+  color: #111216;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
   flex-shrink: 0;
 }
 

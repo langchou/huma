@@ -210,8 +210,8 @@ export function OnboardingModal({
           {step === 1 && (
             <div className="onboarding-step-content">
               <div className="onboarding-hero">
-                <div className="onboarding-mark">
-                  <HumaBirdMark size={24} />
+                <div className="onboarding-mark huma-brand-tile" aria-hidden="true">
+                  <HumaBirdMark size={26} />
                 </div>
                 <div style={{ minWidth: 0 }}>
                   <h2 id="huma-onboarding-title" className="onboarding-title">

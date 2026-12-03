@@ -754,7 +754,9 @@ export function SettingsView({
                               aria-hidden="true"
                             >
                               {iconTarget === "huma" ? (
-                                <HumaBirdMark size={15} />
+                                <span className="huma-brand-tile huma-brand-tile-sm" aria-hidden="true">
+                                  <HumaBirdMark size={13} />
+                                </span>
                               ) : iconTarget ? (
                                 <AgentIcon harness={iconTarget} variant="bare" size={15} />
                               ) : (
@@ -871,19 +873,8 @@ export function SettingsView({
           <div className="list">
             <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <div
-                  style={{
-                    width: 40,
-                    height: 40,
-                    borderRadius: 10,
-                    background: "var(--pill)",
-                    border: "1px solid var(--line)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <HumaBirdMark size={22} />
+                <div className="huma-brand-tile huma-brand-tile-lg" aria-hidden="true">
+                  <HumaBirdMark size={24} />
                 </div>
                 <div>
                   <div style={{ fontSize: 14, fontWeight: 600 }}>
