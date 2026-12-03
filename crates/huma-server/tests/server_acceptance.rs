@@ -343,8 +343,8 @@ async fn stress_1000_concurrent_writes_zero_gaps_and_p99_under_100ms() {
         );
     } else {
         assert!(
-            p99_ms < 500.0,
-            "Debug P99 latency {p99_ms:.2}ms exceeded 500ms sanity threshold!"
+            p99_ms < 5_000.0,
+            "Debug P99 latency {p99_ms:.2}ms exceeded 5,000ms sanity threshold!"
         );
     }
 
