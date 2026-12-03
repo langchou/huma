@@ -5,12 +5,13 @@ use crate::cli::{
 use crate::config::{
     apply_harness_overrides, detect_harnesses as detect_harnesses_sync, load_config,
     load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
-    resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
+    read_resource_profile, resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
     set_language as set_language_sync, update_config as update_config_sync,
 };
 use crate::daemon::{
-    check_macos_daemon_launch_agent, get_daemon_status_sync, pause_daemon, read_daemon_logs_sync,
-    resume_daemon, start_daemon, stop_daemon, sync_now_daemon,
+    apply_daemon_qos_for_pid, check_macos_daemon_launch_agent, get_daemon_status_sync,
+    pause_daemon, read_daemon_logs_sync, resume_daemon, start_daemon, stop_daemon,
+    sync_now_daemon,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::git;
@@ -23,6 +24,7 @@ use crate::sessions;
 use crate::tray::{
     emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
 };
+use crate::uninstall;
 use crate::types::{
     AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
     CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
@@ -31,12 +33,12 @@ use crate::types::{
     GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
     InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
     MountCloudflareOauthResponse, MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse,
-    NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
-    PermissionPane, PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy,
-    RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
-    SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
-    SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse,
-    VerifyRemoteResponse,
+    NavigateEvent, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
+    PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport,
+    RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse, SessionDetailResponse,
+    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
+    StatusResponse, ToolAvailabilityResponse, UninstallExecuteResponse, UninstallOptions,
+    UninstallPreviewResponse, UpdateLaunchResponse, VerifyRemoteResponse,
 };
 use crate::AppState;
 use serde_json::{json, Value};
@@ -165,22 +167,7 @@ pub async fn init_huma(
     })
 }
 
-#[tauri::command]
-pub async fn get_status(
-    state: State<'_, AppState>,
-    include_live: Option<bool>,
-) -> IpcResult<StatusResponse> {
-    if !state.paths.is_initialized() {
-        return Err(IpcError::not_initialized(
-            &state.paths.home.to_string_lossy(),
-        ));
-    }
-    let mut args = vec!["status".to_string(), "--all".to_string()];
-    if include_live == Some(false) {
-        args.push("--no-live".to_string());
-    }
-
-    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
+pub fn status_response_from_value(paths: &crate::paths::HumaPaths, val: &Value) -> StatusResponse {
     let pending_files_count = val
         .get("pending")
         .and_then(|p| p.get("totalFiles"))
@@ -192,12 +179,12 @@ pub async fn get_status(
         .map(|a| a.len() as u64)
         .unwrap_or(0);
 
-    Ok(StatusResponse {
+    StatusResponse {
         huma_home: val
             .get("humaHome")
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .unwrap_or_else(|| state.paths.home.to_string_lossy().into_owned()),
+            .unwrap_or_else(|| paths.home.to_string_lossy().into_owned()),
         device_id: val
             .get("deviceId")
             .and_then(Value::as_str)
@@ -221,19 +208,45 @@ pub async fn get_status(
             .unwrap_or(true),
         total_projects: val
             .get("totalProjects")
+            .or_else(|| val.get("projectsCount"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         total_sessions: val
             .get("totalSessions")
+            .or_else(|| val.get("sessionsCount"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         pending_files_count,
         detected_harnesses: val
             .get("detectedHarnesses")
+            .or_else(|| val.get("harnesses"))
             .cloned()
             .unwrap_or_else(|| json!({})),
         live_sessions_count,
-    })
+    }
+}
+
+#[tauri::command]
+pub async fn get_status(
+    state: State<'_, AppState>,
+    include_live: Option<bool>,
+) -> IpcResult<StatusResponse> {
+    if !state.paths.is_initialized() {
+        return Err(IpcError::not_initialized(
+            &state.paths.home.to_string_lossy(),
+        ));
+    }
+    if include_live == Some(false) {
+        let paths = state.paths.clone();
+        let val = tokio::task::spawn_blocking(move || sessions::get_status_repo_fast_sync(&paths))
+            .await
+            .map_err(|e| IpcError::internal(format!("Fast get_status task failed: {e}")))??;
+        return Ok(status_response_from_value(&state.paths, &val));
+    }
+
+    let args = vec!["status".to_string(), "--all".to_string()];
+    let val = run_huma_json(state.paths.clone(), state.resource_dir.clone(), args).await?;
+    Ok(status_response_from_value(&state.paths, &val))
 }
 
 #[tauri::command]
@@ -252,10 +265,23 @@ pub async fn update_config(
     if let Some(close_to_tray) = patch.close_to_tray {
         state.close_to_tray.store(close_to_tray, Ordering::SeqCst);
     }
+    let updated_profile = patch.resource_profile.is_some();
     let paths = state.paths.clone();
-    tokio::task::spawn_blocking(move || update_config_sync(&paths, &patch))
-        .await
-        .map_err(|e| IpcError::internal(format!("Config update task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let result = update_config_sync(&paths, &patch)?;
+        if updated_profile {
+            let status = get_daemon_status_sync(&paths);
+            if status.running {
+                if let Some(pid) = status.pid {
+                    let profile = read_resource_profile(&paths);
+                    apply_daemon_qos_for_pid(pid, profile, true);
+                }
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("Config update task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -1439,4 +1465,67 @@ pub async fn reset_onboarding(
     Ok(ResetOnboardingResponse {
         onboarding_completed: prefs.onboarding_completed,
     })
+}
+
+// ---------------------------------------------------------------------------
+// 3.9 Desktop Self-Uninstall
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn preview_uninstall(
+    state: State<'_, AppState>,
+    options: Option<UninstallOptions>,
+) -> IpcResult<UninstallPreviewResponse> {
+    let paths = state.paths.clone();
+    let opts = options.unwrap_or_default();
+    tokio::task::spawn_blocking(move || uninstall::preview_uninstall_sync(&paths, &opts))
+        .await
+        .map_err(|e| IpcError::internal(format!("preview_uninstall task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn execute_uninstall(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    options: Option<UninstallOptions>,
+) -> IpcResult<UninstallExecuteResponse> {
+    let opts = options.unwrap_or_default();
+    let user_home = crate::paths::user_home_dir();
+
+    // Validate purge_data safety BEFORE stopping daemon or modifying autostart
+    if opts.purge_data {
+        uninstall::validate_huma_home_purge_target(&state.paths.home, &user_home)?;
+    }
+
+    let daemon_was_running = stop_daemon(&state.paths, state.resource_dir.clone(), true)
+        .await
+        .map(|r| r.was_running)
+        .unwrap_or(false);
+
+    let _ = app.autolaunch().disable();
+
+    let paths = state.paths.clone();
+    let current_exe = std::env::current_exe().ok();
+    let res = tokio::task::spawn_blocking(move || {
+        uninstall::execute_uninstall_files_sync(
+            &paths,
+            &user_home,
+            current_exe.as_deref(),
+            true,
+            &opts,
+            daemon_was_running,
+            true,
+        )
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("execute_uninstall task failed: {e}")))??;
+
+    state.explicit_quit.store(true, Ordering::SeqCst);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        app_clone.exit(0);
+    });
+
+    Ok(res)
 }

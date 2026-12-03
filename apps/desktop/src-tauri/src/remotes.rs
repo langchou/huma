@@ -26,6 +26,18 @@ pub const GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS: u64 = 240;
 
 pub type UpsertRemoteParams = UpsertRemoteInput;
 
+fn is_rclone_gdrive_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.len() < "rclone://".len()
+        || !trimmed[.."rclone://".len()].eq_ignore_ascii_case("rclone://")
+    {
+        return false;
+    }
+    let rest = &trimmed["rclone://".len()..];
+    let remote_name = rest.split(['/', ':']).next().unwrap_or("").trim();
+    remote_name.eq_ignore_ascii_case("huma-gdrive")
+}
+
 pub fn infer_provider_hint(kind: &str, url: &str, account_id: Option<&str>) -> String {
     match kind {
         "cf-r2" => "cf-r2".to_string(),
@@ -38,7 +50,13 @@ pub fn infer_provider_hint(kind: &str, url: &str, account_id: Option<&str>) -> S
             }
         }
         "webdav" => "webdav".to_string(),
-        "rclone" => "rclone".to_string(),
+        "rclone" => {
+            if is_rclone_gdrive_url(url) {
+                "gdrive".to_string()
+            } else {
+                "rclone".to_string()
+            }
+        }
         "git" => {
             if url.starts_with("file://")
                 || url.starts_with('/')
@@ -87,7 +105,15 @@ fn build_configured_remote(
         .get("quota")
         .and_then(|v| serde_json::from_value::<RemoteQuotaPolicy>(v.clone()).ok());
 
-    let provider_hint = infer_provider_hint(&kind, &url, account_id.as_deref());
+    let mut provider_hint = infer_provider_hint(&kind, &url, account_id.as_deref());
+    if kind == "rclone"
+        && quota
+            .as_ref()
+            .and_then(|q| q.preset.as_deref())
+            == Some("gdrive-free")
+    {
+        provider_hint = "gdrive".to_string();
+    }
 
     Some(ConfiguredRemote {
         name: name.to_string(),
@@ -130,6 +156,18 @@ pub fn list_remotes_sync(paths: &HumaPaths) -> IpcResult<ListRemotesResponse> {
         default_remote,
         remotes,
     })
+}
+
+const GIT_REMOTE_UNSUPPORTED_MSG: &str =
+    "Git repositories are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, WebDAV, rclone, or a local synced folder instead.";
+
+fn looks_like_remote_git_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+        || lower.starts_with("git@")
 }
 
 /// Normalizes and sanitizes the remote URL for the chosen provider preset, stripping any inline credentials.
@@ -207,6 +245,9 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
             }
         }
         "local-folder" => {
+            if looks_like_remote_git_url(trimmed) {
+                return Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG));
+            }
             let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
             if stripped.starts_with('-') {
                 return Err(IpcError::invalid_input(
@@ -216,17 +257,15 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
             let expanded = expand_tilde(stripped);
             Ok(expanded.to_string_lossy().into_owned())
         }
-        "git-remote" => {
-            if trimmed.starts_with('-') {
-                return Err(IpcError::invalid_input(
-                    "Git remote URL cannot start with '-'.",
-                ));
+        "git-remote" | "git" => Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG)),
+        other => {
+            if looks_like_remote_git_url(trimmed) {
+                return Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG));
             }
-            Ok(trimmed.to_string())
+            Err(IpcError::invalid_input(format!(
+                "Unsupported remote provider preset: \"{other}\""
+            )))
         }
-        other => Err(IpcError::invalid_input(format!(
-            "Unsupported remote provider preset: \"{other}\""
-        ))),
     }
 }
 
@@ -314,7 +353,8 @@ fn provider_to_remote_kind(provider: &str) -> IpcResult<&'static str> {
         "r2" | "s3" => Ok("s3"),
         "webdav" => Ok("webdav"),
         "rclone" => Ok("rclone"),
-        "local-folder" | "git-remote" => Ok("git"),
+        "local-folder" => Ok("git"),
+        "git-remote" | "git" => Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG)),
         other => Err(IpcError::invalid_input(format!(
             "Unsupported remote provider preset: \"{other}\""
         ))),
@@ -1076,20 +1116,23 @@ pub fn build_mount_google_drive_command(
     };
 
     let client_id = match input.client_id.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            if raw.chars().any(char::is_control) {
+        Some(raw) => {
+            if raw.contains('\0')
+                || raw.contains('\r')
+                || raw.contains('\n')
+                || raw.chars().any(|c| c.is_control() && !c.is_whitespace())
+            {
                 return Err(IpcError::invalid_input(
                     "clientId cannot contain control characters.",
                 ));
             }
-            Some(validate_cli_value(raw, "clientId")?)
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(validate_cli_value(raw, "clientId")?)
+            }
         }
-        Some(raw) if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') => {
-            return Err(IpcError::invalid_input(
-                "clientId cannot contain control characters.",
-            ));
-        }
-        _ => None,
+        None => None,
     };
 
     let client_secret =

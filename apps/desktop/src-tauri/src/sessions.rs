@@ -1,14 +1,327 @@
 use crate::cli::{run_git_checked, run_git_sync, run_huma_json};
+use crate::config::read_json_object;
 use crate::error::{IpcError, IpcResult};
 use crate::git::git_session_commits_sync;
 use crate::paths::{validate_cli_value, validate_git_ref_arg, validate_safe_segment, HumaPaths};
 use crate::types::{
     ListSessionsResponse, ProjectSummary, SessionArtifactEntry, SessionDetailResponse,
 };
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Deserialize)]
+struct TurnTimestampOnly {
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+}
+
+fn read_project_meta_file(proj_dir: &Path) -> Option<Value> {
+    let meta_yaml = proj_dir.join("project.yaml");
+    if meta_yaml.is_file() {
+        return fs::read_to_string(&meta_yaml)
+            .ok()
+            .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+    }
+    let meta_yml = proj_dir.join("project.yml");
+    if meta_yml.is_file() {
+        return fs::read_to_string(&meta_yml)
+            .ok()
+            .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+    }
+    let meta_json = proj_dir.join("project.json");
+    if meta_json.is_file() {
+        return fs::read_to_string(&meta_json)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+    }
+    None
+}
+
+fn read_session_meta_file(session_dir: &Path) -> Option<Value> {
+    let meta_yaml = session_dir.join("meta.yaml");
+    if meta_yaml.is_file() {
+        return fs::read_to_string(&meta_yaml)
+            .ok()
+            .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+    }
+    let meta_yml = session_dir.join("meta.yml");
+    if meta_yml.is_file() {
+        return fs::read_to_string(&meta_yml)
+            .ok()
+            .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+    }
+    let meta_json = session_dir.join("meta.json");
+    if meta_json.is_file() {
+        return fs::read_to_string(&meta_json)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+    }
+    None
+}
+
+fn session_has_meta_file(session_dir: &Path) -> bool {
+    session_dir.join("meta.yaml").is_file()
+        || session_dir.join("meta.yml").is_file()
+        || session_dir.join("meta.json").is_file()
+}
+
+fn count_files_recursive(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                count += count_files_recursive(&entry.path());
+            } else if ft.is_file() {
+                count += 1;
+            } else if ft.is_symlink() {
+                let p = entry.path();
+                if p.is_file() {
+                    count += 1;
+                }
+            }
+        } else {
+            let p = entry.path();
+            if p.is_dir() {
+                count += count_files_recursive(&p);
+            } else if p.is_file() {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn parse_turn_created_at(raw: &str) -> Option<String> {
+    serde_json::from_str::<TurnTimestampOnly>(raw)
+        .ok()
+        .and_then(|t| t.created_at)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Counts `turns/*.json` filenames via `fs::read_dir` and reads ONLY the single last sorted `.json`
+/// file to extract `lastTurnAt` (falling back to `meta.updatedAt` if that file is unreadable or
+/// lacks `createdAt`). Returns `(0, None)` when no turns exist.
+fn scan_session_turns_fast(
+    session_dir: &Path,
+    meta_updated_at: Option<&str>,
+) -> (usize, Option<String>) {
+    let turns_dir = session_dir.join("turns");
+    if let Ok(entries) = fs::read_dir(&turns_dir) {
+        let mut count = 0usize;
+        let mut last_name: Option<String> = None;
+        let mut last_path: Option<PathBuf> = None;
+
+        for entry in entries.flatten() {
+            let is_dir = entry
+                .file_type()
+                .map(|ft| ft.is_dir())
+                .unwrap_or_else(|_| entry.path().is_dir());
+            if is_dir {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".json") {
+                continue;
+            }
+            count += 1;
+            if last_name.as_deref().map_or(true, |prev| name.as_str() > prev) {
+                last_name = Some(name);
+                last_path = Some(entry.path());
+            }
+        }
+
+        if count > 0 {
+            let last_turn_at = last_path
+                .and_then(|p| fs::read_to_string(&p).ok())
+                .and_then(|raw| parse_turn_created_at(&raw))
+                .or_else(|| {
+                    meta_updated_at
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+            return (count, last_turn_at);
+        }
+    }
+
+    // Legacy fallback: single `turns.jsonl` file
+    let turns_jsonl = session_dir.join("turns.jsonl");
+    if turns_jsonl.is_file() {
+        if let Ok(raw) = fs::read_to_string(&turns_jsonl) {
+            let mut count = 0usize;
+            let mut last_line: Option<&str> = None;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    count += 1;
+                    last_line = Some(trimmed);
+                }
+            }
+            if count > 0 {
+                let last_turn_at = last_line
+                    .and_then(parse_turn_created_at)
+                    .or_else(|| {
+                        meta_updated_at
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                    });
+                return (count, last_turn_at);
+            }
+        }
+    }
+
+    (0, None)
+}
+
+fn count_session_merges_fast(session_dir: &Path) -> usize {
+    let merges_dir = session_dir.join("merges");
+    if let Ok(entries) = fs::read_dir(&merges_dir) {
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            let is_dir = entry
+                .file_type()
+                .map(|ft| ft.is_dir())
+                .unwrap_or_else(|_| entry.path().is_dir());
+            if is_dir {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json") || name.ends_with(".yaml") || name.ends_with(".yml") {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            return count;
+        }
+    }
+
+    let merges_json = session_dir.join("merges.json");
+    if merges_json.is_file() {
+        if let Ok(raw) = fs::read_to_string(&merges_json) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
+                return arr.len();
+            }
+        }
+    }
+
+    0
+}
+
+fn is_valid_hex_sha(s: &str) -> bool {
+    s.len() >= 7 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_git_dir(repo_dir: &Path) -> Option<PathBuf> {
+    let dot_git = repo_dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let rest = raw.trim().strip_prefix("gitdir:")?.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let candidate = PathBuf::from(rest);
+        let resolved = if candidate.is_absolute() {
+            candidate
+        } else {
+            repo_dir.join(candidate)
+        };
+        if resolved.is_dir() {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn resolve_git_ref_sha(git_dir: &Path, ref_target: &str) -> Option<String> {
+    if ref_target.is_empty()
+        || ref_target.starts_with('/')
+        || ref_target.contains("..")
+        || ref_target.contains('\0')
+    {
+        return None;
+    }
+
+    // 1. Loose ref file: .git/refs/heads/<branch>
+    let loose = git_dir.join(ref_target);
+    if loose.is_file() {
+        if let Ok(raw) = fs::read_to_string(&loose) {
+            let trimmed = raw.trim();
+            if is_valid_hex_sha(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    // 2. Packed refs fallback: .git/packed-refs
+    let packed = git_dir.join("packed-refs");
+    if packed.is_file() {
+        if let Ok(raw) = fs::read_to_string(&packed) {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                if let (Some(sha), Some(name)) = (parts.next(), parts.next()) {
+                    if name == ref_target && is_valid_hex_sha(sha) {
+                        return Some(sha.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Reads `.git/HEAD` (and loose/packed refs) directly in pure Rust (<0.1ms, zero subprocesses).
+/// Returns `(branch, head_commit, head_short_sha)`.
+pub(crate) fn read_git_head_fast(
+    repo_dir: &Path,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(git_dir) = resolve_git_dir(repo_dir) else {
+        return (None, None, None);
+    };
+    let Ok(raw_head) = fs::read_to_string(git_dir.join("HEAD")) else {
+        return (None, None, None);
+    };
+    let trimmed = raw_head.trim();
+    if let Some(ref_raw) = trimmed.strip_prefix("ref:") {
+        let ref_target = ref_raw.trim();
+        let branch = ref_target
+            .strip_prefix("refs/heads/")
+            .filter(|b| !b.is_empty())
+            .map(ToString::to_string);
+        let head_commit = resolve_git_ref_sha(&git_dir, ref_target);
+        let head_short_sha = head_commit
+            .as_deref()
+            .map(|sha| sha.chars().take(7).collect());
+        (branch, head_commit, head_short_sha)
+    } else if is_valid_hex_sha(trimmed) {
+        let head_commit = Some(trimmed.to_string());
+        let head_short_sha = Some(trimmed.chars().take(7).collect());
+        (None, head_commit, head_short_sha)
+    } else {
+        (None, None, None)
+    }
+}
 
 fn read_device_paths_map(paths: &HumaPaths) -> HashMap<String, Vec<String>> {
     let mut map = HashMap::new();
@@ -52,35 +365,33 @@ pub fn list_projects_sync(paths: &HumaPaths) -> Vec<ProjectSummary> {
         if !proj_dir.is_dir() {
             continue;
         }
-        let fp = entry.file_name().to_string_lossy().into_owned();
-        let meta_yaml = proj_dir.join("project.yaml");
-        let meta_json = proj_dir.join("project.json");
-        let meta = if meta_yaml.is_file() {
-            fs::read_to_string(&meta_yaml)
-                .ok()
-                .and_then(|s| serde_yaml::from_str::<Value>(&s).ok())
-        } else if meta_json.is_file() {
-            fs::read_to_string(&meta_json)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        } else {
-            None
-        };
-
-        let Some(meta) = meta else {
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(meta) = read_project_meta_file(&proj_dir) else {
             continue;
         };
+
+        let fp = meta
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or(&dir_name);
 
         let sessions_dir = proj_dir.join("sessions");
         let session_count = fs::read_dir(&sessions_dir)
             .map(|rd| {
                 rd.flatten()
-                    .filter(|e| e.path().is_dir())
+                    .filter(|e| {
+                        let p = e.path();
+                        p.is_dir() && session_has_meta_file(&p)
+                    })
                     .count()
             })
             .unwrap_or(0);
 
-        let local_paths = device_paths.get(&fp).cloned().unwrap_or_default();
+        let local_paths = device_paths
+            .get(fp)
+            .or_else(|| device_paths.get(&dir_name))
+            .cloned()
+            .unwrap_or_default();
         projects.push(ProjectSummary {
             meta,
             session_count,
@@ -104,6 +415,280 @@ pub fn list_projects_sync(paths: &HumaPaths) -> Vec<ProjectSummary> {
     projects
 }
 
+/// Pure-Rust native repository reader for `list_sessions` (`include_live == Some(false)`).
+/// Performs zero subprocess spawns, reads only `project.yaml`, `meta.yaml`, directory listings,
+/// and the single last sorted `turns/*.json` file per session for `lastTurnAt`.
+pub fn list_sessions_repo_fast_sync(
+    paths: &HumaPaths,
+    project_fingerprint: Option<&str>,
+    harness: Option<&str>,
+) -> IpcResult<ListSessionsResponse> {
+    if !paths.is_initialized() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+
+    let target_fp = match project_fingerprint.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fp) => Some(validate_safe_segment(fp, "projectFingerprint")?),
+        None => None,
+    };
+    let target_harness = match harness.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => Some(validate_cli_value(h, "harness")?),
+        None => None,
+    };
+
+    if !paths.projects_dir.is_dir() {
+        return Ok(ListSessionsResponse {
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            live_sessions: Vec::new(),
+            untracked_live_sessions: Vec::new(),
+        });
+    }
+
+    let device_paths = read_device_paths_map(paths);
+    let mut projects = Vec::new();
+    let mut sessions = Vec::new();
+
+    let Ok(project_entries) = fs::read_dir(&paths.projects_dir) else {
+        return Ok(ListSessionsResponse {
+            projects,
+            sessions,
+            live_sessions: Vec::new(),
+            untracked_live_sessions: Vec::new(),
+        });
+    };
+
+    for entry in project_entries.flatten() {
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir())
+            .unwrap_or_else(|_| entry.path().is_dir());
+        if !is_dir {
+            continue;
+        }
+        let proj_dir = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(proj_meta) = read_project_meta_file(&proj_dir) else {
+            continue;
+        };
+
+        let fp = proj_meta
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or(&dir_name)
+            .to_string();
+        let project_name = proj_meta
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&fp)
+            .to_string();
+
+        let should_collect_sessions = target_fp
+            .as_deref()
+            .map_or(true, |want| want == fp || want == dir_name);
+
+        let sessions_dir = proj_dir.join("sessions");
+        let mut session_count = 0usize;
+
+        if let Ok(sess_entries) = fs::read_dir(&sessions_dir) {
+            for sess_entry in sess_entries.flatten() {
+                let sess_is_dir = sess_entry
+                    .file_type()
+                    .map(|ft| ft.is_dir())
+                    .unwrap_or_else(|_| sess_entry.path().is_dir());
+                if !sess_is_dir {
+                    continue;
+                }
+                let sess_dir = sess_entry.path();
+
+                if !should_collect_sessions {
+                    if session_has_meta_file(&sess_dir) {
+                        session_count += 1;
+                    }
+                    continue;
+                }
+
+                let Some(meta) = read_session_meta_file(&sess_dir) else {
+                    continue;
+                };
+                session_count += 1;
+
+                if let Some(ref want_harness) = target_harness {
+                    if meta.get("sourceHarness").and_then(Value::as_str)
+                        != Some(want_harness.as_str())
+                    {
+                        continue;
+                    }
+                }
+
+                let meta_updated_at = meta.get("updatedAt").and_then(Value::as_str);
+                let (turn_count, last_turn_at) = scan_session_turns_fast(&sess_dir, meta_updated_at);
+                let artifact_count = count_files_recursive(&sess_dir.join("artifacts"));
+                let merge_count = count_session_merges_fast(&sess_dir);
+
+                sessions.push(json!({
+                    "projectFingerprint": fp,
+                    "projectName": project_name,
+                    "meta": meta,
+                    "turnCount": turn_count,
+                    "artifactCount": artifact_count,
+                    "mergeCount": merge_count,
+                    "lastTurnAt": last_turn_at,
+                }));
+            }
+        }
+
+        let local_paths = device_paths
+            .get(&fp)
+            .or_else(|| device_paths.get(&dir_name))
+            .cloned()
+            .unwrap_or_default();
+        projects.push(ProjectSummary {
+            meta: proj_meta,
+            session_count,
+            local_paths,
+        });
+    }
+
+    projects.sort_by(|a, b| {
+        let fa = a
+            .meta
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let fb = b
+            .meta
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        fa.cmp(fb)
+    });
+
+    sessions.sort_by(|a, b| {
+        let ua = a
+            .get("meta")
+            .and_then(|m| m.get("updatedAt"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ub = b
+            .get("meta")
+            .and_then(|m| m.get("updatedAt"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        ub.cmp(ua).then_with(|| {
+            let fa = a
+                .get("projectFingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let fb = b
+                .get("projectFingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            fa.cmp(fb).then_with(|| {
+                let sa = a
+                    .get("meta")
+                    .and_then(|m| m.get("slug"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let sb = b
+                    .get("meta")
+                    .and_then(|m| m.get("slug"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                sa.cmp(sb)
+            })
+        })
+    });
+
+    Ok(ListSessionsResponse {
+        projects,
+        sessions,
+        live_sessions: Vec::new(),
+        untracked_live_sessions: Vec::new(),
+    })
+}
+
+/// Pure-Rust native status reader for `get_status` (`include_live == Some(false)`).
+/// Reads `config.json`, `.git/HEAD` (+ loose/packed ref SHA), and counts projects & sessions
+/// via `list_sessions_repo_fast_sync` with zero subprocess spawns.
+pub fn get_status_repo_fast_sync(paths: &HumaPaths) -> IpcResult<Value> {
+    if !paths.is_initialized() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+
+    let config = read_json_object(&paths.config_path)?;
+    let (branch, head_commit, head_short_sha) = read_git_head_fast(&paths.repo_dir);
+    let listed = list_sessions_repo_fast_sync(paths, None, None)?;
+
+    let total_projects = listed.projects.len() as u64;
+    let total_sessions = listed.sessions.len() as u64;
+
+    let device_id = config
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let device_name = config
+        .get("deviceName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let default_branch = config
+        .get("defaultBranch")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_string();
+    let default_remote = config
+        .get("defaultRemote")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let auto_sync = config
+        .get("autoSync")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let harnesses = config
+        .get("harnesses")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let remotes = config
+        .get("remotes")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    Ok(json!({
+        "initialized": true,
+        "humaHome": paths.home.to_string_lossy().into_owned(),
+        "repoDir": paths.repo_dir.to_string_lossy().into_owned(),
+        "deviceId": device_id,
+        "deviceName": device_name,
+        "branch": branch,
+        "currentBranch": branch,
+        "defaultBranch": default_branch,
+        "defaultRemote": default_remote,
+        "autoSync": auto_sync,
+        "headCommit": head_commit,
+        "headShortSha": head_short_sha,
+        "isClean": true,
+        "currentProject": Value::Null,
+        "currentProjectRegistered": false,
+        "currentProjectSessions": 0,
+        "totalProjects": total_projects,
+        "totalSessions": total_sessions,
+        "projectsCount": total_projects,
+        "sessionsCount": total_sessions,
+        "pending": {
+            "totalFiles": 0,
+            "byProject": {},
+            "otherFiles": []
+        },
+        "detectedHarnesses": harnesses,
+        "harnesses": harnesses,
+        "remotes": remotes,
+        "liveSessions": [],
+        "untrackedLiveSessions": [],
+    }))
+}
+
 pub async fn list_sessions(
     paths: &HumaPaths,
     resource_dir: Option<PathBuf>,
@@ -114,6 +699,17 @@ pub async fn list_sessions(
 ) -> IpcResult<ListSessionsResponse> {
     if !paths.is_initialized() {
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+
+    if include_live == Some(false) {
+        let paths_owned = paths.clone();
+        let fp_owned = project_fingerprint;
+        let harness_owned = harness;
+        return tokio::task::spawn_blocking(move || {
+            list_sessions_repo_fast_sync(&paths_owned, fp_owned.as_deref(), harness_owned.as_deref())
+        })
+        .await
+        .map_err(|e| IpcError::internal(format!("Fast list_sessions task failed: {e}")))?;
     }
 
     let mut args = vec!["list".to_string()];
@@ -129,9 +725,6 @@ pub async fn list_sessions(
             args.push("--harness".to_string());
             args.push(validate_cli_value(trimmed, "harness")?);
         }
-    }
-    if include_live == Some(false) {
-        args.push("--repo-only".to_string());
     }
     if include_subagents == Some(true) {
         args.push("--include-subagents".to_string());

@@ -10,6 +10,7 @@ pub mod remotes;
 pub mod sessions;
 pub mod tray;
 pub mod types;
+pub mod uninstall;
 pub mod updater;
 
 #[cfg(test)]
@@ -356,6 +357,9 @@ pub fn run() {
             commands::open_system_permission_settings,
             commands::complete_onboarding,
             commands::reset_onboarding,
+            // Self-Uninstall
+            commands::preview_uninstall,
+            commands::execute_uninstall,
         ]);
 
     let app = builder

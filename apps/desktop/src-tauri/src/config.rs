@@ -155,6 +155,33 @@ pub fn read_json_object(path: &Path) -> IpcResult<Map<String, Value>> {
 // Config (~/.huma/config.json) — preserves ALL unknown fields
 // ---------------------------------------------------------------------------
 
+pub const DEFAULT_RESOURCE_PROFILE: &str = "balanced";
+
+pub fn validate_resource_profile(raw: &str) -> IpcResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "eco" => Ok("eco"),
+        "balanced" => Ok("balanced"),
+        "fast" => Ok("fast"),
+        other => Err(IpcError::invalid_input(format!(
+            "Unsupported resourceProfile \"{other}\". Expected \"eco\", \"balanced\", or \"fast\"."
+        ))),
+    }
+}
+
+pub fn read_resource_profile(paths: &HumaPaths) -> &'static str {
+    if !paths.config_path.is_file() {
+        return DEFAULT_RESOURCE_PROFILE;
+    }
+    read_json_object(&paths.config_path)
+        .ok()
+        .and_then(|root| {
+            root.get("resourceProfile")
+                .and_then(Value::as_str)
+                .and_then(|s| validate_resource_profile(s).ok())
+        })
+        .unwrap_or(DEFAULT_RESOURCE_PROFILE)
+}
+
 pub fn load_config(paths: &HumaPaths) -> IpcResult<Value> {
     if !paths.config_path.is_file() {
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
@@ -186,7 +213,8 @@ pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value>
         || patch.default_remote.is_some()
         || patch.update.is_some()
         || patch.idle_seconds.is_some()
-        || patch.interval_seconds.is_some();
+        || patch.interval_seconds.is_some()
+        || patch.resource_profile.is_some();
 
     if !paths.config_path.is_file() {
         if touches_desktop_prefs && !touches_core_config {
@@ -231,6 +259,14 @@ pub fn update_config(paths: &HumaPaths, patch: &ConfigPatch) -> IpcResult<Value>
             return Err(IpcError::invalid_input("intervalSeconds must be greater than 0"));
         }
         root.insert("intervalSeconds".to_string(), json!(interval_seconds));
+    }
+
+    if let Some(profile_raw) = &patch.resource_profile {
+        let normalized = validate_resource_profile(profile_raw)?;
+        root.insert(
+            "resourceProfile".to_string(),
+            Value::String(normalized.to_string()),
+        );
     }
 
     if let Some(default_remote_opt) = &patch.default_remote {
