@@ -53,6 +53,8 @@ export interface DiscoverLiveSessionsOptions {
   all?: boolean;
   harness?: HarnessType;
   includeSubagents?: boolean;
+  /** Include harnesses explicitly disabled (`enabled: false`) in `~/.huma/config.json` (default: `false`). */
+  includeDisabled?: boolean;
 }
 
 export interface IngestLiveSessionsOptions extends DiscoverLiveSessionsOptions {
@@ -81,6 +83,23 @@ export interface IngestLiveSessionsResult {
   artifactsSkipped: number;
 }
 
+function resolveDisabledHarnesses(
+  repo: HumaRepository,
+  options?: Pick<DiscoverLiveSessionsOptions, "harness" | "includeDisabled">,
+): Set<HarnessType> {
+  const disabled = new Set<HarnessType>();
+  if (!repo.isInitialized() || options?.includeDisabled || options?.harness) {
+    return disabled;
+  }
+  const config = repo.loadConfig();
+  for (const [id, entry] of Object.entries(config.harnesses)) {
+    if (entry?.enabled === false) {
+      disabled.add(id as HarnessType);
+    }
+  }
+  return disabled;
+}
+
 export async function discoverLiveSessions(
   registry: AdapterRegistry,
   repo: HumaRepository,
@@ -106,8 +125,12 @@ export async function discoverLiveSessions(
     return id;
   };
 
+  const disabledHarnesses = resolveDisabledHarnesses(repo, options);
   const adapters = registry.list().filter((adapter) => {
     if (options?.harness && adapter.id !== options.harness) {
+      return false;
+    }
+    if (disabledHarnesses.has(adapter.id)) {
       return false;
     }
     return typeof adapter.listSessions === "function";
@@ -447,15 +470,22 @@ export async function ingestLiveSessions(
 ): Promise<IngestLiveSessionsResult> {
   repo.ensureInitialized();
 
+  const disabledHarnesses = resolveDisabledHarnesses(repo, options);
+
   const live = await discoverLiveSessions(registry, repo, {
     cwd: options?.cwd,
     projectFingerprint: options?.projectFingerprint,
     all: options?.all || Boolean(options?.conversationId),
     harness: options?.harness,
     includeSubagents: options?.includeSubagents,
+    includeDisabled: options?.includeDisabled,
   });
 
-  let candidates = live.filter((item) => item.summary.hasTranscript || item.summary.hasNativeStore);
+  let candidates = live.filter(
+    (item) =>
+      !disabledHarnesses.has(item.summary.harness) &&
+      (item.summary.hasTranscript || item.summary.hasNativeStore),
+  );
   if (options?.conversationId) {
     const needle = options.conversationId.trim();
     candidates = candidates.filter(
@@ -491,6 +521,9 @@ export async function ingestLiveSessions(
   let artifactsSkipped = 0;
 
   for (const item of candidates) {
+    if (disabledHarnesses.has(item.summary.harness)) {
+      continue;
+    }
     const adapter = registry.get(item.summary.harness);
     if (!adapter?.exportSession) {
       continue;

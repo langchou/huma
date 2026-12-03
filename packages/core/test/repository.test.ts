@@ -440,4 +440,53 @@ describe("HumaRepository core lifecycle", () => {
       futureCustomFlag: "keep-me",
     });
   });
+
+  test("re-running init preserves existing enabled: false harness flags without clobbering them to true", async () => {
+    const humaHome = createTempDir("huma-home-reinit-enabled-");
+    const repo = new HumaRepository({ humaHome });
+
+    await repo.init({
+      deviceId: "mac-harness-optin",
+      detectedHarnesses: {
+        antigravity: { detected: true, enabled: true, dataDir: "/old/.gemini/antigravity" },
+        codex: { detected: false, enabled: false, dataDir: null },
+      },
+    });
+
+    // User explicitly disables antigravity (e.g. via Desktop GUI or config.json)
+    const cfg = repo.loadConfig();
+    cfg.harnesses.antigravity = {
+      detected: true,
+      enabled: false,
+      dataDir: "/old/.gemini/antigravity",
+    };
+    cfg.harnesses.kimi = {
+      detected: false,
+      enabled: true,
+      dataDir: null,
+    };
+    repo.saveConfig(cfg);
+
+    // Re-running init with newly detected harnesses updates detection metadata but preserves user enabled flags
+    const reinit = await repo.init({
+      detectedHarnesses: {
+        antigravity: { detected: true, enabled: true, dataDir: "/new/.gemini/antigravity" },
+        codex: { detected: true, enabled: true, dataDir: "/new/.codex" },
+        kimi: { detected: false, enabled: false, dataDir: null },
+        "claude-code": { detected: true, enabled: true, dataDir: "/new/.claude" },
+      },
+    });
+
+    expect(reinit.alreadyInitialized).toBe(true);
+    expect(reinit.config.harnesses.antigravity?.detected).toBe(true);
+    expect(reinit.config.harnesses.antigravity?.dataDir).toBe("/new/.gemini/antigravity");
+    expect(reinit.config.harnesses.antigravity?.enabled).toBe(false);
+
+    expect(reinit.config.harnesses.codex?.detected).toBe(true);
+    expect(reinit.config.harnesses.codex?.dataDir).toBe("/new/.codex");
+    expect(reinit.config.harnesses.codex?.enabled).toBe(false);
+
+    expect(reinit.config.harnesses.kimi?.enabled).toBe(true);
+    expect(reinit.config.harnesses["claude-code"]?.enabled).toBe(true);
+  });
 });

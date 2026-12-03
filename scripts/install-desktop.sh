@@ -443,6 +443,12 @@ install_macos_app() {
     xattr -dr com.apple.quarantine "$dest_app" 2>/dev/null || true
   fi
 
+  # Refresh macOS LaunchServices / Finder / Dock icon cache (best-effort, non-fatal)
+  touch "$dest_app" 2>/dev/null || true
+  if [ -x /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister ]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$dest_app" >/dev/null 2>&1 || true
+  fi
+
   say "Installed Huma.app (${RESOLVED_TAG}) to ${dest_app} (quarantine cleared)."
 
   cli_installed="0"

@@ -314,10 +314,19 @@ export class HumaRepository {
     if (this.isInitialized()) {
       const config = this.loadConfig();
       if (options?.detectedHarnesses) {
-        const mergedHarnesses = {
+        const mergedHarnesses: Partial<Record<HarnessType, HarnessConfigEntry>> = {
           ...config.harnesses,
-          ...options.detectedHarnesses,
         };
+        for (const [rawId, incoming] of Object.entries(options.detectedHarnesses)) {
+          if (!incoming) continue;
+          const harnessId = rawId as HarnessType;
+          const existing = config.harnesses[harnessId];
+          mergedHarnesses[harnessId] = {
+            ...incoming,
+            // Never clobber an explicit user-configured enabled flag (especially enabled: false) on re-init
+            enabled: typeof existing?.enabled === "boolean" ? existing.enabled : incoming.enabled,
+          };
+        }
         const updated = HumaConfigSchema.parse({
           ...config,
           harnesses: mergedHarnesses,
