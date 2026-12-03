@@ -55,7 +55,7 @@ AI-assisted coding produces high-value engineering context — architectural tra
 | **Hard to sync & clone sessions across machines without running a server** | `huma mount cloudflare` mounts Cloudflare R2 directly via browser OAuth (`wrangler login`) — zero server to deploy or maintain, zero manual API keys, and automatic session clone on every new laptop. |
 | **Sessions shouldn't clutter your business code repo** | Zero files written inside your project directory. `huma` links sessions to projects automatically via **Git Root Commit + normalized Remote URL fingerprint** inside isolated `~/.huma/repo/`. |
 | **Concurrent work across two laptops causes overwrites or broken conflicts** | Every turn is an individual file (`0001_<device>_<hash>.json`). `huma pull` / `huma sync` / `huma daemon` perform automatic lossless structural 3-way merges with zero conflict markers, auto-fold remote `device/*` branches, and record structured `MergeRecord` metadata — never force-overwriting another machine's work. |
-| **Locked into one cloud vendor or sync protocol** | Hot-switch anytime between **Cloudflare R2 (Browser OAuth)**, **Native Google Drive (`gdrive://`, PKCE OAuth)**, **Native Git**, **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist), **Native S3 / R2 / MinIO**, or **rclone://** (70+ clouds). |
+| **Locked into one cloud vendor or sync protocol** | Hot-switch anytime between **Cloudflare R2 (Browser OAuth or API Key)**, **1-Click Google Drive (zero-form OAuth via `rclone` or native PKCE `gdrive://`)**, **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist), **Native S3 / MinIO / OSS**, **Local Synced Folder**, or **rclone://** (70+ clouds). |
 | **Want to continue an old checkpoint in another AI harness** | `huma checkout <ref>:<session> --to <harness>` reconstructs any historical commit's turns & artifacts into native resumable transcripts or a portable `HANDOFF.md` bundle. |
 
 ---
@@ -90,14 +90,14 @@ Verifies canonical `SHA256SUMS` (and `codesign --verify --deep --strict` on macO
 
 **What's included in Huma Desktop:**
 
-- **Menu Bar Dropdown Popover (`Alabaster Editorial Bento` & `Matte Obsidian Bento`)**: Click the System Tray / Menu Bar icon for an instant bento dropdown showing real-data Day/Week session activity curves (with previous-period comparison and forecast), a circular cloud quota donut ring (Cloudflare R2 10 GB and Google Drive 15 GB), a live daemon control card, an isometric wireframe illustration, and one-click handoff to the main window.
-- **Alabaster / Obsidian Editorial Bento GUI & Authentic Official Agent Icons**: Calm editorial bento card hierarchy in both Light (`Alabaster`) and Dark (`Matte Obsidian`) themes, crisp bare official brand icons across all 33 AI coding tools (MIT-licensed from `yetone/magpie` / `lobehub/icons`), a theme-adaptive internal Huma mark, and a white-background / black-Huma external app icon (with automatic macOS LaunchServices / Dock icon cache refresh in `install-desktop.sh`).
-- **Magpie-Style Top-Level `Agents` Opt-In View**: Dedicated sidebar workspace displaying `Connected / Not connected` toggles for every detected AI agent — enforced end-to-end across `@huma/core`, CLI ingest/commit/sync, and the background `huma daemon` so disconnected tools are strictly skipped.
-- **Compliant 3-Step Onboarding & Permissions Center**: Guided first-run setup (Welcome & Language -> Permissions & Preferences -> Agent Detection) that never triggers surprise macOS permission popups on launch and gates startup scans, background sync, and tray `Sync Now` until you confirm. Includes silent Full Disk Access detection, allowlisted System Settings deep links, per-agent directory audits across all 33 agents, and a dedicated **Settings › Permissions & Privacy** tab.
+- **Menu Bar Dropdown Popover (`Alabaster Editorial Bento` & `Matte Obsidian Bento`) & Instant Sub-20ms Local Loading**: Click the System Tray / Menu Bar icon for an instant bento dropdown powered by a pure-Rust native repository reader (zero subprocess spawns, non-blocking progressive paint) showing real-data Day/Week session activity curves, a circular cloud quota donut ring (Cloudflare R2 10 GB and Google Drive 15 GB), a live daemon control card, an isometric wireframe illustration, and one-click handoff to the main window.
+- **Alabaster / Obsidian Editorial Bento GUI & Authentic Official Agent Icons**: Calm editorial bento card hierarchy in both Light (`Alabaster`) and Dark (`Matte Obsidian`) themes, a compact Overview Connected Agents card (Top 6 active + collapsible disclosure), crisp bare official brand icons across all 33 AI coding tools (MIT-licensed from `yetone/magpie` / `lobehub/icons`), pixel-exact macOS traffic light alignment, a theme-adaptive internal Huma mark, and a white-background / black-Huma external app icon (with automatic macOS LaunchServices / Dock icon cache refresh in `install-desktop.sh`).
+- **Magpie-Style Top-Level `Agents` Opt-In View & Low-Impact Resource Profiles**: Dedicated sidebar workspace displaying `Connected / Not connected` toggles for every detected AI agent — enforced end-to-end across `@huma/core`, CLI ingest/commit/sync, and the background `huma daemon`. Choose **Eco**, **Balanced**, or **Fast** Resource Profiles (`Settings › General` or `huma config profile`) for low-impact background scanning and upload waves with OS QoS throttling (macOS `taskpolicy` efficiency-core + disk I/O throttle, Linux `renice` + `ionice`, Windows `BELOW_NORMAL_PRIORITY_CLASS`), round-robin harness pacing, and active-user deferral.
+- **Compliant 3-Step Onboarding, Permanent macOS TCC Protection & Permissions Center**: Guided first-run setup (Welcome & Language -> Permissions & Preferences -> Agent Detection) backed by pure-lexical, zero-syscall macOS TCC path guards (`~/Desktop`, `~/Documents`, `~/Downloads`, `~/Library/Mobile Documents`) across `@huma/core` and all adapters so Huma never triggers surprise `Documents` permission popups on startup or reinstall. Includes silent Full Disk Access detection, allowlisted System Settings deep links, per-agent directory audits across all 33 agents, and a dedicated **Settings › Permissions & Privacy** tab.
 - **Sessions by Agent with Custom Dropdown Filter**: Filter tracked and live sessions across all 33 supported AI agents via a calm single-row keyboard-accessible `AgentSelect` popover dropdown with bare official icons and tabular session counts, inspect turns, artifacts, and `context.md`, browse multi-device snapshot and merge timelines, and run native or cross-harness restore/handoff.
 - **Git Commit History & Dual Diff**: Multi-lane SVG commit DAG graph, branch and checkpoint management, one-click structural 3-way merge, and Semantic Diff / Raw Git Diff inspection with direct session jump links.
-- **8 Visual Upload Destinations Including Native Google Drive (`gdrive://`)**: Guided setup, verification, and hot-switching for **Cloudflare R2 (Browser OAuth)**, **Google Drive (Native PKCE Browser OAuth with OAuth JSON paste helper, My Drive folder or hidden `appDataFolder`, and 15 GB free-tier 14 GB safe cap)**, **Cloudflare R2 (S3 Keys)**, **S3 / MinIO / OSS**, **WebDAV**, **Native Git**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, guaranteed writable Wrangler work dirs + macOS `scutil --proxy` inheritance for Finder-launched apps, clean ANSI-free diagnostics, live free-tier usage meters, and an inline Quota & Rotation drawer (dry-run preview + one-click rotate).
-- **5-Tab Settings & Multi-Version Updater**: General, Sync & Daemon, AI Agents, Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
+- **Symmetrical 3×2 Brand-Colored Storage Providers & 1-Click Zero-Form Google Drive**: Guided setup, verification, and hot-switching across 6 brand-colored storage cards: **Cloudflare R2** (unified card with Browser OAuth / API Key toggle and 10 GB free-tier meter), **Google Drive** (1-click zero-form browser sign-in via `rclone` with zero Client ID/Secret required, plus collapsed Advanced custom native PKCE `gdrive://` OAuth and 15 GB free-tier 14 GB safe cap), **S3 / MinIO / OSS**, **WebDAV / NAS**, **Local Folder**, and **rclone**, with isolated `0600` credentials, optional client-side AES-256-GCM encryption, guaranteed writable Wrangler work dirs + macOS `scutil --proxy` inheritance, clean ANSI-free diagnostics, and an inline Quota & Rotation drawer.
+- **5-Tab Settings, Safe Self-Uninstall & Multi-Version Updater**: General (including Resource Profile selector and safe Desktop/CLI Uninstall modal preserving `~/.huma/` unless local data deletion is chosen), Sync & Daemon, AI Agents, Permissions & Privacy, and Updates tabs with live `en` / `zh-CN` and Light / Dark / System switching, Header Update Pill, and a multi-version aggregated Update Modal with resumable downloads, optional HTTPS mirrors, background staging, quit-time silent install, snooze/skip controls, and fail-closed `SHA256SUMS` verification.
 
 > **macOS Gatekeeper & Signing Note**: Official builds sign `Huma.app` inside-out and automatically upgrade to Apple Developer ID signing + notarization whenever `MACOS_CERTIFICATE_P12`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGN_IDENTITY`, and Apple notarization secrets (`APPLE_NOTARY_PROFILE`, or `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`) are configured in Release CI. For ad-hoc signed community builds, use the one-line `install-desktop.sh` installer above so `SHA256SUMS` and `codesign` are verified and quarantine flags are cleared cleanly without Gatekeeper warnings.
 
@@ -110,7 +110,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # Custom installer directory or version
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.3 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.4 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # Build CLI from source (requires Bun >= 1.3)
@@ -168,9 +168,9 @@ huma checkout <session-slug>
 huma daemon start
 ```
 
-> **Using Git, WebDAV, S3/R2 keys, or `rclone://` instead?** Clone directly on a new machine with:
+> **Using Google Drive, WebDAV, S3/R2 keys, Local Synced Folder, or `rclone://` instead?** Mount or clone directly on a new machine with:
 > ```bash
-> huma clone git@github.com:you/my-ai-sessions.git
+> huma remote mount-gdrive HumaSync
 > # or: huma clone webdavs://dav.example.com/dav/huma --username alice --password app-password
 > ```
 
@@ -186,29 +186,24 @@ Every backend speaks huma's Git-native bundle + content-addressed blob protocol 
 
 | Backend | URL Scheme | External Deps | Concurrency & Large Files |
 | :--- | :--- | :--- | :--- |
-| **Cloudflare R2 (Browser OAuth, Zero Server)** | `cf-r2://huma-storage` | `wrangler` (auto via `huma mount cloudflare`) | **1-click browser login**, zero keys, zero server, auto-clone on new laptops |
-| **Native Google Drive (PKCE OAuth, Zero Binary)** | `gdrive://HumaSync` / `gdrive://appDataFolder` / `gdrive://folder/<id>` | **None** | Pure REST API v3, PKCE browser login (`huma remote mount-gdrive`), auto-refresh, resumable `>5 MiB` uploads, advisory lease lock, 15 GB free-tier quota (`14 GB` safe cap) |
-| **Native Git** (GitHub / GitLab / SSH / NAS) | `git@github.com:...` / `https://...git` | `git` only | Git fast-forward + device branch auto-fork |
-| **Native WebDAV** (Nextcloud / Jianguoyun / Synology / Alist) | `webdavs://...` / `webdav://...` | **None** | Auto `MKCOL` + HTTP `ETag`/`If-Match` CAS + Blob Store |
-| **Native S3 / Cloudflare R2 / MinIO / OSS** | `r2://...` / `s3://...` | **None** | `Bun.S3Client` SigV4 + Manifest CAS + Blob Store |
-| **Optional `rclone://`** (OneDrive / Dropbox / `crypt`) | `rclone://<remote>/<path>` | `rclone` CLI | Bundle transport + Advisory lease CAS + Blob Store |
+| **Cloudflare R2 (Browser OAuth or API Key)** | `cf-r2://huma-storage` / `r2://...` | `wrangler` (OAuth) or **None** (API Key) | **1-click browser login** (`huma mount cloudflare`) or native `Bun.S3Client` SigV4, 10 GB free-tier cap, auto-clone on new laptops |
+| **Google Drive (1-Click Zero-Form OAuth or Native PKCE)** | `rclone://huma-gdrive/HumaSync` / `gdrive://HumaSync` / `gdrive://appDataFolder` | `rclone` (1-click) or **None** (custom PKCE) | **1-click browser sign-in** (`huma remote mount-gdrive`, zero Client ID/Secret required), visible folder or hidden `--app-data` vault, 15 GB free-tier quota (`14 GB` safe cap) |
+| **Native S3 / MinIO / OSS** | `s3://...` | **None** | `Bun.S3Client` SigV4 + Manifest CAS + Blob Store |
+| **Native WebDAV / NAS** (Nextcloud / Jianguoyun / Synology / Alist) | `webdavs://...` / `webdav://...` | **None** | Auto `MKCOL` + HTTP `ETag`/`If-Match` CAS + Blob Store |
+| **Local Synced Folder** (iCloud / Syncthing / Dropbox / NAS mount) | `file:///path/to/folder` | **None** | Local bare bundle/repo mirror synced by your existing drive client |
+| **Generic `rclone://`** (OneDrive / Dropbox / `crypt` / 70+ clouds) | `rclone://<remote>/<path>` | `rclone` CLI | Bundle transport + Advisory lease CAS + Blob Store |
 
 ```bash
-# Native Google Drive (zero external binary, PKCE browser OAuth, visible folder or hidden --app-data)
-huma remote mount-gdrive HumaSync \
-  --client-json ~/Downloads/client_secret_desktop.json \
-  --preset gdrive-free --passphrase "your-secret-passphrase"
+# 1-Click Zero-Form Google Drive OAuth (zero Client ID/Secret via rclone; or add --client-json for native PKCE)
+huma remote mount-gdrive HumaSync --preset gdrive-free --passphrase "your-secret-passphrase"
 
 # Native WebDAV (Jianguoyun / Nextcloud / Synology NAS / Alist)
 huma remote add origin webdavs://dav.example.com/dav/huma \
   --username alice --password app-password
 
-# Native Cloudflare R2 / S3 / MinIO
+# Native Cloudflare R2 / S3 / MinIO (API Key mode)
 huma remote add origin r2://my-huma-bucket/sessions \
   --account-id <cf-account-id> --access-key <key> --secret-key <secret>
-
-# Native Git (private GitHub/GitLab repo)
-huma remote add origin git@github.com:you/my-ai-sessions.git
 
 # Verify & hot-switch anytime
 huma remote verify origin
@@ -267,7 +262,7 @@ Please install and set up huma (Git-native zero-server AI coding session version
 2. Verify installation with `huma --version` (add ~/.local/bin to PATH if needed).
 3. Run `huma init` to initialize ~/.huma/ and detect installed AI harnesses.
 4. Run `huma status` and `huma list --all` to show detected projects and existing sessions.
-5. Ask me if I want to mount Cloudflare R2 via browser OAuth (`huma mount cloudflare`) or attach a BYO backend (Git / WebDAV / R2 / S3 / rclone), then help me run an initial `huma sync` and `huma daemon start`.
+5. Ask me if I want to mount Cloudflare R2 via browser OAuth (`huma mount cloudflare`), 1-click Google Drive (`huma remote mount-gdrive`), or attach another BYO backend (WebDAV / S3 / Local Folder / rclone), then help me run an initial `huma sync` and `huma daemon start`.
 ```
 
 ---
@@ -293,6 +288,7 @@ huma commit --all          # Snapshot across all projects
 huma sync                           # Ingest → Commit → Pull (auto 3-way merge) → Push (parallel)
 huma sync --no-auto-merge           # Strict fast-forward pull; auto-fork to device/<id>/<branch> on diverge
 huma daemon start --idle-seconds 60 # Two-phase fs.watch local snapshot + idle-time cloud upload
+huma config profile balanced        # Tune background resource profile (eco | balanced | fast)
 huma daemon pause                   # Pause auto-sync without stopping the daemon
 huma daemon resume                  # Resume auto-sync
 huma daemon sync-now                # Trigger immediate ingest & cloud upload (bypassing idle wait)
@@ -301,7 +297,7 @@ huma daemon status
 huma daemon stop
 ```
 
-> Prefer a visual interface? Launch **Huma Desktop** on macOS, Windows, or Linux for the Menu Bar dropdown popover, Alabaster/Obsidian Editorial Bento GUI, per-agent Connect/Disconnect switches, full session browsing, Git DAG & Semantic Diff inspection, and 8 guided cloud destinations (including Cloudflare R2 and native Google Drive).
+> Prefer a visual interface? Launch **Huma Desktop** on macOS, Windows, or Linux for the Menu Bar dropdown popover, Alabaster/Obsidian Editorial Bento GUI, Eco/Balanced/Fast Resource Profiles, per-agent Connect/Disconnect switches, full session browsing, Git DAG & Semantic Diff inspection, and 6 brand-colored cloud destinations (including Cloudflare R2 and 1-click Google Drive).
 
 ### Branching, Merging, Checkpoints, Semantic Diff & Time-Travel Checkout
 
@@ -346,7 +342,7 @@ huma update --check
 # Upgrade in place (mandatory SHA-256 verification against SHA256SUMS + atomic replacement)
 huma -v                        # Print version (also supports -V and --version)
 huma update
-huma update --version v0.3.3   # Inspect or install a specific release tag
+huma update --version v0.3.4   # Inspect or install a specific release tag
 huma update --dry-run          # Verify download & checksum without replacing the binary
 huma update --force            # Reinstall even if already on the latest version
 
@@ -356,6 +352,30 @@ HUMA_LANG=zh-CN huma list      # Environment variable override
 huma lang zh-CN                # Persist language preference in ~/.huma/config.json
 huma lang auto                 # Reset to system locale auto-detection
 ```
+
+### Uninstall
+
+Huma preserves your local session repository and credentials (`~/.huma/`) by default unless you explicitly pass `--purge` (or enable **Delete local data** in Huma Desktop):
+
+```bash
+# Preview what will be removed without modifying any files
+huma uninstall --dry-run
+
+# Uninstall both CLI and Desktop app (preserves ~/.huma/)
+huma uninstall --yes
+
+# Uninstall only CLI or only Desktop app
+huma uninstall --cli-only --yes
+huma uninstall --desktop-only --yes
+
+# Complete removal including local repository & credentials (~/.huma/)
+huma uninstall --purge --yes
+
+# Standalone one-line POSIX uninstaller (macOS & Linux, no huma binary required)
+curl -fsSL https://github.com/langchou/huma/releases/latest/download/uninstall.sh | sh -s -- --yes
+```
+
+In **Huma Desktop**, open **Settings › General › Danger Zone** to preview every file, stop the daemon, remove autostart entries and caches, optionally remove the CLI binary or `~/.huma/`, and quit cleanly.
 
 `huma update` fetches rate-limit-free `latest.json` release manifests (with seamless GitHub Releases API fallback), auto-discovers macOS system proxies via `scutil --proxy` (supporting HTTP, HTTPS, and SOCKS5 via automatic `curl` fallback), resumes interrupted transfers via HTTP `Range` with live download progress, and supports optional mirror/proxy settings in `~/.huma/config.json` (`update.mirror`, `update.proxy`) or `HUMA_UPDATE_MIRROR` / `HUMA_UPDATE_PROXY` while always fetching integrity metadata (`latest.json` and `SHA256SUMS`) directly from GitHub. Normal interactive CLI commands also check a local 24-hour cache (`~/.huma/update-check.json`) and print a concise non-intrusive update reminder with changelog highlights on `stderr` when a newer version is available. Set `HUMA_NO_UPDATE_CHECK=1` to silence it (it is automatically suppressed under `--json`, `CI`, and non-TTY streams).
 
@@ -378,12 +398,14 @@ huma lang auto                 # Reset to system locale auto-detection
 | `huma log [--graph] [--all] [--project] [--oneline]` | Inspect commit graph, branches, and checkpoints |
 | `huma setup antigravity` | Install the built-in Antigravity Skill (`~/.gemini/config/skills/huma/`) for 1-sentence sidebar restore |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | Restore a session (`.db`/`.pb` mirror, native harness, or handoff) or switch branches |
-| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Google Drive (`gdrive://`), Git, WebDAV, S3/R2, and rclone (supports `--passphrase`) |
-| `huma remote mount-gdrive [folder] [--app-data] [--client-json <file>]` | Zero-binary Google Drive PKCE browser OAuth mount (`gdrive://`), optional hidden `appDataFolder`, `--preset gdrive-free`, and E2E encryption |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | Configure and switch between Cloudflare R2, Google Drive, S3/MinIO/OSS, WebDAV, Local Folder, and rclone (supports `--passphrase`) |
+| `huma remote mount-gdrive [folder] [--app-data] [--client-json <file>]` | 1-click zero-form Google Drive browser OAuth via `rclone` (or native PKCE `gdrive://`), optional hidden `appDataFolder`, `--preset gdrive-free`, and E2E encryption |
 | `huma remote quota [show \| set] [remote]` | Inspect remote storage usage and R2 10 GB / Google Drive 15 GB free-tier headroom, or configure capacity caps (`--preset r2-free\|gdrive-free`, `--max-gb`, `--on-exceed`) |
 | `huma remote rotate [remote] [--dry-run] [--evict-oldest-blobs]` | Crash-safe commit-before-delete 3-stage rotation: compact delta bundles, prune orphan blobs, and optionally FIFO-evict oldest blobs |
 | `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | Push, pull, or bidirectionally sync commits, tags, and blobs in parallel with automatic 3-way conflict merge & `device/*` branch auto-folding |
-| `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | Manage idle-aware incremental background daemon, live controls, and macOS LaunchAgent autostart |
+| `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | Manage low-impact paced background daemon, live controls, and macOS LaunchAgent autostart |
+| `huma config profile [eco \| balanced \| fast]` | View or set the background daemon Resource Profile (OS QoS priority, harness pacing, upload wave throttling) |
+| `huma uninstall [--cli-only \| --desktop-only] [--purge] [--dry-run] [--yes]` | Safely uninstall Huma CLI and/or Desktop app, autostart, and caches (preserves `~/.huma/` unless `--purge`) |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | Self-update `huma` (alias `upgrade`) with SHA-256 checksum verification and localized What's New notes |
 | `huma lang [en \| zh-CN \| auto]` | View or persist CLI display language (`huma config lang` alias) |
 
@@ -400,8 +422,8 @@ flowchart LR
     H["33 Session-Backed AI Harnesses\n(Antigravity · Claude Code · Codex · OpenCode · Cursor · Gemini CLI · Kimi · Pi · ...)"] --> A["@huma/adapters\nBidirectional Transcript & State Adapters"]
     A --> C["@huma/core\nCanonical IR (Zod) · Project Fingerprint · Git Engine · Semantic Diff"]
     C --> R["~/.huma/repo/\nIsolated Git Repository"]
-    R --> S["@huma/storage\nCloudflare R2 OAuth · Google Drive · Native Git · WebDAV · S3/R2 · rclone · E2E Crypto"]
-    S --> B["Zero-Server Cloud Storage\nR2 Bucket · Google Drive · Git Remote · WebDAV · S3 · rclone"]
+    R --> S["@huma/storage\nCloudflare R2 · Google Drive · S3/MinIO · WebDAV · Local Folder · rclone · E2E Crypto"]
+    S --> B["Zero-Server Cloud Storage\nR2 Bucket · Google Drive · S3 · WebDAV · Local Synced Folder · rclone"]
     D["huma daemon\nfs.watch + Poll Loop"] -. auto-snapshot & sync .-> A
     D -.-> S
     C --> O["huma checkout\nNative Writeback / ConversationService / Portable HANDOFF.md"]

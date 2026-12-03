@@ -572,6 +572,19 @@ export async function runDaemonTick(
   };
 }
 
+export function mergeContinuationHarnesses(
+  existing: HarnessType[] | "all" | null,
+  incoming: HarnessType[] | undefined,
+): HarnessType[] | "all" {
+  if (existing === "all" || !incoming || incoming.length === 0) {
+    return "all";
+  }
+  if (!existing) {
+    return [...incoming];
+  }
+  return Array.from(new Set([...existing, ...incoming]));
+}
+
 export async function runDaemonForeground(
   repo: HumaRepository,
   registry: AdapterRegistry,
@@ -683,6 +696,7 @@ export async function runDaemonForeground(
   let idleUploadTimer: ReturnType<typeof setTimeout> | null = null;
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
   let waveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingWaveHarnesses: HarnessType[] | "all" | null = null;
   let lastActivityStateWriteAt = 0;
   let harnessCursor = 0;
   let consecutivePollDeferrals = 0;
@@ -702,10 +716,13 @@ export async function runDaemonForeground(
     }
   };
 
-  const clearWaveTimer = () => {
+  const clearWaveTimer = (clearPendingHarnesses = false) => {
     if (waveTimer) {
       clearTimeout(waveTimer);
       waveTimer = null;
+    }
+    if (clearPendingHarnesses) {
+      pendingWaveHarnesses = null;
     }
   };
 
@@ -793,7 +810,7 @@ export async function runDaemonForeground(
       );
       if (control.paused) {
         clearIdleUploadTimer();
-        clearWaveTimer();
+        clearWaveTimer(true);
       } else {
         scheduleIdleUploadCheck();
       }
@@ -816,17 +833,22 @@ export async function runDaemonForeground(
   };
 
   const scheduleContinuationWave = (targetHarnesses?: HarnessType[]) => {
-    clearWaveTimer();
     if (stopping || state.paused) {
+      clearWaveTimer(true);
       return;
     }
+    pendingWaveHarnesses = mergeContinuationHarnesses(pendingWaveHarnesses, targetHarnesses);
+    clearWaveTimer(false);
     const baseCooldownMs = activeProfile === "eco" ? 8000 : 4000;
     const delayMs = intervalMs < 5000 ? Math.min(1000, intervalMs) : baseCooldownMs;
     waveTimer = setTimeout(() => {
       waveTimer = null;
+      const targets =
+        pendingWaveHarnesses === "all" ? undefined : (pendingWaveHarnesses ?? undefined);
+      pendingWaveHarnesses = null;
       void executeCycle("wave", {
         runPhaseA: true,
-        targetHarnesses,
+        targetHarnesses: targets,
       });
     }, delayMs);
   };
@@ -849,12 +871,12 @@ export async function runDaemonForeground(
 
     if (forceSyncNow) {
       clearStartupTimer();
-      clearWaveTimer();
+      clearWaveTimer(true);
     }
 
     if (state.paused && !forceSyncNow) {
       clearIdleUploadTimer();
-      clearWaveTimer();
+      clearWaveTimer(true);
       return;
     }
 
@@ -1111,17 +1133,25 @@ export async function runDaemonForeground(
     } finally {
       ticking = false;
       if (!stopping) {
+        if (shouldScheduleWaveContinuation && !queuedForceSyncNow) {
+          scheduleContinuationWave(waveContinuationHarnesses);
+        }
         if (queuedTrigger !== null) {
           const nextTrigger = queuedTrigger;
           const nextRunPhaseA = queuedRunPhaseA;
           const nextForceSyncNow = queuedForceSyncNow;
           const nextNonce = queuedSyncNowNonce;
-          const nextHarnesses = queuedHarnesses;
+          let nextHarnesses = queuedHarnesses;
           queuedTrigger = null;
           queuedRunPhaseA = false;
           queuedForceSyncNow = false;
           queuedSyncNowNonce = null;
           queuedHarnesses = undefined;
+          if (nextTrigger === "wave" && pendingWaveHarnesses !== null) {
+            const merged = mergeContinuationHarnesses(pendingWaveHarnesses, nextHarnesses);
+            nextHarnesses = merged === "all" ? undefined : merged;
+            clearWaveTimer(true);
+          }
           void executeCycle(nextTrigger, {
             runPhaseA: nextRunPhaseA,
             forceSyncNow: nextForceSyncNow,
@@ -1129,9 +1159,6 @@ export async function runDaemonForeground(
             targetHarnesses: nextHarnesses,
           });
         } else {
-          if (shouldScheduleWaveContinuation) {
-            scheduleContinuationWave(waveContinuationHarnesses);
-          }
           scheduleIdleUploadCheck();
         }
       }
@@ -1230,7 +1257,7 @@ export async function runDaemonForeground(
       clearInterval(pollTimer);
       clearIdleUploadTimer();
       clearStartupTimer();
-      clearWaveTimer();
+      clearWaveTimer(true);
       if (debounceTimer) clearTimeout(debounceTimer);
       if (sigusr1Attached) {
         process.off("SIGUSR1", onControlSignal);

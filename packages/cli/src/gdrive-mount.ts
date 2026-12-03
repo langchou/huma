@@ -512,17 +512,27 @@ async function runRcloneInteractiveCreate(input: {
   timeoutMs: number;
   quiet?: boolean;
 }): Promise<{ exitCode: number; output: string }> {
-  const proc = Bun.spawn(
-    [input.rcloneBin, "config", "create", input.remoteName, "drive", "scope", input.scope],
-    {
-      cwd: input.workDir,
-      env: input.env,
-      stdin: "ignore",
-      // Route all rclone stdout/stderr to stderr so `--json` stdout stays pure!
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  const args = [
+    input.rcloneBin,
+    "config",
+    "create",
+    input.remoteName,
+    "drive",
+    "scope",
+    input.scope,
+  ];
+  if (input.scope === "drive.appfolder") {
+    args.push("root_folder_id", "appDataFolder");
+  }
+
+  const proc = Bun.spawn(args, {
+    cwd: input.workDir,
+    env: input.env,
+    stdin: "ignore",
+    // Route all rclone stdout/stderr to stderr so `--json` stdout stays pure!
+    stdout: "pipe",
+    stderr: "pipe",
+  });
 
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -622,7 +632,7 @@ async function prepareRcloneGoogleDriveMount(options: {
       .filter(Boolean);
 
     if (listRes.exitCode === 0 && remotes.includes(HUMA_RCLONE_GDRIVE_REMOTE)) {
-      // Confirm existing rclone scope matches requested mode (if `config show` reports a scope)
+      // Confirm existing rclone scope & root_folder_id match requested mode
       let scopeMatches = true;
       const showRes = await runner.exec(["config", "show", HUMA_RCLONE_GDRIVE_REMOTE], {
         allowFailure: true,
@@ -632,6 +642,15 @@ async function prepareRcloneGoogleDriveMount(options: {
       if (showRes.exitCode === 0) {
         const scopeMatch = /^\s*scope\s*=\s*(\S+)/im.exec(showRes.stdout);
         if (scopeMatch?.[1] && scopeMatch[1].trim() !== rcloneScope) {
+          scopeMatches = false;
+        }
+        const rootFolderMatch = /^\s*root_folder_id\s*=\s*(\S+)/im.exec(showRes.stdout);
+        const existingRootFolderId = rootFolderMatch?.[1]?.trim() ?? "";
+        if (rcloneScope === "drive.appfolder") {
+          if (existingRootFolderId !== "appDataFolder") {
+            scopeMatches = false;
+          }
+        } else if (existingRootFolderId.toLowerCase() === "appdatafolder") {
           scopeMatches = false;
         }
       }

@@ -948,6 +948,8 @@ describe("GitHub Actions CI & Release workflow structure", () => {
     );
     expect(workflow).toContain("scripts/build-desktop.ts");
     expect(workflow).toContain("install-desktop.sh");
+    expect(workflow).toContain("uninstall.sh");
+    expect(workflow).toContain("scripts/uninstall.sh");
     expect(workflow).toContain("Huma-windows-x64-setup.exe");
     expect(workflow).toContain("Huma-linux-x64.AppImage");
     expect(workflow).toContain("Huma-linux-x64.deb");
@@ -973,5 +975,6 @@ describe("GitHub Actions CI & Release workflow structure", () => {
     expect(ciWorkflow).toContain("cargo check");
     expect(ciWorkflow).toContain("cargo test");
     expect(ciWorkflow).toContain("scripts/install-desktop.sh");
+    expect(ciWorkflow).toContain("scripts/uninstall.sh");
   });
 });

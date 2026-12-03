@@ -29,6 +29,7 @@ import {
   buildTaskpolicyWrapperPrefix,
   evaluateUploadEligibility,
   getSystemIdleSeconds,
+  mergeContinuationHarnesses,
   parseMacOsHidIdleSeconds,
   selectRoundRobinHarnesses,
   shouldDeferBackgroundPoll,
@@ -705,6 +706,15 @@ describe("Idle daemon formatting & legacy CLI subcommand cleanup", () => {
     const r3 = selectRoundRobinHarnesses(allHarnesses, r2.nextCursor, 2);
     expect(r3).toEqual({ selected: ["kimi", "antigravity"], nextCursor: 1 });
     expect(selectRoundRobinHarnesses(allHarnesses, 0, 99).selected).toEqual([...allHarnesses]);
+
+    // Continuation wave harness merging (preserves deferred targets across overlapping cycles)
+    expect(mergeContinuationHarnesses(null, ["antigravity"])).toEqual(["antigravity"]);
+    expect(mergeContinuationHarnesses(["antigravity"], ["codex", "antigravity"])).toEqual([
+      "antigravity",
+      "codex",
+    ]);
+    expect(mergeContinuationHarnesses(["antigravity"], undefined)).toBe("all");
+    expect(mergeContinuationHarnesses("all", ["codex"])).toBe("all");
 
     // User-activity background poll deferral
     expect(

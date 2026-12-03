@@ -55,7 +55,7 @@ AI 辅助开发过程中沉淀了最宝贵的工程上下文（架构取舍、�
 | **多台电脑同步会话还要自己搭服务或抄一堆密钥太折腾** | `huma mount cloudflare` 自动弹开浏览器完成 Cloudflare OAuth（`wrangler login`），零服务端、零手动 API Key，自动创建/复用 R2 存储桶并在新电脑自动克隆全部会话。 |
 | **不想污染公司或开源项目的业务代码仓库** | 业务目录零侵入。自动通过 **Git Root Commit + 标准化 Remote URL 指纹** 将会话归档到隔离的 `~/.huma/repo/` 真 Git 仓库。 |
 | **两台电脑离线并行开发容易覆盖或产生冲突** | 每轮对话拆为独立文件（`0001_<device>_<hash>.json`）；`huma pull` / `huma sync` / `huma daemon` 内置客户端无损结构化三方自动合并（零冲突标记）、自动合拢远端 `device/*` 分支并写入结构化 `MergeRecord`，绝不强推覆盖另一台设备的工作。 |
-| **不想被单一云厂商或网盘锁定** | 随时用 `huma remote set-url` 热切换至 **Cloudflare R2（浏览器直连）**、**原生 Google Drive（`gdrive://`，PKCE OAuth）**、**原生 Git**、**原生 WebDAV**（坚果云/Nextcloud/群晖 NAS/Alist）、**原生 S3 / R2 / MinIO** 或 **rclone://**（70+ 云盘）。 |
+| **不想被单一云厂商或网盘锁定** | 随时用 `huma remote set-url` 热切换至 **Cloudflare R2（浏览器 OAuth 或 API Key）**、**一键 Google Drive（`rclone` 零表单 OAuth 或原生 PKCE `gdrive://`）**、**原生 WebDAV**（坚果云/Nextcloud/群晖 NAS/Alist）、**原生 S3 / MinIO / OSS**、**本地同步文件夹**或 **rclone://**（70+ 云盘）。 |
 | **想把历史节点带到另一个 AI 工具原生续聊** | `huma checkout <ref>:<session> --to <harness>` 可从任意历史 Commit/Checkpoint 还原原生可回翻会话文件或跨工具便携 `HANDOFF.md`。 |
 
 ---
@@ -90,14 +90,14 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-des
 
 **核心功能模块：**
 
-- **菜单栏下拉浮窗（Alabaster 浅色编辑便当 / Matte Obsidian 哑光黑曜石便当）**：点击系统托盘/菜单栏图标即时展开精致下拉浮窗，展示真实数据的日/周活跃趋势曲线（含上周期对比与虚线预测）、圆形云端配额环形图（适配 Cloudflare R2 10 GB 与 Google Drive 15 GB 免费额度）、实时后台守护进程快捷控制卡片、等距线框插画，并支持一键无缝打开主窗口。
-- **Alabaster / Obsidian Editorial Bento 全界面视觉重塑与官方原版裸图标**：全界面统一升级为克制的编辑风便当卡片层级，内置校准的浅色（Alabaster）与深色（Matte Obsidian）主题；全面采用 MIT 协议 `yetone/magpie` / `lobehub/icons` 高清官方原版裸图标与自适应主题的应用内 Huma 标识；保留白底黑鸟外部应用图标并在 `install-desktop.sh` 中自动刷新 macOS LaunchServices 与 Dock 图标缓存。
-- **Magpie 风格顶级 `Agent` 视图与内核级开关控制**：新增独立顶级侧边栏 **Agent** 视图，为每款本机检测到的 AI 编程工具提供清晰直观的 `已连接 / 未连接` 开关，并在 `@huma/core`、CLI 摄取/提交/同步与后台 `huma daemon` 轮询中严格生效，未连接的工具绝不读取或同步。
-- **合规 macOS 三步首次引导与「设置 › 权限与隐私」中心**：首次启动通过「欢迎与语言 → 权限与偏好 → AI 工具探测」三步完成初始化，在用户确认前绝不冷扫描受保护目录、不弹意外系统权限框，并严格门控后台守护进程自启与系统托盘「立即同步」；内置静默完全磁盘访问权限检测、白名单系统设置深链与全部 33 款 Agent 目录可读性审计。
+- **菜单栏下拉浮窗（Alabaster 浅色编辑便当 / Matte Obsidian 哑光黑曜石便当）与亚 20ms 本地秒开**：点击系统托盘/菜单栏图标即时展开精致下拉浮窗，由零子进程的纯 Rust 原生仓库直读驱动（非阻塞渐进渲染），展示真实数据的日/周活跃趋势曲线、圆形云端配额环形图（适配 Cloudflare R2 10 GB 与 Google Drive 15 GB 免费额度）、实时后台守护进程快捷控制卡片、等距线框插画，并支持一键无缝打开主窗口。
+- **Alabaster / Obsidian Editorial Bento 全界面视觉重塑与官方原版裸图标**：全界面统一升级为克制的编辑风便当卡片层级，内置校准的浅色（Alabaster）与深色（Matte Obsidian）主题；概览页已连接 Agent 卡片精简为最活跃前 6 项加折叠展开；全面采用 MIT 协议 `yetone/magpie` / `lobehub/icons` 高清官方原版裸图标与自适应主题的应用内 Huma 标识、macOS 交通灯像素级垂直居中；保留白底黑鸟外部应用图标并在 `install-desktop.sh` 中自动刷新 macOS LaunchServices 与 Dock 图标缓存。
+- **Magpie 风格顶级 `Agent` 视图与低占用性能模式（节能 / 均衡 / 快速）**：新增独立顶级侧边栏 **Agent** 视图，为每款本机检测到的 AI 编程工具提供清晰直观的 `已连接 / 未连接` 开关，并在 `@huma/core`、CLI 摄取/提交/同步与后台 `huma daemon` 轮询中严格生效。在「设置 › 常规」或 `huma config profile` 中可选 **节能（Eco）**、**均衡（Balanced）**、**快速（Fast）** 性能模式，结合操作系统低优先级调度（macOS `taskpolicy` 能效核与磁盘 I/O 限流、Linux `renice` + `ionice`、Windows `BELOW_NORMAL_PRIORITY_CLASS`）、多 Agent 分片轮询、用户活跃退让与分波上传，让后台同步几乎无感。
+- **合规 macOS 三步首次引导、永久性 TCC 目录防护与「设置 › 权限与隐私」中心**：首次启动通过「欢迎与语言 → 权限与偏好 → AI 工具探测」三步完成初始化，并在 `@huma/core` 与全部适配器内置纯词法、零系统调用的 macOS TCC 路径防护（绝不触碰 `~/Desktop`、`~/Documents`、`~/Downloads`、`~/Library/Mobile Documents`），彻底消除启动或重装时的「文稿」权限弹窗；内置静默完全磁盘访问权限检测、白名单系统设置深链与全部 33 款 Agent 目录可读性审计。
 - **清爽下拉筛选的 33 款 Agent 会话管理**：通过单行键盘可达的 `AgentSelect` 弹出式下拉菜单按 Agent 筛选已追踪与实时会话（展示官方原版裸图标与会话计数，全界面零横向滚动条），查看对话轮次、产物与 `context.md`，展示跨设备快照与合并时间线，并支持本机原生还原与跨工具接力。
 - **Git 提交历史与双视图 Diff**：多泳道 SVG 提交 DAG 图谱、分支与里程碑管理、一键结构化三方合并，以及 **语义 Diff** / **原始 Git Diff** 双视图与会话直达跳转。
-- **8 种可视化云端存储目标（含原生 Google Drive `gdrive://`）**：向导式配置、连通性校验与热切换 **Cloudflare R2（浏览器 OAuth）**、**Google Drive（零二进制原生 PKCE 浏览器 OAuth，支持 OAuth JSON 一键粘贴解析、我的云端硬盘目录或隐藏 `appDataFolder`，内置 15 GB 免费额度 / 14 GB 安全上限）**、**Cloudflare R2（S3 密钥）**、**S3 / MinIO / OSS**、**WebDAV**、**原生 Git**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件；为 Finder 启动自动绑定可写 Wrangler 工作目录并继承 macOS `scutil --proxy` 系统代理、输出纯净无 ANSI 乱码提示，内置免费额度实时进度条与可展开「配额与轮转」演练/清理抽屉。
-- **五标签设置中心与多版本聚合自更新**：包含通用、同步与守护进程、AI 工具管理、权限与隐私、更新与版本五个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
+- **对称 3×2 彩色品牌存储目标网格与一键零表单 Google Drive**：向导式配置、连通性校验与热切换 6 款品牌彩色矢量卡片：**Cloudflare R2**（合并为单张卡片，内置浏览器 OAuth / API Key 切换与 10 GB 免费额度条）、**Google Drive**（基于 `rclone` 的一键零表单浏览器授权，无需填写 Client ID/Secret，高级选项保留原生 PKCE `gdrive://` 与 15 GB 免费额度 / 14 GB 安全上限）、**S3 / MinIO / OSS**、**WebDAV / NAS**、**本地文件夹**与 **rclone**，凭据与客户端 AES-256-GCM 端到端加密口令严格写入 `0600` 权限本地文件；为 Finder 启动自动绑定可写 Wrangler 工作目录并继承 macOS `scutil --proxy` 系统代理、输出纯净无 ANSI 乱码提示，内置免费额度实时进度条与可展开「配额与轮转」演练/清理抽屉。
+- **五标签设置中心、安全一键卸载与多版本聚合自更新**：包含通用（含性能模式切换与安全桌面端/CLI 卸载弹窗，默认保留 `~/.huma/` 本地会话数据）、同步与守护进程、AI 工具管理、权限与隐私、更新与版本五个标签页，支持中英双语与浅色/深色/跟随系统实时切换；内置顶栏常驻更新胶囊与多版本跨代聚合更新弹窗，支持断点续传、可选 HTTPS 镜像、后台暂存、退出静默安装、稍后提醒/跳过版本以及强制 `SHA256SUMS` 校验。
 
 > **macOS Gatekeeper 与签名说明**：发布流水线采用由内向外（inside-out）签名流程；在仓库 Secrets 中配置 `MACOS_CERTIFICATE_P12`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGN_IDENTITY` 以及 Apple 公证凭据（`APPLE_NOTARY_PROFILE`，或 `APPLE_ID` + `APPLE_TEAM_ID` + `APPLE_APP_PASSWORD`）后，会自动启用 Apple Developer ID 正式签名与公证（含 `.dmg` 签名与装订）。对于未公证的临时签名社区构建，推荐使用上方一键 `install-desktop.sh` 脚本安装，自动完成 `SHA256SUMS` 与 `codesign` 校验并清理隔离属性。
 
@@ -110,7 +110,7 @@ bun install -g huma-git
 npm install -g huma-git
 
 # 自定义安装目录或版本
-HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.3 \
+HUMA_INSTALL_DIR=/usr/local/bin HUMA_VERSION=v0.3.4 \
   curl -fsSL https://raw.githubusercontent.com/langchou/huma/main/install.sh | sh
 
 # 从源码编译 CLI（需 Bun >= 1.3）
@@ -173,9 +173,9 @@ huma checkout <session-slug>
 huma daemon start
 ```
 
-> **使用原生 Git / WebDAV / S3 / rclone？** 在新电脑直接克隆存储地址即可：
+> **使用 Google Drive / WebDAV / S3 / 本地同步文件夹 / rclone？** 在新电脑直接挂载或克隆存储地址即可：
 > ```bash
-> huma clone git@github.com:you/my-ai-sessions.git
+> huma remote mount-gdrive HumaSync
 > # 或：huma clone webdavs://dav.jianguoyun.com/dav/huma --username your@email.com --password your-app-password
 > ```
 
@@ -191,29 +191,24 @@ huma daemon start
 
 | 后端 | URL 格式 | 外部依赖 | 特性与并发控制 |
 | :--- | :--- | :--- | :--- |
-| **Cloudflare R2（浏览器 OAuth 直连，零 Server）** | `cf-r2://huma-storage` | `wrangler`（`huma mount cloudflare` 自动调用） | **浏览器点一下授权即挂载**，零密钥、零服务端，新电脑自动拉取全部会话 |
-| **原生 Google Drive（PKCE OAuth，零外部二进制）** | `gdrive://HumaSync` / `gdrive://appDataFolder` / `gdrive://folder/<id>` | **无** | 纯 REST API v3、浏览器 PKCE 一键登录（`huma remote mount-gdrive`）、自动令牌刷新、`>5 MiB` 分片续传、租约乐观锁与 15 GB 免费额度（`14 GB` 安全上限） |
-| **原生 Git**（GitHub / GitLab / SSH / NAS） | `git@github.com:...` / `https://...git` | 仅 `git` | Git 快进 + 分叉自动建设备分支 |
-| **原生 WebDAV**（坚果云 / Nextcloud / 群晖 NAS / Alist） | `webdavs://...` / `webdav://...` | **无** | 自动 `MKCOL` + HTTP `ETag`/`If-Match` 原子锁 + Blob Store |
-| **原生 S3 / Cloudflare R2 / MinIO / 阿里云 OSS** | `r2://...` / `s3://...` | **无** | `Bun.S3Client` SigV4 签名 + 乐观锁 + Blob Store |
-| **可选 `rclone://`**（OneDrive / Dropbox / `crypt`） | `rclone://<remote>/<path>` | `rclone` CLI | Bundle 传输 + 租约乐观锁 + Blob Store |
+| **Cloudflare R2（浏览器 OAuth 或 API Key）** | `cf-r2://huma-storage` / `r2://...` | `wrangler`（OAuth）或 **无**（API Key） | **浏览器点一下授权即挂载**（`huma mount cloudflare`）或原生 `Bun.S3Client` SigV4，10 GB 免费额度，新电脑自动拉取全部会话 |
+| **Google Drive（一键零表单 OAuth 或原生 PKCE）** | `rclone://huma-gdrive/HumaSync` / `gdrive://HumaSync` / `gdrive://appDataFolder` | `rclone`（一键登录）或 **无**（自定义 PKCE） | **一键浏览器登录**（`huma remote mount-gdrive`，零 Client ID / Secret），支持可见目录或隐藏 `--app-data` 空间，15 GB 免费额度（`14 GB` 安全上限） |
+| **原生 S3 / MinIO / 阿里云 OSS** | `s3://...` | **无** | `Bun.S3Client` SigV4 签名 + 乐观锁 + Blob Store |
+| **原生 WebDAV / NAS**（坚果云 / Nextcloud / 群晖 NAS / Alist） | `webdavs://...` / `webdav://...` | **无** | 自动 `MKCOL` + HTTP `ETag`/`If-Match` 原子锁 + Blob Store |
+| **本地同步文件夹**（iCloud / Syncthing / Dropbox / NAS 挂载） | `file:///path/to/folder` | **无** | 本地裸仓库镜像，直接交给现有网盘同步客户端同步 |
+| **通用 `rclone://`**（OneDrive / Dropbox / `crypt` / 70+ 云盘） | `rclone://<remote>/<path>` | `rclone` CLI | Bundle 传输 + 租约乐观锁 + Blob Store |
 
 ```bash
-# 原生 Google Drive（零外部二进制，浏览器 PKCE OAuth，支持可见目录或隐藏 --app-data）
-huma remote mount-gdrive HumaSync \
-  --client-json ~/Downloads/client_secret_desktop.json \
-  --preset gdrive-free --passphrase "your-secret-passphrase"
+# 一键零表单 Google Drive OAuth（基于 rclone 无需 Client ID/Secret；如需原生 PKCE 可传入 --client-json）
+huma remote mount-gdrive HumaSync --preset gdrive-free --passphrase "your-secret-passphrase"
 
 # 原生 WebDAV（坚果云 / Nextcloud / 群晖 NAS / Alist）
 huma remote add origin webdavs://dav.jianguoyun.com/dav/huma \
   --username your@email.com --password your-app-password
 
-# 原生 Cloudflare R2 / S3 / MinIO
+# 原生 Cloudflare R2 / S3 / MinIO（API Key 模式）
 huma remote add origin r2://my-huma-bucket/sessions \
   --account-id <cf-account-id> --access-key <key> --secret-key <secret>
-
-# 原生 Git 私有仓库
-huma remote add origin git@github.com:you/my-ai-sessions.git
 
 # 验证连通性
 huma remote verify origin
@@ -272,7 +267,7 @@ huma remote rotate origin                         # 合并增量包并清理孤�
 2. 执行 `huma --version` 确认安装成功（如提示未找到命令，将 ~/.local/bin 加入 PATH）。
 3. 执行 `huma init` 初始化 ~/.huma/ 并探测本机已安装的 AI Harness。
 4. 执行 `huma status` 与 `huma list --all` 向我展示当前项目指纹和已有会话。
-5. 询问我是想通过浏览器一键挂载 Cloudflare R2（`huma mount cloudflare`），还是直接连接 Git / WebDAV / R2 / S3 / rclone，然后协助我完成首次 `huma sync` 并询问是否开启 `huma daemon start`。
+5. 询问我是想通过浏览器一键挂载 Cloudflare R2（`huma mount cloudflare`）、一键挂载 Google Drive（`huma remote mount-gdrive`），还是直接连接 WebDAV / S3 / 本地同步文件夹 / rclone，然后协助我完成首次 `huma sync` 并询问是否开启 `huma daemon start`。
 ```
 
 ---
@@ -298,6 +293,7 @@ huma commit --all          # 全项目快照
 huma sync                           # 摄取 → 提交 → pull 自动三方合并 → 并行 push
 huma sync --no-auto-merge           # 仅严格快进拉取；分叉时自动备份至 device/<id>/<branch>
 huma daemon start --idle-seconds 60 # 双阶段 fs.watch 本地快照 + 空闲静默期自动云端上传
+huma config profile balanced        # 切换后台扫描与上传性能模式（eco | balanced | fast）
 huma daemon pause                   # 暂停自动同步（不停止后台进程）
 huma daemon resume                  # 恢复自动同步
 huma daemon sync-now                # 跳过空闲等待，立即触发本地摄取与云端同步
@@ -306,7 +302,7 @@ huma daemon status
 huma daemon stop
 ```
 
-> 更偏好图形界面？在 macOS、Windows 或 Linux 上直接运行 **Huma Desktop**，即可一站式体验菜单栏下拉浮窗、Alabaster/Obsidian Editorial Bento 视觉界面、独立 Agent 连接开关、会话浏览、Git DAG 与语义 Diff 检视，以及含 Cloudflare R2 与原生 Google Drive 在内的 8 种云端目标配置。
+> 更偏好图形界面？在 macOS、Windows 或 Linux 上直接运行 **Huma Desktop**，即可一站式体验菜单栏下拉浮窗、Alabaster/Obsidian Editorial Bento 视觉界面、节能/均衡/快速性能模式、独立 Agent 连接开关、会话浏览、Git DAG 与语义 Diff 检视，以及含 Cloudflare R2 与一键 Google Drive 在内的 6 款品牌彩色云端存储目标。
 
 ### 分支、合并、里程碑、语义 Diff 与历史还原续聊
 
@@ -351,7 +347,7 @@ huma update --check
 # 一键原地升级（强制校验 SHA256SUMS 的 SHA-256 哈希并原子替换）
 huma -v                        # 查看当前版本（同时支持 -V 与 --version）
 huma update
-huma update --version v0.3.3   # 查看或安装指定发布版本
+huma update --version v0.3.4   # 查看或安装指定发布版本
 huma update --dry-run          # 仅下载并校验 SHA-256，不替换本地文件
 huma update --force            # 已是最新版本时强制重新安装
 
@@ -361,6 +357,30 @@ HUMA_LANG=zh-CN huma list      # 通过环境变量指定语言
 huma lang zh-CN                # 持久化保存语言偏好至 ~/.huma/config.json
 huma lang auto                 # 恢复跟随系统区域自动检测
 ```
+
+### 卸载
+
+Huma 默认完整保留本机会话仓库与凭据（`~/.huma/`），仅在显式传入 `--purge`（或在桌面端勾选「同时删除本地数据」）时才会清理：
+
+```bash
+# 仅预览将被移除的文件与目录，不执行任何修改
+huma uninstall --dry-run
+
+# 卸载 CLI 与桌面端应用（默认保留 ~/.huma/）
+huma uninstall --yes
+
+# 仅卸载 CLI 或仅卸载桌面端应用
+huma uninstall --cli-only --yes
+huma uninstall --desktop-only --yes
+
+# 彻底卸载并永久删除本地仓库与凭据（~/.huma/）
+huma uninstall --purge --yes
+
+# 独立一键 POSIX 卸载脚本（macOS & Linux，无需预装 huma 二进制）
+curl -fsSL https://github.com/langchou/huma/releases/latest/download/uninstall.sh | sh -s -- --yes
+```
+
+在 **Huma Desktop** 中，前往 **设置 › 常规 › 危险区域** 即可可视化预览所有清理项、停止后台守护进程、移除开机自启与缓存（可选同时移除 CLI 或 `~/.huma/`）并安全退出。
 
 `huma update` 优先拉取免 API 限流的 `latest.json` 发布清单（无缝回退 GitHub Releases API），自动通过 `scutil --proxy` 发现 macOS 系统代理（支持 HTTP、HTTPS 及基于 `curl` 回退的 SOCKS5 代理），支持 HTTP `Range` 断点续传与实时下载进度显示，并可通过 `~/.huma/config.json`（`update.mirror`、`update.proxy`）或环境变量 `HUMA_UPDATE_MIRROR` / `HUMA_UPDATE_PROXY` 配置下载镜像与代理（同时始终直连 GitHub 获取 `latest.json` 与 `SHA256SUMS` 以保证校验安全）。日常交互式命令还会读取 24 小时本地缓存（`~/.huma/update-check.json`），在检测到新版本时向 `stderr` 输出简洁的新版本提醒与核心变更摘要；设置 `HUMA_NO_UPDATE_CHECK=1` 可关闭提醒（在 `--json`、`CI` 及非 TTY 环境下自动静默）。
 
@@ -383,12 +403,14 @@ huma lang auto                 # 恢复跟随系统区域自动检测
 | `huma log [--graph] [--all] [--project] [--oneline]` | 查看提交历史与里程碑 |
 | `huma setup antigravity` | 安装内置 Antigravity Skill（`~/.gemini/config/skills/huma/`），在 Antigravity 内一句话直接把会话恢复到左侧栏 |
 | `huma checkout <target> [--to <harness>] [--mode native] [--exec]` | 还原会话（`.db`/`.pb` 镜像、原生 Harness 写回或便携交接）或切换分支 |
-| `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Google Drive（`gdrive://`）/ Git / WebDAV / S3 / R2 / rclone 后端（支持 `--passphrase`） |
-| `huma remote mount-gdrive [folder] [--app-data] [--client-json <file>]` | 零外部二进制 Google Drive PKCE 浏览器 OAuth 挂载（`gdrive://`），支持隐藏 `appDataFolder`、`--preset gdrive-free` 与端到端加密 |
+| `huma remote [list \| add \| set-url \| remove \| verify]` | 管理与热切换 Cloudflare R2 / Google Drive / S3 / WebDAV / 本地文件夹 / rclone 后端（支持 `--passphrase`） |
+| `huma remote mount-gdrive [folder] [--app-data] [--client-json <file>]` | 一键零表单 Google Drive 浏览器 OAuth 挂载（`rclone` 或原生 PKCE `gdrive://`），支持隐藏 `appDataFolder`、`--preset gdrive-free` 与端到端加密 |
 | `huma remote quota [show \| set] [remote]` | 估算远端存储用量与 R2 10 GB / Google Drive 15 GB 免费额度水位，或配置容量上限策略（`--preset r2-free\|gdrive-free`、`--max-gb`、`--on-exceed`） |
 | `huma remote rotate [remote] [--dry-run] [--evict-oldest-blobs]` | 先提交后删除的崩溃安全三阶段轮转：合并历史增量包、清理孤立大文件与可选 FIFO 淘汰最旧大文件 |
 | `huma push / pull / sync [--no-auto-merge] [--passphrase <secret>]` | 并行推送、拉取或双向同步（内置多核压缩、可选端到端加密、自动三方合并与 `device/*` 分支自动合拢） |
-| `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | 管理空闲感知增量后台守护进程、热控制与 macOS LaunchAgent 开机自启 |
+| `huma daemon [start \| stop \| status \| tick \| pause \| resume \| sync-now \| autostart]` | 管理低占用节流后台守护进程、热控制与 macOS LaunchAgent 开机自启 |
+| `huma config profile [eco \| balanced \| fast]` | 查看或切换后台守护进程性能模式（系统低优先级调度、Agent 分片轮询、上传分波限速） |
+| `huma uninstall [--cli-only \| --desktop-only] [--purge] [--dry-run] [--yes]` | 安全卸载 Huma CLI 与/或桌面端应用、自启项与缓存（默认保留 `~/.huma/`，加 `--purge` 一并清理） |
 | `huma update [--check \| --version <tag> \| --dry-run \| --force]` | 自更新 `huma`（别名 `upgrade`），强制 SHA-256 校验并展示双语更新说明 |
 | `huma lang [en \| zh-CN \| auto]` | 查看或保存 CLI 显示语言（别名 `huma config lang`） |
 
@@ -405,8 +427,8 @@ flowchart LR
     H["33 款 AI Harnesses\n(Antigravity · Claude Code · Codex · OpenCode · Cursor · Gemini CLI · Kimi · Pi · ...)"] --> A["@huma/adapters\n双向转录与原生状态适配器"]
     A --> C["@huma/core\nCanonical IR (Zod) · 项目指纹 · Git 引擎 · 语义 Diff"]
     C --> R["~/.huma/repo/\n独立托管 Git 仓库"]
-    R --> S["@huma/storage\nCloudflare R2 OAuth · Google Drive · 原生 Git · WebDAV · S3/R2 · rclone · 端到端加密"]
-    S --> B["零服务端云存储\nR2 存储桶 · Google Drive · Git 远端 · WebDAV · S3 · rclone"]
+    R --> S["@huma/storage\nCloudflare R2 · Google Drive · S3/MinIO · WebDAV · 本地文件夹 · rclone · 端到端加密"]
+    S --> B["零服务端云存储\nR2 存储桶 · Google Drive · S3 · WebDAV · 本地同步文件夹 · rclone"]
     D["huma daemon\nfs.watch + 定时轮询"] -. 自动快照与同步 .-> A
     D -.-> S
     C --> O["huma checkout\n原生写回 / ConversationService / 便携 HANDOFF.md"]

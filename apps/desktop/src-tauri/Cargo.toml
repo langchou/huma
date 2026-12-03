@@ -1,6 +1,6 @@
 [package]
 name = "huma-desktop"
-version = "0.3.3"
+version = "0.3.4"
 description = "Huma Desktop — Git-native AI session version control & background sync"
 authors = ["Huma Contributors"]
 license = "MIT"

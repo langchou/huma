@@ -734,6 +734,17 @@ pub fn install_bundled_cli_from_app(
     install_bundled_cli_atomic(&source, &target)
 }
 
+pub fn resolve_default_gdrive_client_id(
+    runtime_val: Option<&str>,
+    compile_time_val: Option<&str>,
+) -> Option<String> {
+    runtime_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| compile_time_val.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToString::to_string)
+}
+
 pub fn compute_gdrive_oauth_ready(
     rclone_available: bool,
     gdrive_client_id: Option<&str>,
@@ -752,7 +763,11 @@ pub fn check_tool_availability(resource_dir: Option<&Path>) -> ToolAvailabilityR
         || find_binary_in_path("npx", None).is_some();
     let rclone = find_binary_in_path("rclone", None).is_some();
     let env_client_id = std::env::var("HUMA_GDRIVE_CLIENT_ID").ok();
-    let env_default_client_id = std::env::var("HUMA_DEFAULT_GDRIVE_CLIENT_ID").ok();
+    let runtime_default_client_id = std::env::var("HUMA_DEFAULT_GDRIVE_CLIENT_ID").ok();
+    let env_default_client_id = resolve_default_gdrive_client_id(
+        runtime_default_client_id.as_deref(),
+        option_env!("HUMA_DEFAULT_GDRIVE_CLIENT_ID"),
+    );
     let gdrive_oauth_ready = compute_gdrive_oauth_ready(
         rclone,
         env_client_id.as_deref(),

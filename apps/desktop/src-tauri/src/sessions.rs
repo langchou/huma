@@ -111,6 +111,27 @@ fn parse_turn_created_at(raw: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn parse_turn_filename_seq(name: &str) -> Option<u64> {
+    let underscore = name.find('_')?;
+    if underscore == 0 {
+        return None;
+    }
+    let prefix = &name[..underscore];
+    if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse::<u64>().ok()
+}
+
+pub(crate) fn compare_turn_filenames(a: &str, b: &str) -> std::cmp::Ordering {
+    if let (Some(seq_a), Some(seq_b)) = (parse_turn_filename_seq(a), parse_turn_filename_seq(b)) {
+        if seq_a != seq_b {
+            return seq_a.cmp(&seq_b);
+        }
+    }
+    a.cmp(b)
+}
+
 /// Counts `turns/*.json` filenames via `fs::read_dir` and reads ONLY the single last sorted `.json`
 /// file to extract `lastTurnAt` (falling back to `meta.updatedAt` if that file is unreadable or
 /// lacks `createdAt`). Returns `(0, None)` when no turns exist.
@@ -137,7 +158,10 @@ fn scan_session_turns_fast(
                 continue;
             }
             count += 1;
-            if last_name.as_deref().map_or(true, |prev| name.as_str() > prev) {
+            if last_name
+                .as_deref()
+                .map_or(true, |prev| compare_turn_filenames(name.as_str(), prev).is_gt())
+            {
                 last_name = Some(name);
                 last_path = Some(entry.path());
             }
@@ -610,7 +634,7 @@ pub fn list_sessions_repo_fast_sync(
 
 /// Pure-Rust native status reader for `get_status` (`include_live == Some(false)`).
 /// Reads `config.json`, `.git/HEAD` (+ loose/packed ref SHA), and counts projects & sessions
-/// via `list_sessions_repo_fast_sync` with zero subprocess spawns.
+/// via `list_projects_sync` (zero turn/artifact/merge directory scans and zero subprocess spawns).
 pub fn get_status_repo_fast_sync(paths: &HumaPaths) -> IpcResult<Value> {
     if !paths.is_initialized() {
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
@@ -618,10 +642,10 @@ pub fn get_status_repo_fast_sync(paths: &HumaPaths) -> IpcResult<Value> {
 
     let config = read_json_object(&paths.config_path)?;
     let (branch, head_commit, head_short_sha) = read_git_head_fast(&paths.repo_dir);
-    let listed = list_sessions_repo_fast_sync(paths, None, None)?;
+    let projects = list_projects_sync(paths);
 
-    let total_projects = listed.projects.len() as u64;
-    let total_sessions = listed.sessions.len() as u64;
+    let total_projects = projects.len() as u64;
+    let total_sessions: u64 = projects.iter().map(|p| p.session_count as u64).sum();
 
     let device_id = config
         .get("deviceId")

@@ -918,7 +918,7 @@ export function App() {
         remotesCount={remotes.length}
         daemon={daemon}
         defaultRemote={defaultRemoteName}
-        appVersion={bootstrap?.appVersion ?? "0.3.3"}
+        appVersion={bootstrap?.appVersion ?? "0.3.4"}
         tr={tr}
         onSelectNav={setNav}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}

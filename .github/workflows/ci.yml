@@ -35,6 +35,7 @@ jobs:
           set -euo pipefail
           sh -n install.sh
           sh -n scripts/install-desktop.sh
+          sh -n scripts/uninstall.sh
 
   verify-desktop-frontend:
     runs-on: ubuntu-latest

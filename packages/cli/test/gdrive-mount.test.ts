@@ -892,7 +892,9 @@ if (args[0] === "config" && args[1] === "show") {
   const s = load();
   const r = s.remotes[args[2]];
   if (!r) process.exit(1);
-  console.log("[" + args[2] + "]\\ntype = drive\\nscope = " + r.scope);
+  let out = "[" + args[2] + "]\\ntype = drive\\nscope = " + r.scope;
+  if (r.rootFolderId) out += "\\nroot_folder_id = " + r.rootFolderId;
+  console.log(out);
   process.exit(0);
 }
 if (args[0] === "config" && args[1] === "create") {
@@ -900,10 +902,12 @@ if (args[0] === "config" && args[1] === "create") {
   const type = args[3];
   const scopeIdx = args.indexOf("scope");
   const scope = scopeIdx >= 0 ? args[scopeIdx + 1] : "drive.file";
+  const rootIdx = args.indexOf("root_folder_id");
+  const rootFolderId = rootIdx >= 0 ? args[rootIdx + 1] : "";
   if (type !== "drive") process.exit(2);
   console.log("If your browser doesn't open automatically go to http://127.0.0.1:53682/auth");
   const s = load();
-  s.remotes[name] = { scope, authorized: true };
+  s.remotes[name] = { scope, rootFolderId, authorized: true };
   save(s);
   process.exit(0);
 }
@@ -956,7 +960,7 @@ process.exit(0);
     expect(reused.authMethod).toBe("rclone-oauth");
     expect(reused.authenticatedViaBrowser).toBe(false);
 
-    // 3. --app-data switches scope to drive.appfolder and mounts rclone://huma-gdrive
+    // 3. --app-data switches scope to drive.appfolder WITH root_folder_id appDataFolder
     const appDataMount = await prepareGoogleDriveMount({
       repo,
       remoteName: "origin",
@@ -970,6 +974,80 @@ process.exit(0);
     expect(appDataMount.remoteUrl).toBe("rclone://huma-gdrive");
     expect(appDataMount.space).toBe("appDataFolder");
     expect(appDataMount.authenticatedViaBrowser).toBe(true);
+
+    // Verify exact rclone config create args included `root_folder_id appDataFolder`
+    const logLinesAfterAppData = readFileSync(logFile, "utf-8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { args: string[] });
+    const appDataCreateCall = [...logLinesAfterAppData]
+      .reverse()
+      .find((entry) => entry.args[0] === "config" && entry.args[1] === "create");
+    expect(appDataCreateCall?.args).toEqual([
+      "config",
+      "create",
+      "huma-gdrive",
+      "drive",
+      "scope",
+      "drive.appfolder",
+      "root_folder_id",
+      "appDataFolder",
+    ]);
+
+    // 3b. Second --app-data call reuses remote when BOTH scope & root_folder_id match
+    const appDataReused = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      appData: true,
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(appDataReused.authenticatedViaBrowser).toBe(false);
+
+    // 3c. Legacy remote with scope=drive.appfolder but MISSING root_folder_id triggers re-create
+    const brokenState = JSON.parse(readFileSync(stateFile, "utf-8")) as {
+      remotes: Record<string, { scope: string; rootFolderId?: string; authorized: boolean }>;
+    };
+    brokenState.remotes["huma-gdrive"] = {
+      scope: "drive.appfolder",
+      rootFolderId: "",
+      authorized: true,
+    };
+    writeFileSync(stateFile, JSON.stringify(brokenState), "utf-8");
+
+    const appDataRepaired = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      appData: true,
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(appDataRepaired.authenticatedViaBrowser).toBe(true);
+    const repairedState = JSON.parse(readFileSync(stateFile, "utf-8")) as {
+      remotes: Record<string, { scope: string; rootFolderId?: string }>;
+    };
+    expect(repairedState.remotes["huma-gdrive"]?.rootFolderId).toBe("appDataFolder");
+
+    // 3d. Switching back from --app-data to standard drive.file clears root_folder_id mismatch
+    const backToDrive = await prepareGoogleDriveMount({
+      repo,
+      remoteName: "origin",
+      folder: "HumaSync",
+      rcloneBin: mockRcloneBin,
+      quiet: true,
+      log: () => {},
+      env: { ...process.env, HUMA_GDRIVE_CLIENT_ID: "", HUMA_DEFAULT_GDRIVE_CLIENT_ID: "" },
+    });
+    expect(backToDrive.authenticatedViaBrowser).toBe(true);
+    const driveState = JSON.parse(readFileSync(stateFile, "utf-8")) as {
+      remotes: Record<string, { scope: string; rootFolderId?: string }>;
+    };
+    expect(driveState.remotes["huma-gdrive"]?.scope).toBe("drive.file");
+    expect(driveState.remotes["huma-gdrive"]?.rootFolderId).toBe("");
 
     // 4. --relogin forces fresh rclone config create even when already authorized
     const relogged = await prepareGoogleDriveMount({

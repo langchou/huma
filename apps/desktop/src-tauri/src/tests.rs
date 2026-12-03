@@ -1,7 +1,8 @@
 use crate::cli::{
     compute_child_proxy_env, compute_gdrive_oauth_ready, format_cli_error,
-    install_bundled_cli_atomic, resolve_writable_cwd, resolve_writable_cwd_with_fallbacks,
-    run_git_checked, strip_ansi_escapes, CliOutput, DEFAULT_NO_PROXY,
+    install_bundled_cli_atomic, resolve_default_gdrive_client_id, resolve_writable_cwd,
+    resolve_writable_cwd_with_fallbacks, run_git_checked, strip_ansi_escapes, CliOutput,
+    DEFAULT_NO_PROXY,
 };
 #[cfg(unix)]
 use crate::cli::run_huma_json_with_env;
@@ -51,8 +52,8 @@ use crate::remotes::{
 #[cfg(unix)]
 use crate::remotes::mount_google_drive_oauth;
 use crate::sessions::{
-    get_session_detail, get_status_repo_fast_sync, list_projects_sync, list_sessions,
-    list_sessions_repo_fast_sync,
+    compare_turn_filenames, get_session_detail, get_status_repo_fast_sync, list_projects_sync,
+    list_sessions, list_sessions_repo_fast_sync,
 };
 use crate::types::{
     ConfigPatch, DesktopPrefs, MountGoogleDriveOauthInput, NavigateEvent, PermissionGrantState,
@@ -3987,6 +3988,33 @@ async fn list_sessions_and_get_status_repo_fast_sync_read_metadata_counts_and_fi
     assert!(detached["currentBranch"].is_null());
     assert_eq!(detached["headCommit"], expected_head);
     assert_eq!(detached["headShortSha"], &expected_head[..7]);
+
+    // 6. Numeric turn filename comparison past 9,999 turns matches repository.ts
+    assert!(compare_turn_filenames("10000_turn.json", "9999_turn.json").is_gt());
+    assert!(compare_turn_filenames("0009_turn.json", "0010_turn.json").is_lt());
+    assert!(compare_turn_filenames("0001_b.json", "0001_a.json").is_gt());
+
+    let s1_turns = paths
+        .projects_dir
+        .join("fp-alpha/sessions/claude-feat/turns");
+    fs::write(
+        s1_turns.join("9999_turn.json"),
+        r#"{"id":"t9999","createdAt":"2026-12-03T12:00:00Z"}"#,
+    )
+    .unwrap();
+    fs::write(
+        s1_turns.join("10000_turn.json"),
+        r#"{"id":"t10000","createdAt":"2026-12-03T13:00:00Z"}"#,
+    )
+    .unwrap();
+    let after_10k = list_sessions_repo_fast_sync(&paths, Some("fp-alpha"), None).unwrap();
+    let claude_sess = after_10k
+        .sessions
+        .iter()
+        .find(|s| s["meta"]["slug"] == "claude-feat")
+        .expect("claude-feat session");
+    assert_eq!(claude_sess["turnCount"], 5);
+    assert_eq!(claude_sess["lastTurnAt"], "2026-12-03T13:00:00Z");
 }
 
 #[test]
@@ -4215,7 +4243,20 @@ fn rclone_gdrive_provider_hint_zero_form_oauth_error_dedup_and_tool_readiness() 
     assert_eq!(dup_direct.message, "same error");
     assert_eq!(dup_direct.detail, None);
 
-    // 5. gdrive_oauth_ready readiness computation
+    // 5. gdrive_oauth_ready readiness computation + compile-time option_env fallback
+    assert_eq!(
+        resolve_default_gdrive_client_id(Some("runtime-cid"), Some("compiled-cid")).as_deref(),
+        Some("runtime-cid")
+    );
+    assert_eq!(
+        resolve_default_gdrive_client_id(None, Some("compiled-cid")).as_deref(),
+        Some("compiled-cid")
+    );
+    assert_eq!(
+        resolve_default_gdrive_client_id(Some("   "), Some("  compiled-cid  ")).as_deref(),
+        Some("compiled-cid")
+    );
+    assert_eq!(resolve_default_gdrive_client_id(None, Some("  ")), None);
     assert!(compute_gdrive_oauth_ready(true, None, None));
     assert!(compute_gdrive_oauth_ready(false, Some("cid-env"), None));
     assert!(compute_gdrive_oauth_ready(false, None, Some("cid-default")));

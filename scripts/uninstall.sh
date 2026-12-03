@@ -169,7 +169,7 @@ is_safe_cli_path() {
   if ! is_safe_path "$target"; then
     return 1
   fi
-  base="$(basename "$target")"
+  base="$(basename -- "$target")"
   if [ "$base" != "huma" ]; then
     return 1
   fi
@@ -181,7 +181,7 @@ is_safe_macos_app_path() {
   if ! is_safe_path "$target"; then
     return 1
   fi
-  base="$(basename "$target")"
+  base="$(basename -- "$target")"
   case "$base" in
     *.app)
       [ "$base" != ".app" ] || return 1
@@ -255,7 +255,7 @@ remove_file_safe() {
     return 0
   fi
 
-  if rm -f "$target" 2>/dev/null; then
+  if rm -f -- "$target" 2>/dev/null; then
     say "Removed ${kind}: ${target}"
   else
     warn "could not remove ${target} (check permissions)"
@@ -292,7 +292,7 @@ remove_dir_safe() {
     fi
   fi
 
-  if rm -rf "$target" 2>/dev/null; then
+  if rm -rf -- "$target" 2>/dev/null; then
     say "Removed ${kind}: ${target}"
   else
     warn "could not remove ${target} (check permissions)"

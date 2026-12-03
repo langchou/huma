@@ -2,6 +2,46 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v0.3.4] - 2026-12-03
+
+<!-- lang:en -->
+### Features
+
+- **1-Click Zero-Form Google Drive OAuth & Symmetrical 3×2 Brand-Colored Storage Grid**: Simplified `huma remote mount-gdrive` and the Huma Desktop Google Drive modal into a single-click browser sign-in powered by `rclone` (`rclone://huma-gdrive/...`, including proper `root_folder_id=appDataFolder` alignment for `--app-data` vaults) requiring zero Google Cloud Client ID or Secret, while keeping custom native PKCE OAuth and manual token configuration cleanly tucked inside a collapsed **Advanced** disclosure. Redesigned **Upload Destinations** into a symmetrical 3×2 bento grid with authentic brand-colored SVG icons across all 6 storage providers (unifying **Cloudflare R2** into one card with an internal Browser OAuth / API Key toggle, alongside **Google Drive**, **S3 / MinIO / OSS**, **WebDAV / NAS**, **Local Folder**, and **rclone**) and removed Git repository cloud upload remotes (while continuing to list and remove any legacy entries gracefully).
+- **Low-Impact Paced Background Scanning & Uploading (`Eco / Balanced / Fast` Resource Profiles)**: Added a persisted `resourceProfile` preference (`Settings › General` and `huma config profile eco|balanced|fast`, defaulting to `balanced`) that runs background sync at low OS QoS priority (macOS `taskpolicy` efficiency-core scheduling + throttled disk I/O, Linux `renice` + `ionice`, Windows `BELOW_NORMAL_PRIORITY_CLASS`) with staggered startup delays, round-robin harness pacing, bounded active-user deferral while you are typing or clicking, cooperative inter-item yields, and paced background upload waves.
+- **Complete CLI & Desktop Uninstall (`huma uninstall`, `scripts/uninstall.sh`, and Desktop Self-Uninstall)**: Added safe, allowlisted uninstallation across three entry points: `huma uninstall [--cli-only | --desktop-only] [--purge] [--dry-run] [--yes] [--json]`, standalone POSIX `scripts/uninstall.sh` (published alongside every GitHub Release), and a confirmation modal in `Settings › General` that stops the daemon, disables autostart, unregisters `Huma.app` via `lsregister`, cleans Desktop caches and optional CLI binaries via a detached injection-free cleanup helper, and preserves `~/.huma/` by default unless `--purge` / delete local data is explicitly chosen.
+
+### Improvements
+
+- **90× Faster Metadata-Only `listSessions`, Sub-20ms Pure-Rust Native Repo Reader & Progressive Desktop UI**: Refactored `HumaRepository.listSessions()` to count turns, artifacts, and merges directly from directory entries and peek only the single newest turn timestamp (with numeric sequence comparison past 9,999 turns); added pure-Rust `list_sessions_repo_fast_sync` and `get_status_repo_fast_sync` IPC fast paths (zero Node/Bun subprocesses, direct `.git/HEAD` resolution and lightweight `list_projects_sync` counting); and updated Huma Desktop and the Menu Bar Popover to paint cached local sessions immediately without blocking on slow live harness probes.
+- **Compact Overview Connected Agents Card & Pixel-Exact macOS Traffic Light Alignment**: Condensed the Overview Connected Agents bento card to display the top 6 most active agents with a clean collapsible toggle for additional agents, and calibrated `trafficLightPosition.y = 20` in `tauri.conf.json` for pixel-exact vertical centering alongside the frameless sidebar header.
+
+### Bug Fixes & Security
+
+- **Permanent macOS TCC Protection (Zero `Documents` Popup on Startup or Reinstall)**: Added pure-lexical, zero-syscall `isMacOsTccProtectedPath` guards in `resolveProjectIdentity` (`@huma/core`), `repository.ts`, `adapters/src/sync.ts`, and all 10 adapter `canonicalizePath` call sites so Huma never runs `existsSync`, `realpathSync`, or `git -C` inside `~/Desktop`, `~/Documents`, `~/Downloads`, or `~/Library/Mobile Documents` (including `/System/Volumes/Data` and case/symlink variants), permanently eliminating surprise macOS `Documents` permission prompts on launch and reinstall.
+- **Hardened Uninstall & OAuth Readiness Guards**: Enforced strict refusal of `/`, `$HOME`, ancestors of `$HOME`, `/Applications`, macOS TCC folders, symlinks, and non-`huma` binaries across CLI, shell, and Rust self-uninstall paths with positional-argument-only detached helpers (zero shell interpolation), added compile-time `option_env!("HUMA_DEFAULT_GDRIVE_CLIENT_ID")` fallback in `check_tool_availability`, fixed `rclone://huma-gdrive/...` edit URL parsing, and preserved continuation wave targets across overlapping daemon cycles.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 新功能
+
+- **一键零表单 Google Drive OAuth 登录与 3×2 对称彩色存储目标网格**：将 `huma remote mount-gdrive` 与 Huma Desktop 的 Google Drive 挂载弹窗精简为基于 `rclone` 的一键浏览器授权流程（`rclone://huma-gdrive/...`，并在 `--app-data` 模式下严格对齐 `root_folder_id=appDataFolder`），无需填写任何 Google Cloud Client ID 或 Secret；自定义原生 PKCE OAuth 与手动令牌则收纳于折叠的「高级选项」中。将 **云端存储目标** 重构为对称的 3×2 便当卡片网格，全部 6 款存储提供方均配备官方品牌彩色矢量图标（将 **Cloudflare R2** 合并为单张卡片并内置浏览器 OAuth / API Key 切换，并列展示 **Google Drive**、**S3 / MinIO / OSS**、**WebDAV / NAS**、**本地文件夹** 与 **rclone**），同时移除 Git 仓库云端上传目标（保留已有历史条目的展示与安全移除能力）。
+- **低占用的节流后台扫描与分波上传（节能 / 均衡 / 快速 性能模式）**：新增可持久化的 `resourceProfile` 性能模式配置（「设置 › 常规」与 `huma config profile eco|balanced|fast`，默认 `balanced`），结合操作系统低优先级调度（macOS `taskpolicy` 能效核与磁盘 I/O 限流、Linux `renice` + `ionice`、Windows `BELOW_NORMAL_PRIORITY_CLASS`）、启动错峰延迟、多 Agent 轮询分片、用户活跃操作退让、条目间协作让步与分波上传节流，显著降低后台同步对日常编码的影响。
+- **全套 CLI 与桌面端安全卸载（`huma uninstall`、`scripts/uninstall.sh` 与桌面端自卸载）**：在三大入口提供统一的白名单安全卸载体验：`huma uninstall [--cli-only | --desktop-only] [--purge] [--dry-run] [--yes] [--json]`、随每个 GitHub Release 发布的独立 POSIX 脚本 `scripts/uninstall.sh`，以及「设置 › 常规」中的可视化卸载确认弹窗；卸载时自动停止守护进程、取消开机自启、通过 `lsregister` 注销 `Huma.app`、使用无 Shell 注入的独立后台清理助手移除应用与缓存及可选 CLI，并默认保留 `~/.huma/` 本地会话仓库与凭据（仅在显式勾选删除数据或传入 `--purge` 时清理）。
+
+### 改进与优化
+
+- **90 倍提速的纯元数据 `listSessions`、亚 20ms 纯 Rust 仓库直读与桌面端渐进无阻塞加载**：重构 `HumaRepository.listSessions()` 仅扫描目录项统计轮次、产物与合并数，并仅读取最新单条轮次时间戳（支持超过 9,999 轮的数值前缀排序）；在 Tauri 后端新增零子进程纯 Rust 直读路径 `list_sessions_repo_fast_sync` 与 `get_status_repo_fast_sync`（直接解析 `.git/HEAD` 并通过轻量 `list_projects_sync` 计数）；桌面主窗口与菜单栏下拉浮窗首屏立即渲染本地已追踪会话，不再被慢速实时 Agent 探测阻塞。
+- **紧凑版概览已连接 Agent 卡片与 macOS 交通灯像素级居中对齐**：将概览页已连接 Agent 卡片优化为默认展示最活跃的前 6 款工具并提供其余工具折叠展开开关；在 `tauri.conf.json` 中校准 `trafficLightPosition.y = 20`，令无边框侧栏顶部的 macOS 交通灯实现像素级垂直居中。
+
+### 问题修复与安全增强
+
+- **永久性 macOS TCC 目录防护（彻底消除启动或重装时的「文稿」权限弹窗）**：在 `@huma/core` 的 `resolveProjectIdentity`、`repository.ts`、`adapters/src/sync.ts` 及全部 10 处适配器 `canonicalizePath` 入口前置纯词法、零系统调用的 `isMacOsTccProtectedPath` 防护，确保 Huma 绝不对 `~/Desktop`、`~/Documents`、`~/Downloads` 与 `~/Library/Mobile Documents`（含 `/System/Volumes/Data` 及大小写变体）发起 `existsSync`、`realpathSync` 或 `git -C` 调用，永久根治启动与重装时的系统弹窗。
+- **卸载路径安全护栏与 OAuth 状态校验加固**：在 CLI、POSIX 卸载脚本与 Rust 自卸载路径中统一强制拦截 `/`、`$HOME` 及祖先目录、`/Applications`、macOS TCC 文件夹、符号链接与非 `huma` 二进制，独立清理脚本严格通过位置参数传递目标（零 Shell 插值）；为 `check_tool_availability` 补充编译期 `option_env!("HUMA_DEFAULT_GDRIVE_CLIENT_ID")` 回退；修复编辑 `rclone://huma-gdrive/...` 远端时的目录解析；确保守护进程重叠周期中分波续扫目标不丢失。
+<!-- /lang:zh-CN -->
+
 ## [v0.3.3] - 2026-12-03
 
 <!-- lang:en -->
