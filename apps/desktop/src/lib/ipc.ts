@@ -1,5 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { UnlistenFn } from "@tauri-apps/api/event";
 import { createDemoStore, type DemoStore } from "./demo-data.ts";
 import {
   CLOUDFLARE_R2_FREE_CLASS_A_OPS,
@@ -1476,8 +1475,26 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
 // Unified Typed IPC Client (Tauri v2 + Standalone Browser Preview Fallback)
 // =============================================================================
 
+let tauriCorePromise: Promise<typeof import("@tauri-apps/api/core")> | null = null;
+let tauriEventPromise: Promise<typeof import("@tauri-apps/api/event")> | null = null;
+
+function loadTauriCore() {
+  if (!tauriCorePromise) {
+    tauriCorePromise = import("@tauri-apps/api/core");
+  }
+  return tauriCorePromise;
+}
+
+function loadTauriEvent() {
+  if (!tauriEventPromise) {
+    tauriEventPromise = import("@tauri-apps/api/event");
+  }
+  return tauriEventPromise;
+}
+
 export async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (isTauriRuntime()) {
+    const { invoke } = await loadTauriCore();
     return invoke<T>(cmd, args);
   }
   return runDemoCommand<T>(cmd, args);
@@ -1488,6 +1505,7 @@ export async function subscribeEvent<K extends EventName>(
   handler: (payload: EventPayloadMap[K]) => void,
 ): Promise<UnlistenFn> {
   if (isTauriRuntime()) {
+    const { listen } = await loadTauriEvent();
     return listen<EventPayloadMap[K]>(event, (ev) => handler(ev.payload));
   }
   let set = demoListeners.get(event);
