@@ -1,5 +1,8 @@
 use crate::error::{IpcError, IpcResult};
-use crate::paths::{harness_home_dir, HumaPaths, HUMA_SCHEMA_VERSION};
+use crate::paths::{
+    expand_tilde, find_binary_in_path, harness_home_dir, is_executable_file, HumaPaths,
+    HUMA_SCHEMA_VERSION,
+};
 use crate::types::{
     ConfigPatch, DesktopPrefs, DetectHarnessesResponse, HarnessDetectionItem, SetLanguageResponse,
 };
@@ -16,13 +19,36 @@ pub const VALID_HARNESSES: &[&str] = &[
     "antigravity",
     "agy-cli",
     "claude-code",
+    "claude-desktop",
     "codex",
     "gemini-cli",
     "kimi",
     "zcode",
     "pi",
     "pi-desktop",
+    "omp",
+    "stepcode",
+    "raft",
+    "cindy",
     "workbuddy",
+    "workbuddy-ai",
+    "codebuddy",
+    "opencode",
+    "cursor",
+    "cline",
+    "droid",
+    "grok",
+    "qoder",
+    "qoder-cn",
+    "dsh",
+    "hermes",
+    "devin",
+    "minimax-code",
+    "dim",
+    "liveagent",
+    "alma",
+    "openmausbot",
+    "catpaw",
     "manual",
 ];
 
@@ -636,101 +662,799 @@ pub fn clear_remote_credentials(paths: &HumaPaths, remote_name: &str) -> IpcResu
 }
 
 // ---------------------------------------------------------------------------
-// Harness Detection (mirrors packages/adapters/src/detectors.ts)
+// Harness Detection — ALL 33 Magpie Session-Backed Agents
 // ---------------------------------------------------------------------------
 
-struct HarnessDetectorSpec {
-    id: &'static str,
-    display_name: &'static str,
-    candidate_rel_dirs: &'static [&'static str],
+#[derive(Debug, Clone, Copy)]
+pub struct EnvPathSpec {
+    pub var: &'static str,
+    pub suffixes: &'static [&'static str],
 }
 
-const HARNESS_DETECTORS: &[HarnessDetectorSpec] = &[
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomDetectKind {
+    None,
+    /// Gemini CLI: ONLY detect when `gemini` binary is on PATH OR `~/.gemini/tmp/*/chats/` exists.
+    /// NEVER trigger merely because `~/.gemini/settings.json` or `~/.gemini/` exists.
+    GeminiCli,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HarnessDetectorSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub candidate_rel_paths: &'static [&'static str],
+    pub ignore_only_files: &'static [&'static str],
+    pub binaries: &'static [&'static str],
+    pub macos_apps: &'static [&'static str],
+    pub env_paths: &'static [EnvPathSpec],
+    pub audit_rel_dirs: &'static [&'static str],
+    pub custom: CustomDetectKind,
+}
+
+pub const HARNESS_DETECTORS: &[HarnessDetectorSpec] = &[
     HarnessDetectorSpec {
         id: "antigravity",
-        display_name: "Antigravity (Desktop / CLI)",
-        candidate_rel_dirs: &[".gemini/antigravity/brain", ".gemini/antigravity"],
+        display_name: "Antigravity",
+        candidate_rel_paths: &[
+            ".gemini/antigravity/brain",
+            ".gemini/antigravity/conversations",
+            ".gemini/antigravity/agyhub_summaries_proto.pb",
+            ".gemini/antigravity",
+            ".gemini/antigravity-insiders/brain",
+            ".gemini/antigravity-insiders/conversations",
+            ".gemini/antigravity-insiders",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["Antigravity.app"],
+        env_paths: &[],
+        audit_rel_dirs: &[".gemini/antigravity", ".gemini/antigravity-insiders"],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "agy-cli",
-        display_name: "Antigravity CLI (agy)",
-        candidate_rel_dirs: &[
+        display_name: "Antigravity CLI",
+        candidate_rel_paths: &[
             ".gemini/antigravity-cli/brain",
             ".gemini/antigravity-cli/conversations",
             ".gemini/antigravity-cli",
-            ".local/bin/agy",
         ],
+        ignore_only_files: &[],
+        binaries: &["agy"],
+        macos_apps: &[],
+        env_paths: &[],
+        audit_rel_dirs: &[".gemini/antigravity-cli"],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "claude-code",
         display_name: "Claude Code",
-        candidate_rel_dirs: &[".claude/projects", ".claude"],
+        candidate_rel_paths: &[".claude/projects", ".claude"],
+        ignore_only_files: &[".credentials.json"],
+        binaries: &["claude"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "CLAUDE_CONFIG_DIR",
+            suffixes: &["projects", ""],
+        }],
+        audit_rel_dirs: &[".claude"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "claude-desktop",
+        display_name: "Claude Desktop",
+        candidate_rel_paths: &[
+            "Library/Application Support/Claude/local-agent-mode-sessions",
+            "Library/Application Support/Claude-3p/local-agent-mode-sessions",
+            "Library/Application Support/Claude",
+            "Library/Application Support/Claude-3p",
+            ".config/Claude",
+            "AppData/Roaming/Claude",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["Claude.app"],
+        env_paths: &[],
+        audit_rel_dirs: &[
+            "Library/Application Support/Claude",
+            "Library/Application Support/Claude-3p",
+            ".config/Claude",
+            "AppData/Roaming/Claude",
+        ],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "codex",
-        display_name: "Codex CLI",
-        candidate_rel_dirs: &[".codex/sessions", ".codex"],
+        display_name: "Codex",
+        candidate_rel_paths: &[".codex/sessions", ".codex/archived_sessions", ".codex"],
+        ignore_only_files: &["auth.json"],
+        binaries: &["codex"],
+        macos_apps: &["Codex.app"],
+        env_paths: &[EnvPathSpec {
+            var: "CODEX_HOME",
+            suffixes: &["sessions", ""],
+        }],
+        audit_rel_dirs: &[".codex"],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "gemini-cli",
         display_name: "Gemini CLI",
-        candidate_rel_dirs: &[".gemini/tmp", ".gemini/settings.json"],
+        candidate_rel_paths: &[],
+        ignore_only_files: &[],
+        binaries: &["gemini"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "GEMINI_CLI_HOME",
+            suffixes: &[],
+        }],
+        audit_rel_dirs: &[".gemini/tmp"],
+        custom: CustomDetectKind::GeminiCli,
     },
     HarnessDetectorSpec {
         id: "kimi",
-        display_name: "Kimi CLI",
-        candidate_rel_dirs: &[
-            ".kimi/sessions",
-            ".kimi",
+        display_name: "Kimi Code",
+        candidate_rel_paths: &[
             ".kimi-code/sessions",
             ".kimi-code",
+            ".kimi/sessions",
+            ".kimi",
         ],
+        ignore_only_files: &[],
+        binaries: &["kimi"],
+        macos_apps: &[],
+        env_paths: &[
+            EnvPathSpec {
+                var: "KIMI_CODE_HOME",
+                suffixes: &["sessions", ""],
+            },
+            EnvPathSpec {
+                var: "KIMI_SHARE_DIR",
+                suffixes: &["sessions", ""],
+            },
+        ],
+        audit_rel_dirs: &[".kimi-code", ".kimi"],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "zcode",
         display_name: "ZCode",
-        candidate_rel_dirs: &[
+        candidate_rel_paths: &[
             ".zcode/cli/db/db.sqlite",
             ".zcode/cli",
             ".zcode/v2",
             ".zcode",
         ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &[],
+        env_paths: &[],
+        audit_rel_dirs: &[".zcode"],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "pi",
-        display_name: "Pi Coding Agent",
-        candidate_rel_dirs: &[".pi/agent/sessions", ".pi/agent", ".pi"],
+        display_name: "Pi",
+        candidate_rel_paths: &[".pi/agent/sessions", ".pi/agent", ".pi"],
+        ignore_only_files: &[],
+        binaries: &["pi"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "PI_CODING_AGENT_DIR",
+            suffixes: &["sessions", ""],
+        }],
+        audit_rel_dirs: &[".pi"],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "pi-desktop",
         display_name: "Pi Desktop",
-        candidate_rel_dirs: &[
+        candidate_rel_paths: &[
             ".pi-desktop/pi.sqlite",
             ".pi-desktop/sessions",
             ".pi-desktop",
             "Library/Application Support/pi-desktop",
             ".config/pi-desktop",
         ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["PI-Desktop.app", "Pi Desktop.app"],
+        env_paths: &[EnvPathSpec {
+            var: "PI_DESKTOP_DATA_DIR",
+            suffixes: &["pi.sqlite", ""],
+        }],
+        audit_rel_dirs: &[
+            ".pi-desktop",
+            "Library/Application Support/pi-desktop",
+            ".config/pi-desktop",
+        ],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "omp",
+        display_name: "oh-my-pi",
+        candidate_rel_paths: &[
+            ".omp/agent/sessions",
+            ".omp/agent",
+            ".omp/profiles",
+            ".local/share/omp/sessions",
+        ],
+        ignore_only_files: &[],
+        binaries: &["omp"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "XDG_DATA_HOME",
+            suffixes: &["omp/sessions"],
+        }],
+        audit_rel_dirs: &[".omp", ".local/share/omp"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "stepcode",
+        display_name: "StepCode",
+        // Dir-only detection: NEVER probe `step` binary (collides with Smallstep CLI).
+        candidate_rel_paths: &[".stepcode/agent/sessions", ".stepcode/agent", ".stepcode"],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "STEP_CODING_AGENT_DIR",
+            suffixes: &["agent/sessions", "sessions", ""],
+        }],
+        audit_rel_dirs: &[".stepcode"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "raft",
+        display_name: "Raft",
+        candidate_rel_paths: &[".slock/agents"],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "SLOCK_HOME",
+            suffixes: &["agents"],
+        }],
+        audit_rel_dirs: &[".slock/agents"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "cindy",
+        display_name: "Cindy",
+        candidate_rel_paths: &[
+            "Library/Application Support/Cindy/pi-agent-home/sessions",
+            "Library/Application Support/CindyGlobal/pi-agent-home/sessions",
+            "Library/Application Support/Cindy",
+            "Library/Application Support/CindyGlobal",
+            ".config/Cindy",
+            ".config/CindyGlobal",
+            "AppData/Roaming/Cindy",
+            "AppData/Roaming/CindyGlobal",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["Cindy.app", "CindyGlobal.app"],
+        env_paths: &[],
+        audit_rel_dirs: &[
+            "Library/Application Support/Cindy",
+            "Library/Application Support/CindyGlobal",
+            ".config/Cindy",
+            ".config/CindyGlobal",
+            "AppData/Roaming/Cindy",
+            "AppData/Roaming/CindyGlobal",
+        ],
+        custom: CustomDetectKind::None,
     },
     HarnessDetectorSpec {
         id: "workbuddy",
         display_name: "WorkBuddy",
-        candidate_rel_dirs: &[
+        candidate_rel_paths: &[
             ".workbuddy/projects",
             ".workbuddy/workbuddy.db",
             ".workbuddy",
-            ".workbuddy-ai",
             "Library/Application Support/WorkBuddy",
             ".config/workbuddy",
         ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["WorkBuddy.app"],
+        env_paths: &[EnvPathSpec {
+            var: "WORKBUDDY_CONFIG_DIR",
+            suffixes: &["projects", ""],
+        }],
+        audit_rel_dirs: &[
+            ".workbuddy",
+            "Library/Application Support/WorkBuddy",
+            ".config/workbuddy",
+        ],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "workbuddy-ai",
+        display_name: "WorkBuddy AI",
+        candidate_rel_paths: &[".workbuddy-ai/projects", ".workbuddy-ai"],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["WorkBuddy AI.app"],
+        env_paths: &[],
+        audit_rel_dirs: &[".workbuddy-ai"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "codebuddy",
+        display_name: "CodeBuddy",
+        candidate_rel_paths: &[".codebuddy/projects", ".codebuddy"],
+        ignore_only_files: &[],
+        binaries: &["codebuddy"],
+        macos_apps: &["CodeBuddy.app"],
+        env_paths: &[EnvPathSpec {
+            var: "CODEBUDDY_CONFIG_DIR",
+            suffixes: &["projects", ""],
+        }],
+        audit_rel_dirs: &[".codebuddy"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "opencode",
+        display_name: "OpenCode",
+        candidate_rel_paths: &[
+            ".local/share/opencode/opencode.db",
+            ".local/share/opencode/storage",
+            ".config/opencode",
+            "Library/Application Support/opencode",
+        ],
+        ignore_only_files: &[],
+        binaries: &["opencode"],
+        macos_apps: &[],
+        env_paths: &[
+            EnvPathSpec {
+                var: "OPENCODE_CONFIG_DIR",
+                suffixes: &[""],
+            },
+            EnvPathSpec {
+                var: "XDG_DATA_HOME",
+                suffixes: &["opencode/opencode.db", "opencode/storage"],
+            },
+        ],
+        audit_rel_dirs: &[
+            ".local/share/opencode",
+            ".config/opencode",
+            "Library/Application Support/opencode",
+        ],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "cursor",
+        display_name: "Cursor",
+        // `~/.cursor` is shared with extensions/rules; require dedicated subpaths, bin, or Cursor.app.
+        candidate_rel_paths: &[
+            ".cursor/projects",
+            ".cursor/chats",
+            ".cursor/cli-config.json",
+        ],
+        ignore_only_files: &[],
+        binaries: &["cursor-agent"],
+        macos_apps: &["Cursor.app"],
+        env_paths: &[EnvPathSpec {
+            var: "CURSOR_CONFIG_DIR",
+            suffixes: &["chats", "projects", "cli-config.json"],
+        }],
+        audit_rel_dirs: &[".cursor/projects", ".cursor/chats"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "cline",
+        display_name: "Cline",
+        candidate_rel_paths: &[
+            ".cline/data/sessions",
+            ".cline/data/settings/providers.json",
+            ".cline/data",
+        ],
+        ignore_only_files: &[],
+        binaries: &["cline"],
+        macos_apps: &[],
+        env_paths: &[
+            EnvPathSpec {
+                var: "CLINE_SESSION_DATA_DIR",
+                suffixes: &[""],
+            },
+            EnvPathSpec {
+                var: "CLINE_DIR",
+                suffixes: &["data/sessions", "data"],
+            },
+        ],
+        audit_rel_dirs: &[".cline/data", ".cline"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "droid",
+        display_name: "Droid",
+        candidate_rel_paths: &[
+            ".factory/sessions",
+            ".factory/settings.json",
+            ".factory/config.json",
+        ],
+        ignore_only_files: &[],
+        binaries: &["droid"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "FACTORY_HOME_OVERRIDE",
+            suffixes: &[".factory/sessions", ".factory/settings.json"],
+        }],
+        audit_rel_dirs: &[".factory/sessions"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "grok",
+        display_name: "Grok Build",
+        candidate_rel_paths: &[".grok/sessions", ".grok/config.toml"],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "GROK_HOME",
+            suffixes: &["sessions", "config.toml"],
+        }],
+        audit_rel_dirs: &[".grok/sessions"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "qoder",
+        display_name: "Qoder",
+        // `~/.qoder` can be shared; require dedicated projects/settings, `qodercli`, or `Qoder.app`.
+        candidate_rel_paths: &[".qoder/projects", ".qoder/settings.json"],
+        ignore_only_files: &[],
+        binaries: &["qodercli"],
+        macos_apps: &["Qoder.app"],
+        env_paths: &[EnvPathSpec {
+            var: "QODER_CONFIG_DIR",
+            suffixes: &["projects", "settings.json"],
+        }],
+        audit_rel_dirs: &[".qoder/projects"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "qoder-cn",
+        display_name: "Qoder CN",
+        candidate_rel_paths: &[".qoder-cn/projects", ".qoder-cn/settings.json"],
+        ignore_only_files: &[],
+        binaries: &["qoderclicn"],
+        macos_apps: &["Qoder CN.app"],
+        env_paths: &[EnvPathSpec {
+            var: "QODERCN_CONFIG_DIR",
+            suffixes: &["projects", "settings.json"],
+        }],
+        audit_rel_dirs: &[".qoder-cn/projects"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "dsh",
+        display_name: "DeepSeek Harness",
+        candidate_rel_paths: &[".dsh/sessions", ".dsh"],
+        ignore_only_files: &[],
+        binaries: &["dsh"],
+        macos_apps: &["DeepSeek Harness.app", "DSH NEXT.app"],
+        env_paths: &[EnvPathSpec {
+            var: "DSH_HOME",
+            suffixes: &["sessions", ""],
+        }],
+        audit_rel_dirs: &[".dsh"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "hermes",
+        display_name: "Hermes Agent",
+        candidate_rel_paths: &[
+            ".hermes/state.db",
+            ".hermes/profiles",
+            ".hermes",
+            "AppData/Local/hermes",
+        ],
+        ignore_only_files: &[],
+        binaries: &["hermes"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "HERMES_HOME",
+            suffixes: &["state.db", ""],
+        }],
+        audit_rel_dirs: &[".hermes", "AppData/Local/hermes"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "devin",
+        display_name: "Devin",
+        candidate_rel_paths: &[
+            ".local/share/devin/cli",
+            ".config/devin",
+            "AppData/Roaming/devin",
+        ],
+        ignore_only_files: &[],
+        binaries: &["devin"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "DEVIN_SESSIONS_DIR",
+            suffixes: &["cli", ""],
+        }],
+        audit_rel_dirs: &[
+            ".local/share/devin/cli",
+            ".config/devin",
+            "AppData/Roaming/devin",
+        ],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "minimax-code",
+        display_name: "MiniMax Code",
+        candidate_rel_paths: &[".minimax/v2/sessions", ".minimax"],
+        ignore_only_files: &[],
+        binaries: &["mcode"],
+        macos_apps: &["MiniMax Code.app"],
+        env_paths: &[EnvPathSpec {
+            var: "MINIMAX_DATA_DIR",
+            suffixes: &["v2/sessions", ""],
+        }],
+        audit_rel_dirs: &[".minimax"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "dim",
+        display_name: "Dim",
+        candidate_rel_paths: &[".dimcode-alpha/rust/dimcode.sqlite", ".dimcode-alpha"],
+        ignore_only_files: &[],
+        binaries: &["dima"],
+        macos_apps: &[],
+        env_paths: &[EnvPathSpec {
+            var: "DIMCODE_HOME",
+            suffixes: &["rust/dimcode.sqlite", ""],
+        }],
+        audit_rel_dirs: &[".dimcode-alpha"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "liveagent",
+        display_name: "LiveAgent",
+        candidate_rel_paths: &[
+            ".liveagent/sessions",
+            ".liveagent",
+            "AppData/Local/LiveAgent",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["LiveAgent.app"],
+        env_paths: &[
+            EnvPathSpec {
+                var: "LIVEAGENT_HOME",
+                suffixes: &["sessions", ""],
+            },
+            EnvPathSpec {
+                var: "K_BRAIN_HOME",
+                suffixes: &["sessions", ""],
+            },
+        ],
+        audit_rel_dirs: &[".liveagent", "AppData/Local/LiveAgent"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "alma",
+        display_name: "Alma",
+        candidate_rel_paths: &[
+            "Library/Application Support/alma/chat_threads.db",
+            "Library/Application Support/alma",
+            ".config/alma",
+            "AppData/Roaming/alma",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["Alma.app"],
+        env_paths: &[],
+        audit_rel_dirs: &[
+            "Library/Application Support/alma",
+            ".config/alma",
+            "AppData/Roaming/alma",
+        ],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "openmausbot",
+        display_name: "OpenMausBot",
+        candidate_rel_paths: &[
+            ".openmausbot/messages.db",
+            ".openmausbot",
+            "AppData/Local/openmausbot",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &["OpenMausBot.app"],
+        env_paths: &[EnvPathSpec {
+            var: "OMB_DATA_DIR",
+            suffixes: &["messages.db", ""],
+        }],
+        audit_rel_dirs: &[".openmausbot", "AppData/Local/openmausbot"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "catpaw",
+        display_name: "CatPaw",
+        candidate_rel_paths: &[
+            ".sankuai/CatPawAI/sqliteDB/globalCache.sqlite",
+            ".sankuai/CatPawAI",
+        ],
+        ignore_only_files: &[],
+        binaries: &[],
+        macos_apps: &[],
+        env_paths: &[],
+        audit_rel_dirs: &[".sankuai/CatPawAI"],
+        custom: CustomDetectKind::None,
     },
 ];
 
-pub fn detect_harnesses(paths: &HumaPaths) -> DetectHarnessesResponse {
-    detect_harnesses_in_home(paths, &harness_home_dir())
+/// Configurable probing context for deterministic isolated unit testing AND full runtime detection.
+pub struct HarnessProbeContext<'a> {
+    pub base_home: &'a Path,
+    pub probe_system_path: bool,
+    pub extra_path_dirs: &'a [PathBuf],
+    pub app_dirs: &'a [PathBuf],
+    pub read_env: bool,
 }
 
-pub fn detect_harnesses_in_home(paths: &HumaPaths, base_home: &Path) -> DetectHarnessesResponse {
+impl<'a> HarnessProbeContext<'a> {
+    fn find_binary(&self, name: &str) -> Option<PathBuf> {
+        for dir in self.extra_path_dirs {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            {
+                for ext in [".exe", ".cmd", ".bat"] {
+                    let win_cand = dir.join(format!("{name}{ext}"));
+                    if is_executable_file(&win_cand) {
+                        return Some(win_cand);
+                    }
+                }
+            }
+        }
+        if self.probe_system_path {
+            return find_binary_in_path(name, None);
+        }
+        None
+    }
+
+    fn find_macos_app(&self, app_name: &str) -> Option<PathBuf> {
+        for dir in self.app_dirs {
+            let bundle = dir.join(app_name);
+            if bundle.is_dir() {
+                return Some(bundle);
+            }
+        }
+        None
+    }
+}
+
+/// Returns `true` when `dir` is a directory that contains at least one entry AND every entry
+/// belongs to `ignore_only_files` (or `.DS_Store`), e.g. leftover `.credentials.json` or `auth.json`.
+pub(crate) fn dir_contains_only_ignored_files(dir: &Path, ignore_only_files: &[&str]) -> bool {
+    if ignore_only_files.is_empty() || !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_any = false;
+    for entry in entries.flatten() {
+        saw_any = true;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || ignore_only_files.contains(&name_str.as_ref()) {
+            continue;
+        }
+        return false;
+    }
+    saw_any
+}
+
+/// Checks whether `<gemini_home>/.gemini/tmp` contains a project subdirectory with a `chats/` dir.
+pub(crate) fn find_gemini_cli_chats_root(gemini_home: &Path) -> Option<PathBuf> {
+    let tmp_dir = gemini_home.join(".gemini").join("tmp");
+    if !tmp_dir.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(&tmp_dir).ok()?;
+    for entry in entries.flatten() {
+        let sub = entry.path();
+        if sub.is_dir() && sub.join("chats").is_dir() {
+            return Some(tmp_dir);
+        }
+    }
+    None
+}
+
+fn detect_single_harness(spec: &HarnessDetectorSpec, ctx: &HarnessProbeContext<'_>) -> Option<PathBuf> {
+    if spec.custom == CustomDetectKind::GeminiCli {
+        // 1. Check $GEMINI_CLI_HOME/.gemini/tmp/*/chats/ when env probing is enabled
+        if ctx.read_env {
+            if let Ok(env_home) = std::env::var("GEMINI_CLI_HOME") {
+                let trimmed = env_home.trim();
+                if !trimmed.is_empty() {
+                    if let Some(root) = find_gemini_cli_chats_root(&expand_tilde(trimmed)) {
+                        return Some(root);
+                    }
+                }
+            }
+        }
+        // 2. Check <base_home>/.gemini/tmp/*/chats/
+        if let Some(root) = find_gemini_cli_chats_root(ctx.base_home) {
+            return Some(root);
+        }
+        // 3. Check `gemini` binary on PATH (enriched PATH at runtime, extra_path_dirs in tests)
+        if let Some(bin) = ctx.find_binary("gemini") {
+            let tmp_dir = ctx.base_home.join(".gemini").join("tmp");
+            return Some(if tmp_dir.is_dir() { tmp_dir } else { bin });
+        }
+        return None;
+    }
+
+    // 1. Environment variable overrides (only when enabled)
+    if ctx.read_env {
+        for env_spec in spec.env_paths {
+            if let Ok(raw_val) = std::env::var(env_spec.var) {
+                let trimmed = raw_val.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let base = expand_tilde(trimmed);
+                if env_spec.suffixes.is_empty() {
+                    if base.exists() && !dir_contains_only_ignored_files(&base, spec.ignore_only_files) {
+                        return Some(base);
+                    }
+                } else {
+                    for suffix in env_spec.suffixes {
+                        let cand = if suffix.is_empty() {
+                            base.clone()
+                        } else {
+                            base.join(suffix)
+                        };
+                        if cand.exists()
+                            && !dir_contains_only_ignored_files(&cand, spec.ignore_only_files)
+                        {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Dedicated local data directories / marker files under `base_home`
+    for rel in spec.candidate_rel_paths {
+        let full = ctx.base_home.join(rel);
+        if full.exists() && !dir_contains_only_ignored_files(&full, spec.ignore_only_files) {
+            return Some(full);
+        }
+    }
+
+    // 3. CLI binary on enriched PATH (or test extra_path_dirs)
+    for bin_name in spec.binaries {
+        if let Some(bin_path) = ctx.find_binary(bin_name) {
+            return Some(bin_path);
+        }
+    }
+
+    // 4. macOS desktop app bundle in /Applications or ~/Applications
+    for app_name in spec.macos_apps {
+        if let Some(app_path) = ctx.find_macos_app(app_name) {
+            return Some(app_path);
+        }
+    }
+
+    None
+}
+
+pub fn detect_harnesses_with_context(
+    paths: &HumaPaths,
+    ctx: &HarnessProbeContext<'_>,
+) -> DetectHarnessesResponse {
     let config_harnesses: Map<String, Value> = paths
         .config_path
         .is_file()
@@ -741,14 +1465,7 @@ pub fn detect_harnesses_in_home(paths: &HumaPaths, base_home: &Path) -> DetectHa
 
     let mut items = Vec::with_capacity(HARNESS_DETECTORS.len());
     for spec in HARNESS_DETECTORS {
-        let mut detected_dir: Option<PathBuf> = None;
-        for rel in spec.candidate_rel_dirs {
-            let full = base_home.join(rel);
-            if full.exists() {
-                detected_dir = Some(full);
-                break;
-            }
-        }
+        let detected_dir = detect_single_harness(spec, ctx);
         let enabled = config_harnesses
             .get(spec.id)
             .and_then(|v| v.get("enabled"))
@@ -765,6 +1482,44 @@ pub fn detect_harnesses_in_home(paths: &HumaPaths, base_home: &Path) -> DetectHa
     }
 
     DetectHarnessesResponse { harnesses: items }
+}
+
+pub fn detect_harnesses(paths: &HumaPaths) -> DetectHarnessesResponse {
+    let base_home = harness_home_dir();
+    let app_dirs: Vec<PathBuf> = {
+        #[cfg(target_os = "macos")]
+        {
+            vec![PathBuf::from("/Applications"), base_home.join("Applications")]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    };
+    let ctx = HarnessProbeContext {
+        base_home: &base_home,
+        probe_system_path: true,
+        extra_path_dirs: &[],
+        app_dirs: &app_dirs,
+        read_env: true,
+    };
+    detect_harnesses_with_context(paths, &ctx)
+}
+
+/// Isolated harness detection rooted strictly at `base_home` (checks `<base_home>` data dirs,
+/// `<base_home>/.local/bin` binaries, and `<base_home>/Applications` bundles without leaking
+/// host PATH or `/Applications`).
+pub fn detect_harnesses_in_home(paths: &HumaPaths, base_home: &Path) -> DetectHarnessesResponse {
+    let extra_bins = [base_home.join(".local").join("bin")];
+    let app_dirs = [base_home.join("Applications")];
+    let ctx = HarnessProbeContext {
+        base_home,
+        probe_system_path: false,
+        extra_path_dirs: &extra_bins,
+        app_dirs: &app_dirs,
+        read_env: false,
+    };
+    detect_harnesses_with_context(paths, &ctx)
 }
 
 /// Reads an optional update config field from `~/.huma/config.json` safely.

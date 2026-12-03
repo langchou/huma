@@ -1,14 +1,26 @@
-use crate::config::write_bytes_atomic;
+use crate::config::{read_update_config_value, write_bytes_atomic};
+pub use crate::error::strip_ansi_escapes;
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{
     build_enriched_path, default_local_cli_path, find_binary_in_path, is_executable_file,
-    locate_bundled_cli, resolve_huma_cli, HumaPaths,
+    locate_bundled_cli, resolve_huma_cli, user_home_dir, HumaPaths,
 };
 use crate::types::{InstallBundledCliResponse, ToolAvailabilityResponse};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+pub const DEFAULT_NO_PROXY: &str = "127.0.0.1,localhost,::1,.local";
+
+const PROXY_ENV_KEYS: &[&str] = &[
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
 
 #[derive(Debug, Clone)]
 pub struct CliOutput {
@@ -17,10 +29,186 @@ pub struct CliOutput {
     pub stderr: String,
 }
 
-fn configure_cmd_env(cmd: &mut Command, extra_bin_dir: Option<&Path>) {
+fn is_root_or_unsafe_cwd(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path == Path::new("/") || path == Path::new(".") {
+        return true;
+    }
+    path.is_absolute() && path.parent().is_none()
+}
+
+fn is_writable_dir(path: &Path) -> bool {
+    if is_root_or_unsafe_cwd(path) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_dir() || meta.permissions().readonly() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `cpath` is a valid NUL-terminated path string.
+        unsafe { libc::access(cpath.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves a guaranteed writable, non-root working directory using explicit fallback candidates.
+/// Ensures `huma_home` exists if writable, falling back to `user_home`, then `temp_dir` — NEVER `"/"`.
+pub fn resolve_writable_cwd_with_fallbacks(
+    huma_home: &Path,
+    user_home: Option<&Path>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if !is_root_or_unsafe_cwd(huma_home) {
+        if !huma_home.exists() {
+            let _ = fs::create_dir_all(huma_home);
+        }
+        if is_writable_dir(huma_home) {
+            return huma_home.to_path_buf();
+        }
+    }
+
+    if let Some(home) = user_home {
+        if is_writable_dir(home) {
+            return home.to_path_buf();
+        }
+    }
+
+    if !is_root_or_unsafe_cwd(temp_dir) {
+        if !temp_dir.exists() {
+            let _ = fs::create_dir_all(temp_dir);
+        }
+        if is_writable_dir(temp_dir) {
+            return temp_dir.to_path_buf();
+        }
+    }
+
+    let fallback = temp_dir.join("huma-work");
+    let _ = fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Ensures a writable working directory for spawned `huma` child processes so Finder-launched
+/// macOS `.app` bundles (which inherit `cwd = "/"`) NEVER cause `wrangler` or `huma` to write
+/// relative cache paths into `"/"`.
+pub fn resolve_writable_cwd(paths: &HumaPaths) -> PathBuf {
+    let home = user_home_dir();
+    let temp = std::env::temp_dir();
+    resolve_writable_cwd_with_fallbacks(&paths.home, Some(&home), &temp)
+}
+
+fn resolve_fallback_writable_cwd() -> PathBuf {
+    let home = user_home_dir();
+    let temp = std::env::temp_dir();
+    resolve_writable_cwd_with_fallbacks(&home, Some(&home), &temp)
+}
+
+fn read_configured_proxy(paths: &HumaPaths) -> Option<String> {
+    read_update_config_value(paths)
+        .get("proxy")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn has_any_proxy_env(existing_env: &[(String, String)]) -> bool {
+    existing_env.iter().any(|(k, v)| {
+        PROXY_ENV_KEYS.contains(&k.as_str()) && !v.trim().is_empty()
+    })
+}
+
+fn has_no_proxy_env(existing_env: &[(String, String)]) -> bool {
+    existing_env
+        .iter()
+        .any(|(k, v)| (k == "NO_PROXY" || k == "no_proxy") && !v.trim().is_empty())
+}
+
+/// Computes proxy environment variables to inject into spawned `huma`/`git` child processes.
+///
+/// - If any `HTTP(S)_PROXY` / `ALL_PROXY` env var is already set in `existing_env`, returns empty
+///   so explicit shell/process proxy configuration is preserved untouched.
+/// - Otherwise resolves `config_proxy` > `system_proxy` and returns `HTTP_PROXY`/`HTTPS_PROXY`/
+///   `http_proxy`/`https_proxy` (+ `ALL_PROXY`/`all_proxy` for SOCKS URLs) and
+///   `NO_PROXY`/`no_proxy = "127.0.0.1,localhost,::1,.local"` when unset.
+pub fn compute_child_proxy_env(
+    existing_env: &[(String, String)],
+    config_proxy: Option<&str>,
+    system_proxy: Option<&str>,
+) -> Vec<(String, String)> {
+    if has_any_proxy_env(existing_env) {
+        return Vec::new();
+    }
+
+    let Some(proxy_url) = config_proxy
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| system_proxy.map(str::trim).filter(|s| !s.is_empty()))
+    else {
+        return Vec::new();
+    };
+
+    let mut injected = vec![
+        ("HTTP_PROXY".to_string(), proxy_url.to_string()),
+        ("HTTPS_PROXY".to_string(), proxy_url.to_string()),
+        ("http_proxy".to_string(), proxy_url.to_string()),
+        ("https_proxy".to_string(), proxy_url.to_string()),
+    ];
+
+    if proxy_url.to_ascii_lowercase().starts_with("socks") {
+        injected.push(("ALL_PROXY".to_string(), proxy_url.to_string()));
+        injected.push(("all_proxy".to_string(), proxy_url.to_string()));
+    }
+
+    if !has_no_proxy_env(existing_env) {
+        injected.push(("NO_PROXY".to_string(), DEFAULT_NO_PROXY.to_string()));
+        injected.push(("no_proxy".to_string(), DEFAULT_NO_PROXY.to_string()));
+    }
+
+    injected
+}
+
+fn configure_cmd_env(
+    cmd: &mut Command,
+    extra_bin_dir: Option<&Path>,
+    config_proxy: Option<&str>,
+) {
     cmd.env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "0")
+        .env("WRANGLER_SEND_METRICS", "false")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("PATH", build_enriched_path(extra_bin_dir));
+
+    let current_env: Vec<(String, String)> = std::env::vars().collect();
+    let system_proxy: Option<String> = if !has_any_proxy_env(&current_env)
+        && config_proxy.map(str::trim).filter(|s| !s.is_empty()).is_none()
+    {
+        #[cfg(target_os = "macos")]
+        {
+            crate::updater::discover_macos_system_proxy()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+
+    for (key, val) in compute_child_proxy_env(&current_env, config_proxy, system_proxy.as_deref()) {
+        cmd.env(key, val);
+    }
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -37,10 +225,15 @@ fn parse_json_stdout(stdout: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         return Some(v);
     }
+    let cleaned = strip_ansi_escapes(trimmed);
+    let candidate = cleaned.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+        return Some(v);
+    }
     // Fallback: locate the first top-level JSON object or array if stdout has leading noise
-    for (idx, ch) in trimmed.char_indices() {
+    for (idx, ch) in candidate.char_indices() {
         if ch == '{' || ch == '[' {
-            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[idx..]) {
+            if let Ok(v) = serde_json::from_str::<Value>(&candidate[idx..]) {
                 return Some(v);
             }
         }
@@ -49,8 +242,10 @@ fn parse_json_stdout(stdout: &str) -> Option<Value> {
 }
 
 fn format_cli_error(subcmd: &[String], output: &CliOutput) -> IpcError {
-    let stderr = output.stderr.trim();
-    let stdout = output.stdout.trim();
+    let clean_stderr = strip_ansi_escapes(&output.stderr);
+    let clean_stdout = strip_ansi_escapes(&output.stdout);
+    let stderr = clean_stderr.trim();
+    let stdout = clean_stdout.trim();
     let detail = if !stderr.is_empty() {
         stderr.to_string()
     } else if !stdout.is_empty() {
@@ -63,10 +258,13 @@ fn format_cli_error(subcmd: &[String], output: &CliOutput) -> IpcError {
         return IpcError::with_detail("NOT_INITIALIZED", detail.clone(), detail);
     }
     let summary = format!("huma {} failed", subcmd.join(" "));
-    IpcError::cli(
-        detail.lines().next().unwrap_or(&summary).trim().to_string(),
-        detail,
-    )
+    let first_line = detail
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(&summary)
+        .to_string();
+    IpcError::cli(first_line, detail)
 }
 
 pub fn run_huma_raw(
@@ -90,9 +288,12 @@ pub fn run_huma_raw(
     }
     full_args.extend(args.iter().cloned());
 
+    let cwd = resolve_writable_cwd(paths);
+    let config_proxy = read_configured_proxy(paths);
+
     let mut cmd = Command::new(&bin);
-    cmd.args(&full_args);
-    configure_cmd_env(&mut cmd, bin.parent());
+    cmd.args(&full_args).current_dir(&cwd);
+    configure_cmd_env(&mut cmd, bin.parent(), config_proxy.as_deref());
 
     let output: Output = cmd.output().map_err(|e| {
         IpcError::with_detail(
@@ -120,10 +321,11 @@ pub async fn run_huma_json(
             return Err(format_cli_error(&args, &out));
         }
         parse_json_stdout(&out.stdout).ok_or_else(|| {
+            let cleaned = strip_ansi_escapes(&out.stdout);
             IpcError::with_detail(
                 "PARSE_ERROR",
                 format!("huma {} returned invalid JSON output", args.join(" ")),
-                out.stdout.chars().take(400).collect::<String>(),
+                cleaned.chars().take(400).collect::<String>(),
             )
         })
     })
@@ -151,13 +353,16 @@ pub async fn run_huma_json_allow_nonzero(
 
 pub fn probe_cli_version(cli_path: &Path) -> Option<String> {
     let mut cmd = Command::new(cli_path);
-    cmd.arg("--version");
-    configure_cmd_env(&mut cmd, cli_path.parent());
+    cmd.arg("--version")
+        .current_dir(resolve_fallback_writable_cwd());
+    configure_cmd_env(&mut cmd, cli_path.parent(), None);
     let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let text = strip_ansi_escapes(&String::from_utf8_lossy(&output.stdout))
+        .trim()
+        .to_string();
     if text.is_empty() {
         return None;
     }
@@ -177,9 +382,23 @@ pub fn probe_cli_version(cli_path: &Path) -> Option<String> {
 
 pub fn run_git_sync(repo_dir: &Path, args: &[String]) -> IpcResult<CliOutput> {
     let git_bin = find_binary_in_path("git", None).unwrap_or_else(|| PathBuf::from("git"));
+    let cwd = if is_writable_dir(repo_dir) {
+        repo_dir.to_path_buf()
+    } else {
+        resolve_fallback_writable_cwd()
+    };
+    let config_proxy = repo_dir.parent().and_then(|parent| {
+        let candidate = HumaPaths::from_home(parent.to_path_buf());
+        if candidate.config_path.is_file() {
+            read_configured_proxy(&candidate)
+        } else {
+            None
+        }
+    });
+
     let mut cmd = Command::new(&git_bin);
-    cmd.arg("-C").arg(repo_dir).args(args);
-    configure_cmd_env(&mut cmd, git_bin.parent());
+    cmd.arg("-C").arg(repo_dir).args(args).current_dir(&cwd);
+    configure_cmd_env(&mut cmd, git_bin.parent(), config_proxy.as_deref());
     cmd.env("LC_ALL", "C");
 
     let output = cmd.output().map_err(|e| {
@@ -200,10 +419,12 @@ pub fn run_git_sync(repo_dir: &Path, args: &[String]) -> IpcResult<CliOutput> {
 pub fn run_git_checked(repo_dir: &Path, args: &[String]) -> IpcResult<String> {
     let out = run_git_sync(repo_dir, args)?;
     if out.exit_code != 0 {
-        let detail = if !out.stderr.trim().is_empty() {
-            out.stderr.trim().to_string()
+        let clean_stderr = strip_ansi_escapes(&out.stderr);
+        let clean_stdout = strip_ansi_escapes(&out.stdout);
+        let detail = if !clean_stderr.trim().is_empty() {
+            clean_stderr.trim().to_string()
         } else {
-            out.stdout.trim().to_string()
+            clean_stdout.trim().to_string()
         };
         return Err(IpcError::git(
             format!("git {} failed", args.first().map(String::as_str).unwrap_or("")),

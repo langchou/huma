@@ -1,4 +1,4 @@
-use crate::cli::run_huma_json;
+use crate::cli::{resolve_writable_cwd, run_huma_json, strip_ansi_escapes};
 use crate::config::{load_desktop_prefs, now_iso_string, save_desktop_prefs, write_json_atomic};
 use crate::error::IpcResult;
 use crate::paths::HumaPaths;
@@ -162,7 +162,7 @@ pub fn read_daemon_logs_sync(paths: &HumaPaths, tail_lines: usize) -> DaemonLogs
         };
     };
 
-    let all: Vec<String> = content.lines().map(ToString::to_string).collect();
+    let all: Vec<String> = content.lines().map(strip_ansi_escapes).collect();
     let start = all.len().saturating_sub(max_lines);
     DaemonLogsResponse {
         log_path,
@@ -178,6 +178,9 @@ pub async fn start_daemon(
     remote_name: Option<String>,
     auto_push: Option<bool>,
 ) -> IpcResult<DaemonStatusReport> {
+    // Ensure writable huma_home / fallback working directory exists before spawning daemon
+    let _ = resolve_writable_cwd(paths);
+
     // Remember that user explicitly wants daemon running
     let mut prefs = load_desktop_prefs(paths);
     if prefs.daemon_user_stopped {

@@ -1,6 +1,90 @@
 use serde::Serialize;
 use std::fmt;
 
+/// Strips ANSI / VT100 terminal escape sequences (CSI, OSC, DCS/APC/PM/SOS, 2-byte ESC,
+/// and 8-bit CSI `\u{009B}`) so raw color codes like `\x1b[31m` never reach GUI error dialogs.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    if !input.contains('\x1b') && !input.contains('\u{009b}') {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                // CSI: ESC [ <params 0x30..=0x3F>* <intermediates 0x20..=0x2F>* <final 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    consume_csi(&mut chars);
+                }
+                // OSC: ESC ] ... (BEL | ST)
+                Some(']') => {
+                    chars.next();
+                    consume_string_terminated(&mut chars);
+                }
+                // DCS / SOS / PM / APC: ESC (P | X | ^ | _) ... ST
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    consume_string_terminated(&mut chars);
+                }
+                // Charset designation: ESC ( <ch>, ESC ) <ch>, etc.
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
+                    chars.next();
+                    let _ = chars.next();
+                }
+                // Standard 2-byte ESC sequence
+                Some(next) if ('\x40'..='\x7e').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            },
+            // 8-bit CSI
+            '\u{009b}' => {
+                consume_csi(&mut chars);
+            }
+            other => out.push(other),
+        }
+    }
+
+    out
+}
+
+fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(&c) = chars.peek() {
+        if ('\x30'..='\x3f').contains(&c) {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    while let Some(&c) = chars.peek() {
+        if ('\x20'..='\x2f').contains(&c) {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(&c) = chars.peek() {
+        if ('\x40'..='\x7e').contains(&c) {
+            chars.next();
+        }
+    }
+}
+
+fn consume_string_terminated(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\x07' {
+            break;
+        }
+        if c == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
 /// Standardized IPC error returned by all Tauri commands to the frontend.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -13,9 +97,10 @@ pub struct IpcError {
 
 impl IpcError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let cleaned_msg = strip_ansi_escapes(&message.into());
         Self {
             code: code.into(),
-            message: message.into(),
+            message: cleaned_msg,
             detail: None,
         }
     }
@@ -25,11 +110,16 @@ impl IpcError {
         message: impl Into<String>,
         detail: impl Into<String>,
     ) -> Self {
-        let d = detail.into();
+        let cleaned_msg = strip_ansi_escapes(&message.into());
+        let cleaned_detail = strip_ansi_escapes(&detail.into());
         Self {
             code: code.into(),
-            message: message.into(),
-            detail: if d.trim().is_empty() { None } else { Some(d) },
+            message: cleaned_msg,
+            detail: if cleaned_detail.trim().is_empty() {
+                None
+            } else {
+                Some(cleaned_detail)
+            },
         }
     }
 

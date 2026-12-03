@@ -1,4 +1,6 @@
-use crate::cli::{run_git_checked, run_huma_json, run_huma_json_allow_nonzero};
+use crate::cli::{
+    run_git_checked, run_huma_json, run_huma_json_allow_nonzero, strip_ansi_escapes,
+};
 use crate::config::{
     clear_remote_credentials as clear_creds_file, has_remote_credentials, has_remote_encryption,
     load_config, load_credentials, now_iso_string, read_json_object, save_credentials,
@@ -573,7 +575,7 @@ pub async fn verify_remote(
         message: val
             .get("message")
             .and_then(Value::as_str)
-            .map(ToString::to_string),
+            .map(strip_ansi_escapes),
     })
 }
 

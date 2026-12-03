@@ -180,6 +180,26 @@ pub fn build_enriched_path(extra_dir: Option<&Path>) -> String {
     dirs_list.push(home.join(".huma").join("bin"));
     dirs_list.push(home.join(".cargo").join("bin"));
 
+    // Common Node/runtime global bin shims so Finder-launched apps discover CLI tools
+    // (wrangler, gemini, claude, codex, opencode, cline, etc.)
+    let optional_user_bins = [
+        home.join(".volta").join("bin"),
+        home.join(".npm-global").join("bin"),
+        home.join(".fnm").join("current").join("bin"),
+        home.join(".nodenv").join("shims"),
+        home.join(".asdf").join("shims"),
+        home.join(".mise").join("shims"),
+        #[cfg(target_os = "macos")]
+        home.join("Library").join("pnpm"),
+        #[cfg(target_os = "linux")]
+        home.join(".local").join("share").join("pnpm"),
+    ];
+    for bin_dir in optional_user_bins {
+        if bin_dir.is_dir() {
+            dirs_list.push(bin_dir);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         dirs_list.push(PathBuf::from("/opt/homebrew/bin"));

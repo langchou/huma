@@ -1,4 +1,7 @@
-use crate::config::load_desktop_prefs;
+use crate::config::{
+    dir_contains_only_ignored_files, find_gemini_cli_chats_root, load_desktop_prefs,
+    CustomDetectKind, HARNESS_DETECTORS,
+};
 use crate::paths::{harness_home_dir, user_home_dir, HumaPaths};
 use crate::types::{
     DesktopPrefs, DirectoryAccessEntry, OpenPermissionSettingsResponse, PermissionGrantState,
@@ -348,24 +351,91 @@ pub fn audit_directories_safe(
     entries
 }
 
-/// Safe per-Agent dot-directory readability audit directly inside `base_home`.
-/// Strictly skips any path under `Desktop`/`Documents`/`Downloads`/`Library/Mobile Documents`.
+/// Safe per-Agent directory readability audit across Huma Home and ALL 33 Magpie session-backed
+/// agents directly inside `base_home`.
+///
+/// Compliance invariants:
+/// - Strictly skips any path under `Desktop`, `Documents`, `Downloads`, or `Library/Mobile Documents`
+///   (and any multi-hop symlink chain resolving into them) BEFORE opening them, so permission checks
+///   NEVER trigger unwanted macOS TCC consent popups.
+/// - Always includes `huma` (unless protected) and ONLY reports existing (`readable`) or blocked
+///   (`permission_denied`) agent directories so the audit list stays clean and relevant.
 pub fn audit_agent_directories_in_home(
     paths: &HumaPaths,
     base_home: &Path,
     user_home: &Path,
 ) -> Vec<DirectoryAccessEntry> {
-    let candidates: [(&str, &str, PathBuf); 8] = [
-        ("huma", "Huma Home", paths.home.clone()),
-        ("gemini", "Antigravity / Gemini", base_home.join(".gemini")),
-        ("claude", "Claude Code", base_home.join(".claude")),
-        ("codex", "Codex CLI", base_home.join(".codex")),
-        ("pi", "Pi Coding Agent", base_home.join(".pi")),
-        ("kimi", "Kimi CLI", base_home.join(".kimi")),
-        ("zcode", "ZCode", base_home.join(".zcode")),
-        ("workbuddy", "WorkBuddy", base_home.join(".workbuddy")),
-    ];
-    audit_directories_safe(&candidates, user_home)
+    let mut entries = Vec::new();
+
+    // 1. Always audit Huma Home (unless protected under a TCC-prompting folder)
+    if !is_protected_or_symlink_to_protected(&paths.home, user_home) {
+        let status = probe_directory_readability(&paths.home);
+        entries.push(DirectoryAccessEntry {
+            id: "huma".to_string(),
+            label: "Huma Home".to_string(),
+            path: paths.home.to_string_lossy().into_owned(),
+            status: status.to_string(),
+        });
+    }
+
+    // 2. Audit all 33 Magpie session-backed agents — only reporting existing/detected or denied dirs
+    for spec in HARNESS_DETECTORS {
+        if spec.custom == CustomDetectKind::GeminiCli {
+            let tmp_dir = base_home.join(".gemini").join("tmp");
+            if is_protected_or_symlink_to_protected(&tmp_dir, user_home) {
+                continue;
+            }
+            let status = probe_directory_readability(&tmp_dir);
+            let should_report = match status {
+                "permission_denied" => true,
+                "readable" => find_gemini_cli_chats_root(base_home).is_some(),
+                _ => false,
+            };
+            if should_report {
+                entries.push(DirectoryAccessEntry {
+                    id: spec.id.to_string(),
+                    label: spec.display_name.to_string(),
+                    path: tmp_dir.to_string_lossy().into_owned(),
+                    status: status.to_string(),
+                });
+            }
+            continue;
+        }
+
+        for rel in spec.audit_rel_dirs {
+            let candidate = base_home.join(rel);
+            if is_protected_or_symlink_to_protected(&candidate, user_home) {
+                continue;
+            }
+            let status = probe_directory_readability(&candidate);
+            match status {
+                "readable" => {
+                    if dir_contains_only_ignored_files(&candidate, spec.ignore_only_files) {
+                        continue;
+                    }
+                    entries.push(DirectoryAccessEntry {
+                        id: spec.id.to_string(),
+                        label: spec.display_name.to_string(),
+                        path: candidate.to_string_lossy().into_owned(),
+                        status: status.to_string(),
+                    });
+                    break;
+                }
+                "permission_denied" => {
+                    entries.push(DirectoryAccessEntry {
+                        id: spec.id.to_string(),
+                        label: spec.display_name.to_string(),
+                        path: candidate.to_string_lossy().into_owned(),
+                        status: status.to_string(),
+                    });
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    entries
 }
 
 /// Audits standard `$HOME` dot-directories used by Huma and supported AI Agents without touching
