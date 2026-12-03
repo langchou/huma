@@ -1,6 +1,7 @@
 import type { CSSProperties } from "react";
 import { getAgentVisual, type SvgPrimitive } from "../lib/agent-icons-data.ts";
 import type { HarnessType } from "../lib/types.ts";
+import { BUNDLED_AGENT_ICONS } from "./agent-icon-assets.ts";
 
 export interface AgentIconProps {
   harness: HarnessType | string;
@@ -80,6 +81,14 @@ function renderSvgPrimitive(el: SvgPrimitive, idx: number) {
   }
 }
 
+/**
+ * Renders every AI coding agent's authentic official brand icon (bare & crisp,
+ * matching Magpie — zero generic square frames):
+ * - Color SVGs render via `<img>` (isolating internal `<linearGradient>` IDs)
+ * - Monochrome SVGs render via CSS `mask-image` + `currentColor` (theme-adaptive)
+ * - Opaque raster PNGs render via `<img>` with crisp rounded corners
+ * - Remaining minimal agents (`raft`, `manual`) fall back to bare `currentColor` SVG
+ */
 export function AgentIcon({
   harness,
   variant = "bare",
@@ -89,59 +98,109 @@ export function AgentIcon({
   style,
   title,
 }: AgentIconProps) {
-  const spec = getAgentVisual(harness);
-  const svgSize = size ?? (variant === "badge" ? 15 : 14);
-  const fgColor = inheritColor ? "currentColor" : "var(--agent-mono-fg)";
+  const iconSize = size ?? (variant === "badge" ? 20 : 15);
+  const bundled = BUNDLED_AGENT_ICONS[harness];
+  const fgColor = inheritColor ? "currentColor" : "var(--fg)";
 
-  const glyph = (
-    <svg
-      width={svgSize}
-      height={svgSize}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.75}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={variant === "bare" ? ["agent-icon-bare", className].filter(Boolean).join(" ") : undefined}
-      style={
-        variant === "bare"
-          ? { color: fgColor, flexShrink: 0, ...style }
-          : { flexShrink: 0 }
-      }
-    >
-      {spec.elements.map(renderSvgPrimitive)}
-    </svg>
-  );
+  const renderGraphic = () => {
+    if (bundled?.kind === "color") {
+      return (
+        <img
+          src={bundled.src}
+          alt=""
+          width={iconSize}
+          height={iconSize}
+          draggable={false}
+          aria-hidden="true"
+          className="agent-icon-img"
+          style={{ width: iconSize, height: iconSize }}
+        />
+      );
+    }
 
-  if (variant === "bare") {
-    return title ? (
-      <span
-        className="agent-icon-bare-wrap"
-        title={title}
-        style={{ display: "inline-flex", alignItems: "center", flexShrink: 0 }}
+    if (bundled?.kind === "raster") {
+      return (
+        <img
+          src={bundled.src}
+          alt=""
+          width={iconSize}
+          height={iconSize}
+          draggable={false}
+          aria-hidden="true"
+          className="agent-icon-img agent-icon-raster"
+          style={{ width: iconSize, height: iconSize }}
+        />
+      );
+    }
+
+    if (bundled?.kind === "mask") {
+      const maskUrl = `url("${bundled.src}")`;
+      return (
+        <span
+          aria-hidden="true"
+          className="agent-icon-mask"
+          style={{
+            width: iconSize,
+            height: iconSize,
+            color: fgColor,
+            maskImage: maskUrl,
+            WebkitMaskImage: maskUrl,
+          }}
+        />
+      );
+    }
+
+    // Minimal monochrome SVG fallback (raft, manual, future agents)
+    const spec = getAgentVisual(harness);
+    return (
+      <svg
+        width={iconSize}
+        height={iconSize}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={1.75}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        className="agent-icon-bare"
+        style={{ color: fgColor }}
       >
-        {glyph}
+        {spec.elements.map(renderSvgPrimitive)}
+      </svg>
+    );
+  };
+
+  if (variant === "badge") {
+    const slotSize = Math.max(22, iconSize + 2);
+    return (
+      <span
+        className={["agent-icon-slot", className].filter(Boolean).join(" ")}
+        title={title}
+        aria-hidden="true"
+        style={{
+          width: slotSize,
+          height: slotSize,
+          ...style,
+        }}
+      >
+        {renderGraphic()}
       </span>
-    ) : (
-      glyph
     );
   }
 
   return (
     <span
-      className={["agent-icon-badge", className].filter(Boolean).join(" ")}
+      className={["agent-icon-bare-wrap", className].filter(Boolean).join(" ")}
       title={title}
       aria-hidden="true"
       style={{
-        background: "var(--agent-mono-soft)",
-        color: fgColor,
-        borderColor: "var(--bento-line)",
+        width: iconSize,
+        height: iconSize,
         ...style,
       }}
     >
-      {glyph}
+      {renderGraphic()}
     </span>
   );
 }

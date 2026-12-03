@@ -50,6 +50,15 @@ export function IconOverview({ size = 15, ...rest }: IconProps) {
   );
 }
 
+export function IconAgents({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="4 17 10 11 4 5" />
+      <line x1="12" y1="19" x2="20" y2="19" />
+    </svg>
+  );
+}
+
 export function IconSessions({ size = 15, ...rest }: IconProps) {
   return (
     <svg {...baseProps(size)} {...rest}>
@@ -309,6 +318,14 @@ export function IconChevronDown({ size = 12, ...rest }: IconProps) {
   return (
     <svg {...baseProps(size)} {...rest}>
       <polyline points="6 9 12 15 18 9" />
+    </svg>
+  );
+}
+
+export function IconChevronUp({ size = 12, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="18 15 12 9 6 15" />
     </svg>
   );
 }

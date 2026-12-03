@@ -8,11 +8,12 @@ import {
 import {
   IconArrowUpRight,
   IconCamera,
+  IconChevronRight,
   IconLock,
   IconSync,
 } from "../components/Icons.tsx";
 import { buildActivitySeries, type ActivityMode } from "../lib/activity.ts";
-import { filterDetectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
+import { filterConnectedAgents, shortenHomePath } from "../lib/agent-icons-data.ts";
 import {
   formatRelativeTime,
   getHarnessMeta,
@@ -64,6 +65,7 @@ interface OverviewViewProps {
   onToggleRunDaemon: () => void;
   onNavigateRemotes: () => void;
   onNavigateHistory: () => void;
+  onNavigateAgents: () => void;
   onOpenAgentSessions: (harness: HarnessType) => void;
   onJumpToCommit: (sha: string) => void;
 }
@@ -90,6 +92,7 @@ export function OverviewView({
   onToggleRunDaemon,
   onNavigateRemotes,
   onNavigateHistory,
+  onNavigateAgents,
   onOpenAgentSessions,
   onJumpToCommit,
 }: OverviewViewProps) {
@@ -112,7 +115,7 @@ export function OverviewView({
   const localPendingCount = Math.max(0, totalSessionsCount - syncedCount);
   const totalPending = pendingCommits + localPendingCount;
   const syncedPct =
-    totalSessionsCount > 0 ? Math.round((syncedCount / totalSessionsCount) * 100) : 100;
+    totalSessionsCount > 0 ? Math.round((syncedCount / totalSessionsCount) * 100) : 0;
 
   const defaultRemote =
     remotes.find((r) => r.isDefault) ??
@@ -170,9 +173,9 @@ export function OverviewView({
         ? tr.popover.statePaused
         : tr.popover.stateAuto;
 
-  const visibleAgents = useMemo(() => {
-    const detected = filterDetectedAgents(harnesses, sessionCountsByHarness);
-    return [...detected].sort(
+  const connectedAgents = useMemo(() => {
+    const active = filterConnectedAgents(harnesses, sessionCountsByHarness);
+    return [...active].sort(
       (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
     );
   }, [harnesses, sessionCountsByHarness]);
@@ -236,7 +239,7 @@ export function OverviewView({
           <div className="bento-hero-card">
             <div className="bento-hero-copy">
               <div className="bento-hero-label">{tr.popover.syncedSessions}</div>
-              <div className="bento-hero-num tabular">{totalSessionsCount}</div>
+              <div className="bento-hero-num tabular">{syncedCount}</div>
               <div className="bento-hero-meta tabular">
                 <span className="bento-ratio-pill">
                   <span
@@ -246,9 +249,11 @@ export function OverviewView({
                   <span className="bento-ratio-text">{syncedPct}%</span>
                 </span>
                 <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                  {totalPending > 0
-                    ? tr.popover.pendingSuffix(totalPending)
-                    : tr.popover.allSyncedNote}
+                  {totalSessionsCount === 0
+                    ? tr.popover.noSessionsYet
+                    : totalPending > 0
+                      ? tr.popover.pendingSuffix(totalPending)
+                      : tr.popover.allSyncedNote}
                 </span>
                 <span className="tag-chip mono">{currentBranch}</span>
               </div>
@@ -406,18 +411,29 @@ export function OverviewView({
           <section>
             <div className="section-bar">
               <h2 className="section-label tabular">
-                {tr.overview.agentsHeading} ({visibleAgents.length})
+                {tr.agents.overviewConnectedHeading} ({connectedAgents.length})
               </h2>
-              <span className="section-hint">{tr.overview.agentsSub}</span>
+              <button type="button" className="btn-link chrome" onClick={onNavigateAgents}>
+                <span>{tr.agents.manageLink}</span>
+                <IconChevronRight size={12} />
+              </button>
             </div>
             <div className="list">
-              {visibleAgents.length === 0 ? (
+              {connectedAgents.length === 0 ? (
                 <div className="empty-state">
-                  <div className="empty-state-title">{tr.overview.noDetectedAgentsTitle}</div>
-                  <div className="empty-state-desc">{tr.overview.noDetectedAgentsDesc}</div>
+                  <div className="empty-state-title">{tr.agents.overviewEmptyConnectedTitle}</div>
+                  <div className="empty-state-desc">{tr.agents.overviewEmptyConnectedDesc}</div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary chrome"
+                    style={{ marginTop: 8 }}
+                    onClick={onNavigateAgents}
+                  >
+                    {tr.agents.chooseAgentsBtn}
+                  </button>
                 </div>
               ) : (
-                visibleAgents.map((agent) => {
+                connectedAgents.map((agent) => {
                   const vis = getHarnessMeta(agent.harness);
                   const count = sessionCountsByHarness[agent.harness] ?? 0;
                   const pathTip = agent.dataDir
@@ -431,8 +447,8 @@ export function OverviewView({
                       title={pathTip}
                       onClick={() => onOpenAgentSessions(agent.harness)}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                        <AgentIcon harness={agent.harness} variant="badge" />
+                      <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
+                        <AgentIcon harness={agent.harness} variant="badge" size={20} />
                         <span
                           className="truncate"
                           style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}

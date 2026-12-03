@@ -172,6 +172,30 @@ describe("filterCommitsByHarness & popover window helper", () => {
     expect(filterCommitsByHarness(commits, "pi", map)).toEqual([]);
   });
 
+  test("matches commits via Huma-Session trailer when sessionsTouched is empty", () => {
+    const ts = new Date(2026, 11, 3, 10, 0, 0, 0).toISOString();
+    const trailerByPrefix: GitLogEntry = {
+      ...makeCommit("ddddddd4", ts, []),
+      trailers: { "Huma-Session": "codex-auth-refactor" },
+    };
+    const trailerByMap: GitLogEntry = {
+      ...makeCommit("eeeeeee5", ts, []),
+      trailers: { "Huma-Session": "proj-1/custom-slug-77" },
+    };
+    const map = new Map<string, HarnessType>([["custom-slug-77", "claude-code"]]);
+
+    expect(
+      filterCommitsByHarness([trailerByPrefix, trailerByMap], "codex", map).map(
+        (c) => c.shortSha,
+      ),
+    ).toEqual(["ddddddd"]);
+    expect(
+      filterCommitsByHarness([trailerByPrefix, trailerByMap], "claude-code", map).map(
+        (c) => c.shortSha,
+      ),
+    ).toEqual(["eeeeeee"]);
+  });
+
   test("isPopoverWindow returns false safely in non-browser clean-runner environment", () => {
     expect(isPopoverWindow()).toBe(false);
   });

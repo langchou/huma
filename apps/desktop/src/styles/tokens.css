@@ -46,9 +46,14 @@
   --red: #c94a4a;
   --red-soft: #faeaea;
 
-  /* Chart & Ring Surfaces */
+  /* Chart, Ring & Toggle Surfaces */
   --chart-baseline: #c2c6cf;
   --ring-track: #e8eaef;
+  --switch-off-bg: #d9dce2;
+  --switch-off-hover: #cdd1d9;
+  --switch-on-bg: #111214;
+  --switch-thumb: #ffffff;
+  --switch-thumb-off: #ffffff;
 
   /* Restrained Editorial History DAG Lanes */
   --c1: #111214;
@@ -145,9 +150,14 @@
   --red: #eb7c7c;
   --red-soft: #361d1f;
 
-  /* Chart & Ring Surfaces */
+  /* Chart, Ring & Toggle Surfaces */
   --chart-baseline: #4f5460;
   --ring-track: #2a2d35;
+  --switch-off-bg: #32353e;
+  --switch-off-hover: #3e424d;
+  --switch-on-bg: #4d8b6f;
+  --switch-thumb: #ffffff;
+  --switch-thumb-off: #cfd3dd;
 
   /* Restrained Editorial History DAG Lanes (Dark) */
   --c1: #f3f4f6;
@@ -234,6 +244,11 @@
 
     --chart-baseline: #4f5460;
     --ring-track: #2a2d35;
+    --switch-off-bg: #32353e;
+    --switch-off-hover: #3e424d;
+    --switch-on-bg: #4d8b6f;
+    --switch-thumb: #ffffff;
+    --switch-thumb-off: #cfd3dd;
 
     --c1: #f3f4f6;
     --c2: #6bc497;

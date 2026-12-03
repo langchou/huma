@@ -570,6 +570,42 @@ export function filterDetectedAgents(
 }
 
 /**
+ * Returns ONLY connected agents (`enabled === true`) among detected / session-backed
+ * agents. An agent explicitly toggled OFF (`enabled === false`) is excluded even if
+ * older synced sessions exist.
+ */
+export function filterConnectedAgents(
+  harnesses: ReadonlyArray<DetectedHarnessInfo>,
+  sessionCounts: Readonly<Record<string, number>> = {},
+): DetectedHarnessInfo[] {
+  return filterDetectedAgents(harnesses, sessionCounts).filter((agent) => agent.enabled);
+}
+
+/**
+ * Splits detected / session-backed agents into Connected (`enabled === true`) and
+ * Not Connected (`enabled === false`) tiers for the Magpie-style Agents manager.
+ */
+export function splitDetectedByConnection(
+  harnesses: ReadonlyArray<DetectedHarnessInfo>,
+  sessionCounts: Readonly<Record<string, number>> = {},
+): {
+  connected: DetectedHarnessInfo[];
+  disconnected: DetectedHarnessInfo[];
+} {
+  const detected = filterDetectedAgents(harnesses, sessionCounts);
+  const connected: DetectedHarnessInfo[] = [];
+  const disconnected: DetectedHarnessInfo[] = [];
+  for (const agent of detected) {
+    if (agent.enabled) {
+      connected.push(agent);
+    } else {
+      disconnected.push(agent);
+    }
+  }
+  return { connected, disconnected };
+}
+
+/**
  * Splits agents for Settings › Agents into:
  * - `detected`: installed/detected on this machine (or with existing synced sessions)
  * - `otherSupported`: full remaining catalog of supported session-backed agents (collapsed by default)

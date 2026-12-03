@@ -570,3 +570,42 @@ html.popover-mode #root {
   color: var(--muted);
   max-width: 34ch;
 }
+
+/* Compact Inline IPC Error Banner inside Popover */
+.pop-error-banner {
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--red) 30%, transparent);
+  background: var(--red-soft);
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--red);
+  flex-shrink: 0;
+}
+
+.pop-error-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pop-error-retry {
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pop-error-retry:hover {
+  background: color-mix(in srgb, var(--red) 14%, transparent);
+}

@@ -56,8 +56,13 @@ export function persistThemePreference(theme: ThemePreference): void {
   }
 }
 
-export async function openMainWindow(view?: NavView | string, harness?: string): Promise<void> {
-  await humaApi.openMainWindow(view, harness);
+export async function openMainWindow(
+  view?: NavView | string,
+  harness?: string,
+  tab?: string,
+  openUpdateModal?: boolean,
+): Promise<void> {
+  await humaApi.openMainWindow(view, harness, tab, openUpdateModal);
 }
 
 export async function hidePopover(): Promise<void> {

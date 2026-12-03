@@ -116,7 +116,8 @@ type EventName =
   | "git:operation-status"
   | "nav:navigate"
   | "huma:navigate"
-  | "popover:shown";
+  | "popover:shown"
+  | "harnesses:changed";
 
 type EventPayloadMap = {
   "daemon:state-changed": DaemonStatusReport;
@@ -125,6 +126,7 @@ type EventPayloadMap = {
   "nav:navigate": NavNavigateEvent;
   "huma:navigate": NavNavigateEvent;
   "popover:shown": unknown;
+  "harnesses:changed": unknown;
 };
 
 let demoStoreInstance: DemoStore | null = null;
@@ -233,6 +235,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       if (s.config.harnesses[harness]) {
         s.config.harnesses[harness]!.enabled = enabled;
       }
+      emitDemoEvent("harnesses:changed", null);
       return clone(s.config) as T;
     }
 
@@ -1208,6 +1211,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       }
       s.bootstrap.onboardingCompleted = true;
       s.permissions.onboardingCompleted = true;
+      emitDemoEvent("harnesses:changed", null);
 
       if (enableAutostart) {
         s.autostart.appAutostartEnabled = true;
@@ -1491,10 +1495,15 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     case "open_main_window": {
       const view = typeof args.view === "string" ? args.view : undefined;
       const harness = typeof args.harness === "string" ? args.harness : undefined;
+      const tab = typeof args.tab === "string" ? args.tab : undefined;
+      const openUpdateModal =
+        typeof args.openUpdateModal === "boolean" ? args.openUpdateModal : undefined;
       if (view) {
         emitDemoEvent("huma:navigate", {
           view,
           harness: harness as HarnessType | undefined,
+          tab,
+          openUpdateModal,
         });
       }
       return undefined as T;
@@ -1761,10 +1770,17 @@ export const humaApi = {
     invokeCommand<ResetOnboardingResponse>("reset_onboarding"),
 
   // 3.8 Menu Bar Popover & Window Handoff
-  openMainWindow: (view?: string, harness?: string) =>
+  openMainWindow: (
+    view?: string,
+    harness?: string,
+    tab?: string,
+    openUpdateModal?: boolean,
+  ) =>
     invokeCommand<void>("open_main_window", {
       ...(view ? { view } : {}),
       ...(harness ? { harness } : {}),
+      ...(tab ? { tab } : {}),
+      ...(openUpdateModal !== undefined ? { openUpdateModal } : {}),
     }),
   hidePopover: () => invokeCommand<void>("hide_popover"),
   quitApp: () => invokeCommand<void>("quit_app"),

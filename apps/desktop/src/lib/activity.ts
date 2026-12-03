@@ -270,7 +270,12 @@ export function filterCommitsByHarness(
   if (harness === "gemini-cli") prefixes.push("gemini-");
 
   return commits.filter((commit) => {
-    for (const raw of commit.sessionsTouched) {
+    const candidates: string[] = [...commit.sessionsTouched];
+    const trailerSession = commit.trailers?.["Huma-Session"];
+    if (typeof trailerSession === "string" && trailerSession.trim()) {
+      candidates.push(trailerSession.trim());
+    }
+    for (const raw of candidates) {
       const normalized = raw.trim();
       if (!normalized) continue;
       const slashIdx = normalized.lastIndexOf("/");

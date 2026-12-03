@@ -120,8 +120,8 @@ export function TitleBar({
         </button>
 
         <div className="topbar-brand" data-tauri-drag-region>
-          <span className="huma-brand-tile huma-brand-tile-sm" aria-hidden="true">
-            <HumaBirdMark size={14} />
+          <span className="huma-inline-mark" aria-hidden="true">
+            <HumaBirdMark size={18} />
           </span>
           <span>{tr.appName}</span>
           <span className="topbar-crumb-sep">/</span>

@@ -44,6 +44,7 @@ export const TRANSLATIONS = {
     appName: "Huma",
     nav: {
       overview: "总览",
+      agents: "Agent",
       sessions: "会话",
       history: "提交历史",
       remotes: "上游挂载",
@@ -275,6 +276,30 @@ export const TRANSLATIONS = {
       moreAgents: "更多已安装 Agent",
       syncNowTip: "立即同步",
       moreMenuTip: "更多操作",
+      noSessionsYet: "暂无已追踪会话",
+      retryBtn: "重试",
+    },
+    agents: {
+      title: "Agent",
+      subtitle:
+        "开启开关即可将该 Agent 接入 Huma 本地快照与加密同步；关闭后保持未接入，不参与监听、快照或上传。",
+      connectedHeading: "已接入",
+      disconnectedHeading: "未接入",
+      connectedStatus: (count: number) =>
+        count > 0 ? `已接入 · ${count} 个会话` : "已接入 · 静默监听中",
+      disconnectedStatus: "未接入 · 不参与快照与同步",
+      viewSessions: "查看会话",
+      collapseDisconnected: "收起",
+      expandDisconnected: (count: number) => `展开未接入 (${count})`,
+      manageLink: "管理接入",
+      overviewConnectedHeading: "已接入的 Agent",
+      overviewEmptyConnectedTitle: "尚未接入任何 Agent",
+      overviewEmptyConnectedDesc: "前往 Agent 页面，选择需要纳入 Huma 同步的本地 AI 编程工具。",
+      chooseAgentsBtn: "选择接入 Agent",
+      rescan: "重新扫描",
+      noInstalledTitle: "暂未检测到已安装的本地 Agent",
+      noInstalledDesc: "安装并运行支持的 AI 编程工具后，点击右上角「重新扫描」即可自动发现。",
+      emptyConnectedHint: "当前暂无已接入的 Agent，开启下方任意开关即可接入同步。",
     },
     sessions: {
       title: "会话浏览器",
@@ -605,6 +630,7 @@ export const TRANSLATIONS = {
     appName: "Huma",
     nav: {
       overview: "Overview",
+      agents: "Agents",
       sessions: "Sessions",
       history: "History",
       remotes: "Remotes",
@@ -841,6 +867,34 @@ export const TRANSLATIONS = {
       moreAgents: "More installed agents",
       syncNowTip: "Sync now",
       moreMenuTip: "More actions",
+      noSessionsYet: "No sessions yet",
+      retryBtn: "Retry",
+    },
+    agents: {
+      title: "Agents",
+      subtitle:
+        "Toggle an installed AI agent ON to connect it to Huma local snapshots and encrypted sync. Turning it OFF keeps it disconnected and excluded.",
+      connectedHeading: "Connected",
+      disconnectedHeading: "Not connected",
+      connectedStatus: (count: number) =>
+        count > 0
+          ? `Connected · ${count} ${count === 1 ? "session" : "sessions"}`
+          : "Connected · Watching locally",
+      disconnectedStatus: "Not connected · Excluded from sync",
+      viewSessions: "Sessions",
+      collapseDisconnected: "Collapse",
+      expandDisconnected: (count: number) => `Show not connected (${count})`,
+      manageLink: "Manage",
+      overviewConnectedHeading: "Connected Agents",
+      overviewEmptyConnectedTitle: "No connected agents yet",
+      overviewEmptyConnectedDesc:
+        "Choose which installed AI coding tools you want Huma to snapshot and sync.",
+      chooseAgentsBtn: "Choose Agents",
+      rescan: "Re-scan",
+      noInstalledTitle: "No installed local agents detected",
+      noInstalledDesc:
+        "Install a supported AI coding tool and click Re-scan above to detect it.",
+      emptyConnectedHint: "No agents connected yet — toggle any installed agent ON below to start syncing.",
     },
     sessions: {
       title: "Sessions",

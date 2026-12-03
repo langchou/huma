@@ -7,6 +7,7 @@ import {
 } from "../components/EditorialVisuals.tsx";
 import {
   HumaBirdMark,
+  IconAlert,
   IconArrowUp,
   IconCheck,
   IconMoreHorizontal,
@@ -21,10 +22,14 @@ import {
   filterCommitsByHarness,
   type ActivityMode,
 } from "../lib/activity.ts";
-import { filterDetectedAgents } from "../lib/agent-icons-data.ts";
+import { filterConnectedAgents } from "../lib/agent-icons-data.ts";
 import { getHarnessMeta, getTranslations } from "../lib/i18n.ts";
-import { humaApi, subscribeEvent } from "../lib/ipc.ts";
-import { formatQuotaBytes, getQuotaMeterSummary, isQuotaSupportedRemote } from "../lib/quota-helpers.ts";
+import { formatIpcError, humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
+import {
+  formatQuotaBytes,
+  getQuotaMeterSummary,
+  isQuotaSupportedRemote,
+} from "../lib/quota-helpers.ts";
 import {
   hidePopover,
   openMainWindow,
@@ -71,6 +76,7 @@ export function TrayPopoverApp() {
   const [daemonBusy, setDaemonBusy] = useState(false);
   const [moreAgentsOpen, setMoreAgentsOpen] = useState(false);
   const [utilMenuOpen, setUtilMenuOpen] = useState(false);
+  const [ipcError, setIpcError] = useState<string | null>(null);
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const tr = useMemo(() => getTranslations(locale), [locale]);
@@ -120,6 +126,7 @@ export function TrayPopoverApp() {
       const boot = await humaApi.getAppBootstrap();
       setBootstrap(boot);
       setLocale(boot.locale);
+      setIpcError(null);
 
       if (!boot.onboardingCompleted || !boot.initialized) {
         const [daeRes, updRes] = await Promise.allSettled([
@@ -154,8 +161,8 @@ export function TrayPopoverApp() {
         setRemotes(remRes.value.remotes);
         void refreshQuotaAsync(remRes.value.remotes, remRes.value.defaultRemote);
       }
-    } catch {
-      // Fail quietly inside tray popover
+    } catch (err) {
+      setIpcError(formatIpcError(err));
     }
   }, [refreshQuotaAsync]);
 
@@ -176,6 +183,15 @@ export function TrayPopoverApp() {
           setMoreAgentsOpen(false);
           setUtilMenuOpen(false);
           void loadPopoverData();
+        }),
+        subscribeEvent("harnesses:changed", () => {
+          if (!active) return;
+          void humaApi
+            .detectHarnesses()
+            .then((res) => {
+              if (active) setHarnesses(res.harnesses);
+            })
+            .catch(() => {});
         }),
         subscribeEvent("daemon:state-changed", (payload) => {
           if (active) setDaemon(payload);
@@ -261,18 +277,28 @@ export function TrayPopoverApp() {
     return map;
   }, [unifiedSessions]);
 
-  // Installed/session-backed agents ranked by session count descending (never shows uninstalled)
-  const installedAgents = useMemo(() => {
-    const visible = filterDetectedAgents(harnesses, sessionCountsByHarness);
-    return [...visible].sort(
+  // Top switcher shows ONLY connected (`enabled === true`) agents, ranked by session count descending
+  const connectedAgents = useMemo(() => {
+    const active = filterConnectedAgents(harnesses, sessionCountsByHarness);
+    return [...active].sort(
       (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
     );
   }, [harnesses, sessionCountsByHarness]);
 
+  // Reset selectedHarness back to "all" if the user disconnects the currently selected agent
+  useEffect(() => {
+    if (
+      selectedHarness !== "all" &&
+      !connectedAgents.some((agent) => agent.harness === selectedHarness)
+    ) {
+      setSelectedHarness("all");
+    }
+  }, [selectedHarness, connectedAgents]);
+
   // Keep selected agent visible in the top inline pills (max 4 inline + overflow dropdown)
   const { inlineAgents, overflowAgents } = useMemo(() => {
-    const primary = installedAgents.slice(0, MAX_INLINE_AGENTS);
-    const rest = installedAgents.slice(MAX_INLINE_AGENTS);
+    const primary = connectedAgents.slice(0, MAX_INLINE_AGENTS);
+    const rest = connectedAgents.slice(MAX_INLINE_AGENTS);
     if (
       selectedHarness !== "all" &&
       !primary.some((a) => a.harness === selectedHarness) &&
@@ -288,7 +314,7 @@ export function TrayPopoverApp() {
       return { inlineAgents: nextPrimary, overflowAgents: nextRest };
     }
     return { inlineAgents: primary, overflowAgents: rest };
-  }, [installedAgents, selectedHarness]);
+  }, [connectedAgents, selectedHarness]);
 
   const scopedCommits = useMemo(
     () => filterCommitsByHarness(commits, selectedHarness, slugToHarness),
@@ -312,19 +338,19 @@ export function TrayPopoverApp() {
   const selectedAgentInfo =
     selectedHarness === "all"
       ? null
-      : installedAgents.find((a) => a.harness === selectedHarness) ?? null;
+      : connectedAgents.find((a) => a.harness === selectedHarness) ?? null;
   const selectedAgentCount =
-    selectedHarness === "all" ? totalSessions : sessionCountsByHarness[selectedHarness] ?? 0;
+    selectedHarness === "all" ? syncedSessions : sessionCountsByHarness[selectedHarness] ?? 0;
   const heroLabel =
     selectedHarness === "all"
       ? tr.popover.syncedSessions
       : selectedAgentInfo?.displayName || getHarnessMeta(selectedHarness).displayName;
-  const heroValue = selectedHarness === "all" ? totalSessions : selectedAgentCount;
+  const heroValue = selectedHarness === "all" ? syncedSessions : selectedAgentCount;
   const heroPct =
     selectedHarness === "all"
       ? totalSessions > 0
         ? Math.round((syncedSessions / totalSessions) * 100)
-        : 100
+        : 0
       : totalSessions > 0
         ? Math.round((selectedAgentCount / totalSessions) * 100)
         : 0;
@@ -347,9 +373,7 @@ export function TrayPopoverApp() {
   const quotaDisplayValue = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
     if (!quotaSummary) {
-      return isQuotaSupportedRemote(defaultRemote)
-        ? "—"
-        : tr.popover.quotaLocal;
+      return isQuotaSupportedRemote(defaultRemote) ? "—" : tr.popover.quotaLocal;
     }
     if (quotaSummary.displayPercent !== null) {
       const pct = quotaSummary.displayPercent;
@@ -376,8 +400,14 @@ export function TrayPopoverApp() {
   // Daemon sync card derivation
   const isRunning = Boolean(daemon?.running);
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
-  const isError = Boolean(daemon?.state?.phase === "error" || daemon?.state?.lastError);
-  const isUploading = syncing || daemon?.state?.phase === "uploading" || daemon?.state?.phase === "snapshotting";
+  const cleanDaemonError = daemon?.state?.lastError
+    ? stripAnsi(daemon.state.lastError).trim()
+    : "";
+  const isError = Boolean(daemon?.state?.phase === "error" || cleanDaemonError);
+  const isUploading =
+    syncing ||
+    daemon?.state?.phase === "uploading" ||
+    daemon?.state?.phase === "snapshotting";
   const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
   const transportTag = defaultRemote?.hasEncryptionPassphrase ? "E2EE" : "Zstd";
 
@@ -397,30 +427,36 @@ export function TrayPopoverApp() {
         : tr.popover.liveBadge;
   const syncBigState = !isRunning
     ? tr.popover.stateStopped
-    : isUploading
-      ? tr.popover.stateSyncing
-      : isPaused
-        ? tr.popover.statePaused
-        : tr.popover.stateAuto;
+    : isError
+      ? tr.popover.errorBadge
+      : isUploading
+        ? tr.popover.stateSyncing
+        : isPaused
+          ? tr.popover.statePaused
+          : tr.popover.stateAuto;
   const syncSubText = !isRunning
     ? tr.popover.clickToStart
-    : isPaused
-      ? tr.popover.clickToResume
-      : tr.popover.idleSub(idleSeconds, transportTag);
+    : isError && cleanDaemonError
+      ? cleanDaemonError
+      : isPaused
+        ? tr.popover.clickToResume
+        : tr.popover.idleSub(idleSeconds, transportTag);
 
-  const hasUpdate =
+  const hasUpdate = Boolean(
     updateState &&
-    (updateState.phase === "available" || updateState.phase === "readyToRestart");
+      (updateState.phase === "available" || updateState.phase === "readyToRestart"),
+  );
 
   // Actions
   const handleQuickSync = async () => {
     if (syncing) return;
     setSyncing(true);
+    setIpcError(null);
     try {
       await humaApi.daemonSyncNow();
       await loadPopoverData();
-    } catch {
-      // ignore transient error inside compact popover
+    } catch (err) {
+      setIpcError(formatIpcError(err));
     } finally {
       setSyncing(false);
     }
@@ -429,6 +465,7 @@ export function TrayPopoverApp() {
   const handleToggleSyncCard = async () => {
     if (daemonBusy) return;
     setDaemonBusy(true);
+    setIpcError(null);
     try {
       if (!isRunning) {
         await humaApi.daemonStart({
@@ -442,21 +479,18 @@ export function TrayPopoverApp() {
       }
       const next = await humaApi.getDaemonStatus();
       setDaemon(next);
-    } catch {
-      // non-fatal
+    } catch (err) {
+      setIpcError(formatIpcError(err));
     } finally {
       setDaemonBusy(false);
     }
   };
 
-  const handleCheckUpdates = async () => {
+  // Non-blocking window handoff to Settings › Updates (mirrors tray.rs:ID_UPDATE)
+  const handleCheckUpdates = () => {
     setUtilMenuOpen(false);
-    try {
-      await humaApi.updateCheck(true);
-    } catch {
-      // open updates settings regardless
-    }
-    await openMainWindow("settings");
+    void openMainWindow("settings", undefined, "updates", hasUpdate);
+    void humaApi.updateCheck(true).catch(() => {});
   };
 
   const needsSetup = Boolean(bootstrap && (!bootstrap.onboardingCompleted || !bootstrap.initialized));
@@ -469,7 +503,7 @@ export function TrayPopoverApp() {
             <div className="pop-topbar">
               <div className="pop-agent-track">
                 <span className="pop-agent-btn active" style={{ cursor: "default" }}>
-                  <HumaBirdMark size={14} />
+                  <HumaBirdMark size={15} />
                   <span className="pop-agent-btn-label">{tr.appName}</span>
                 </span>
               </div>
@@ -558,7 +592,7 @@ export function TrayPopoverApp() {
                       <AgentIcon
                         harness={agent.harness}
                         variant="bare"
-                        size={15}
+                        size={16}
                         inheritColor
                       />
                       {active && <span className="pop-agent-btn-label">{label}</span>}
@@ -610,6 +644,23 @@ export function TrayPopoverApp() {
               </div>
             </div>
 
+            {/* Inline IPC Error Banner (shown only on transient IPC failure) */}
+            {ipcError && (
+              <div className="pop-error-banner" role="alert">
+                <span className="pop-error-copy truncate" title={ipcError}>
+                  <IconAlert size={12} />
+                  <span className="truncate">{ipcError}</span>
+                </span>
+                <button
+                  type="button"
+                  className="pop-error-retry"
+                  onClick={() => void loadPopoverData()}
+                >
+                  {tr.popover.retryBtn}
+                </button>
+              </div>
+            )}
+
             {/* Row 2: Hero Metric + Delicate Hairline Isometric Wireframe */}
             <div className="pop-hero">
               <div className="pop-hero-left">
@@ -625,7 +676,9 @@ export function TrayPopoverApp() {
                   </span>
                   <span className="pop-hero-context tabular">
                     {selectedHarness === "all" ? (
-                      totalPending > 0 ? (
+                      totalSessions === 0 ? (
+                        tr.popover.noSessionsYet
+                      ) : totalPending > 0 ? (
                         tr.popover.pendingSuffix(totalPending)
                       ) : (
                         tr.popover.allSyncedNote
@@ -701,7 +754,11 @@ export function TrayPopoverApp() {
                   </span>
                 </div>
                 <div className="pop-mini-value truncate">{syncBigState}</div>
-                <div className="pop-mini-sub tabular" title={syncSubText}>
+                <div
+                  className="pop-mini-sub tabular"
+                  title={syncSubText}
+                  style={isError ? { color: "var(--red)" } : undefined}
+                >
                   {syncSubText}
                 </div>
               </button>
@@ -711,7 +768,9 @@ export function TrayPopoverApp() {
             <div className="pop-card pop-stat-strip tabular">
               <div className="pop-stat-cell">
                 <span className="pop-stat-label">{tr.popover.statProjects}</span>
-                <span className="pop-stat-value">{status?.totalProjects ?? sessionsData?.projects.length ?? 0}</span>
+                <span className="pop-stat-value">
+                  {status?.totalProjects ?? sessionsData?.projects.length ?? 0}
+                </span>
               </div>
               <div className="pop-stat-cell">
                 <span className="pop-stat-label">{tr.popover.statSessions}</span>
@@ -754,7 +813,7 @@ export function TrayPopoverApp() {
           </>
         )}
 
-        {/* Overflow Installed Agents Popover Dropdown */}
+        {/* Overflow Connected Agents Popover Dropdown */}
         {moreAgentsOpen && overflowAgents.length > 0 && (
           <div className="pop-float-menu align-left" role="menu">
             {overflowAgents.map((agent) => {
@@ -773,7 +832,7 @@ export function TrayPopoverApp() {
                   }}
                 >
                   <span className="pop-menu-item-main">
-                    <AgentIcon harness={agent.harness} variant="bare" size={14} inheritColor />
+                    <AgentIcon harness={agent.harness} variant="bare" size={15} inheritColor />
                     <span className="truncate">{label}</span>
                   </span>
                   <span className="tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
@@ -831,7 +890,7 @@ export function TrayPopoverApp() {
               type="button"
               role="menuitem"
               className="pop-menu-item"
-              onClick={() => void handleCheckUpdates()}
+              onClick={handleCheckUpdates}
             >
               <span className="pop-menu-item-main">
                 <IconArrowUp size={13} />
