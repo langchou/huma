@@ -18,6 +18,8 @@ import {
   type HarnessType,
   HarnessTypeSchema,
   reconcileBranches,
+  RemoteQuotaOnExceedSchema,
+  RemoteQuotaPresetSchema,
   resolveProjectIdentity,
   HumaRepository,
   TurnRoleSchema,
@@ -27,10 +29,18 @@ import {
   createStorageTransport,
   deleteRemoteEncryptionPassphrase,
   fetchMissingBlobsFromRemotes,
+  formatQuotaBytes,
+  getRemoteQuota,
   listConfiguredRemotes,
+  type RemoteQuotaReport,
+  type RemoteRotateResult,
   removeRemote,
+  type ResolvedRemoteQuotaPolicy,
   resolveRemoteName,
+  rotateRemote,
+  setRemoteQuota,
   setRemoteUrl,
+  type StorageSyncResult,
   syncWithRemote,
 } from "@huma/storage";
 import {
@@ -142,6 +152,261 @@ function emitOutput(data: unknown, text: string, asJson?: boolean): void {
   } else {
     console.log(text);
   }
+}
+
+function renderQuotaProgressBar(percent: number, width = 20): string {
+  const clamped = Math.max(0, Math.min(100, percent));
+  const filled = Math.round((clamped / 100) * width);
+  const bar = `${"█".repeat(filled)}${"░".repeat(Math.max(0, width - filled))}`;
+  return `[${bar}]`;
+}
+
+function formatOpsCount(count: number): string {
+  if (count >= 1_000_000) {
+    return `${(count / 1_000_000).toFixed(count % 1_000_000 === 0 ? 0 : 1)}M`;
+  }
+  if (count >= 1_000) {
+    return `${(count / 1_000).toFixed(count % 1_000 === 0 ? 0 : 1)}K`;
+  }
+  return String(count);
+}
+
+function formatQuotaPolicyLines(policy: ResolvedRemoteQuotaPolicy): string[] {
+  const capLabel = policy.maxBytes !== null ? formatQuotaBytes(policy.maxBytes) : "unlimited";
+  const maxAge =
+    policy.rotate.maxAgeDays !== undefined
+      ? t("quota.maxAgeSuffix", { days: policy.rotate.maxAgeDays })
+      : "";
+  return [
+    pc.bold(t("quota.policyHeading")),
+    t("quota.policySummary", {
+      preset: policy.preset,
+      cap: capLabel,
+      warnPercent: policy.warnPercent,
+      onExceed: policy.onExceed,
+    }),
+    t("quota.rotateSummary", {
+      compact: policy.rotate.compactBundles ? t("common.on") : t("common.off"),
+      keep: policy.rotate.keepRecentBundles,
+      pruneOrphans: policy.rotate.pruneOrphanBlobs ? t("common.on") : t("common.off"),
+      evictOldest: policy.rotate.evictOldestBlobs ? t("common.on") : t("common.off"),
+      targetPercent: policy.rotate.targetPercent,
+      maxAge,
+    }),
+  ];
+}
+
+function formatRemoteQuotaOutput(report: RemoteQuotaReport): string {
+  const lines: string[] = [
+    pc.bold(
+      t("quota.header", {
+        remote: report.remoteName,
+        kind: report.kind,
+        url: report.remoteUrl,
+      }),
+    ),
+  ];
+
+  if (!report.supported) {
+    lines.push(
+      pc.yellow(
+        t("quota.unsupported", {
+          reason: report.reason ?? report.kind,
+        }),
+      ),
+    );
+    lines.push("", ...formatQuotaPolicyLines(report.policy));
+    return lines.join("\n");
+  }
+
+  lines.push(
+    t("quota.used", {
+      used: pc.bold(formatQuotaBytes(report.totalUsedBytes)),
+      gen: report.manifestGeneration,
+    }),
+  );
+
+  if (report.freeTier) {
+    const pct = report.freeTier.usagePercent;
+    const bar = renderQuotaProgressBar(pct);
+    const coloredBar = pct >= 95 ? pc.red(bar) : pct >= 80 ? pc.yellow(bar) : pc.green(bar);
+    lines.push(
+      t("quota.freeTierR2", {
+        bar: coloredBar,
+        percent: pct.toFixed(2),
+        used: formatQuotaBytes(report.totalUsedBytes),
+        limit: formatQuotaBytes(report.freeTier.storageLimitBytes),
+        safeCap: formatQuotaBytes(report.freeTier.safeRecommendedCapBytes),
+      }),
+    );
+    lines.push(
+      pc.dim(
+        t("quota.freeTierR2Ops", {
+          classA: formatOpsCount(report.freeTier.classALimitMonthly),
+          classB: formatOpsCount(report.freeTier.classBLimitMonthly),
+        }),
+      ),
+    );
+  }
+
+  if (report.policy.maxBytes !== null && report.capUsagePercent !== null) {
+    const pct = report.capUsagePercent;
+    const bar = renderQuotaProgressBar(pct);
+    const coloredBar = report.overCap ? pc.red(bar) : report.overWarning ? pc.yellow(bar) : pc.cyan(bar);
+    lines.push(
+      t("quota.capUsage", {
+        bar: coloredBar,
+        percent: pct.toFixed(2),
+        used: formatQuotaBytes(report.totalUsedBytes),
+        limit: formatQuotaBytes(report.policy.maxBytes),
+      }),
+    );
+  } else {
+    lines.push(pc.dim(t("quota.capUnlimited")));
+  }
+
+  if (report.overCap) {
+    lines.push(pc.red(pc.bold(t("quota.overCap"))));
+  } else if (report.overWarning) {
+    lines.push(pc.yellow(t("quota.overWarning", { warnPercent: report.policy.warnPercent })));
+  }
+
+  lines.push(
+    "",
+    pc.bold(t("quota.breakdownHeading")),
+    t("quota.bundles", {
+      total: formatQuotaBytes(report.bundlesBytes),
+      count: report.bundleCount,
+      active: formatQuotaBytes(report.activeBundlesBytes),
+      superseded: formatQuotaBytes(report.supersededBundlesBytes),
+      supersededCount: report.supersededBundleCount,
+    }),
+    t("quota.blobs", {
+      total: formatQuotaBytes(report.blobsBytes),
+      count: report.blobCount,
+      referenced: formatQuotaBytes(report.referencedBlobsBytes),
+      orphan: formatQuotaBytes(report.orphanBlobsBytes),
+      orphanCount: report.orphanBlobCount,
+    }),
+    t("quota.manifest", {
+      size: formatQuotaBytes(report.manifestBytes),
+      refs: report.activeRefCount,
+    }),
+    t("quota.reclaimable", {
+      size:
+        report.reclaimableBytes > 0
+          ? pc.green(formatQuotaBytes(report.reclaimableBytes))
+          : pc.dim(formatQuotaBytes(0)),
+    }),
+  );
+
+  if (report.unfetchedRefs.length > 0) {
+    lines.push(
+      pc.yellow(
+        t("quota.unfetchedWarning", {
+          count: report.unfetchedRefs.length,
+          refs: report.unfetchedRefs.join(", "),
+          remote: report.remoteName,
+        }),
+      ),
+    );
+  }
+
+  lines.push("", ...formatQuotaPolicyLines(report.policy));
+  return lines.join("\n");
+}
+
+function formatRemoteRotateOutput(result: RemoteRotateResult): string {
+  if (!result.supported) {
+    return pc.yellow(
+      t("rotate.unsupported", {
+        reason: result.reason ?? result.kind,
+      }),
+    );
+  }
+
+  const lines: string[] = [
+    result.dryRun
+      ? pc.cyan(pc.bold(t("rotate.dryRunHeader", { remote: result.remoteName })))
+      : pc.green(pc.bold(t("rotate.appliedHeader", { remote: result.remoteName }))),
+    t("rotate.usageDelta", {
+      before: formatQuotaBytes(result.beforeBytes),
+      after: formatQuotaBytes(result.afterBytes),
+      freed:
+        result.freedBytes > 0
+          ? pc.green(formatQuotaBytes(result.freedBytes))
+          : pc.dim(formatQuotaBytes(0)),
+    }),
+  ];
+
+  const anyStageActed =
+    result.bundlesRemoved > 0 ||
+    Boolean(result.compactedBundleKey) ||
+    result.orphanBlobsRemoved > 0 ||
+    result.evictedBlobsRemoved > 0;
+
+  if (!anyStageActed) {
+    lines.push(pc.dim(t("rotate.nothingToReclaim")));
+  } else {
+    lines.push(
+      t("rotate.bundlesStage", {
+        count: result.bundlesRemoved,
+        freed: formatQuotaBytes(result.bundlesFreedBytes),
+        compacted: result.compactedBundleKey
+          ? t("rotate.compactedSuffix", { key: result.compactedBundleKey })
+          : "",
+      }),
+      t("rotate.orphansStage", {
+        count: result.orphanBlobsRemoved,
+        freed: formatQuotaBytes(result.orphanBlobsFreedBytes),
+      }),
+    );
+    if (result.evictedBlobsRemoved > 0) {
+      lines.push(
+        pc.yellow(
+          t("rotate.evictedStage", {
+            count: result.evictedBlobsRemoved,
+            freed: formatQuotaBytes(result.evictedBlobsFreedBytes),
+          }),
+        ),
+      );
+    }
+  }
+
+  if (result.skippedUnfetchedRefs.length > 0) {
+    lines.push(
+      pc.yellow(
+        t("rotate.skippedUnfetched", {
+          count: result.skippedUnfetchedRefs.length,
+          refs: result.skippedUnfetchedRefs.join(", "),
+        }),
+      ),
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function formatSyncQuotaExtras(res: StorageSyncResult): string[] {
+  const lines: string[] = [];
+  if (res.rotation) {
+    lines.push(
+      pc.cyan(
+        t("sync.autoRotated", {
+          before: formatQuotaBytes(res.rotation.beforeBytes),
+          after: formatQuotaBytes(res.rotation.afterBytes),
+          freed: formatQuotaBytes(res.rotation.freedBytes),
+          bundles: res.rotation.bundlesRemoved,
+          orphans: res.rotation.orphanBlobsRemoved,
+          evicted: res.rotation.evictedBlobsRemoved,
+        }),
+      ),
+    );
+  }
+  if (res.quotaWarning) {
+    lines.push(pc.yellow(`${t("common.warning")} ${res.quotaWarning}`));
+  }
+  return lines;
 }
 
 export function createProgram(): Command {
@@ -1088,6 +1353,247 @@ export function createProgram(): Command {
       }
     });
 
+  const parseBoundedNumber = (
+    raw: string,
+    optionName: string,
+    min: number,
+    max: number,
+    integerOnly = false,
+  ): number => {
+    const trimmed = String(raw).trim();
+    const parsed = integerOnly ? Number.parseInt(trimmed, 10) : Number.parseFloat(trimmed);
+    if (
+      !Number.isFinite(parsed) ||
+      parsed < min ||
+      parsed > max ||
+      (integerOnly && !/^-?\d+$/.test(trimmed))
+    ) {
+      throw new Error(
+        t("common.invalidOptionValue", {
+          option: optionName,
+          value: String(raw),
+        }),
+      );
+    }
+    return parsed;
+  };
+
+  const parsePositiveSize = (raw: string, optionName: string): number => {
+    const parsed = Number.parseFloat(String(raw).trim());
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new Error(
+        t("common.invalidOptionValue", {
+          option: optionName,
+          value: String(raw),
+        }),
+      );
+    }
+    return parsed;
+  };
+
+  // huma remote quota [remote] & huma remote quota set [remote]
+  const remoteQuotaCmd = remoteCmd
+    .command("quota")
+    .description(t("cmd.remote.quota.desc"));
+
+  remoteQuotaCmd
+    .command("show", { isDefault: true })
+    .argument("[remote]", "Remote name (defaults to default remote)")
+    .description(t("cmd.remote.quota.show.desc"))
+    .action(async (remote, _options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+      const report = await getRemoteQuota(repo, remote);
+      emitOutput(report, formatRemoteQuotaOutput(report), globals.json);
+    });
+
+  remoteQuotaCmd
+    .command("set")
+    .argument("[remote]", "Remote name (defaults to default remote)")
+    .description(t("cmd.remote.quota.set.desc"))
+    .option("--preset <preset>", "Quota preset (r2-free|custom|unlimited)")
+    .option("--max-gb <n>", "Maximum remote storage cap in decimal GB (1 GB = 1,000,000,000 B)")
+    .option("--max-mb <n>", "Maximum remote storage cap in decimal MB (1 MB = 1,000,000 B)")
+    .option("--warn-percent <n>", "Warning threshold percentage (10-99)")
+    .option("--on-exceed <action>", "Action when upload exceeds cap (rotate|block|warn)")
+    .option("--compact-bundles", "Compact superseded bundle chains during rotation")
+    .option("--no-compact-bundles", "Disable bundle compaction during rotation")
+    .option("--keep-bundles <n>", "Maximum bundle count before compaction triggers (1-50)")
+    .option("--prune-orphans", "Prune unreferenced orphan blobs during rotation")
+    .option("--no-prune-orphans", "Disable orphan blob pruning during rotation")
+    .option("--evict-oldest-blobs", "Allow FIFO oldest-blob eviction when over target cap")
+    .option("--no-evict-oldest-blobs", "Disable FIFO oldest-blob eviction (zero active data loss)")
+    .option("--max-age-days <n>", "Optional max blob age in days for pruning/eviction (1-3650)")
+    .option("--target-percent <n>", "Target usage percentage after rotation (20-95)")
+    .action((remote, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+
+      if (options.maxGb !== undefined && options.maxMb !== undefined) {
+        throw new Error(
+          t("quota.conflictOptions", { detail: "--max-gb and --max-mb cannot be combined" }),
+        );
+      }
+
+      let preset: "r2-free" | "custom" | "unlimited" | undefined;
+      if (options.preset !== undefined) {
+        const parsedPreset = RemoteQuotaPresetSchema.safeParse(options.preset);
+        if (!parsedPreset.success) {
+          throw new Error(
+            t("common.invalidOptionValue", {
+              option: "--preset",
+              value: String(options.preset),
+            }),
+          );
+        }
+        preset = parsedPreset.data;
+      }
+
+      if (preset === "unlimited" && (options.maxGb !== undefined || options.maxMb !== undefined)) {
+        throw new Error(
+          t("quota.conflictOptions", {
+            detail: "--preset unlimited cannot be combined with --max-gb or --max-mb",
+          }),
+        );
+      }
+
+      let maxBytes: number | undefined;
+      if (options.maxGb !== undefined) {
+        maxBytes = Math.round(parsePositiveSize(options.maxGb, "--max-gb") * 1_000_000_000);
+      } else if (options.maxMb !== undefined) {
+        maxBytes = Math.round(parsePositiveSize(options.maxMb, "--max-mb") * 1_000_000);
+      }
+
+      const warnPercent =
+        options.warnPercent !== undefined
+          ? parseBoundedNumber(options.warnPercent, "--warn-percent", 10, 99)
+          : undefined;
+
+      let onExceed: "rotate" | "block" | "warn" | undefined;
+      if (options.onExceed !== undefined) {
+        const parsedOnExceed = RemoteQuotaOnExceedSchema.safeParse(options.onExceed);
+        if (!parsedOnExceed.success) {
+          throw new Error(
+            t("common.invalidOptionValue", {
+              option: "--on-exceed",
+              value: String(options.onExceed),
+            }),
+          );
+        }
+        onExceed = parsedOnExceed.data;
+      }
+
+      const keepRecentBundles =
+        options.keepBundles !== undefined
+          ? parseBoundedNumber(options.keepBundles, "--keep-bundles", 1, 50, true)
+          : undefined;
+
+      const maxAgeDays =
+        options.maxAgeDays !== undefined
+          ? parseBoundedNumber(options.maxAgeDays, "--max-age-days", 1, 3650, true)
+          : undefined;
+
+      const targetPercent =
+        options.targetPercent !== undefined
+          ? parseBoundedNumber(options.targetPercent, "--target-percent", 20, 95)
+          : undefined;
+
+      const rotatePatch: {
+        compactBundles?: boolean;
+        keepRecentBundles?: number;
+        pruneOrphanBlobs?: boolean;
+        evictOldestBlobs?: boolean;
+        maxAgeDays?: number;
+        targetPercent?: number;
+      } = {};
+
+      if (typeof options.compactBundles === "boolean") {
+        rotatePatch.compactBundles = options.compactBundles;
+      }
+      if (keepRecentBundles !== undefined) {
+        rotatePatch.keepRecentBundles = keepRecentBundles;
+      }
+      if (typeof options.pruneOrphans === "boolean") {
+        rotatePatch.pruneOrphanBlobs = options.pruneOrphans;
+      }
+      if (typeof options.evictOldestBlobs === "boolean") {
+        rotatePatch.evictOldestBlobs = options.evictOldestBlobs;
+      }
+      if (maxAgeDays !== undefined) {
+        rotatePatch.maxAgeDays = maxAgeDays;
+      }
+      if (targetPercent !== undefined) {
+        rotatePatch.targetPercent = targetPercent;
+      }
+
+      const result = setRemoteQuota(repo, remote, {
+        ...(preset !== undefined ? { preset } : {}),
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+        ...(warnPercent !== undefined ? { warnPercent } : {}),
+        ...(onExceed !== undefined ? { onExceed } : {}),
+        ...(Object.keys(rotatePatch).length > 0 ? { rotate: rotatePatch } : {}),
+      });
+
+      const lines = [
+        `${pc.green(t("quota.setSaved", { remote: pc.bold(result.remoteName) }))}`,
+        ...formatQuotaPolicyLines(result.resolvedPolicy),
+      ];
+      emitOutput(result, lines.join("\n"), globals.json);
+    });
+
+  // huma remote rotate [remote]
+  remoteCmd
+    .command("rotate")
+    .argument("[remote]", "Remote name (defaults to default remote)")
+    .description(t("cmd.remote.rotate.desc"))
+    .option("--dry-run", "Preview reclaimable space without mutating remote objects or manifest")
+    .option("--compact-bundles", "Compact superseded bundle chains into one full bundle")
+    .option("--no-compact-bundles", "Skip bundle compaction (prune unreferenced dead bundles only)")
+    .option("--prune-orphans", "Prune unreferenced orphan blobs")
+    .option("--no-prune-orphans", "Skip orphan blob pruning")
+    .option("--evict-oldest-blobs", "Opt-in FIFO eviction of oldest blobs down to target cap")
+    .option("--max-age-days <n>", "Age cutoff in days for orphan pruning / FIFO eviction (1-3650)")
+    .option("--keep-bundles <n>", "Maximum bundle count before compaction triggers (1-50)")
+    .option("--target-percent <n>", "Target cap usage percentage after rotation (20-95)")
+    .option(
+      "--passphrase <secret>",
+      "Client-side AES-256-GCM encryption passphrase or 32-byte key (one-off override)",
+    )
+    .action(async (remote, options, cmd) => {
+      const globals = getGlobalOptions(cmd);
+      const repo = getRepo(globals);
+
+      const keepRecentBundles =
+        options.keepBundles !== undefined
+          ? parseBoundedNumber(options.keepBundles, "--keep-bundles", 1, 50, true)
+          : undefined;
+      const maxAgeDays =
+        options.maxAgeDays !== undefined
+          ? parseBoundedNumber(options.maxAgeDays, "--max-age-days", 1, 3650, true)
+          : undefined;
+      const targetPercent =
+        options.targetPercent !== undefined
+          ? parseBoundedNumber(options.targetPercent, "--target-percent", 20, 95)
+          : undefined;
+
+      const result = await rotateRemote(repo, remote, {
+        dryRun: Boolean(options.dryRun),
+        ...(typeof options.compactBundles === "boolean"
+          ? { compactBundles: options.compactBundles }
+          : {}),
+        ...(typeof options.pruneOrphans === "boolean"
+          ? { pruneOrphanBlobs: options.pruneOrphans }
+          : {}),
+        ...(options.evictOldestBlobs === true ? { evictOldestBlobs: true } : {}),
+        ...(keepRecentBundles !== undefined ? { keepRecentBundles } : {}),
+        ...(maxAgeDays !== undefined ? { maxAgeDays } : {}),
+        ...(targetPercent !== undefined ? { targetPercent } : {}),
+        passphrase: options.passphrase,
+      });
+
+      emitOutput(result, formatRemoteRotateOutput(result), globals.json);
+    });
+
   // huma push
   program
     .command("push")
@@ -1112,7 +1618,9 @@ export function createProgram(): Command {
         autoForkOnDiverge: options.fork !== false,
         passphrase: options.passphrase,
       });
-      emitOutput(res, formatSyncResultOutput("Push", res), globals.json);
+      const extras = formatSyncQuotaExtras(res);
+      const text = [formatSyncResultOutput("Push", res), ...extras].join("\n");
+      emitOutput(res, text, globals.json);
     });
 
   // huma pull
@@ -1192,6 +1700,7 @@ export function createProgram(): Command {
         );
       }
       lines.push(formatBidirectionalSyncOutput(syncRes));
+      lines.push(...formatSyncQuotaExtras(syncRes.push));
 
       emitOutput({ ...syncRes, localSnapshot: commitSummary }, lines.join("\n"), globals.json);
     });

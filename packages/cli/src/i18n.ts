@@ -74,6 +74,10 @@ const enMessages = {
     "Switch an existing remote to another Cloudflare R2, Git, WebDAV, S3/R2, or rclone backend",
   "cmd.remote.remove.desc": "Remove a configured storage remote",
   "cmd.remote.verify.desc": "Verify connectivity to the configured storage remote",
+  "cmd.remote.quota.desc": "Inspect remote storage usage, R2 free-tier headroom, and quota policy",
+  "cmd.remote.quota.show.desc": "Show current storage usage, free-tier headroom, and active quota policy",
+  "cmd.remote.quota.set.desc": "Configure per-remote storage quota caps and rotation policy",
+  "cmd.remote.rotate.desc": "Safely compact bundles, prune orphan blobs, and reclaim remote storage space",
   "cmd.push.desc": "Push session commits, tags, and large blobs to the configured storage backend",
   "cmd.pull.desc": "Pull session commits, tags, and blobs from the configured storage backend",
   "cmd.sync.desc": "Ingest live harness deltas, commit, pull, and push bidirectionally",
@@ -255,6 +259,47 @@ const enMessages = {
   "remotes.updated": "Updated remote",
   "remotes.credentialsSaved": " (credentials saved)",
   "remotes.removed": "Removed remote",
+
+  // Quota & Rotate output
+  "quota.header": "Remote Quota: {{remote}} [{{kind}}] -> {{url}}",
+  "quota.unsupported": "Storage quota estimation is not supported for this remote: {{reason}}",
+  "quota.used": "  Used:         {{used}} (manifest gen {{gen}})",
+  "quota.freeTierR2": "  R2 Free Tier: {{bar}} {{percent}}% ({{used}} / {{limit}}, safe cap {{safeCap}})",
+  "quota.freeTierR2Ops": "                Class A: {{classA}}/mo · Class B: {{classB}}/mo",
+  "quota.capUsage": "  Quota Cap:    {{bar}} {{percent}}% ({{used}} / {{limit}})",
+  "quota.capUnlimited": "  Quota Cap:    unlimited",
+  "quota.overCap": "  Status:       EXCEEDED CAP",
+  "quota.overWarning": "  Status:       WARNING (>= {{warnPercent}}%)",
+  "quota.breakdownHeading": "Breakdown:",
+  "quota.bundles":
+    "  Bundles:      {{total}} ({{count}} total · active {{active}} · superseded {{superseded}} / {{supersededCount}})",
+  "quota.blobs":
+    "  Blobs:        {{total}} ({{count}} total · referenced {{referenced}} · orphan {{orphan}} / {{orphanCount}})",
+  "quota.manifest": "  Manifest:     {{size}} ({{refs}} active ref(s))",
+  "quota.reclaimable": "  Reclaimable:  {{size}} (safe rotation, zero active data loss)",
+  "quota.unfetchedWarning":
+    '  Note:         {{count}} remote ref(s) not fetched locally ({{refs}}) — blob orphan check kept conservative. Run "huma pull {{remote}}" first.',
+  "quota.policyHeading": "Policy:",
+  "quota.policySummary":
+    "  Preset: {{preset}} · Cap: {{cap}} · Warn: {{warnPercent}}% · On exceed: {{onExceed}}",
+  "quota.rotateSummary":
+    "  Rotate: compact={{compact}}, keep={{keep}}, prune-orphans={{pruneOrphans}}, evict-oldest={{evictOldest}}, target={{targetPercent}}%{{maxAge}}",
+  "quota.maxAgeSuffix": ", max-age={{days}}d",
+  "quota.setSaved": "Updated quota policy for remote {{remote}}",
+  "quota.conflictOptions": "Conflicting options: {{detail}}",
+
+  "rotate.unsupported": "Storage rotation is not supported for this remote: {{reason}}",
+  "rotate.dryRunHeader": "Dry run — Remote Storage Rotation: {{remote}} (no remote changes made)",
+  "rotate.appliedHeader": "Rotated remote storage: {{remote}}",
+  "rotate.usageDelta": "  Usage:        {{before}} -> {{after}} (freed {{freed}})",
+  "rotate.bundlesStage": "  Bundles:      removed {{count}}, freed {{freed}}{{compacted}}",
+  "rotate.compactedSuffix": " (compacted -> {{key}})",
+  "rotate.orphansStage": "  Orphan Blobs: removed {{count}}, freed {{freed}}",
+  "rotate.evictedStage": "  Evicted Blobs: removed {{count}}, freed {{freed}} (FIFO oldest-first)",
+  "rotate.skippedUnfetched": "  Preserved {{count}} unfetched remote ref(s): {{refs}}",
+  "rotate.nothingToReclaim": "  Nothing to reclaim — remote storage is already compact.",
+  "sync.autoRotated":
+    "  Auto-rotated: {{before}} -> {{after}} (freed {{freed}}, bundles -{{bundles}}, orphans -{{orphans}}, evicted -{{evicted}})",
 
   // Sync / Push / Pull output
   "sync.verb.push": "Push",
@@ -517,6 +562,10 @@ const zhCNMessages: Record<MessageKey, string> = {
   "cmd.remote.setUrl.desc": "将已有远端切换至其他 Cloudflare R2、Git、WebDAV、S3/R2 或 rclone 后端",
   "cmd.remote.remove.desc": "移除已配置的存储远端",
   "cmd.remote.verify.desc": "验证存储远端的连通性",
+  "cmd.remote.quota.desc": "查看远端存储用量、Cloudflare R2 免费额度与配额策略",
+  "cmd.remote.quota.show.desc": "查看当前远端存储用量、免费额度余量与生效配额策略",
+  "cmd.remote.quota.set.desc": "配置指定远端的容量上限与自动轮换策略",
+  "cmd.remote.rotate.desc": "安全压缩打包历史、清理孤立文件块并回收远端存储空间",
   "cmd.push.desc": "推送会话提交、标签及大文件产物至远端存储",
   "cmd.pull.desc": "从远端存储拉取会话提交、标签及大文件产物",
   "cmd.sync.desc": "采集实时 Harness 增量、提交并与远端双向同步",
@@ -690,6 +739,47 @@ const zhCNMessages: Record<MessageKey, string> = {
   "remotes.updated": "已更新远端",
   "remotes.credentialsSaved": "（凭据已保存）",
   "remotes.removed": "已移除远端",
+
+  // Quota & Rotate output
+  "quota.header": "远端配额：{{remote}} [{{kind}}] -> {{url}}",
+  "quota.unsupported": "该远端不支持存储配额估算：{{reason}}",
+  "quota.used": "  已用空间：    {{used}}（清单代际 {{gen}}）",
+  "quota.freeTierR2": "  R2 免费额度： {{bar}} {{percent}}%（{{used}} / {{limit}}，建议安全上限 {{safeCap}}）",
+  "quota.freeTierR2Ops": "                Class A：{{classA}} 次/月 · Class B：{{classB}} 次/月",
+  "quota.capUsage": "  配额上限：    {{bar}} {{percent}}%（{{used}} / {{limit}}）",
+  "quota.capUnlimited": "  配额上限：    无限制",
+  "quota.overCap": "  配额状态：    已超出上限",
+  "quota.overWarning": "  配额状态：    已达预警线（>= {{warnPercent}}%）",
+  "quota.breakdownHeading": "存储明细：",
+  "quota.bundles":
+    "  打包文件：    {{total}}（共 {{count}} 个 · 活跃 {{active}} · 过期可清理 {{superseded}} / {{supersededCount}} 个）",
+  "quota.blobs":
+    "  大文件块：    {{total}}（共 {{count}} 个 · 引用中 {{referenced}} · 孤立可清理 {{orphan}} / {{orphanCount}} 个）",
+  "quota.manifest": "  清单文件：    {{size}}（{{refs}} 个活跃引用）",
+  "quota.reclaimable": "  可安全回收：  {{size}}（安全轮换，不丢失活跃数据）",
+  "quota.unfetchedWarning":
+    '  提示：        有 {{count}} 个远端引用尚未拉取到本地（{{refs}}）— 已保守保留全部大文件块。请先运行 "huma pull {{remote}}"。',
+  "quota.policyHeading": "当前策略：",
+  "quota.policySummary":
+    "  预设：{{preset}} · 上限：{{cap}} · 预警：{{warnPercent}}% · 超限动作：{{onExceed}}",
+  "quota.rotateSummary":
+    "  轮换：压缩打包={{compact}}，保留包数={{keep}}，清理孤立块={{pruneOrphans}}，淘汰最旧块={{evictOldest}}，目标={{targetPercent}}%{{maxAge}}",
+  "quota.maxAgeSuffix": "，最大保留={{days}}天",
+  "quota.setSaved": "已更新远端 {{remote}} 的配额策略",
+  "quota.conflictOptions": "参数冲突：{{detail}}",
+
+  "rotate.unsupported": "该远端不支持存储轮换：{{reason}}",
+  "rotate.dryRunHeader": "演练模式 — 远端存储轮换：{{remote}}（未修改远端对象）",
+  "rotate.appliedHeader": "已完成远端存储轮换：{{remote}}",
+  "rotate.usageDelta": "  空间变化：    {{before}} -> {{after}}（释放 {{freed}}）",
+  "rotate.bundlesStage": "  打包压缩：    移除 {{count}} 个，释放 {{freed}}{{compacted}}",
+  "rotate.compactedSuffix": "（已合并为 {{key}}）",
+  "rotate.orphansStage": "  孤立文件块：  移除 {{count}} 个，释放 {{freed}}",
+  "rotate.evictedStage": "  淘汰旧文件块：移除 {{count}} 个，释放 {{freed}}（按时间最旧优先）",
+  "rotate.skippedUnfetched": "  已安全跳过 {{count}} 个未拉取的远端引用：{{refs}}",
+  "rotate.nothingToReclaim": "  无需清理 — 远端存储已处于紧凑状态。",
+  "sync.autoRotated":
+    "  自动轮换：{{before}} -> {{after}}（释放 {{freed}}，清理包 {{bundles}} 个，孤立块 {{orphans}} 个，淘汰块 {{evicted}} 个）",
 
   // Sync / Push / Pull output
   "sync.verb.push": "推送",
