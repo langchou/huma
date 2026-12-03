@@ -1,5 +1,10 @@
 import pc from "picocolors";
-import { resolveWranglerCommand } from "@huma/storage";
+import {
+  buildWranglerEnv,
+  resolveWranglerCommand,
+  resolveWranglerWorkDir,
+  stripAnsi,
+} from "@huma/storage";
 import { openBrowserUrl } from "./browser.ts";
 import { t } from "./i18n.ts";
 
@@ -27,25 +32,33 @@ async function execCapture(
   cmd: string[],
   options?: { cwd?: string; stdinText?: string },
 ): Promise<ExecResult> {
+  const cwd = options?.cwd && options.cwd !== "/" ? options.cwd : resolveWranglerWorkDir();
   const proc = Bun.spawn(cmd, {
-    cwd: options?.cwd,
+    cwd,
+    env: buildWranglerEnv(),
     stdin: options?.stdinText !== undefined ? new Response(options.stdinText) : "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
 
-  const [stdout, stderr, exitCode] = await Promise.all([
+  const [rawStdout, rawStderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
 
-  return { exitCode, stdout, stderr };
+  return {
+    exitCode,
+    stdout: stripAnsi(rawStdout),
+    stderr: stripAnsi(rawStderr),
+  };
 }
 
 async function execInteractive(cmd: string[], cwd?: string, quiet?: boolean): Promise<number> {
+  const effectiveCwd = cwd && cwd !== "/" ? cwd : resolveWranglerWorkDir();
   const proc = Bun.spawn(cmd, {
-    cwd,
+    cwd: effectiveCwd,
+    env: buildWranglerEnv(),
     stdin: "inherit",
     // Keep stdout clean for `--json` callers by routing wrangler login output to stderr
     stdout: quiet ? "ignore" : "pipe",
@@ -114,7 +127,7 @@ export async function prepareCloudflareR2Bucket(
       throw new Error(
         t("mount.cf.createBucketFailed", {
           bucket: options.bucketName,
-          details: bucketRes.stderr || bucketRes.stdout,
+          details: stripAnsi(bucketRes.stderr || bucketRes.stdout).trim(),
         }),
       );
     }

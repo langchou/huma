@@ -124,7 +124,6 @@ export function encodeWorkBuddyProjectPath(absPath: string): string {
 function resolveDefaultWorkBuddyDir(baseHome: string): string {
   const candidates = [
     join(baseHome, ".workbuddy"),
-    join(baseHome, ".workbuddy-ai"),
     join(baseHome, "Library", "Application Support", "WorkBuddy"),
     join(baseHome, ".config", "workbuddy"),
   ];

@@ -612,7 +612,7 @@ function isSyntheticToolPlaceholder(content: string, toolCalls: ToolCall[] | und
   return /^\[Tool calls?:\s*.*\]$/.test(content.trim()) || content.trim() === "[Thinking]";
 }
 
-function writePiNativeJsonl(
+export function writePiNativeJsonl(
   targetFile: string,
   sessionId: string,
   targetCwd: string,

@@ -161,10 +161,18 @@ export function parseAntigravityTranscriptFiles(
   options: ParseTranscriptOptions,
 ): ParsedTranscriptResult {
   const logsDir = join(brainConvDir, ".system_generated", "logs");
-  const compactPath = join(logsDir, "transcript.jsonl");
-  const fullPath = join(logsDir, "transcript_full.jsonl");
+  const compactCandidates = [
+    join(logsDir, "transcript.jsonl"),
+    join(logsDir, "transcript_full.jsonl"),
+    join(brainConvDir, "transcript_full.jsonl"),
+    join(brainConvDir, "transcript.jsonl"),
+  ];
+  const compactPath = compactCandidates.find((p) => existsSync(p));
+  const fullPath = existsSync(join(logsDir, "transcript_full.jsonl"))
+    ? join(logsDir, "transcript_full.jsonl")
+    : join(brainConvDir, "transcript_full.jsonl");
 
-  if (!existsSync(compactPath)) {
+  if (!compactPath) {
     return {
       turns: [],
       firstUserPrompt: null,
@@ -183,7 +191,10 @@ export function parseAntigravityTranscriptFiles(
 
   const getFullEntry = (lineIdx: number): RawAntigravityTranscriptEntry | null => {
     if (fullLines === null) {
-      fullLines = existsSync(fullPath) ? readFileSync(fullPath, "utf-8").split(/\r?\n/) : [];
+      fullLines =
+        fullPath !== compactPath && existsSync(fullPath)
+          ? readFileSync(fullPath, "utf-8").split(/\r?\n/)
+          : [];
     }
     const raw = fullLines[lineIdx];
     if (!raw || !raw.trim()) {

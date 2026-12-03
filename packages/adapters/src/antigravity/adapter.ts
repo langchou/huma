@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { HistoricalSessionSnapshot } from "@huma/core";
 import type {
   ExportedHarnessSession,
@@ -25,6 +25,7 @@ import { parseAntigravityTranscriptFiles } from "./transcript.ts";
 export interface AntigravityAdapterOptions {
   homeDir?: string;
   antigravityDir?: string;
+  insidersDir?: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
 }
@@ -76,6 +77,8 @@ export class AntigravityAdapter implements HarnessAdapter {
 
   readonly antigravityDir: string;
   readonly brainDir: string;
+  readonly insidersDir: string;
+  readonly insidersBrainDir: string;
   private readonly env?: Record<string, string | undefined>;
   private readonly fetchImpl?: typeof fetch;
 
@@ -83,26 +86,63 @@ export class AntigravityAdapter implements HarnessAdapter {
     const baseHome = options?.homeDir ?? homedir();
     this.antigravityDir = options?.antigravityDir ?? join(baseHome, ".gemini", "antigravity");
     this.brainDir = join(this.antigravityDir, "brain");
+    this.insidersDir =
+      options?.insidersDir ??
+      (options?.antigravityDir
+        ? join(dirname(options.antigravityDir), "antigravity-insiders")
+        : join(baseHome, ".gemini", "antigravity-insiders"));
+    this.insidersBrainDir = join(this.insidersDir, "brain");
     this.env = options?.env;
     this.fetchImpl = options?.fetchImpl;
   }
 
-  async detect(): Promise<HarnessDetectionResult> {
-    if (existsSync(this.brainDir)) {
-      return {
-        harness: this.id,
-        displayName: this.displayName,
-        detected: true,
-        dataDir: this.brainDir,
-      };
+  private getBaseDirs(): string[] {
+    const dirs = [this.antigravityDir];
+    if (resolve(this.insidersDir) !== resolve(this.antigravityDir)) {
+      dirs.push(this.insidersDir);
     }
-    if (existsSync(this.antigravityDir)) {
-      return {
-        harness: this.id,
-        displayName: this.displayName,
-        detected: true,
-        dataDir: this.antigravityDir,
-      };
+    return dirs;
+  }
+
+  /**
+   * Resolves which Antigravity root directory (`~/.gemini/antigravity` or
+   * `~/.gemini/antigravity-insiders`) stores `conversationId`.
+   */
+  resolveConversationBaseDir(conversationId: string): string {
+    for (const baseDir of this.getBaseDirs()) {
+      const brainConvDir = join(baseDir, "brain", conversationId);
+      const convDbPath = join(baseDir, "conversations", `${conversationId}.db`);
+      const convPbPath = join(baseDir, "conversations", `${conversationId}.pb`);
+      if (existsSync(brainConvDir) || existsSync(convDbPath) || existsSync(convPbPath)) {
+        return baseDir;
+      }
+      const dbRow = readAntigravitySummaries(baseDir).find(
+        (r) => r.conversationId === conversationId,
+      );
+      if (dbRow) {
+        return baseDir;
+      }
+    }
+    return this.antigravityDir;
+  }
+
+  async detect(): Promise<HarnessDetectionResult> {
+    const candidates = [
+      this.brainDir,
+      this.antigravityDir,
+      this.insidersBrainDir,
+      join(this.insidersDir, "conversations"),
+      this.insidersDir,
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) {
+        return {
+          harness: this.id,
+          displayName: this.displayName,
+          detected: true,
+          dataDir: candidate,
+        };
+      }
     }
     return {
       harness: this.id,
@@ -112,20 +152,23 @@ export class AntigravityAdapter implements HarnessAdapter {
     };
   }
 
-  async listSessions(filter?: ListSessionsFilter): Promise<RawHarnessSessionSummary[]> {
-    const dbRows = readAntigravitySummaries(this.antigravityDir);
+  private collectSummariesFromBaseDir(
+    baseDir: string,
+    filter?: ListSessionsFilter,
+  ): RawHarnessSessionSummary[] {
+    const dbRows = readAntigravitySummaries(baseDir);
     const dbMap = new Map<string, AntigravitySummaryRow>();
     for (const row of dbRows) {
       dbMap.set(row.conversationId, row);
     }
 
-    const brainDirs = listBrainConversationDirs(this.antigravityDir);
+    const brainDirs = listBrainConversationDirs(baseDir);
     const brainMap = new Map<string, (typeof brainDirs)[number]>();
     for (const b of brainDirs) {
       brainMap.set(b.conversationId, b);
     }
 
-    const conversationsDir = join(this.antigravityDir, "conversations");
+    const conversationsDir = join(baseDir, "conversations");
     const convFileIds = new Set<string>();
     if (existsSync(conversationsDir)) {
       for (const entry of readdirSync(conversationsDir, { withFileTypes: true })) {
@@ -224,6 +267,22 @@ export class AntigravityAdapter implements HarnessAdapter {
       });
     }
 
+    return summaries;
+  }
+
+  async listSessions(filter?: ListSessionsFilter): Promise<RawHarnessSessionSummary[]> {
+    const byId = new Map<string, RawHarnessSessionSummary>();
+    for (const baseDir of this.getBaseDirs()) {
+      if (!existsSync(baseDir)) continue;
+      for (const item of this.collectSummariesFromBaseDir(baseDir, filter)) {
+        const prev = byId.get(item.conversationId);
+        if (!prev || item.updatedAt.localeCompare(prev.updatedAt) > 0) {
+          byId.set(item.conversationId, item);
+        }
+      }
+    }
+
+    const summaries = Array.from(byId.values());
     summaries.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     if (filter?.limit && filter.limit > 0) {
       return summaries.slice(0, filter.limit);
@@ -235,10 +294,11 @@ export class AntigravityAdapter implements HarnessAdapter {
     conversationId: string,
     options?: ExportSessionOptions,
   ): Promise<ExportedHarnessSession> {
-    const brainConvDir = join(this.brainDir, conversationId);
-    const convDbPath = join(this.antigravityDir, "conversations", `${conversationId}.db`);
-    const convPbPath = join(this.antigravityDir, "conversations", `${conversationId}.pb`);
-    const dbRows = readAntigravitySummaries(this.antigravityDir);
+    const baseDir = this.resolveConversationBaseDir(conversationId);
+    const brainConvDir = join(baseDir, "brain", conversationId);
+    const convDbPath = join(baseDir, "conversations", `${conversationId}.db`);
+    const convPbPath = join(baseDir, "conversations", `${conversationId}.pb`);
+    const dbRows = readAntigravitySummaries(baseDir);
     const dbRow = dbRows.find((r) => r.conversationId === conversationId);
 
     if (!existsSync(brainConvDir) && !dbRow && !existsSync(convDbPath) && !existsSync(convPbPath)) {
@@ -253,7 +313,7 @@ export class AntigravityAdapter implements HarnessAdapter {
 
     const userArtifacts = collectAntigravityArtifacts(brainConvDir);
     const nativeMirrorArtifacts = collectAntigravityNativeMirror(
-      this.antigravityDir,
+      baseDir,
       conversationId,
       dbRow,
     );
@@ -282,6 +342,9 @@ export class AntigravityAdapter implements HarnessAdapter {
     }
     if (transcript.modelsUsed.length > 0) {
       metadata.modelsUsed = transcript.modelsUsed;
+    }
+    if (resolve(baseDir) === resolve(this.insidersDir)) {
+      metadata.antigravityChannel = "insiders";
     }
 
     return {

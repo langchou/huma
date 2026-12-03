@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, posix } from "node:path";
-import type { HumaRepository } from "@huma/core";
+import { dirname, join, posix, resolve } from "node:path";
+import { type HumaRepository, resolveHumaHome } from "@huma/core";
 import { ObjectBundleTransport, type ObjectBundleTransportOptions } from "./object-bundle-transport.ts";
 import {
   type ObjectReadResult,
@@ -16,12 +16,78 @@ export interface CfR2TransportOptions extends ObjectBundleTransportOptions {
   wranglerCommand?: string[];
   /** Optional client-side AES-256-GCM encryption passphrase (inherited from ObjectBundleTransportOptions). */
   passphrase?: string;
+  /** Optional writable working directory override for Wrangler CLI child processes. */
+  wranglerWorkDir?: string;
 }
 
 interface ExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping ANSI escape sequences
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping ANSI escape sequences
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/**
+ * Strips ANSI CSI and OSC terminal escape codes so CLI diagnostics and error strings
+ * remain clean plain text in logs, JSON responses, and desktop GUI toasts.
+ */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "");
+}
+
+function isWritableNonRootDir(dir: string): boolean {
+  const abs = resolve(dir);
+  if (abs === "/" || dirname(abs) === "/") {
+    return false;
+  }
+  try {
+    mkdirSync(abs, { recursive: true });
+    accessSync(abs, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves and ensures a writable working directory for `wrangler` subprocesses.
+ * macOS Finder launches `.app` bundles with `cwd = "/"`, which causes Wrangler to fail with
+ * `Missing file or directory: /.wrangler/cache`. This always resolves a writable non-root dir.
+ */
+export function resolveWranglerWorkDir(humaHomeOverride?: string): string {
+  const candidates = [
+    join(resolveHumaHome(humaHomeOverride), ".wrangler-work"),
+    join(tmpdir(), "huma-wrangler-work"),
+  ];
+  for (const candidate of candidates) {
+    if (isWritableNonRootDir(candidate)) {
+      return resolve(candidate);
+    }
+  }
+  const fallbackTmp = resolve(tmpdir());
+  if (fallbackTmp !== "/") {
+    try {
+      mkdirSync(fallbackTmp, { recursive: true });
+    } catch {
+      // ignore
+    }
+  }
+  return fallbackTmp;
+}
+
+export function buildWranglerEnv(
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+  return {
+    ...baseEnv,
+    NO_COLOR: "1",
+    FORCE_COLOR: "0",
+    WRANGLER_SEND_METRICS: "false",
+  };
 }
 
 export function resolveWranglerCommand(explicit?: string[]): string[] {
@@ -46,18 +112,36 @@ export function resolveWranglerCommand(explicit?: string[]): string[] {
   );
 }
 
-async function execWrangler(cmd: string[], args: string[]): Promise<ExecResult> {
+async function execWrangler(
+  cmd: string[],
+  args: string[],
+  options?: { workDir?: string },
+): Promise<ExecResult> {
+  const cwd =
+    options?.workDir && isWritableNonRootDir(options.workDir)
+      ? resolve(options.workDir)
+      : resolveWranglerWorkDir();
   const proc = Bun.spawn([...cmd, ...args], {
+    cwd,
+    env: buildWranglerEnv(),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
+  const [rawStdout, rawStderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  return { exitCode, stdout, stderr };
+  return {
+    exitCode,
+    stdout: stripAnsi(rawStdout),
+    stderr: stripAnsi(rawStderr),
+  };
+}
+
+function formatWranglerOutput(res: ExecResult): string {
+  return stripAnsi(res.stderr || res.stdout).trim();
 }
 
 function isNotFoundOutput(stdout: string, stderr: string): boolean {
@@ -83,11 +167,17 @@ export class CfR2ObjectStore implements RemoteObjectStore {
   readonly bucket: string;
   readonly prefix: string;
   private readonly wranglerCommand?: string[];
+  private readonly wranglerWorkDir?: string;
 
-  constructor(bucket: string, prefix = "", options?: { wranglerCommand?: string[] }) {
+  constructor(
+    bucket: string,
+    prefix = "",
+    options?: { wranglerCommand?: string[]; wranglerWorkDir?: string },
+  ) {
     this.bucket = bucket;
     this.prefix = prefix.replace(/^\/+|\/+$/g, "");
     this.wranglerCommand = options?.wranglerCommand;
+    this.wranglerWorkDir = options?.wranglerWorkDir;
   }
 
   private getCmd(): string[] {
@@ -105,10 +195,10 @@ export class CfR2ObjectStore implements RemoteObjectStore {
     try {
       cmd = this.getCmd();
     } catch (err) {
-      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      return { ok: false, message: stripAnsi(err instanceof Error ? err.message : String(err)) };
     }
 
-    const who = await execWrangler(cmd, ["whoami"]);
+    const who = await execWrangler(cmd, ["whoami"], { workDir: this.wranglerWorkDir });
     if (who.exitCode !== 0 || isAuthErrorOutput(who.stdout, who.stderr)) {
       return {
         ok: false,
@@ -116,11 +206,13 @@ export class CfR2ObjectStore implements RemoteObjectStore {
       };
     }
 
-    const list = await execWrangler(cmd, ["r2", "bucket", "list"]);
+    const list = await execWrangler(cmd, ["r2", "bucket", "list"], {
+      workDir: this.wranglerWorkDir,
+    });
     if (list.exitCode !== 0) {
       return {
         ok: false,
-        message: `Failed to verify Cloudflare R2 bucket "${this.bucket}": ${(list.stderr || list.stdout).trim()}`,
+        message: `Failed to verify Cloudflare R2 bucket "${this.bucket}": ${formatWranglerOutput(list)}`,
       };
     }
 
@@ -143,15 +235,11 @@ export class CfR2ObjectStore implements RemoteObjectStore {
     const tmpDir = await mkdtemp(join(tmpdir(), "huma-cfr2-get-"));
     const outFile = join(tmpDir, "object.bin");
     try {
-      const res = await execWrangler(cmd, [
-        "r2",
-        "object",
-        "get",
-        this.objectSpec(key),
-        "--file",
-        outFile,
-        "--remote",
-      ]);
+      const res = await execWrangler(
+        cmd,
+        ["r2", "object", "get", this.objectSpec(key), "--file", outFile, "--remote"],
+        { workDir: this.wranglerWorkDir },
+      );
 
       if (res.exitCode !== 0) {
         if (isNotFoundOutput(res.stdout, res.stderr)) {
@@ -163,7 +251,7 @@ export class CfR2ObjectStore implements RemoteObjectStore {
           );
         }
         throw new Error(
-          `Cloudflare R2 GET "${this.objectSpec(key)}" failed: ${(res.stderr || res.stdout).trim()}`,
+          `Cloudflare R2 GET "${this.objectSpec(key)}" failed: ${formatWranglerOutput(res)}`,
         );
       }
 
@@ -199,7 +287,7 @@ export class CfR2ObjectStore implements RemoteObjectStore {
         args.push("--content-type", options.contentType);
       }
 
-      const res = await execWrangler(cmd, args);
+      const res = await execWrangler(cmd, args, { workDir: this.wranglerWorkDir });
       if (res.exitCode !== 0) {
         if (isAuthErrorOutput(res.stdout, res.stderr)) {
           throw new Error(
@@ -207,7 +295,7 @@ export class CfR2ObjectStore implements RemoteObjectStore {
           );
         }
         throw new Error(
-          `Cloudflare R2 PUT "${this.objectSpec(key)}" failed: ${(res.stderr || res.stdout).trim()}`,
+          `Cloudflare R2 PUT "${this.objectSpec(key)}" failed: ${formatWranglerOutput(res)}`,
         );
       }
       return {};
@@ -228,16 +316,14 @@ export class CfR2ObjectStore implements RemoteObjectStore {
 
   async delete(key: string): Promise<void> {
     const cmd = this.getCmd();
-    const res = await execWrangler(cmd, [
-      "r2",
-      "object",
-      "delete",
-      this.objectSpec(key),
-      "--remote",
-    ]);
+    const res = await execWrangler(
+      cmd,
+      ["r2", "object", "delete", this.objectSpec(key), "--remote"],
+      { workDir: this.wranglerWorkDir },
+    );
     if (res.exitCode !== 0 && !isNotFoundOutput(res.stdout, res.stderr)) {
       throw new Error(
-        `Cloudflare R2 DELETE "${this.objectSpec(key)}" failed: ${(res.stderr || res.stdout).trim()}`,
+        `Cloudflare R2 DELETE "${this.objectSpec(key)}" failed: ${formatWranglerOutput(res)}`,
       );
     }
   }
@@ -256,6 +342,7 @@ export class CfR2StorageTransport extends ObjectBundleTransport {
     }
     const store = new CfR2ObjectStore(parsed.bucket, parsed.prefix, {
       wranglerCommand: options?.wranglerCommand,
+      wranglerWorkDir: options?.wranglerWorkDir,
     });
     super(repo, remoteName, parsed.sanitizedUrl, store, options);
   }

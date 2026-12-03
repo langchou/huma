@@ -1,9 +1,11 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { createGeminiCliAdapter } from "./gemini-cli/adapter.ts";
+import type { AdapterRuntimeOptions } from "./shared/utils.ts";
 import type { HarnessAdapter, HarnessDetectionResult } from "./types.ts";
 
-export interface DetectorOptions {
+export interface DetectorOptions extends AdapterRuntimeOptions {
   homeDir?: string;
 }
 
@@ -44,7 +46,12 @@ export function createAntigravityDetector(options?: DetectorOptions): HarnessAda
   return createDirectoryDetectorAdapter({
     id: "antigravity",
     displayName: "Antigravity (Desktop / CLI)",
-    candidateRelDirs: [".gemini/antigravity/brain", ".gemini/antigravity"],
+    candidateRelDirs: [
+      ".gemini/antigravity/brain",
+      ".gemini/antigravity",
+      ".gemini/antigravity-insiders/brain",
+      ".gemini/antigravity-insiders",
+    ],
     homeDir: options?.homeDir,
   });
 }
@@ -68,12 +75,7 @@ export function createCodexDetector(options?: DetectorOptions): HarnessAdapter {
 }
 
 export function createGeminiCliDetector(options?: DetectorOptions): HarnessAdapter {
-  return createDirectoryDetectorAdapter({
-    id: "gemini-cli",
-    displayName: "Gemini CLI",
-    candidateRelDirs: [".gemini/tmp", ".gemini/settings.json"],
-    homeDir: options?.homeDir,
-  });
+  return createGeminiCliAdapter(options);
 }
 
 export function createAgyCliDetector(options?: DetectorOptions): HarnessAdapter {
@@ -150,7 +152,6 @@ export function createWorkBuddyDetector(options?: DetectorOptions): HarnessAdapt
       ".workbuddy/projects",
       ".workbuddy/workbuddy.db",
       ".workbuddy",
-      ".workbuddy-ai",
       "Library/Application Support/WorkBuddy",
       ".config/workbuddy",
     ],

@@ -297,15 +297,20 @@ export function listBrainConversationDirs(antigravityDir: string): Array<{
       continue;
     }
     const dirPath = join(brainDir, entry.name);
-    const transcriptCandidate = join(dirPath, ".system_generated", "logs", "transcript.jsonl");
-    const hasTranscript = existsSync(transcriptCandidate);
-    const statTarget = hasTranscript ? transcriptCandidate : dirPath;
+    const transcriptCandidates = [
+      join(dirPath, ".system_generated", "logs", "transcript.jsonl"),
+      join(dirPath, ".system_generated", "logs", "transcript_full.jsonl"),
+      join(dirPath, "transcript_full.jsonl"),
+      join(dirPath, "transcript.jsonl"),
+    ];
+    const matchedTranscript = transcriptCandidates.find((p) => existsSync(p)) ?? null;
+    const statTarget = matchedTranscript ?? dirPath;
     const mtimeIso = statSync(statTarget).mtime.toISOString();
 
     results.push({
       conversationId: entry.name,
       dirPath,
-      transcriptPath: hasTranscript ? transcriptCandidate : null,
+      transcriptPath: matchedTranscript,
       mtimeIso,
     });
   }

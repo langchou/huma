@@ -206,13 +206,22 @@ export async function discoverLiveSessions(
   return results.sort((a, b) => b.summary.updatedAt.localeCompare(a.summary.updatedAt));
 }
 
-function resolveAntigravityBaseDir(adapter: HarnessAdapter, harness: HarnessType): string | null {
-  if (
-    harness === "antigravity" &&
-    "antigravityDir" in adapter &&
-    typeof (adapter as { antigravityDir?: unknown }).antigravityDir === "string"
-  ) {
-    return (adapter as { antigravityDir: string }).antigravityDir;
+function resolveAntigravityBaseDir(
+  adapter: HarnessAdapter,
+  harness: HarnessType,
+  conversationId?: string,
+): string | null {
+  if (harness === "antigravity") {
+    const withResolver = adapter as {
+      resolveConversationBaseDir?: (id: string) => string;
+      antigravityDir?: unknown;
+    };
+    if (conversationId && typeof withResolver.resolveConversationBaseDir === "function") {
+      return withResolver.resolveConversationBaseDir(conversationId);
+    }
+    if (typeof withResolver.antigravityDir === "string") {
+      return withResolver.antigravityDir;
+    }
   }
   if (
     harness === "agy-cli" &&
@@ -346,7 +355,11 @@ function canFastSkipUnchangedSession(
   // For Antigravity / agy-cli, verify primary `.db`/`.pb` mirror presence and live file mtimes on disk
   // (catches v0.2.2 summary-only -> v0.2.3 .db upgrades, direct transcript/WAL edits, and brain artifact edits)
   if (item.summary.harness === "antigravity" || item.summary.harness === "agy-cli") {
-    const baseDir = resolveAntigravityBaseDir(adapter, item.summary.harness);
+    const baseDir = resolveAntigravityBaseDir(
+      adapter,
+      item.summary.harness,
+      item.summary.conversationId,
+    );
     if (baseDir) {
       const convId = item.summary.conversationId;
       const pbPath = join(baseDir, "conversations", `${convId}.pb`);
@@ -595,6 +608,34 @@ function buildGenericLaunchHint(
     }
     case "zcode":
       return `${cdPrefix}zcode -p "Read ${handoffPath} and continue the restored session."`;
+    case "opencode":
+      return `${cdPrefix}opencode "Read ${handoffPath} and continue the restored session."`;
+    case "cursor":
+      return `${cdPrefix}cursor-agent "Read ${handoffPath} and continue the restored session."`;
+    case "cline":
+      return `${cdPrefix}cline "Read ${handoffPath} and continue the restored session."`;
+    case "droid":
+      return `${cdPrefix}droid "Read ${handoffPath} and continue the restored session."`;
+    case "grok":
+      return `${cdPrefix}grok "Read ${handoffPath} and continue the restored session."`;
+    case "qoder":
+      return `${cdPrefix}qodercli "Read ${handoffPath} and continue the restored session."`;
+    case "qoder-cn":
+      return `${cdPrefix}qoderclicn "Read ${handoffPath} and continue the restored session."`;
+    case "omp":
+      return `${cdPrefix}omp "Read ${handoffPath} and continue the restored session."`;
+    case "codebuddy":
+      return `${cdPrefix}codebuddy "Read ${handoffPath} and continue the restored session."`;
+    case "dsh":
+      return `${cdPrefix}dsh "Read ${handoffPath} and continue the restored session."`;
+    case "hermes":
+      return `${cdPrefix}hermes "Read ${handoffPath} and continue the restored session."`;
+    case "devin":
+      return `${cdPrefix}devin "Read ${handoffPath} and continue the restored session."`;
+    case "minimax-code":
+      return `${cdPrefix}mcode "Read ${handoffPath} and continue the restored session."`;
+    case "dim":
+      return `${cdPrefix}dima "Read ${handoffPath} and continue the restored session."`;
     default:
       return `Open ${handoffPath} in your AI coding harness to continue.`;
   }

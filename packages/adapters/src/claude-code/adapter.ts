@@ -344,7 +344,7 @@ function synthesizeClaudeContext(parsed: ParsedClaudeSession): string {
   return lines.join("\n");
 }
 
-function writeClaudeNativeJsonl(
+export function writeClaudeNativeJsonl(
   targetFile: string,
   sessionId: string,
   targetCwd: string,

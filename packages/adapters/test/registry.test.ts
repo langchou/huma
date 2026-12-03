@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDefaultAdapterRegistry } from "../src/index.ts";
@@ -13,17 +13,19 @@ afterEach(() => {
 });
 
 describe("AdapterRegistry harness detection", () => {
-  test("detects installed harnesses inside configured home directory", async () => {
+  test("detects installed harnesses inside configured home directory without false positives", async () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "huma-fake-home-"));
     tempDirs.push(fakeHome);
 
     mkdirSync(join(fakeHome, ".gemini", "antigravity", "brain"), { recursive: true });
+    // Antigravity shares ~/.gemini/settings.json — must NOT trigger gemini-cli!
+    writeFileSync(join(fakeHome, ".gemini", "settings.json"), '{"theme":"dark"}', "utf-8");
     mkdirSync(join(fakeHome, ".claude", "projects"), { recursive: true });
 
     const registry = createDefaultAdapterRegistry({ homeDir: fakeHome });
     const { results, configEntries } = await registry.detectAll();
 
-    expect(results).toHaveLength(10);
+    expect(results).toHaveLength(33);
     expect(configEntries.antigravity?.detected).toBe(true);
     expect(configEntries.antigravity?.dataDir).toBe(
       join(fakeHome, ".gemini", "antigravity", "brain"),
@@ -37,9 +39,13 @@ describe("AdapterRegistry harness detection", () => {
     expect(configEntries.pi?.detected).toBe(false);
     expect(configEntries["pi-desktop"]?.detected).toBe(false);
     expect(configEntries.workbuddy?.detected).toBe(false);
+    expect(configEntries.opencode?.detected).toBe(false);
+    expect(configEntries.cursor?.detected).toBe(false);
+    expect(configEntries.stepcode?.detected).toBe(false);
+    expect(configEntries.catpaw?.detected).toBe(false);
   });
 
-  test("detects all 10 registered harnesses when their data directories exist", async () => {
+  test("detects core 10 harnesses when their session/data stores exist", async () => {
     const fakeHome = mkdtempSync(join(tmpdir(), "huma-fake-home-all-"));
     tempDirs.push(fakeHome);
 
@@ -47,7 +53,12 @@ describe("AdapterRegistry harness detection", () => {
     mkdirSync(join(fakeHome, ".gemini", "antigravity-cli", "brain"), { recursive: true });
     mkdirSync(join(fakeHome, ".claude", "projects"), { recursive: true });
     mkdirSync(join(fakeHome, ".codex", "sessions"), { recursive: true });
-    mkdirSync(join(fakeHome, ".gemini", "tmp"), { recursive: true });
+    mkdirSync(join(fakeHome, ".gemini", "tmp", "proj-hash", "chats"), { recursive: true });
+    writeFileSync(
+      join(fakeHome, ".gemini", "tmp", "proj-hash", "chats", "session-001.json"),
+      JSON.stringify({ sessionId: "gem-1", messages: [{ type: "user", content: "hi" }] }),
+      "utf-8",
+    );
     mkdirSync(join(fakeHome, ".kimi", "sessions"), { recursive: true });
     mkdirSync(join(fakeHome, ".zcode", "cli"), { recursive: true });
     mkdirSync(join(fakeHome, ".pi", "agent", "sessions"), { recursive: true });
@@ -57,7 +68,7 @@ describe("AdapterRegistry harness detection", () => {
     const registry = createDefaultAdapterRegistry({ homeDir: fakeHome });
     const { results, configEntries } = await registry.detectAll();
 
-    expect(results).toHaveLength(10);
+    expect(results).toHaveLength(33);
     for (const id of [
       "antigravity",
       "agy-cli",
