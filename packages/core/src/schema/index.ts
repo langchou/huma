@@ -150,8 +150,44 @@ export const HarnessConfigEntrySchema = z.object({
 });
 export type HarnessConfigEntry = z.infer<typeof HarnessConfigEntrySchema>;
 
+export const CLOUDFLARE_R2_FREE_STORAGE_BYTES = 10_000_000_000;
+export const CLOUDFLARE_R2_SAFE_CAP_BYTES = 9_500_000_000;
+export const CLOUDFLARE_R2_FREE_CLASS_A_OPS = 1_000_000;
+export const CLOUDFLARE_R2_FREE_CLASS_B_OPS = 10_000_000;
+
 export const RemoteKindSchema = z.enum(["cf-r2", "git", "rclone", "webdav", "s3"]);
 export type RemoteKind = z.infer<typeof RemoteKindSchema>;
+
+export const RemoteRotatePolicySchema = z
+  .object({
+    compactBundles: z.boolean().default(true),
+    keepRecentBundles: z.number().int().min(1).max(50).default(2),
+    pruneOrphanBlobs: z.boolean().default(true),
+    evictOldestBlobs: z.boolean().default(false),
+    maxAgeDays: z.number().int().min(1).max(3650).nullable().optional(),
+    targetPercent: z.number().min(20).max(95).default(80),
+  })
+  .passthrough();
+export type RemoteRotatePolicy = z.infer<typeof RemoteRotatePolicySchema>;
+export type RemoteRotatePolicyInput = z.input<typeof RemoteRotatePolicySchema>;
+
+export const RemoteQuotaPresetSchema = z.enum(["r2-free", "custom", "unlimited"]);
+export type RemoteQuotaPreset = z.infer<typeof RemoteQuotaPresetSchema>;
+
+export const RemoteQuotaOnExceedSchema = z.enum(["rotate", "block", "warn"]);
+export type RemoteQuotaOnExceed = z.infer<typeof RemoteQuotaOnExceedSchema>;
+
+export const RemoteQuotaPolicySchema = z
+  .object({
+    preset: RemoteQuotaPresetSchema.optional(),
+    maxBytes: z.number().int().positive().nullable().optional(),
+    warnPercent: z.number().min(10).max(99).default(80),
+    onExceed: RemoteQuotaOnExceedSchema.default("rotate"),
+    rotate: RemoteRotatePolicySchema.optional(),
+  })
+  .passthrough();
+export type RemoteQuotaPolicy = z.infer<typeof RemoteQuotaPolicySchema>;
+export type RemoteQuotaPolicyInput = z.input<typeof RemoteQuotaPolicySchema>;
 
 export const RemoteConfigEntrySchema = z.object({
   url: z.string().min(1),
@@ -159,9 +195,11 @@ export const RemoteConfigEntrySchema = z.object({
   endpoint: z.string().optional(),
   region: z.string().optional(),
   accountId: z.string().optional(),
+  quota: RemoteQuotaPolicySchema.optional(),
   updatedAt: z.string().datetime(),
 });
 export type RemoteConfigEntry = z.infer<typeof RemoteConfigEntrySchema>;
+export const RemoteConfigSchema = RemoteConfigEntrySchema;
 
 export const WebdavCredentialSchema = z.object({
   kind: z.literal("webdav"),

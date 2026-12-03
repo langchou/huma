@@ -1,21 +1,24 @@
 import { existsSync, mkdirSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join, posix } from "node:path";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
 import { z } from "zod";
 import {
   getBlobCacheAbsPath,
   type HumaRepository,
   reconcileBranches,
+  type RemoteQuotaPolicyInput,
   shortHash,
 } from "@huma/core";
 import { adoptRemoteBranchTip, canSafelyAdoptRemoteHistory } from "./adopt.ts";
 import {
   collectBlobPointersAtRef,
+  type ConfirmedBlobRecord,
   resolveSyncConcurrency,
   runWithConcurrency,
   syncBlobsDown,
   syncBlobsDownForRefs,
-  syncBlobsUp,
+  type UploadedBlobRecord,
 } from "./blobs.ts";
 import {
   createManifestKeyHint,
@@ -28,13 +31,31 @@ import {
   WrongEncryptionKeyError,
 } from "./crypto-codec.ts";
 import {
+  collectReferencedBlobShas,
+  collectRequiredBundleKeys,
+  computeRemoteQuotaFromManifest,
+  computeStorageQuotaStatus,
+  formatQuotaBytes,
+  getManifestBlobStoredBytes,
+  inspectManifestRefs,
+  resolveRemoteQuotaPolicy,
+} from "./quota.ts";
+import {
   type BlobStore,
   type FetchBlobsForRefResult,
+  type MeasureQuotaOptions,
   OptimisticLockConflictError,
   PreconditionFailedError,
   type RemoteObjectStore,
+  type RemoteQuotaReport,
+  type RemoteRotateOptions,
+  type RemoteRotateResult,
+  type ResolvedRemoteQuotaPolicy,
+  StorageQuotaExceededError,
+  type StorageQuotaStatus,
   type StorageSyncOptions,
   type StorageSyncResult,
+  type StorageSyncRotationSummary,
   type StorageTransport,
 } from "./types.ts";
 
@@ -59,6 +80,7 @@ export type BundleManifestEntry = z.infer<typeof BundleManifestEntrySchema>;
 
 export const BundleManifestBlobSchema = z.object({
   sizeBytes: z.number().int().nonnegative(),
+  wireBytes: z.number().int().nonnegative().optional(),
   uploadedAt: z.string().datetime(),
 });
 export type BundleManifestBlob = z.infer<typeof BundleManifestBlobSchema>;
@@ -98,6 +120,8 @@ export interface ObjectBundleTransportOptions {
   encryptionKey?: EncryptionSecretInput;
   /** Bounded concurrency for parallel blob/bundle transfers (default 6 or HUMA_SYNC_CONCURRENCY). */
   concurrency?: number;
+  /** Optional per-remote quota & rotation policy (auto-loaded from config when omitted). */
+  quotaPolicy?: RemoteQuotaPolicyInput | null;
 }
 
 export interface ObjectBlobStoreOptions {
@@ -108,6 +132,25 @@ export interface ObjectBlobStoreOptions {
 
 const MANIFEST_KEY = "manifest.json";
 const LOCK_KEY = "locks/sync.lock.json";
+
+function isRemoteNotFoundError(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  return /\b404\b|not found|no such key|nosuchkey|does not exist|\b10007\b/i.test(err.message);
+}
+
+async function safeDeleteRemoteObject(store: RemoteObjectStore, key: string): Promise<boolean> {
+  try {
+    await store.delete(key);
+    return true;
+  } catch (err) {
+    if (isRemoteNotFoundError(err)) {
+      return true;
+    }
+    return false;
+  }
+}
 
 export class ObjectBlobStore implements BlobStore {
   private readonly store: RemoteObjectStore;
@@ -131,6 +174,10 @@ export class ObjectBlobStore implements BlobStore {
     return posix.join("blobs", "sha256", sha256.slice(0, 2), sha256);
   }
 
+  getBlobKey(sha256: string): string {
+    return this.blobKey(sha256);
+  }
+
   /**
    * Seeds the in-memory `knownPresent` set from remote `manifest.json` blob index so
    * already-uploaded blobs take zero remote `exists()` / `get` calls.
@@ -141,6 +188,14 @@ export class ObjectBlobStore implements BlobStore {
         this.knownPresent.add(sha);
       }
     }
+  }
+
+  forgetKnownPresent(sha256: string): void {
+    this.knownPresent.delete(sha256);
+  }
+
+  clearKnownPresent(): void {
+    this.knownPresent.clear();
   }
 
   isKnownPresent(sha256: string): boolean {
@@ -158,18 +213,26 @@ export class ObjectBlobStore implements BlobStore {
     return present;
   }
 
-  async putWithMetrics(
-    sha256: string,
-    content: Uint8Array,
-  ): Promise<{ rawBytes: number; wireBytes: number }> {
-    const encoded = await encodeStorageObjectAsync(content, {
+  async encodeBlob(content: Uint8Array): Promise<Uint8Array> {
+    return encodeStorageObjectAsync(content, {
       compress: this.compress,
       secret: this.activeSecret(),
     });
+  }
+
+  async putEncoded(sha256: string, encoded: Uint8Array): Promise<void> {
     await this.store.write(this.blobKey(sha256), encoded, {
       contentType: "application/octet-stream",
     });
     this.knownPresent.add(sha256);
+  }
+
+  async putWithMetrics(
+    sha256: string,
+    content: Uint8Array,
+  ): Promise<{ rawBytes: number; wireBytes: number }> {
+    const encoded = await this.encodeBlob(content);
+    await this.putEncoded(sha256, encoded);
     return { rawBytes: content.byteLength, wireBytes: encoded.byteLength };
   }
 
@@ -213,6 +276,7 @@ export class ObjectBundleTransport implements StorageTransport {
   protected readonly compress: boolean;
   protected readonly explicitSecret?: EncryptionSecretInput;
   protected readonly concurrency?: number;
+  protected readonly quotaPolicy?: RemoteQuotaPolicyInput | null;
   private activeSyncOptions?: StorageSyncOptions;
 
   constructor(
@@ -231,12 +295,49 @@ export class ObjectBundleTransport implements StorageTransport {
     this.explicitSecret =
       options?.encryptionKey ?? options?.encryptionPassphrase ?? options?.passphrase;
     this.concurrency = options?.concurrency;
+    this.quotaPolicy = options?.quotaPolicy;
     this.blobStore = new ObjectBlobStore(store, {
       compress: this.compress,
       resolveSecret: () => this.resolveActiveSecret(this.activeSyncOptions),
     });
     this.lockLeaseMs = options?.lockLeaseMs ?? 30_000;
     this.maxLockRetries = options?.maxLockRetries ?? 3;
+  }
+
+  protected getResolvedQuotaPolicy(
+    override?: RemoteQuotaPolicyInput | null,
+  ): ResolvedRemoteQuotaPolicy {
+    if (override !== undefined) {
+      return resolveRemoteQuotaPolicy(override);
+    }
+    if (this.quotaPolicy !== undefined) {
+      return resolveRemoteQuotaPolicy(this.quotaPolicy);
+    }
+    try {
+      const config = this.repo.loadConfig();
+      return resolveRemoteQuotaPolicy(config.remotes[this.remoteName]?.quota);
+    } catch {
+      return resolveRemoteQuotaPolicy(null);
+    }
+  }
+
+  private buildQuotaStatusFromManifest(
+    manifest: BundleManifest | null,
+    manifestBytes: number,
+    policy: ResolvedRemoteQuotaPolicy,
+  ): StorageQuotaStatus {
+    const bundlesBytes = (manifest?.bundles ?? []).reduce((acc, b) => acc + b.sizeBytes, 0);
+    const blobsBytes = Object.values(manifest?.blobs ?? {}).reduce(
+      (acc, b) => acc + getManifestBlobStoredBytes(b),
+      0,
+    );
+    const totalUsedBytes = bundlesBytes + blobsBytes + Math.max(0, manifestBytes);
+    return computeStorageQuotaStatus({
+      totalUsedBytes,
+      policy,
+      transportKind: this.kind,
+      url: this.url,
+    });
   }
 
   protected resolveActiveSecret(syncOptions?: StorageSyncOptions): EncryptionSecretInput | null {
@@ -272,7 +373,11 @@ export class ObjectBundleTransport implements StorageTransport {
     return this.store.verify();
   }
 
-  async readManifestWithEtag(): Promise<{ manifest: BundleManifest; etag?: string } | null> {
+  async readManifestWithEtag(): Promise<{
+    manifest: BundleManifest;
+    etag?: string;
+    rawBytes: number;
+  } | null> {
     const res = await this.store.read(MANIFEST_KEY);
     if (!res || res.bytes.byteLength === 0) {
       return null;
@@ -284,12 +389,539 @@ export class ObjectBundleTransport implements StorageTransport {
     return {
       manifest: BundleManifestSchema.parse(JSON.parse(text)),
       etag: res.etag,
+      rawBytes: res.bytes.byteLength,
     };
   }
 
   async readManifest(): Promise<BundleManifest | null> {
     const res = await this.readManifestWithEtag();
     return res?.manifest ?? null;
+  }
+
+  async measureQuota(
+    repo: HumaRepository = this.repo,
+    options?: MeasureQuotaOptions,
+  ): Promise<RemoteQuotaReport> {
+    repo.ensureInitialized();
+    const readRes = await this.readManifestWithEtag();
+    const policy = this.getResolvedQuotaPolicy(options?.policyOverride);
+    return computeRemoteQuotaFromManifest({
+      repo,
+      remoteName: this.remoteName,
+      transportKind: this.kind,
+      url: this.url,
+      manifest: readRes?.manifest ?? null,
+      manifestBytes: readRes?.rawBytes ?? 0,
+      policy,
+      concurrency: options?.concurrency ?? this.concurrency,
+    });
+  }
+
+  private async createCompactedBundleForRefs(
+    resolvableRefs: Array<[string, BundleManifestRef]>,
+  ): Promise<Uint8Array> {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "huma-compact-"));
+    const tmpGitDir = join(tmpRoot, "repo.git");
+    const outBundlePath = join(tmpRoot, "compact.bundle");
+    try {
+      const gitDirRes = await this.repo.git.exec(["rev-parse", "--git-dir"]);
+      const objectsDir = resolve(this.repo.paths.repoDir, gitDirRes.stdout.trim(), "objects");
+      const gitEnv = {
+        ...process.env,
+        GIT_TERMINAL_PROMPT: "0",
+        LC_ALL: "C",
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: objectsDir,
+      };
+
+      const runGit = async (args: string[]) => {
+        const proc = Bun.spawn(["git", ...args], {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: gitEnv,
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        if (exitCode !== 0) {
+          throw new Error(`git ${args.join(" ")} failed: ${stderr.trim() || stdout.trim()}`);
+        }
+        return stdout;
+      };
+
+      await runGit(["init", "--bare", tmpGitDir]);
+      const alternatesDir = join(tmpGitDir, "objects", "info");
+      await mkdir(alternatesDir, { recursive: true });
+      await writeFile(
+        join(alternatesDir, "alternates"),
+        `${objectsDir.replace(/\\/g, "/")}\n`,
+        "utf-8",
+      );
+
+      const refNames: string[] = [];
+      for (const [refName, entry] of resolvableRefs) {
+        await runGit(["--git-dir", tmpGitDir, "update-ref", refName, entry.commitSha]);
+        refNames.push(refName);
+      }
+      await runGit(["--git-dir", tmpGitDir, "bundle", "create", outBundlePath, ...refNames]);
+      return new Uint8Array(await readFile(outBundlePath));
+    } finally {
+      await rm(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  async rotateStorage(options?: RemoteRotateOptions): Promise<RemoteRotateResult> {
+    this.repo.ensureInitialized();
+    const dryRun = options?.dryRun === true;
+    const config = this.repo.loadConfig();
+    const policy = this.getResolvedQuotaPolicy();
+    const concurrency = resolveSyncConcurrency(options?.concurrency ?? this.concurrency);
+
+    const compactBundles = options?.compactBundles ?? policy.rotate.compactBundles;
+    const keepRecentBundles = options?.keepRecentBundles ?? policy.rotate.keepRecentBundles;
+    const pruneOrphanBlobs = options?.pruneOrphanBlobs ?? policy.rotate.pruneOrphanBlobs;
+    const evictOldestBlobs = options?.evictOldestBlobs ?? policy.rotate.evictOldestBlobs;
+    const maxAgeDays = options?.maxAgeDays ?? policy.rotate.maxAgeDays;
+    const targetPercent = options?.targetPercent ?? policy.rotate.targetPercent;
+    const effectiveMaxBytes = options?.maxBytes ?? policy.maxBytes;
+
+    const targetBytes =
+      options?.targetBytes !== undefined
+        ? Math.max(0, Math.floor(options.targetBytes))
+        : effectiveMaxBytes !== null
+          ? Math.floor((effectiveMaxBytes * targetPercent) / 100)
+          : null;
+
+    const effectivePolicy: ResolvedRemoteQuotaPolicy = {
+      ...policy,
+      maxBytes: effectiveMaxBytes,
+      rotate: {
+        ...policy.rotate,
+        compactBundles,
+        keepRecentBundles,
+        pruneOrphanBlobs,
+        evictOldestBlobs,
+        ...(maxAgeDays !== undefined ? { maxAgeDays } : {}),
+        targetPercent,
+      },
+    };
+
+    const secret = this.resolveActiveSecret({
+      passphrase: options?.passphrase,
+      encryptionPassphrase: options?.encryptionPassphrase,
+      encryptionKey: options?.encryptionKey,
+    });
+
+    const executeRotation = async (): Promise<RemoteRotateResult> => {
+      const readRes = await this.readManifestWithEtag();
+      if (!readRes) {
+        const emptyQuota = await computeRemoteQuotaFromManifest({
+          repo: this.repo,
+          remoteName: this.remoteName,
+          transportKind: this.kind,
+          url: this.url,
+          manifest: null,
+          manifestBytes: 0,
+          policy: effectivePolicy,
+          concurrency,
+        });
+        return {
+          remoteName: this.remoteName,
+          remoteUrl: this.url,
+          kind: this.kind,
+          supported: true,
+          dryRun,
+          beforeBytes: 0,
+          afterBytes: 0,
+          freedBytes: 0,
+          bundlesRemoved: 0,
+          bundlesFreedBytes: 0,
+          orphanBlobsRemoved: 0,
+          orphanBlobsFreedBytes: 0,
+          evictedBlobsRemoved: 0,
+          evictedBlobsFreedBytes: 0,
+          skippedUnfetchedRefs: [],
+          quotaAfter: emptyQuota,
+        };
+      }
+
+      const { manifest, etag, rawBytes: manifestRawBytes } = readRes;
+      if (!dryRun) {
+        this.validateManifestEncryption(manifest, secret);
+      } else if (manifest.encrypted && secret !== null) {
+        this.validateManifestEncryption(manifest, secret);
+      }
+
+      const quotaBefore = await computeRemoteQuotaFromManifest({
+        repo: this.repo,
+        remoteName: this.remoteName,
+        transportKind: this.kind,
+        url: this.url,
+        manifest,
+        manifestBytes: manifestRawBytes,
+        policy: effectivePolicy,
+        concurrency,
+      });
+      const beforeBytes = quotaBefore.totalUsedBytes;
+
+      const inspection = await inspectManifestRefs(this.repo, manifest);
+      const skippedUnfetchedRefs = [...inspection.unfetchedRefs];
+
+      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const nextRefs: Record<string, BundleManifestRef> = { ...manifest.refs };
+      let nextBundles: BundleManifestEntry[] = [...manifest.bundles];
+      const nextBlobs: Record<string, BundleManifestBlob> = { ...manifest.blobs };
+
+      // ------------------------------------------------------------------
+      // Stage 1: Compact & prune superseded bundles (zero data loss)
+      // ------------------------------------------------------------------
+      let compactedBundleKey: string | undefined;
+      let bundlesRemoved = 0;
+      let bundlesFreedBytes = 0;
+      let stage1Changed = false;
+
+      const directActiveKeys = new Set(Object.values(nextRefs).map((r) => r.bundleKey));
+      const compactableBundles = nextBundles.filter(
+        (b) => !inspection.pinnedBundleKeys.has(b.key),
+      );
+      const supersededCompactableBundles = compactableBundles.filter(
+        (b) => !directActiveKeys.has(b.key),
+      );
+
+      if (
+        compactBundles &&
+        inspection.resolvableRefs.length > 0 &&
+        (compactableBundles.length > keepRecentBundles || supersededCompactableBundles.length > 0)
+      ) {
+        const defaultBranchRef = `refs/heads/${manifest.defaultBranch}`;
+        const compactedHeadSha =
+          inspection.resolvableRefs.find(([refName]) => refName === defaultBranchRef)?.[1]
+            .commitSha ?? inspection.resolvableRefs[0]![1].commitSha;
+        const compactId = `compact-${compactedHeadSha.slice(0, 12)}-${shortHash(`${now}:${manifest.generation}:${Math.random()}`, 6)}`;
+        const candidateBundleKey = `bundles/${compactId}.bundle`;
+
+        let wireCompactedBytes: Uint8Array | null = null;
+        let wireCompactedSize: number;
+
+        if (!dryRun || !manifest.encrypted || secret !== null) {
+          const rawCompacted = await this.createCompactedBundleForRefs(inspection.resolvableRefs);
+          wireCompactedBytes = await encodeStorageObjectAsync(rawCompacted, {
+            compress: this.compress,
+            secret: manifest.encrypted ? secret : null,
+          });
+          wireCompactedSize = wireCompactedBytes.byteLength;
+        } else {
+          // Encrypted dry-run without passphrase: estimate compacted size from active compactable bundles
+          const activeCompactableBytes = compactableBundles
+            .filter((b) => directActiveKeys.has(b.key))
+            .reduce((acc, b) => acc + b.sizeBytes, 0);
+          wireCompactedSize = activeCompactableBytes;
+        }
+
+        if (!dryRun && wireCompactedBytes) {
+          await this.store.write(candidateBundleKey, wireCompactedBytes, {
+            contentType: "application/octet-stream",
+          });
+        }
+
+        for (const [refName, entry] of inspection.resolvableRefs) {
+          nextRefs[refName] = {
+            ...entry,
+            bundleKey: candidateBundleKey,
+            updatedAt: now,
+          };
+        }
+
+        const compactedEntry: BundleManifestEntry = {
+          key: candidateBundleKey,
+          baseSha: null,
+          headSha: compactedHeadSha,
+          refs: inspection.resolvableRefs.map(([refName]) => refName),
+          createdAt: now,
+          deviceId: config.deviceId,
+          sizeBytes: wireCompactedSize,
+        };
+
+        const keptOldBundles: BundleManifestEntry[] = [];
+        let deletedOldBundleBytes = 0;
+
+        for (const oldBundle of compactableBundles) {
+          if (dryRun) {
+            bundlesRemoved += 1;
+            deletedOldBundleBytes += oldBundle.sizeBytes;
+          } else {
+            const deleted = await safeDeleteRemoteObject(this.store, oldBundle.key);
+            if (deleted) {
+              bundlesRemoved += 1;
+              deletedOldBundleBytes += oldBundle.sizeBytes;
+            } else {
+              keptOldBundles.push(oldBundle);
+            }
+          }
+        }
+
+        nextBundles = [
+          ...nextBundles.filter((b) => inspection.pinnedBundleKeys.has(b.key)),
+          ...keptOldBundles,
+          compactedEntry,
+        ];
+        compactedBundleKey = candidateBundleKey;
+        bundlesFreedBytes = Math.max(0, deletedOldBundleBytes - wireCompactedSize);
+        stage1Changed = true;
+      } else {
+        // Without compaction, only prune truly unreferenced bundles not needed by ANY active ref chain
+        const allRequiredKeys = collectRequiredBundleKeys(manifest, Object.keys(nextRefs));
+        const deadBundles = nextBundles.filter(
+          (b) => !allRequiredKeys.has(b.key) && !inspection.pinnedBundleKeys.has(b.key),
+        );
+        if (deadBundles.length > 0) {
+          const deletedKeys = new Set<string>();
+          for (const dead of deadBundles) {
+            if (dryRun) {
+              deletedKeys.add(dead.key);
+              bundlesRemoved += 1;
+              bundlesFreedBytes += dead.sizeBytes;
+            } else {
+              const deleted = await safeDeleteRemoteObject(this.store, dead.key);
+              if (deleted) {
+                deletedKeys.add(dead.key);
+                bundlesRemoved += 1;
+                bundlesFreedBytes += dead.sizeBytes;
+              }
+            }
+          }
+          if (deletedKeys.size > 0) {
+            nextBundles = nextBundles.filter((b) => !deletedKeys.has(b.key));
+            stage1Changed = true;
+          }
+        }
+      }
+
+      // ------------------------------------------------------------------
+      // Stage 2: Prune orphan / unreferenced blobs (only when all refs are local)
+      // ------------------------------------------------------------------
+      let orphanBlobsRemoved = 0;
+      let orphanBlobsFreedBytes = 0;
+      let stage2Changed = false;
+
+      if (pruneOrphanBlobs && skippedUnfetchedRefs.length === 0) {
+        const activeCommitShas = Object.values(nextRefs).map((r) => r.commitSha);
+        const referencedShas = await collectReferencedBlobShas(
+          this.repo,
+          activeCommitShas,
+          concurrency,
+        );
+        if (options?.protectOrphanBlobShas) {
+          for (const sha of options.protectOrphanBlobShas) {
+            referencedShas.add(sha);
+          }
+        }
+
+        const orphanAgeCutoffMs =
+          maxAgeDays !== undefined ? nowMs - maxAgeDays * 86_400_000 : null;
+        const orphanCandidates: Array<[string, BundleManifestBlob]> = [];
+        for (const [sha, blob] of Object.entries(nextBlobs)) {
+          if (referencedShas.has(sha)) {
+            continue;
+          }
+          if (orphanAgeCutoffMs !== null) {
+            const uploadedMs = Date.parse(blob.uploadedAt);
+            if (Number.isNaN(uploadedMs) || uploadedMs > orphanAgeCutoffMs) {
+              continue;
+            }
+          }
+          orphanCandidates.push([sha, blob]);
+        }
+
+        if (orphanCandidates.length > 0) {
+          if (dryRun) {
+            for (const [sha, blob] of orphanCandidates) {
+              delete nextBlobs[sha];
+              orphanBlobsRemoved += 1;
+              orphanBlobsFreedBytes += getManifestBlobStoredBytes(blob);
+              stage2Changed = true;
+            }
+          } else {
+            const deletionFlags = await runWithConcurrency(
+              orphanCandidates,
+              concurrency,
+              async ([sha]) => safeDeleteRemoteObject(this.store, this.blobStore.getBlobKey(sha)),
+            );
+            for (let i = 0; i < orphanCandidates.length; i += 1) {
+              if (!deletionFlags[i]) continue;
+              const [sha, blob] = orphanCandidates[i]!;
+              delete nextBlobs[sha];
+              this.blobStore.forgetKnownPresent(sha);
+              orphanBlobsRemoved += 1;
+              orphanBlobsFreedBytes += getManifestBlobStoredBytes(blob);
+              stage2Changed = true;
+            }
+          }
+        }
+      }
+
+      // ------------------------------------------------------------------
+      // Stage 3: Optional FIFO oldest-blob eviction (opt-in only)
+      // ------------------------------------------------------------------
+      let evictedBlobsRemoved = 0;
+      let evictedBlobsFreedBytes = 0;
+      let stage3Changed = false;
+
+      const estimateManifestSize = (): number => {
+        const draft = {
+          ...manifest,
+          generation: manifest.generation + 1,
+          updatedAt: now,
+          updatedBy: config.deviceId,
+          refs: nextRefs,
+          bundles: nextBundles,
+          blobs: nextBlobs,
+        };
+        return new TextEncoder().encode(`${JSON.stringify(draft, null, 2)}\n`).byteLength;
+      };
+
+      const computeCurrentTotalBytes = (): number => {
+        const bundlesTotal = nextBundles.reduce((acc, b) => acc + b.sizeBytes, 0);
+        const blobsTotal = Object.values(nextBlobs).reduce(
+          (acc, b) => acc + getManifestBlobStoredBytes(b),
+          0,
+        );
+        return bundlesTotal + blobsTotal + estimateManifestSize();
+      };
+
+      let currentTotalBytes = computeCurrentTotalBytes();
+      const shouldRunStage3 =
+        evictOldestBlobs === true &&
+        ((targetBytes !== null && currentTotalBytes > targetBytes) || maxAgeDays !== undefined);
+
+      if (shouldRunStage3) {
+        const evictAgeCutoffMs =
+          maxAgeDays !== undefined ? nowMs - maxAgeDays * 86_400_000 : null;
+        const sortedBlobs = Object.entries(nextBlobs).sort(([shaA, a], [shaB, b]) => {
+          const msA = Date.parse(a.uploadedAt);
+          const msB = Date.parse(b.uploadedAt);
+          const normA = Number.isNaN(msA) ? Number.POSITIVE_INFINITY : msA;
+          const normB = Number.isNaN(msB) ? Number.POSITIVE_INFINITY : msB;
+          if (normA !== normB) {
+            return normA - normB; // Oldest first
+          }
+          const sizeDiff = getManifestBlobStoredBytes(b) - getManifestBlobStoredBytes(a);
+          if (sizeDiff !== 0) {
+            return sizeDiff; // Tie-break: largest first
+          }
+          return shaA.localeCompare(shaB);
+        });
+
+        for (const [sha, blob] of sortedBlobs) {
+          const needsQuotaEviction = targetBytes !== null && currentTotalBytes > targetBytes;
+          const uploadedMs = Date.parse(blob.uploadedAt);
+          const expiredByAge =
+            evictAgeCutoffMs !== null &&
+            !Number.isNaN(uploadedMs) &&
+            uploadedMs <= evictAgeCutoffMs;
+
+          if (!needsQuotaEviction && !expiredByAge) {
+            break;
+          }
+
+          const storedSize = getManifestBlobStoredBytes(blob);
+          if (dryRun) {
+            delete nextBlobs[sha];
+            evictedBlobsRemoved += 1;
+            evictedBlobsFreedBytes += storedSize;
+            stage3Changed = true;
+            currentTotalBytes = computeCurrentTotalBytes();
+          } else {
+            const deleted = await safeDeleteRemoteObject(
+              this.store,
+              this.blobStore.getBlobKey(sha),
+            );
+            if (deleted) {
+              delete nextBlobs[sha];
+              this.blobStore.forgetKnownPresent(sha);
+              evictedBlobsRemoved += 1;
+              evictedBlobsFreedBytes += storedSize;
+              stage3Changed = true;
+              currentTotalBytes = computeCurrentTotalBytes();
+            }
+          }
+        }
+      }
+
+      const anyChanged = stage1Changed || stage2Changed || stage3Changed;
+      let quotaAfter = quotaBefore;
+
+      if (anyChanged) {
+        const nextManifest = BundleManifestSchema.parse({
+          ...manifest,
+          generation: manifest.generation + 1,
+          updatedAt: now,
+          updatedBy: config.deviceId,
+          refs: nextRefs,
+          bundles: nextBundles,
+          blobs: nextBlobs,
+        });
+        const nextManifestBytes = new TextEncoder().encode(
+          `${JSON.stringify(nextManifest, null, 2)}\n`,
+        );
+
+        if (!dryRun) {
+          await this.store.write(MANIFEST_KEY, nextManifestBytes, {
+            contentType: "application/json",
+            ...(this.store.supportsConditionalWrite && etag ? { ifMatch: etag } : {}),
+          });
+          this.blobStore.clearKnownPresent();
+          this.blobStore.seedKnownPresent(Object.keys(nextManifest.blobs));
+        }
+
+        quotaAfter = await computeRemoteQuotaFromManifest({
+          repo: this.repo,
+          remoteName: this.remoteName,
+          transportKind: this.kind,
+          url: this.url,
+          manifest: nextManifest,
+          manifestBytes: nextManifestBytes.byteLength,
+          policy: effectivePolicy,
+          concurrency,
+        });
+      }
+
+      const afterBytes = quotaAfter.totalUsedBytes;
+      const freedBytes = Math.max(0, beforeBytes - afterBytes);
+
+      return {
+        remoteName: this.remoteName,
+        remoteUrl: this.url,
+        kind: this.kind,
+        supported: true,
+        dryRun,
+        beforeBytes,
+        afterBytes,
+        freedBytes,
+        ...(compactedBundleKey ? { compactedBundleKey } : {}),
+        bundlesRemoved,
+        bundlesFreedBytes,
+        orphanBlobsRemoved,
+        orphanBlobsFreedBytes,
+        evictedBlobsRemoved,
+        evictedBlobsFreedBytes,
+        skippedUnfetchedRefs,
+        quotaAfter,
+      };
+    };
+
+    if (dryRun) {
+      return executeRotation();
+    }
+
+    const lock = await this.acquireAdvisoryLock(config.deviceId);
+    try {
+      return await executeRotation();
+    } finally {
+      await this.releaseAdvisoryLock(lock);
+    }
   }
 
   async lsRemote(): Promise<Record<string, string>> {
@@ -456,6 +1088,7 @@ export class ObjectBundleTransport implements StorageTransport {
     const concurrency = resolveSyncConcurrency(options?.concurrency ?? this.concurrency);
     try {
       const config = this.repo.loadConfig();
+      const policy = this.getResolvedQuotaPolicy();
       const branch =
         options?.branch ?? (await this.repo.git.getCurrentBranch()) ?? config.defaultBranch;
       const localCommit = await this.repo.git.resolveRef(`refs/heads/${branch}`);
@@ -465,7 +1098,7 @@ export class ObjectBundleTransport implements StorageTransport {
 
       const secret = this.resolveActiveSecret(options);
 
-      // Check remote manifest encryption state AND seed blob index BEFORE uploading any blobs:
+      // Check remote manifest encryption state AND seed blob index BEFORE inspecting or uploading any blobs:
       // 1. Ensures an unconfigured client never leaks plaintext blobs into an encrypted remote bucket.
       // 2. Seeds `ObjectBlobStore.knownPresent` from `manifest.blobs` so already-uploaded blobs
       //    take ZERO remote `exists()` / `get` calls!
@@ -475,22 +1108,227 @@ export class ObjectBundleTransport implements StorageTransport {
         this.blobStore.seedKnownPresent(Object.keys(initialRead.manifest.blobs));
       }
 
-      // Upload missing content-addressed blobs concurrently (async compress + encrypt + put)
-      const up = await syncBlobsUp(this.repo, localCommit, this.blobStore, { concurrency });
-      const blobsUploaded = up.uploaded;
-      const blobMetrics = {
+      // Inspect blobs referenced by localCommit WITHOUT uploading yet so quota policies
+      // can block or rotate BEFORE writing any object to the remote bucket.
+      const localBlobPointers = await collectBlobPointersAtRef(this.repo, localCommit, {
+        concurrency,
+      });
+      const localBlobPointerShas = new Set(localBlobPointers.map((p) => p.pointer.sha256));
+
+      let blobsSkippedExisting = 0;
+      let confirmedExistingBlobs: ConfirmedBlobRecord[] = [];
+      const missingLocal: string[] = [];
+      const pendingBlobSpecs: Array<{ sha256: string; localAbs: string }> = [];
+
+      await runWithConcurrency(localBlobPointers, concurrency, async ({ pointer }) => {
+        const existsRemote = await this.blobStore.has(pointer.sha256);
+        if (existsRemote) {
+          blobsSkippedExisting += 1;
+          confirmedExistingBlobs.push({
+            sha256: pointer.sha256,
+            sizeBytes: pointer.sizeBytes,
+          });
+          return;
+        }
+        const localAbs = getBlobCacheAbsPath(this.repo.paths, pointer.sha256);
+        if (!existsSync(localAbs)) {
+          missingLocal.push(pointer.sha256);
+          return;
+        }
+        pendingBlobSpecs.push({ sha256: pointer.sha256, localAbs });
+      });
+
+      interface PreparedBlob {
+        sha256: string;
+        rawBytes: number;
+        encoded: Uint8Array;
+      }
+
+      let preparedBlobs: PreparedBlob[] | null = null;
+      const ensurePendingBlobsEncoded = async (): Promise<PreparedBlob[]> => {
+        if (preparedBlobs !== null) {
+          return preparedBlobs;
+        }
+        preparedBlobs = await runWithConcurrency(
+          pendingBlobSpecs,
+          concurrency,
+          async ({ sha256, localAbs }) => {
+            const raw = new Uint8Array(await readFile(localAbs));
+            const encoded = await this.blobStore.encodeBlob(raw);
+            return { sha256, rawBytes: raw.byteLength, encoded };
+          },
+        );
+        return preparedBlobs;
+      };
+
+      let blobsAlreadyUploaded = false;
+      let blobsUploaded = 0;
+      let rawBytesUploaded = 0;
+      let wireBytesUploaded = 0;
+      const uploadedBlobs: UploadedBlobRecord[] = [];
+
+      const uploadPendingBlobsOnce = async (): Promise<void> => {
+        if (blobsAlreadyUploaded) {
+          return;
+        }
+        const encodedList = await ensurePendingBlobsEncoded();
+        if (encodedList.length > 0) {
+          await runWithConcurrency(encodedList, concurrency, async (item) => {
+            await this.blobStore.putEncoded(item.sha256, item.encoded);
+            blobsUploaded += 1;
+            rawBytesUploaded += item.rawBytes;
+            wireBytesUploaded += item.encoded.byteLength;
+            uploadedBlobs.push({
+              sha256: item.sha256,
+              sizeBytes: item.rawBytes,
+              wireBytes: item.encoded.byteLength,
+              uploadedAt: new Date().toISOString(),
+            });
+          });
+        }
+        blobsAlreadyUploaded = true;
+      };
+
+      const buildBlobMetrics = () => ({
         blobsUploaded,
-        blobsSkippedExisting: up.blobsSkippedExisting,
-        ...(up.missingLocal.length > 0 ? { missingLocalBlobs: up.missingLocal } : {}),
-        rawBytesUploaded: up.rawBytesUploaded,
-        wireBytesUploaded: up.wireBytesUploaded,
+        blobsSkippedExisting,
+        ...(missingLocal.length > 0 ? { missingLocalBlobs: missingLocal } : {}),
+        rawBytesUploaded,
+        wireBytesUploaded,
+      });
+
+      let quotaWarning: string | undefined;
+      let rotationSummary: StorageSyncRotationSummary | undefined;
+
+      const enforceQuotaBeforeUpload = async (
+        currentManifest: BundleManifest | null,
+        currentManifestRawBytes: number,
+        currentEtag: string | undefined,
+        pendingBundleWireBytes: number,
+        pendingBlobsWireBytes: number,
+      ): Promise<{
+        manifest: BundleManifest | null;
+        manifestRawBytes: number;
+        etag: string | undefined;
+        rotated: boolean;
+      }> => {
+        const pendingWireBytes = pendingBundleWireBytes + pendingBlobsWireBytes;
+        if (policy.maxBytes === null || pendingWireBytes <= 0) {
+          return {
+            manifest: currentManifest,
+            manifestRawBytes: currentManifestRawBytes,
+            etag: currentEtag,
+            rotated: false,
+          };
+        }
+
+        const currentQuota = await computeRemoteQuotaFromManifest({
+          repo: this.repo,
+          remoteName: this.remoteName,
+          transportKind: this.kind,
+          url: this.url,
+          manifest: currentManifest,
+          manifestBytes: currentManifestRawBytes,
+          policy,
+          concurrency,
+        });
+        const projectedBytes = currentQuota.totalUsedBytes + pendingWireBytes;
+
+        if (projectedBytes <= policy.maxBytes) {
+          return {
+            manifest: currentManifest,
+            manifestRawBytes: currentManifestRawBytes,
+            etag: currentEtag,
+            rotated: false,
+          };
+        }
+
+        if (policy.onExceed === "block") {
+          throw new StorageQuotaExceededError({
+            remoteName: this.remoteName,
+            usedBytes: currentQuota.totalUsedBytes,
+            projectedBytes,
+            maxBytes: policy.maxBytes,
+            reclaimableBytes: currentQuota.reclaimableBytes,
+          });
+        }
+
+        if (policy.onExceed === "warn") {
+          quotaWarning = `Remote "${this.remoteName}" projected usage (${formatQuotaBytes(projectedBytes)}) exceeds configured cap (${formatQuotaBytes(policy.maxBytes)}).`;
+          return {
+            manifest: currentManifest,
+            manifestRawBytes: currentManifestRawBytes,
+            etag: currentEtag,
+            rotated: false,
+          };
+        }
+
+        // policy.onExceed === "rotate"
+        const maxAllowedAfterRotate = Math.max(0, policy.maxBytes - pendingWireBytes);
+        const policyTarget = Math.floor((policy.maxBytes * policy.rotate.targetPercent) / 100);
+        const targetBytes = Math.min(maxAllowedAfterRotate, policyTarget);
+
+        const rot = await this.rotateStorage({
+          dryRun: false,
+          maxBytes: policy.maxBytes,
+          targetBytes,
+          protectOrphanBlobShas: localBlobPointerShas,
+          concurrency,
+          passphrase: options?.passphrase,
+          encryptionPassphrase: options?.encryptionPassphrase,
+          encryptionKey: options?.encryptionKey,
+        });
+
+        const afterRead = await this.readManifestWithEtag();
+        const postRotateBytes = rot.afterBytes;
+        const projectedAfterRotate = postRotateBytes + pendingWireBytes;
+
+        if (projectedAfterRotate > policy.maxBytes) {
+          throw new StorageQuotaExceededError({
+            remoteName: this.remoteName,
+            usedBytes: postRotateBytes,
+            projectedBytes: projectedAfterRotate,
+            maxBytes: policy.maxBytes,
+            reclaimableBytes: rot.quotaAfter.reclaimableBytes,
+            hint: `Auto-rotation freed ${formatQuotaBytes(rot.freedBytes)} but ${formatQuotaBytes(projectedAfterRotate)} still exceeds cap ${formatQuotaBytes(policy.maxBytes)}. Enable --evict-oldest-blobs or raise the quota cap with "huma remote quota set ${this.remoteName}".`,
+          });
+        }
+
+        rotationSummary = {
+          beforeBytes: rot.beforeBytes,
+          afterBytes: rot.afterBytes,
+          freedBytes: rot.freedBytes,
+          ...(rot.compactedBundleKey ? { compactedBundleKey: rot.compactedBundleKey } : {}),
+          bundlesRemoved: rot.bundlesRemoved,
+          bundlesFreedBytes: rot.bundlesFreedBytes,
+          orphanBlobsRemoved: rot.orphanBlobsRemoved,
+          orphanBlobsFreedBytes: rot.orphanBlobsFreedBytes,
+          evictedBlobsRemoved: rot.evictedBlobsRemoved,
+          evictedBlobsFreedBytes: rot.evictedBlobsFreedBytes,
+          skippedUnfetchedRefs: rot.skippedUnfetchedRefs,
+        };
+
+        // Exclude any blobs intentionally removed by rotation (e.g. Stage 3 FIFO eviction)
+        // so we do not re-insert their stale index entries into manifest.blobs.
+        const survivingBlobs = afterRead?.manifest?.blobs ?? {};
+        confirmedExistingBlobs = confirmedExistingBlobs.filter(
+          (entry) => survivingBlobs[entry.sha256] !== undefined,
+        );
+
+        return {
+          manifest: afterRead?.manifest ?? null,
+          manifestRawBytes: afterRead?.rawBytes ?? 0,
+          etag: afterRead?.etag,
+          rotated: true,
+        };
       };
 
       for (let attempt = 0; attempt <= this.maxLockRetries; attempt += 1) {
         const readRes = attempt === 0 ? initialRead : await this.readManifestWithEtag();
-        const manifest = readRes?.manifest ?? null;
-        const expectedEtag = readRes?.etag;
-        const expectedGeneration = manifest?.generation ?? 0;
+        let manifest = readRes?.manifest ?? null;
+        let manifestRawBytes = readRes?.rawBytes ?? 0;
+        let expectedEtag = readRes?.etag;
+        let expectedGeneration = manifest?.generation ?? 0;
 
         this.validateManifestEncryption(manifest, secret);
         if (manifest?.blobs) {
@@ -514,6 +1352,26 @@ export class ObjectBundleTransport implements StorageTransport {
         const shouldUpgradeManifestEncryption = Boolean(secret && !manifest?.encrypted);
 
         if (remoteCommit === localCommit && newTags.length === 0 && !shouldUpgradeManifestEncryption) {
+          if (!blobsAlreadyUploaded && pendingBlobSpecs.length > 0) {
+            const encodedPending = await ensurePendingBlobsEncoded();
+            const pendingBlobsWireBytes = encodedPending.reduce(
+              (acc, b) => acc + b.encoded.byteLength,
+              0,
+            );
+            const enforced = await enforceQuotaBeforeUpload(
+              manifest,
+              manifestRawBytes,
+              expectedEtag,
+              0,
+              pendingBlobsWireBytes,
+            );
+            manifest = enforced.manifest;
+            manifestRawBytes = enforced.manifestRawBytes;
+            expectedEtag = enforced.etag;
+            expectedGeneration = manifest?.generation ?? 0;
+            await uploadPendingBlobsOnce();
+          }
+
           return {
             remoteName: this.remoteName,
             transportKind: this.kind,
@@ -522,10 +1380,13 @@ export class ObjectBundleTransport implements StorageTransport {
             localCommit,
             remoteCommit,
             diverged: false,
-            ...blobMetrics,
+            ...buildBlobMetrics(),
             durationMs: Date.now() - startedAt,
             manifestGeneration: expectedGeneration,
             encrypted: Boolean(secret || manifest?.encrypted),
+            quotaStatus: this.buildQuotaStatusFromManifest(manifest, manifestRawBytes, policy),
+            ...(quotaWarning ? { quotaWarning } : {}),
+            ...(rotationSummary ? { rotation: rotationSummary } : {}),
             message: "Already up to date.",
           };
         }
@@ -550,10 +1411,13 @@ export class ObjectBundleTransport implements StorageTransport {
             localCommit,
             remoteCommit,
             diverged: false,
-            ...blobMetrics,
+            ...buildBlobMetrics(),
             durationMs: Date.now() - startedAt,
             manifestGeneration: expectedGeneration,
             encrypted: Boolean(secret || manifest?.encrypted),
+            quotaStatus: this.buildQuotaStatusFromManifest(manifest, manifestRawBytes, policy),
+            ...(quotaWarning ? { quotaWarning } : {}),
+            ...(rotationSummary ? { rotation: rotationSummary } : {}),
             message: `Local branch "${branch}" is behind ${this.remoteName}/${branch}; run pull first.`,
           };
         } else {
@@ -590,10 +1454,13 @@ export class ObjectBundleTransport implements StorageTransport {
               remoteCommit,
               diverged: true,
               deviceBranchCreated,
-              ...blobMetrics,
+              ...buildBlobMetrics(),
               durationMs: Date.now() - startedAt,
               manifestGeneration: expectedGeneration,
               encrypted: Boolean(secret || manifest?.encrypted),
+              quotaStatus: this.buildQuotaStatusFromManifest(manifest, manifestRawBytes, policy),
+              ...(quotaWarning ? { quotaWarning } : {}),
+              ...(rotationSummary ? { rotation: rotationSummary } : {}),
               message: `Already up to date on device branch "${deviceBranchCreated}" (${localCommit.slice(0, 7)}).`,
             };
           }
@@ -627,6 +1494,27 @@ export class ObjectBundleTransport implements StorageTransport {
           compress: this.compress,
           secret,
         });
+
+        // Pre-encode pending blobs (once) to obtain exact wire byte size BEFORE any remote writes
+        const encodedPending = blobsAlreadyUploaded ? [] : await ensurePendingBlobsEncoded();
+        const pendingBlobsWireBytes = blobsAlreadyUploaded
+          ? 0
+          : encodedPending.reduce((acc, b) => acc + b.encoded.byteLength, 0);
+
+        const enforced = await enforceQuotaBeforeUpload(
+          manifest,
+          manifestRawBytes,
+          expectedEtag,
+          wireBundleBytes.byteLength,
+          pendingBlobsWireBytes,
+        );
+        manifest = enforced.manifest;
+        manifestRawBytes = enforced.manifestRawBytes;
+        expectedEtag = enforced.etag;
+        expectedGeneration = manifest?.generation ?? 0;
+
+        // Upload missing content-addressed blobs concurrently (only AFTER quota enforcement passes!)
+        await uploadPendingBlobsOnce();
 
         // Upload immutable bundle before committing manifest
         await this.store.write(bundleKey, wireBundleBytes, {
@@ -669,7 +1557,7 @@ export class ObjectBundleTransport implements StorageTransport {
           const nextBlobs: Record<string, BundleManifestBlob> = {
             ...(base?.blobs ?? {}),
           };
-          for (const existingBlob of up.confirmedExistingBlobs) {
+          for (const existingBlob of confirmedExistingBlobs) {
             if (!nextBlobs[existingBlob.sha256]) {
               nextBlobs[existingBlob.sha256] = {
                 sizeBytes: existingBlob.sizeBytes,
@@ -677,9 +1565,10 @@ export class ObjectBundleTransport implements StorageTransport {
               };
             }
           }
-          for (const uploadedBlob of up.uploadedBlobs) {
+          for (const uploadedBlob of uploadedBlobs) {
             nextBlobs[uploadedBlob.sha256] = {
               sizeBytes: uploadedBlob.sizeBytes,
+              wireBytes: uploadedBlob.wireBytes,
               uploadedAt: uploadedBlob.uploadedAt,
             };
           }
@@ -752,10 +1641,17 @@ export class ObjectBundleTransport implements StorageTransport {
             remoteCommit: diverged ? remoteCommit : localCommit,
             diverged,
             deviceBranchCreated,
-            ...blobMetrics,
+            ...buildBlobMetrics(),
             durationMs: Date.now() - startedAt,
             manifestGeneration: nextManifest.generation,
             encrypted: Boolean(nextManifest.encrypted),
+            quotaStatus: this.buildQuotaStatusFromManifest(
+              nextManifest,
+              manifestBytes.byteLength,
+              policy,
+            ),
+            ...(quotaWarning ? { quotaWarning } : {}),
+            ...(rotationSummary ? { rotation: rotationSummary } : {}),
             message: diverged
               ? `Diverged from ${this.remoteName}/${branch}; uploaded bundle to "${deviceBranchCreated}" (gen ${nextManifest.generation}).`
               : `Pushed bundle for ${branch} (${localCommit.slice(0, 7)}) to ${this.url} (gen ${nextManifest.generation}).`,
@@ -780,11 +1676,12 @@ export class ObjectBundleTransport implements StorageTransport {
           }
 
           const nextManifest = buildNextManifest(latestManifest);
-          await this.store.write(
-            MANIFEST_KEY,
-            new TextEncoder().encode(`${JSON.stringify(nextManifest, null, 2)}\n`),
-            { contentType: "application/json" },
+          const manifestBytes = new TextEncoder().encode(
+            `${JSON.stringify(nextManifest, null, 2)}\n`,
           );
+          await this.store.write(MANIFEST_KEY, manifestBytes, {
+            contentType: "application/json",
+          });
 
           const trackedBranch = deviceBranchCreated ?? branch;
           await this.repo.git.updateRef(
@@ -801,10 +1698,17 @@ export class ObjectBundleTransport implements StorageTransport {
             remoteCommit: diverged ? remoteCommit : localCommit,
             diverged,
             deviceBranchCreated,
-            ...blobMetrics,
+            ...buildBlobMetrics(),
             durationMs: Date.now() - startedAt,
             manifestGeneration: nextManifest.generation,
             encrypted: Boolean(nextManifest.encrypted),
+            quotaStatus: this.buildQuotaStatusFromManifest(
+              nextManifest,
+              manifestBytes.byteLength,
+              policy,
+            ),
+            ...(quotaWarning ? { quotaWarning } : {}),
+            ...(rotationSummary ? { rotation: rotationSummary } : {}),
             message: diverged
               ? `Diverged from ${this.remoteName}/${branch}; uploaded bundle to "${deviceBranchCreated}" (gen ${nextManifest.generation}).`
               : `Pushed bundle for ${branch} (${localCommit.slice(0, 7)}) to ${this.url} (gen ${nextManifest.generation}).`,

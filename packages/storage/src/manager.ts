@@ -5,6 +5,13 @@ import {
   type HumaRepository,
   type RemoteConfigEntry,
   type RemoteKind,
+  type RemoteQuotaOnExceed,
+  type RemoteQuotaPolicy,
+  type RemoteQuotaPolicyInput,
+  RemoteQuotaPolicySchema,
+  type RemoteQuotaPreset,
+  type RemoteRotatePolicyInput,
+  RemoteRotatePolicySchema,
   setRemoteCredential,
 } from "@huma/core";
 import { CfR2StorageTransport, type CfR2TransportOptions } from "./cf-r2-store.ts";
@@ -15,11 +22,22 @@ import {
 } from "./crypto-codec.ts";
 import { GitStorageTransport } from "./git-transport.ts";
 import type { ObjectBundleTransportOptions } from "./object-bundle-transport.ts";
+import {
+  buildUnsupportedQuotaReport,
+  buildUnsupportedRotateResult,
+  createR2FreeQuotaPolicy,
+  resolveRemoteQuotaPolicy,
+} from "./quota.ts";
 import { RcloneStorageTransport, type RcloneTransportOptions } from "./rclone-transport.ts";
 import { S3StorageTransport } from "./s3-store.ts";
 import {
+  type MeasureQuotaOptions,
   type ParsedRemoteUrl,
   parseRemoteUrl,
+  type RemoteQuotaReport,
+  type RemoteRotateOptions,
+  type RemoteRotateResult,
+  type ResolvedRemoteQuotaPolicy,
   type StorageSyncOptions,
   type StorageSyncResult,
   type StorageTransport,
@@ -33,6 +51,7 @@ export interface ConfiguredRemote {
   endpoint?: string;
   region?: string;
   accountId?: string;
+  quota?: RemoteQuotaPolicy;
   hasStoredCredentials: boolean;
   hasEncryptionPassphrase?: boolean;
   isDefault: boolean;
@@ -54,6 +73,8 @@ export interface RemoteConfigureOptions {
   // End-to-end client-side encryption (supported on any remote kind)
   passphrase?: string;
   encryptionPassphrase?: string;
+  // Per-remote storage quota & rotation policy
+  quota?: RemoteQuotaPolicyInput;
 }
 
 export interface BidirectionalSyncResult {
@@ -164,6 +185,9 @@ export async function addRemote(
   const savedCreds = persistCredentialsIfProvided(repo, name, parsed, options);
   const hasEnc = getRemoteEncryptionPassphrase(repo.paths, name) !== null;
 
+  const parsedQuota =
+    options?.quota !== undefined ? RemoteQuotaPolicySchema.parse(options.quota) : undefined;
+
   const entry: RemoteConfigEntry = {
     url: parsed.sanitizedUrl,
     kind,
@@ -174,6 +198,7 @@ export async function addRemote(
           accountId: options?.accountId ?? parsed.accountId,
         }
       : {}),
+    ...(parsedQuota ? { quota: parsedQuota } : {}),
     updatedAt: now,
   };
 
@@ -196,6 +221,7 @@ export async function addRemote(
     endpoint: entry.endpoint,
     region: entry.region,
     accountId: entry.accountId,
+    quota: entry.quota,
     hasStoredCredentials:
       savedCreds || hasEnc || getRemoteCredential(repo.paths, name) !== null,
     hasEncryptionPassphrase: hasEnc,
@@ -242,6 +268,11 @@ export async function setRemoteUrl(
   const savedCreds = persistCredentialsIfProvided(repo, name, parsed, options);
   const hasEnc = getRemoteEncryptionPassphrase(repo.paths, name) !== null;
 
+  const preservedQuota =
+    options?.quota !== undefined
+      ? RemoteQuotaPolicySchema.parse(options.quota)
+      : config.remotes[name]?.quota;
+
   const entry: RemoteConfigEntry = {
     url: parsed.sanitizedUrl,
     kind,
@@ -252,6 +283,7 @@ export async function setRemoteUrl(
           accountId: options?.accountId ?? parsed.accountId,
         }
       : {}),
+    ...(preservedQuota ? { quota: preservedQuota } : {}),
     updatedAt: now,
   };
 
@@ -272,6 +304,7 @@ export async function setRemoteUrl(
     endpoint: entry.endpoint,
     region: entry.region,
     accountId: entry.accountId,
+    quota: entry.quota,
     hasStoredCredentials:
       savedCreds || hasEnc || getRemoteCredential(repo.paths, name) !== null,
     hasEncryptionPassphrase: hasEnc,
@@ -324,6 +357,7 @@ export function listConfiguredRemotes(repo: HumaRepository): ConfiguredRemote[] 
         endpoint: entry.endpoint,
         region: entry.region,
         accountId: entry.accountId,
+        quota: entry.quota,
         hasStoredCredentials: hasEnc || getRemoteCredential(repo.paths, name) !== null,
         hasEncryptionPassphrase: hasEnc,
         isDefault: config.defaultRemote === name,
@@ -370,10 +404,14 @@ export function createStorageTransport(
   const config = repo.loadConfig();
   const entry = config.remotes[remoteName]!;
   const cred = getRemoteCredential(repo.paths, remoteName);
+  const mergedTransportOptions: ObjectBundleTransportOptions = {
+    ...(entry.quota ? { quotaPolicy: entry.quota } : {}),
+    ...transportOptions,
+  };
 
   if (entry.kind === "cf-r2") {
     return new CfR2StorageTransport(repo, remoteName, entry.url, {
-      ...transportOptions,
+      ...mergedTransportOptions,
       ...cfR2Options,
     });
   }
@@ -384,7 +422,7 @@ export function createStorageTransport(
       remoteName,
       entry.url,
       cred?.kind === "webdav" ? cred : null,
-      transportOptions,
+      mergedTransportOptions,
     );
   }
 
@@ -399,13 +437,13 @@ export function createStorageTransport(
         region: entry.region,
         accountId: entry.accountId,
       },
-      transportOptions,
+      mergedTransportOptions,
     );
   }
 
   if (entry.kind === "rclone") {
     return new RcloneStorageTransport(repo, remoteName, entry.url, {
-      ...transportOptions,
+      ...mergedTransportOptions,
       ...rcloneOptions,
     });
   }
@@ -531,4 +569,252 @@ export async function fetchMissingBlobsFromRemotes(
     skippedLocal: totalSkipped,
     missingRemote: lastMissing,
   };
+}
+
+export interface SetRemoteQuotaOptions {
+  preset?: RemoteQuotaPreset;
+  maxBytes?: number | null;
+  warnPercent?: number;
+  onExceed?: RemoteQuotaOnExceed;
+  rotate?: Partial<RemoteRotatePolicyInput> & { maxAgeDays?: number | null };
+}
+
+export interface SetRemoteQuotaResult {
+  remoteName: string;
+  url: string;
+  kind: RemoteKind;
+  policy: RemoteQuotaPolicy;
+  resolvedPolicy: ResolvedRemoteQuotaPolicy;
+  updatedAt: string;
+}
+
+export function setRemoteQuota(
+  repo: HumaRepository,
+  explicitRemoteName: string | undefined,
+  update: SetRemoteQuotaOptions,
+): SetRemoteQuotaResult {
+  repo.ensureInitialized();
+  const remoteName = resolveRemoteName(repo, explicitRemoteName);
+  const config = repo.loadConfig();
+  const entry = config.remotes[remoteName]!;
+  const prev = entry.quota;
+
+  const mergeRotate = (
+    baseRotate: RemoteRotatePolicyInput | undefined,
+    patch: SetRemoteQuotaOptions["rotate"],
+  ) => {
+    const merged: Record<string, unknown> = { ...(baseRotate ?? {}) };
+    if (patch) {
+      if (patch.compactBundles !== undefined) merged.compactBundles = patch.compactBundles;
+      if (patch.keepRecentBundles !== undefined) merged.keepRecentBundles = patch.keepRecentBundles;
+      if (patch.pruneOrphanBlobs !== undefined) merged.pruneOrphanBlobs = patch.pruneOrphanBlobs;
+      if (patch.evictOldestBlobs !== undefined) merged.evictOldestBlobs = patch.evictOldestBlobs;
+      if (patch.targetPercent !== undefined) merged.targetPercent = patch.targetPercent;
+      if (patch.maxAgeDays === null) {
+        delete merged.maxAgeDays;
+      } else if (patch.maxAgeDays !== undefined) {
+        merged.maxAgeDays = patch.maxAgeDays;
+      }
+    }
+    return RemoteRotatePolicySchema.parse(merged);
+  };
+
+  let nextPolicyInput: RemoteQuotaPolicyInput;
+
+  if (update.preset === "r2-free") {
+    const r2Default = createR2FreeQuotaPolicy();
+    const rotate = mergeRotate(r2Default.rotate, update.rotate);
+    nextPolicyInput = {
+      ...r2Default,
+      ...(update.maxBytes !== undefined && update.maxBytes !== null
+        ? { maxBytes: update.maxBytes }
+        : {}),
+      ...(update.warnPercent !== undefined ? { warnPercent: update.warnPercent } : {}),
+      ...(update.onExceed !== undefined ? { onExceed: update.onExceed } : {}),
+      preset: "r2-free",
+      rotate,
+    };
+  } else if (update.preset === "unlimited") {
+    const rotate =
+      prev?.rotate || update.rotate ? mergeRotate(prev?.rotate, update.rotate) : undefined;
+    nextPolicyInput = {
+      ...(prev ?? {}),
+      ...(update.warnPercent !== undefined ? { warnPercent: update.warnPercent } : {}),
+      ...(update.onExceed !== undefined ? { onExceed: update.onExceed } : {}),
+      preset: "unlimited",
+      maxBytes: undefined,
+      ...(rotate ? { rotate } : {}),
+    };
+  } else {
+    const base: Record<string, unknown> = { ...(prev ?? {}) };
+    if (update.preset !== undefined) {
+      base.preset = update.preset;
+    }
+    if (update.maxBytes === null) {
+      delete base.maxBytes;
+      if (update.preset === undefined) {
+        base.preset = "unlimited";
+      }
+    } else if (update.maxBytes !== undefined) {
+      base.maxBytes = update.maxBytes;
+      if (update.preset === undefined) {
+        base.preset = "custom";
+      }
+    }
+    if (update.warnPercent !== undefined) {
+      base.warnPercent = update.warnPercent;
+    }
+    if (update.onExceed !== undefined) {
+      base.onExceed = update.onExceed;
+    }
+    if (prev?.rotate || update.rotate) {
+      base.rotate = mergeRotate(prev?.rotate, update.rotate);
+    }
+    nextPolicyInput = base as RemoteQuotaPolicyInput;
+  }
+
+  const validatedPolicy = RemoteQuotaPolicySchema.parse(nextPolicyInput);
+  const now = new Date().toISOString();
+
+  const updated = HumaConfigSchema.parse({
+    ...config,
+    remotes: {
+      ...config.remotes,
+      [remoteName]: {
+        ...entry,
+        quota: validatedPolicy,
+        updatedAt: now,
+      },
+    },
+    updatedAt: now,
+  });
+  repo.saveConfig(updated);
+
+  return {
+    remoteName,
+    url: entry.url,
+    kind: entry.kind,
+    policy: validatedPolicy,
+    resolvedPolicy: resolveRemoteQuotaPolicy(validatedPolicy),
+    updatedAt: now,
+  };
+}
+
+export interface GetRemoteQuotaOptions extends MeasureQuotaOptions {
+  rcloneOptions?: RcloneTransportOptions;
+  cfR2Options?: CfR2TransportOptions;
+}
+
+export async function getRemoteQuota(
+  repo: HumaRepository,
+  explicitRemoteName?: string,
+  options?: GetRemoteQuotaOptions,
+): Promise<RemoteQuotaReport> {
+  const remoteName = resolveRemoteName(repo, explicitRemoteName);
+  const config = repo.loadConfig();
+  const entry = config.remotes[remoteName]!;
+  const transport = createStorageTransport(
+    repo,
+    remoteName,
+    options?.rcloneOptions,
+    options?.cfR2Options,
+  );
+  if (!transport.measureQuota) {
+    return buildUnsupportedQuotaReport({
+      remoteName,
+      transportKind: entry.kind,
+      url: entry.url,
+      policy: options?.policyOverride ?? entry.quota,
+    });
+  }
+  return transport.measureQuota(repo, options);
+}
+
+export interface RotateRemoteOptions extends RemoteRotateOptions {
+  rcloneOptions?: RcloneTransportOptions;
+  cfR2Options?: CfR2TransportOptions;
+}
+
+export async function rotateRemote(
+  repo: HumaRepository,
+  explicitRemoteName?: string,
+  options?: RotateRemoteOptions,
+): Promise<RemoteRotateResult> {
+  const remoteName = resolveRemoteName(repo, explicitRemoteName);
+  const config = repo.loadConfig();
+  const entry = config.remotes[remoteName]!;
+  const transport = createStorageTransport(
+    repo,
+    remoteName,
+    options?.rcloneOptions,
+    options?.cfR2Options,
+    {
+      passphrase: options?.passphrase,
+      encryptionPassphrase: options?.encryptionPassphrase,
+      encryptionKey: options?.encryptionKey,
+      concurrency: options?.concurrency,
+    },
+  );
+  if (!transport.rotateStorage) {
+    return buildUnsupportedRotateResult({
+      remoteName,
+      transportKind: entry.kind,
+      url: entry.url,
+      dryRun: Boolean(options?.dryRun),
+      policy: entry.quota,
+    });
+  }
+  return transport.rotateStorage(options);
+}
+
+/**
+ * Convenience OOP facade over the remote storage manager functions for callers
+ * that prefer an instance bound to a `HumaRepository`.
+ */
+export class StorageManager {
+  readonly repo: HumaRepository;
+
+  constructor(repo: HumaRepository) {
+    this.repo = repo;
+  }
+
+  listRemotes(): ConfiguredRemote[] {
+    return listConfiguredRemotes(this.repo);
+  }
+
+  createTransport(
+    remoteName?: string,
+    rcloneOptions?: RcloneTransportOptions,
+    cfR2Options?: CfR2TransportOptions,
+    transportOptions?: ObjectBundleTransportOptions,
+  ): StorageTransport {
+    return createStorageTransport(
+      this.repo,
+      remoteName,
+      rcloneOptions,
+      cfR2Options,
+      transportOptions,
+    );
+  }
+
+  getRemoteQuota(
+    remoteName?: string,
+    options?: GetRemoteQuotaOptions,
+  ): Promise<RemoteQuotaReport> {
+    return getRemoteQuota(this.repo, remoteName, options);
+  }
+
+  setRemoteQuota(
+    remoteName: string | undefined,
+    update: SetRemoteQuotaOptions,
+  ): SetRemoteQuotaResult {
+    return setRemoteQuota(this.repo, remoteName, update);
+  }
+
+  rotateRemote(
+    remoteName?: string,
+    options?: RotateRemoteOptions,
+  ): Promise<RemoteRotateResult> {
+    return rotateRemote(this.repo, remoteName, options);
+  }
 }

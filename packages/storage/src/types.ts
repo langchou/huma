@@ -1,4 +1,10 @@
-import type { RemoteKind } from "@huma/core";
+import type {
+  HumaRepository,
+  RemoteKind,
+  RemoteQuotaOnExceed,
+  RemoteQuotaPolicyInput,
+  RemoteQuotaPreset,
+} from "@huma/core";
 
 export type ParsedRemoteUrl =
   | {
@@ -220,6 +226,167 @@ export class PreconditionFailedError extends Error {
   }
 }
 
+export interface StorageQuotaExceededErrorDetails {
+  remoteName: string;
+  usedBytes: number;
+  projectedBytes: number;
+  maxBytes: number;
+  reclaimableBytes: number;
+  hint?: string;
+}
+
+export class StorageQuotaExceededError extends Error {
+  readonly remoteName: string;
+  readonly usedBytes: number;
+  readonly projectedBytes: number;
+  readonly maxBytes: number;
+  readonly reclaimableBytes: number;
+  readonly hint: string;
+
+  constructor(details: StorageQuotaExceededErrorDetails, message?: string) {
+    const hint =
+      details.hint ??
+      `Run "huma remote rotate ${details.remoteName}" to reclaim space or update the cap with "huma remote quota set ${details.remoteName}".`;
+    const defaultMessage =
+      message ??
+      `Remote "${details.remoteName}" storage quota exceeded: projected ${details.projectedBytes} B > cap ${details.maxBytes} B (currently ${details.usedBytes} B, reclaimable ${details.reclaimableBytes} B). ${hint}`;
+    super(defaultMessage);
+    this.name = "StorageQuotaExceededError";
+    this.remoteName = details.remoteName;
+    this.usedBytes = details.usedBytes;
+    this.projectedBytes = details.projectedBytes;
+    this.maxBytes = details.maxBytes;
+    this.reclaimableBytes = details.reclaimableBytes;
+    this.hint = hint;
+  }
+}
+
+export interface ResolvedRemoteRotatePolicy {
+  compactBundles: boolean;
+  keepRecentBundles: number;
+  pruneOrphanBlobs: boolean;
+  evictOldestBlobs: boolean;
+  maxAgeDays?: number;
+  targetPercent: number;
+}
+
+export interface ResolvedRemoteQuotaPolicy {
+  preset: RemoteQuotaPreset;
+  maxBytes: number | null;
+  warnPercent: number;
+  onExceed: RemoteQuotaOnExceed;
+  rotate: ResolvedRemoteRotatePolicy;
+}
+
+export interface CloudflareR2FreeTierStatus {
+  provider: "cloudflare-r2";
+  storageLimitBytes: number;
+  safeRecommendedCapBytes: number;
+  classALimitMonthly: number;
+  classBLimitMonthly: number;
+  usagePercent: number;
+}
+
+export interface RemoteQuotaReport {
+  remoteName: string;
+  remoteUrl: string;
+  kind: RemoteKind;
+  supported: boolean;
+  reason?: string;
+  measuredAt: string;
+  manifestGeneration: number;
+  totalUsedBytes: number;
+  bundlesBytes: number;
+  bundleCount: number;
+  activeBundlesBytes: number;
+  supersededBundlesBytes: number;
+  supersededBundleCount: number;
+  blobsBytes: number;
+  blobCount: number;
+  referencedBlobsBytes: number;
+  orphanBlobsBytes: number;
+  orphanBlobCount: number;
+  manifestBytes: number;
+  reclaimableBytes: number;
+  activeRefCount: number;
+  oldestBlobAt: string | null;
+  newestBundleAt: string | null;
+  freeTier: CloudflareR2FreeTierStatus | null;
+  policy: ResolvedRemoteQuotaPolicy;
+  capUsagePercent: number | null;
+  overWarning: boolean;
+  overCap: boolean;
+  unfetchedRefs: string[];
+}
+
+export interface MeasureQuotaOptions {
+  concurrency?: number;
+  policyOverride?: RemoteQuotaPolicyInput | null;
+}
+
+export interface RemoteRotateOptions {
+  dryRun?: boolean;
+  compactBundles?: boolean;
+  keepRecentBundles?: number;
+  pruneOrphanBlobs?: boolean;
+  evictOldestBlobs?: boolean;
+  maxAgeDays?: number;
+  targetPercent?: number;
+  maxBytes?: number;
+  /** Optional explicit post-rotation byte ceiling (used by pre-upload auto-rotate to ensure upload headroom). */
+  targetBytes?: number;
+  /** Optional set of blob SHA-256s to protect from orphan pruning during an in-progress push. */
+  protectOrphanBlobShas?: Iterable<string>;
+  concurrency?: number;
+  passphrase?: string;
+  encryptionPassphrase?: string;
+  encryptionKey?: string | Uint8Array;
+}
+
+export interface RemoteRotateResult {
+  remoteName: string;
+  remoteUrl: string;
+  kind: RemoteKind;
+  supported: boolean;
+  reason?: string;
+  dryRun: boolean;
+  beforeBytes: number;
+  afterBytes: number;
+  freedBytes: number;
+  compactedBundleKey?: string;
+  bundlesRemoved: number;
+  bundlesFreedBytes: number;
+  orphanBlobsRemoved: number;
+  orphanBlobsFreedBytes: number;
+  evictedBlobsRemoved: number;
+  evictedBlobsFreedBytes: number;
+  skippedUnfetchedRefs: string[];
+  quotaAfter: RemoteQuotaReport;
+}
+
+export interface StorageQuotaStatus {
+  usedBytes: number;
+  maxBytes: number | null;
+  freeTierBytes: number | null;
+  overWarning: boolean;
+  overCap: boolean;
+  usagePercent: number | null;
+}
+
+export interface StorageSyncRotationSummary {
+  beforeBytes: number;
+  afterBytes: number;
+  freedBytes: number;
+  compactedBundleKey?: string;
+  bundlesRemoved: number;
+  bundlesFreedBytes: number;
+  orphanBlobsRemoved: number;
+  orphanBlobsFreedBytes: number;
+  evictedBlobsRemoved: number;
+  evictedBlobsFreedBytes: number;
+  skippedUnfetchedRefs: string[];
+}
+
 export interface ObjectReadResult {
   bytes: Uint8Array;
   etag?: string;
@@ -276,6 +443,9 @@ export interface StorageSyncResult {
   durationMs?: number;
   manifestGeneration?: number;
   encrypted?: boolean;
+  quotaStatus?: StorageQuotaStatus;
+  quotaWarning?: string;
+  rotation?: StorageSyncRotationSummary;
   message?: string;
 }
 
@@ -298,6 +468,13 @@ export interface StorageTransport {
     ref: string,
     options?: StorageSyncOptions,
   ): Promise<FetchBlobsForRefResult>;
+  /** Optional storage quota & free-tier measurement (supported by object-bundle remotes). */
+  measureQuota?(
+    repo?: HumaRepository,
+    options?: MeasureQuotaOptions,
+  ): Promise<RemoteQuotaReport>;
+  /** Optional safe 3-stage remote storage rotation (supported by object-bundle remotes). */
+  rotateStorage?(options?: RemoteRotateOptions): Promise<RemoteRotateResult>;
 }
 
 export interface BlobStore {
