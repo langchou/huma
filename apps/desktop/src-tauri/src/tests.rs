@@ -27,7 +27,10 @@ use crate::permissions::{
     is_protected_macos_folder, is_protected_or_symlink_to_protected, macos_fda_probe_paths,
     probe_fda_paths, should_auto_start_daemon,
 };
-use crate::tray::is_tray_sync_enabled;
+use crate::tray::{
+    compute_popover_position, is_tray_sync_enabled, should_suppress_reopen_after_blur,
+    POPOVER_BLUR_DEBOUNCE_MS,
+};
 use crate::remotes::{
     build_remote_quota_args, build_remote_rotate_args, infer_provider_hint, list_remotes_sync,
     normalize_remote_url_for_provider, set_remote_quota_sync, upsert_remote,
@@ -35,8 +38,8 @@ use crate::remotes::{
 };
 use crate::sessions::{get_session_detail, list_projects_sync};
 use crate::types::{
-    ConfigPatch, DesktopPrefs, PermissionGrantState, PermissionPane, RemoteQuotaPolicy,
-    RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult, UpdatePhase,
+    ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
+    RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult, UpdatePhase,
     CLOUDFLARE_R2_SAFE_CAP_BYTES,
 };
 use crate::updater::{
@@ -2638,4 +2641,163 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
     assert!(!audit_ids.contains(&"workbuddy"));
     assert!(!audit_ids.contains(&"claude-code")); // sign-in-only .credentials.json skipped!
     assert!(!audit_ids.contains(&"codex")); // sign-in-only auth.json skipped!
+}
+
+#[test]
+fn popover_position_macos_windows_hidpi_and_multimonitor() {
+    // 1. macOS top bar centered (1.0x)
+    // tray center x = 1100 + 14 = 1114; pop_w = 368 -> x = 1114 - 184 = 930
+    // y = tray_y(0) + tray_h(24) + gap(4) = 28
+    assert_eq!(
+        compute_popover_position(
+            1100.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+        ),
+        (930, 28)
+    );
+
+    // 2. macOS right-edge clamping (1.0x): max_x = 1440 - 368 - 8 = 1064
+    assert_eq!(
+        compute_popover_position(
+            1400.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+        ),
+        (1064, 28)
+    );
+
+    // 3. macOS left-edge clamping (1.0x): min_x = 0 + 8 = 8
+    assert_eq!(
+        compute_popover_position(
+            12.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+        ),
+        (8, 28)
+    );
+
+    // 4. Windows bottom taskbar (1.0x): tray in bottom half -> place ABOVE tray
+    // raw_x = 1750 + 16 - 184 = 1582 -> clamped to 1920 - 368 - 8 = 1544
+    // raw_y = 1040 - 606 - 4 = 430 (within [8, 1080 - 606 - 8 = 466])
+    assert_eq!(
+        compute_popover_position(
+            1750.0, 1040.0, 32.0, 40.0, 368.0, 606.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+        ),
+        (1544, 430)
+    );
+
+    // 5. Linux / non-macOS top bar (1.0x): tray in upper half -> place BELOW tray
+    assert_eq!(
+        compute_popover_position(
+            1200.0, 0.0, 28.0, 28.0, 368.0, 606.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+        ),
+        (1030, 32)
+    );
+
+    // 6. HiDPI 2.0x scale factor (macOS Retina): margin = 16, gap = 8
+    // Centered: raw_x = 2200 + 28 - 368 = 1860, y = 0 + 48 + 8 = 56
+    assert_eq!(
+        compute_popover_position(
+            2200.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+        ),
+        (1860, 56)
+    );
+    // Right-edge clamp at 2.0x: max_x = 2880 - 736 - 16 = 2128
+    assert_eq!(
+        compute_popover_position(
+            2810.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+        ),
+        (2128, 56)
+    );
+    // Left-edge clamp at 2.0x: min_x = 16
+    assert_eq!(
+        compute_popover_position(
+            10.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+        ),
+        (16, 56)
+    );
+
+    // 7. Multi-monitor negative mon_x (secondary display left of primary)
+    // mon_x = -1920, mon_w = 1920 -> right edge = 0 -> max_x = 0 - 368 - 8 = -376
+    assert_eq!(
+        compute_popover_position(
+            -50.0, 0.0, 28.0, 24.0, 368.0, 606.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (-376, 28)
+    );
+    // Centered on negative-x monitor: raw_x = -960 + 14 - 184 = -1130
+    assert_eq!(
+        compute_popover_position(
+            -960.0, 0.0, 28.0, 24.0, 368.0, 606.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (-1130, 28)
+    );
+
+    // 8. Multi-monitor positive offset (mon_x = 2880, mon_y = 120)
+    // raw_x = 4600 + 14 - 184 = 4430, max_x = 2880 + 1920 - 368 - 8 = 4424 -> clamped to 4424
+    // raw_y = 120 + 24 + 4 = 148
+    assert_eq!(
+        compute_popover_position(
+            4600.0, 120.0, 28.0, 24.0, 368.0, 606.0, 2880.0, 120.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (4424, 148)
+    );
+
+    // 9. Defensive edge cases: invalid scale & tiny monitor must never panic
+    assert_eq!(
+        compute_popover_position(
+            50.0, 0.0, 20.0, 20.0, 368.0, 606.0, 0.0, 0.0, 300.0, 400.0, 0.0, true
+        ),
+        (8, 8)
+    );
+    assert_eq!(
+        compute_popover_position(
+            1100.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, f64::NAN, true
+        ),
+        (930, 28)
+    );
+}
+
+#[test]
+fn popover_blur_debounce_suppression_boundaries() {
+    // Never blurred (0 sentinel) -> allow opening
+    assert!(!should_suppress_reopen_after_blur(0, 0));
+    assert!(!should_suppress_reopen_after_blur(0, 100));
+
+    // Immediately after blur -> suppress reopen
+    assert!(should_suppress_reopen_after_blur(1_000, 1_000));
+    assert!(should_suppress_reopen_after_blur(1_000, 1_120));
+    assert!(should_suppress_reopen_after_blur(
+        1_000,
+        1_000 + POPOVER_BLUR_DEBOUNCE_MS - 1
+    ));
+
+    // Exact boundary and beyond -> allow reopen
+    assert!(!should_suppress_reopen_after_blur(
+        1_000,
+        1_000 + POPOVER_BLUR_DEBOUNCE_MS
+    ));
+    assert!(!should_suppress_reopen_after_blur(1_000, 2_500));
+
+    // Clock regression (now < last) -> fail open, never permanently lock out popover
+    assert!(!should_suppress_reopen_after_blur(2_000, 1_900));
+}
+
+#[test]
+fn navigate_event_serialization_preserves_backward_compat_and_harness() {
+    let from_popover = NavigateEvent {
+        view: "sessions".to_string(),
+        tab: None,
+        open_update_modal: None,
+        harness: Some("claude-code".to_string()),
+    };
+    let val = serde_json::to_value(&from_popover).expect("serialize popover nav event");
+    assert_eq!(val, json!({ "view": "sessions", "harness": "claude-code" }));
+
+    let from_tray_update = NavigateEvent {
+        view: "settings".to_string(),
+        tab: Some("updates".to_string()),
+        open_update_modal: Some(true),
+        harness: None,
+    };
+    let val2 = serde_json::to_value(&from_tray_update).expect("serialize update nav event");
+    assert_eq!(
+        val2,
+        json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
 }

@@ -20,7 +20,9 @@ use crate::paths::{
 use crate::permissions;
 use crate::remotes::{self, UpsertRemoteParams};
 use crate::sessions;
-use crate::tray::refresh_tray_menu;
+use crate::tray::{
+    emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
+};
 use crate::types::{
     AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
     CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
@@ -28,11 +30,12 @@ use crate::types::{
     DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, GitCommitDetailResponse,
     GitLogResponse, GitOperationStatusEvent, GitRefsResponse, InitHumaResponse,
     InstallBundledCliResponse, ListRemotesResponse, ListSessionsResponse,
-    MountCloudflareOauthResponse, OkResponse, OpenPermissionSettingsResponse, PermissionPane,
-    PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport,
-    RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse, SessionDetailResponse,
-    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
-    StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse, VerifyRemoteResponse,
+    MountCloudflareOauthResponse, NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
+    PermissionPane, PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy,
+    RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
+    SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse,
+    SetupAntigravityResponse, StatusResponse, ToolAvailabilityResponse, UpdateLaunchResponse,
+    VerifyRemoteResponse,
 };
 use crate::AppState;
 use serde_json::{json, Value};
@@ -1199,6 +1202,52 @@ pub async fn reveal_in_file_manager(path: String) -> IpcResult<OkResponse> {
     })
     .await
     .map_err(|e| IpcError::internal(format!("reveal_in_file_manager failed: {e}")))?
+}
+
+// ---------------------------------------------------------------------------
+// 3.7 Popover & Main Window Handoff
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn open_main_window(
+    app: AppHandle,
+    view: Option<String>,
+    harness: Option<String>,
+) -> IpcResult<()> {
+    hide_popover_window(&app);
+    show_main_window(&app);
+    if let Some(raw_view) = view {
+        let trimmed = raw_view.trim();
+        if !trimmed.is_empty() {
+            let normalized_harness = harness
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty());
+            let payload = NavigateEvent {
+                view: trimmed.to_string(),
+                tab: None,
+                open_update_modal: None,
+                harness: normalized_harness,
+            };
+            emit_navigate_main(&app, &payload);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn hide_popover(app: AppHandle) -> IpcResult<()> {
+    hide_popover_window(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> IpcResult<()> {
+    state.explicit_quit.store(true, Ordering::SeqCst);
+    if state.updater.has_staged_update().await {
+        let _ = state.updater.apply_staged_update(false).await;
+    }
+    app.exit(0);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
