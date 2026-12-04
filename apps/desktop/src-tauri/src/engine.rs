@@ -27,7 +27,9 @@ use huma_core::cas::LocalCasStore;
 use huma_core::db::{SessionListFilter, V2Database};
 use huma_core::dlp::DefaultDlpScanner;
 use huma_core::export::{export_to_git_layout, ExportGitOptions};
-use huma_core::fingerprint::{resolve_project_identity_with_options, ResolveProjectOptions};
+use huma_core::fingerprint::{
+    resolve_project_identity_with_options, ProjectIdentity, ResolveProjectOptions,
+};
 use huma_core::hlc::{Hlc, HlcClock};
 use huma_core::ids::{sanitize_device_id, ContentHash, HarnessId, HeadId, ProjectId, SessionId};
 use huma_core::ingest::{
@@ -39,7 +41,7 @@ use huma_core::migrate::{migrate_v1_repo, MigrationOptions, MigrationReport};
 use huma_core::model::{
     ArtifactKind, DlpActionTaken, DlpAuditEvent, DlpStatus, DlpTargetKind, ForkReason, HeadStatus,
     HwalEvent, HwalEventPayload, LocalHeadBinding, Project, Session, SessionHead, SnapshotKind,
-    SnapshotObject, TurnObject, TurnType,
+    SnapshotObject, TurnObject,
 };
 use huma_core::tcc::is_macos_tcc_protected_path_for;
 use huma_core::traits::DlpPolicy;
@@ -82,6 +84,8 @@ pub struct IngestBatchSummary {
     pub latest_session_slug: Option<String>,
 }
 
+type HeatmapCacheKey = (Option<String>, usize, String);
+
 /// Thread-safe in-process Huma v2 Engine shared via Tauri `AppState`.
 pub struct V2Engine {
     paths: HumaPaths,
@@ -89,6 +93,7 @@ pub struct V2Engine {
     db_slot: Mutex<Option<Arc<V2Database>>>,
     cas_slot: Mutex<Option<Arc<LocalCasStore>>>,
     clock_slot: Mutex<Option<Arc<HlcClock>>>,
+    heatmap_cache: Mutex<HashMap<HeatmapCacheKey, (u64, ActivityHeatmapReport)>>,
     dlp_scanner: Arc<DefaultDlpScanner>,
     /// Coordinates concurrent CAS writers (shared `read` lock) with exclusive local maintenance
     /// (`write` lock in `compact_local_storage` & boot auto-heal) so orphan pruning never races
@@ -105,6 +110,7 @@ impl V2Engine {
             db_slot: Mutex::new(None),
             cas_slot: Mutex::new(None),
             clock_slot: Mutex::new(None),
+            heatmap_cache: Mutex::new(HashMap::new()),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
@@ -118,6 +124,7 @@ impl V2Engine {
             db_slot: Mutex::new(None),
             cas_slot: Mutex::new(None),
             clock_slot: Mutex::new(None),
+            heatmap_cache: Mutex::new(HashMap::new()),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
@@ -205,6 +212,7 @@ impl V2Engine {
             ));
         }
 
+        let mut reopened_db = false;
         let db = {
             let mut guard = self
                 .db_slot
@@ -219,6 +227,7 @@ impl V2Engine {
                         V2Database::open(&self.paths.v2_db_path).map_err(map_core_err)?,
                     );
                     *guard = Some(Arc::clone(&reopened));
+                    reopened_db = true;
                     reopened
                 }
             } else {
@@ -238,6 +247,11 @@ impl V2Engine {
                 opened
             }
         };
+        if reopened_db {
+            if let Ok(mut cache) = self.heatmap_cache.lock() {
+                cache.clear();
+            }
+        }
 
         let cas = {
             let mut guard = self
@@ -482,7 +496,7 @@ impl V2Engine {
         enabled_set
     }
 
-    /// Lists live sessions from enabled adapters directly in pure Rust.
+    /// Lists live sessions from enabled adapters concurrently in pure Rust via `JoinSet`.
     pub async fn list_live_sessions(
         &self,
         harness_filter: Option<HarnessId>,
@@ -490,71 +504,132 @@ impl V2Engine {
     ) -> Vec<LiveSessionSummary> {
         let env = self.adapter_env();
         let registry = AdapterRegistry::with_all_defaults(env.clone());
-        let enabled = self.enabled_harness_set();
+        let enabled = if harness_filter.is_none() {
+            Some(self.enabled_harness_set())
+        } else {
+            None
+        };
 
-        let filter = ListFilter {
+        let filter = Arc::new(ListFilter {
             env: Some(env),
             project_path: None,
             include_subagents,
             limit: None,
             modified_after_ms: None,
-        };
+        });
 
-        let mut all_live = Vec::new();
+        let mut join_set = tokio::task::JoinSet::new();
         for adapter in registry.list() {
             let hid = adapter.id();
             if let Some(want) = harness_filter {
                 if hid != want {
                     continue;
                 }
-            } else if !enabled.contains(&hid) {
-                continue;
+            } else if let Some(ref enabled_set) = enabled {
+                if !enabled_set.contains(&hid) {
+                    continue;
+                }
             }
-            if let Ok(mut items) = adapter.list_sessions(&filter).await {
+            let filter_ref = Arc::clone(&filter);
+            join_set.spawn(async move { adapter.list_sessions(&filter_ref).await });
+        }
+
+        let mut all_live = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(Ok(mut items)) = joined {
                 all_live.append(&mut items);
             }
         }
 
-        all_live.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        all_live.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.harness.as_str().cmp(b.harness.as_str()))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
         all_live
     }
 
     /// Returns fast pure-Rust repository status directly from SQLite `index.db` (plus optional live scan).
     pub async fn get_status(&self, include_live: bool) -> IpcResult<StatusResponse> {
         let (db, _cas, _clock) = self.open_store()?;
-        let config = read_json_object(&self.paths.config_path)?;
-        let device_id = self.resolve_device_id();
-        let default_branch = config
-            .get("defaultBranch")
-            .and_then(Value::as_str)
-            .unwrap_or("main")
-            .to_string();
-        let default_remote = config
-            .get("defaultRemote")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let harnesses = config
-            .get("harnesses")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let paths = self.paths.clone();
 
-        let projects = db.list_projects(None).map_err(map_core_err)?;
-        let total_sessions = db.count_sessions(None).map_err(map_core_err)?;
-        let head_commit = latest_snapshot_hash(&db);
-        let head_short_sha = head_commit
-            .as_deref()
-            .map(|sha| sha.chars().take(7).collect::<String>());
+        let (
+            device_id,
+            default_branch,
+            harnesses,
+            head_commit,
+            head_short_sha,
+            total_projects,
+            total_sessions,
+            pending_count,
+        ) = tokio::task::spawn_blocking(move || -> IpcResult<_> {
+            let config = read_json_object(&paths.config_path)?;
+            let device_id = config
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_device_id)
+                .unwrap_or_else(default_device_id);
+            let default_branch = config
+                .get("defaultBranch")
+                .and_then(Value::as_str)
+                .unwrap_or("main")
+                .to_string();
+            let default_remote = config
+                .get("defaultRemote")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let harnesses = config
+                .get("harnesses")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
-        let pending_count = match default_remote.as_deref() {
-            Some(remote) => db
-                .list_pending_outbox_events(remote, false, 10_000)
-                .map(|v| v.len() as u64)
-                .unwrap_or(0),
-            None => db
-                .list_all_outbox_events(10_000)
-                .map(|v| v.len() as u64)
-                .unwrap_or(0),
-        };
+            let total_projects: u64 = db
+                .with_read_connection(|conn| {
+                    let count: i64 =
+                        conn.query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+                    Ok(count.max(0) as u64)
+                })
+                .map_err(map_core_err)?;
+            let total_sessions = db.count_sessions(None).map_err(map_core_err)?;
+            let head_commit = latest_snapshot_hash(&db);
+            let head_short_sha = head_commit
+                .as_deref()
+                .map(|sha| sha.chars().take(7).collect::<String>());
+
+            let pending_count = match default_remote.as_deref() {
+                Some(remote) => db
+                    .count_pending_outbox(remote)
+                    .map(|(events, _sessions)| events)
+                    .unwrap_or(0),
+                None => db
+                    .with_read_connection(|conn| {
+                        let count: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM outbox_events",
+                            [],
+                            |r| r.get(0),
+                        )?;
+                        Ok(count.max(0) as u64)
+                    })
+                    .unwrap_or(0),
+            };
+
+            Ok((
+                device_id,
+                default_branch,
+                harnesses,
+                head_commit,
+                head_short_sha,
+                total_projects,
+                total_sessions,
+                pending_count,
+            ))
+        })
+        .await
+        .map_err(|e| IpcError::internal(format!("get_status task failed: {e}")))??;
 
         let live_sessions_count = if include_live {
             self.list_live_sessions(None, false).await.len() as u64
@@ -569,7 +644,7 @@ impl V2Engine {
             head_commit,
             head_short_sha,
             is_clean: pending_count == 0,
-            total_projects: projects.len() as u64,
+            total_projects,
             total_sessions,
             pending_files_count: pending_count,
             detected_harnesses: harnesses,
@@ -581,14 +656,13 @@ impl V2Engine {
     pub fn list_projects_sync(&self) -> IpcResult<Vec<ProjectSummary>> {
         let (db, _cas, _clock) = self.open_store()?;
         let projects = db.list_projects(None).map_err(map_core_err)?;
+        let counts_by_project = db.count_sessions_by_project().map_err(map_core_err)?;
         let device_paths = read_device_paths_map(&self.paths);
 
         let mut out = Vec::with_capacity(projects.len());
         for project in projects {
             let pid = project.project_id.as_str().to_string();
-            let session_count = db
-                .count_sessions(Some(&project.project_id))
-                .unwrap_or(0) as usize;
+            let session_count = counts_by_project.get(&pid).copied().unwrap_or(0) as usize;
             let local_paths = device_paths.get(&pid).cloned().unwrap_or_default();
             out.push(ProjectSummary {
                 meta: project_to_legacy_meta(&project),
@@ -638,207 +712,275 @@ impl V2Engine {
             None => None,
         };
 
-        let projects_list = db.list_projects(None).map_err(map_core_err)?;
-        let project_map: HashMap<String, Project> = projects_list
-            .iter()
-            .map(|p| (p.project_id.as_str().to_string(), p.clone()))
-            .collect();
-        let device_paths = read_device_paths_map(&self.paths);
+        let db_for_list = Arc::clone(&db);
+        let paths_for_list = self.paths.clone();
+        let project_filter_for_list = project_filter.clone();
+        let (projects, sessions, heads_by_session, mut session_slug_by_id) =
+            tokio::task::spawn_blocking(move || -> IpcResult<_> {
+                let projects_list = db_for_list.list_projects(None).map_err(map_core_err)?;
+                let counts_by_project = db_for_list
+                    .count_sessions_by_project()
+                    .map_err(map_core_err)?;
+                let project_map: HashMap<String, Project> = projects_list
+                    .iter()
+                    .map(|p| (p.project_id.as_str().to_string(), p.clone()))
+                    .collect();
+                let device_paths = read_device_paths_map(&paths_for_list);
 
-        let mut projects = Vec::with_capacity(projects_list.len());
-        for project in &projects_list {
-            let pid = project.project_id.as_str().to_string();
-            let session_count = db
-                .count_sessions(Some(&project.project_id))
-                .unwrap_or(0) as usize;
-            let local_paths = device_paths.get(&pid).cloned().unwrap_or_default();
-            projects.push(ProjectSummary {
-                meta: project_to_legacy_meta(project),
-                session_count,
-                local_paths,
-            });
-        }
-        projects.sort_by(|a, b| {
-            let fa = a
-                .meta
-                .get("fingerprint")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let fb = b
-                .meta
-                .get("fingerprint")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            fa.cmp(fb)
-        });
+                let mut projects = Vec::with_capacity(projects_list.len());
+                for project in &projects_list {
+                    let pid = project.project_id.as_str().to_string();
+                    let session_count =
+                        counts_by_project.get(&pid).copied().unwrap_or(0) as usize;
+                    let local_paths = device_paths.get(&pid).cloned().unwrap_or_default();
+                    projects.push(ProjectSummary {
+                        meta: project_to_legacy_meta(project),
+                        session_count,
+                        local_paths,
+                    });
+                }
+                projects.sort_by(|a, b| {
+                    let fa = a
+                        .meta
+                        .get("fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let fb = b
+                        .meta
+                        .get("fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    fa.cmp(fb)
+                });
 
-        let session_items = db
-            .list_sessions(&SessionListFilter {
-                org_id: None,
-                project_id: project_filter.clone(),
-                harness: harness_filter,
-                include_archived: true,
-                limit: 2_000,
-                offset: 0,
+                let session_items = db_for_list
+                    .list_sessions(&SessionListFilter {
+                        org_id: None,
+                        project_id: project_filter_for_list,
+                        harness: harness_filter,
+                        include_archived: true,
+                        limit: 2_000,
+                        offset: 0,
+                    })
+                    .map_err(map_core_err)?;
+
+                let heads_by_session = db_for_list
+                    .list_all_heads_grouped()
+                    .map_err(map_core_err)?;
+                let tags_by_session = db_for_list
+                    .list_all_active_tags_grouped()
+                    .map_err(map_core_err)?;
+                let dlp_by_session = db_for_list
+                    .sum_dlp_redactions_by_session()
+                    .map_err(map_core_err)?;
+
+                let mut session_slug_by_id: HashMap<SessionId, String> = if include_live {
+                    HashMap::with_capacity(session_items.len())
+                } else {
+                    HashMap::new()
+                };
+
+                let mut sessions = Vec::with_capacity(session_items.len());
+                for item in session_items {
+                    let sid = item.session.session_id;
+                    if include_live {
+                        session_slug_by_id.insert(sid, item.session.display_slug.clone());
+                    }
+                    let heads: &[SessionHead] = heads_by_session
+                        .get(&sid)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let tags: &[String] = tags_by_session
+                        .get(&sid)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let dlp_redactions_count = dlp_by_session.get(&sid).copied().unwrap_or(0);
+                    let has_unhydrated_mirror = heads.iter().any(|h| {
+                        h.has_native_mirror
+                            && !h.native_mirror_hydrated
+                            && !h.native_mirror_redacted
+                    });
+
+                    let head_summaries: Vec<SessionHeadSummary> =
+                        heads.iter().map(session_head_to_summary).collect();
+                    let primary_head = pick_primary_head(heads);
+                    let artifact_count: u64 = primary_head
+                        .map(|h| h.artifact_count)
+                        .unwrap_or_else(|| {
+                            heads.iter().map(|h| h.artifact_count).max().unwrap_or(0)
+                        });
+                    let merge_count = heads
+                        .iter()
+                        .filter(|h| {
+                            h.forked_from
+                                .as_ref()
+                                .is_some_and(|f| f.reason == ForkReason::Synthesize)
+                                || h.status == HeadStatus::Synthesized
+                        })
+                        .count();
+                    let turn_count = primary_head
+                        .map(|h| h.turn_count)
+                        .unwrap_or(item.total_turn_count);
+                    let last_turn_at = heads
+                        .iter()
+                        .filter_map(|h| h.last_turn_at.as_deref())
+                        .max()
+                        .map(ToString::to_string)
+                        .or(item.latest_activity_at.clone());
+
+                    let proj_fp = item.session.project_id.as_str().to_string();
+                    let proj_name = project_map
+                        .get(&proj_fp)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| proj_fp.clone());
+
+                    let meta = session_to_legacy_meta(&item.session, primary_head, tags);
+
+                    sessions.push(json!({
+                        "projectFingerprint": proj_fp,
+                        "projectName": proj_name,
+                        "meta": meta,
+                        "turnCount": turn_count,
+                        "artifactCount": artifact_count,
+                        "mergeCount": merge_count,
+                        "lastTurnAt": last_turn_at,
+                        "sessionId": sid.to_string(),
+                        "headCount": head_summaries.len(),
+                        "heads": head_summaries,
+                        "dlpRedactionsCount": dlp_redactions_count,
+                        "hasUnhydratedMirror": has_unhydrated_mirror,
+                    }));
+                }
+
+                Ok((projects, sessions, heads_by_session, session_slug_by_id))
             })
-            .map_err(map_core_err)?;
+            .await
+            .map_err(|e| IpcError::internal(format!("list_sessions task failed: {e}")))??;
 
-        let mut sessions = Vec::with_capacity(session_items.len());
-        for item in session_items {
-            let sid = item.session.session_id;
-            let heads = db.list_heads(sid).unwrap_or_default();
-            let tags = db.list_active_session_tags(sid).unwrap_or_default();
-            let dlp_events = db.list_dlp_audit_events(sid).unwrap_or_default();
-            let dlp_redactions_count: u64 = dlp_events
-                .iter()
-                .map(|ev| u64::from(ev.match_count.max(1)))
-                .sum();
-            let has_unhydrated_mirror = heads.iter().any(|h| {
-                h.has_native_mirror && !h.native_mirror_hydrated && !h.native_mirror_redacted
-            });
-
-            let head_summaries: Vec<SessionHeadSummary> =
-                heads.iter().map(session_head_to_summary).collect();
-            let primary_head = pick_primary_head(&heads);
-            let artifact_count: u64 = primary_head
-                .map(|h| h.artifact_count)
-                .unwrap_or_else(|| heads.iter().map(|h| h.artifact_count).max().unwrap_or(0));
-            let merge_count = heads
-                .iter()
-                .filter(|h| {
-                    h.forked_from
-                        .as_ref()
-                        .is_some_and(|f| f.reason == ForkReason::Synthesize)
-                        || h.status == HeadStatus::Synthesized
-                })
-                .count();
-            let turn_count = primary_head
-                .map(|h| h.turn_count)
-                .unwrap_or(item.total_turn_count);
-            let last_turn_at = heads
-                .iter()
-                .filter_map(|h| h.last_turn_at.as_deref())
-                .max()
-                .map(ToString::to_string)
-                .or(item.latest_activity_at.clone());
-
-            let proj_fp = item.session.project_id.as_str().to_string();
-            let proj_name = project_map
-                .get(&proj_fp)
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| proj_fp.clone());
-
-            let meta = session_to_legacy_meta(&item.session, primary_head, &tags);
-
-            sessions.push(json!({
-                "projectFingerprint": proj_fp,
-                "projectName": proj_name,
-                "meta": meta,
-                "turnCount": turn_count,
-                "artifactCount": artifact_count,
-                "mergeCount": merge_count,
-                "lastTurnAt": last_turn_at,
-                "sessionId": sid.to_string(),
-                "headCount": head_summaries.len(),
-                "heads": head_summaries,
-                "dlpRedactionsCount": dlp_redactions_count,
-                "hasUnhydratedMirror": has_unhydrated_mirror,
-            }));
-        }
-
-        let mut live_sessions = Vec::new();
-        let mut untracked_live_sessions = Vec::new();
-
-        if include_live {
+        let (live_sessions, untracked_live_sessions) = if include_live {
             let env = self.adapter_env();
-            let resolve_opts = ResolveProjectOptions {
-                home_dir: Some(env.home_dir.to_string_lossy().into_owned()),
-                is_macos: env.is_macos,
-            };
             let raw_live = self
                 .list_live_sessions(harness_filter, include_subagents)
                 .await;
 
-            for live in raw_live {
-                let identity = resolve_project_identity_with_options(
-                    live.project_path.as_deref(),
-                    &resolve_opts,
-                );
-                let live_fp = identity.project_id.as_str().to_string();
-                if let Some(ref want_fp) = project_filter {
-                    if want_fp.as_str() != live_fp {
-                        continue;
+            tokio::task::spawn_blocking(move || -> IpcResult<_> {
+                let resolve_opts = ResolveProjectOptions {
+                    home_dir: Some(env.home_dir.to_string_lossy().into_owned()),
+                    is_macos: env.is_macos,
+                };
+                let bindings_map = if raw_live.is_empty() {
+                    HashMap::new()
+                } else {
+                    db.list_all_bindings_map().map_err(map_core_err)?
+                };
+                let mut identity_cache: HashMap<Option<String>, ProjectIdentity> = HashMap::new();
+                let mut live_sessions = Vec::with_capacity(raw_live.len());
+                let mut untracked_live_sessions = Vec::new();
+
+                for live in raw_live {
+                    let identity = identity_cache
+                        .entry(live.project_path.clone())
+                        .or_insert_with(|| {
+                            resolve_project_identity_with_options(
+                                live.project_path.as_deref(),
+                                &resolve_opts,
+                            )
+                        });
+                    let live_fp = identity.project_id.as_str().to_string();
+                    if let Some(ref want_fp) = project_filter {
+                        if want_fp.as_str() != live_fp {
+                            continue;
+                        }
                     }
-                }
 
-                let binding = db
-                    .find_binding(live.harness, &live.conversation_id)
-                    .ok()
-                    .flatten();
+                    let binding = bindings_map.get(&(live.harness, live.conversation_id.clone()));
 
-                let (sync_state, tracked_slug, tracked_turn_count, tracked_updated_at) =
-                    if let Some(b) = binding {
-                        let sess = db.get_session(b.session_id).ok().flatten();
-                        let head = db.get_head(b.session_id, &b.head_id).ok().flatten();
-                        let slug = sess
-                            .as_ref()
-                            .map(|s| s.display_slug.clone())
-                            .or_else(|| Some(b.session_id.to_string()));
-                        let tracked_turns = head
-                            .as_ref()
-                            .map(|h| h.turn_count)
-                            .unwrap_or(b.last_ingested_turn_cnt);
-                        let tracked_upd = head
-                            .as_ref()
-                            .and_then(|h| h.last_turn_at.clone())
-                            .or_else(|| head.as_ref().map(|h| hlc_to_iso(h.updated_hlc)))
-                            .or(Some(b.bound_at.clone()));
+                    let (sync_state, tracked_slug, tracked_turn_count, tracked_updated_at) =
+                        if let Some(b) = binding {
+                            let slug =
+                                if let Some(cached_slug) = session_slug_by_id.get(&b.session_id) {
+                                    Some(cached_slug.clone())
+                                } else {
+                                    let fetched = db
+                                        .get_session(b.session_id)
+                                        .ok()
+                                        .flatten()
+                                        .map(|s| s.display_slug);
+                                    if let Some(ref s) = fetched {
+                                        session_slug_by_id.insert(b.session_id, s.clone());
+                                    }
+                                    fetched.or_else(|| Some(b.session_id.to_string()))
+                                };
+                            let head_from_map = heads_by_session
+                                .get(&b.session_id)
+                                .and_then(|hs| hs.iter().find(|h| h.head_id == b.head_id));
+                            let fallback_head = if head_from_map.is_none() {
+                                db.get_head(b.session_id, &b.head_id).ok().flatten()
+                            } else {
+                                None
+                            };
+                            let head = head_from_map.or(fallback_head.as_ref());
+                            let tracked_turns = head
+                                .map(|h| h.turn_count)
+                                .unwrap_or(b.last_ingested_turn_cnt);
+                            let tracked_upd = head
+                                .and_then(|h| h.last_turn_at.clone())
+                                .or_else(|| head.map(|h| hlc_to_iso(h.updated_hlc)))
+                                .or_else(|| Some(b.bound_at.clone()));
 
-                        let is_modified = match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
-                            (Some(cur), Some(prev)) if cur > prev + 1000 => true,
-                            _ => live
-                                .step_count
-                                .is_some_and(|sc| sc > tracked_turns && sc > b.last_ingested_turn_cnt),
+                            let is_modified =
+                                match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
+                                    (Some(cur), Some(prev)) if cur > prev + 1000 => true,
+                                    _ => live.step_count.is_some_and(|sc| {
+                                        sc > tracked_turns && sc > b.last_ingested_turn_cnt
+                                    }),
+                                };
+                            (
+                                if is_modified { "modified" } else { "synced" },
+                                slug,
+                                tracked_turns,
+                                tracked_upd,
+                            )
+                        } else {
+                            ("untracked", None, 0, None)
                         };
-                        (
-                            if is_modified { "modified" } else { "synced" },
-                            slug,
-                            tracked_turns,
-                            tracked_upd,
-                        )
-                    } else {
-                        ("untracked", None, 0, None)
-                    };
 
-                let entry = json!({
-                    "summary": {
-                        "harness": live.harness.as_str(),
-                        "conversationId": live.conversation_id,
-                        "title": live.title,
-                        "projectPath": live.project_path,
-                        "workspacePaths": live.workspace_paths,
-                        "updatedAt": live.updated_at,
-                        "stepCount": live.step_count,
-                        "status": live.status,
-                        "harnessProjectId": live.harness_project_id,
-                        "parentConversationId": live.parent_conversation_id,
-                        "hasTranscript": live.has_transcript,
-                        "hasNativeStore": live.has_native_store,
-                    },
-                    "projectFingerprint": live_fp,
-                    "projectName": identity.name,
-                    "syncState": sync_state,
-                    "trackedSlug": tracked_slug,
-                    "trackedTurnCount": tracked_turn_count,
-                    "trackedUpdatedAt": tracked_updated_at,
-                });
+                    let entry = json!({
+                        "summary": {
+                            "harness": live.harness.as_str(),
+                            "conversationId": live.conversation_id,
+                            "title": live.title,
+                            "projectPath": live.project_path,
+                            "workspacePaths": live.workspace_paths,
+                            "updatedAt": live.updated_at,
+                            "stepCount": live.step_count,
+                            "status": live.status,
+                            "harnessProjectId": live.harness_project_id,
+                            "parentConversationId": live.parent_conversation_id,
+                            "hasTranscript": live.has_transcript,
+                            "hasNativeStore": live.has_native_store,
+                        },
+                        "projectFingerprint": live_fp,
+                        "projectName": identity.name,
+                        "syncState": sync_state,
+                        "trackedSlug": tracked_slug,
+                        "trackedTurnCount": tracked_turn_count,
+                        "trackedUpdatedAt": tracked_updated_at,
+                    });
 
-                if sync_state == "untracked" {
-                    untracked_live_sessions.push(entry.clone());
+                    if sync_state == "untracked" {
+                        untracked_live_sessions.push(entry.clone());
+                    }
+                    live_sessions.push(entry);
                 }
-                live_sessions.push(entry);
-            }
-        }
+
+                Ok((live_sessions, untracked_live_sessions))
+            })
+            .await
+            .map_err(|e| IpcError::internal(format!("list_sessions live task failed: {e}")))??
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(ListSessionsResponse {
             projects,
@@ -929,10 +1071,9 @@ impl V2Engine {
 
         // Synthesize turns across the session serve as v2 merge/synthesis records
         let merges: Vec<Value> = db
-            .list_turns_for_session(sid)
+            .list_synthesize_turns_for_session(sid)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| t.turn_type == TurnType::Synthesize)
             .map(|t| {
                 json!({
                     "schemaVersion": 2,
@@ -1007,13 +1148,25 @@ impl V2Engine {
             home_dir: Some(env.home_dir.to_string_lossy().into_owned()),
             is_macos: env.is_macos,
         };
+        let bindings_map = if live_list.is_empty() {
+            HashMap::new()
+        } else {
+            db.list_all_bindings_map().map_err(map_core_err)?
+        };
+        let mut identity_cache: HashMap<Option<String>, ProjectIdentity> = HashMap::new();
 
         let mut summary = IngestBatchSummary::default();
         let mut device_paths_updates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for live in live_list {
-            let identity =
-                resolve_project_identity_with_options(live.project_path.as_deref(), &resolve_opts);
+            let identity = identity_cache
+                .entry(live.project_path.clone())
+                .or_insert_with(|| {
+                    resolve_project_identity_with_options(
+                        live.project_path.as_deref(),
+                        &resolve_opts,
+                    )
+                });
             let live_fp = identity.project_id.as_str();
 
             if let Some(want_fp) = params
@@ -1027,10 +1180,7 @@ impl V2Engine {
                 }
             }
 
-            let existing_binding = db
-                .find_binding(live.harness, &live.conversation_id)
-                .ok()
-                .flatten();
+            let existing_binding = bindings_map.get(&(live.harness, live.conversation_id.clone()));
 
             if let Some(want_slug) = params
                 .session_slug
@@ -1039,7 +1189,7 @@ impl V2Engine {
                 .filter(|s| !s.is_empty())
             {
                 let matches_conv = live.conversation_id == want_slug;
-                let matches_bound_slug = existing_binding.as_ref().is_some_and(|b| {
+                let matches_bound_slug = existing_binding.is_some_and(|b| {
                     b.session_id.to_string() == want_slug
                         || db
                             .get_session(b.session_id)
@@ -1054,7 +1204,7 @@ impl V2Engine {
 
             // Conservative mtime fast-skip unless explicitly forced or checkpoint requested
             if !params.force && params.checkpoint_name.is_none() {
-                if let Some(ref b) = existing_binding {
+                if let Some(b) = existing_binding {
                     let unchanged_mtime = match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
                         (Some(cur), Some(prev)) => cur <= prev,
                         _ => false,
@@ -1206,108 +1356,7 @@ impl V2Engine {
         limit: usize,
     ) -> IpcResult<SearchSessionsResult> {
         let (db, _cas, _clock) = self.open_store()?;
-        let started = Instant::now();
-        let effective_limit = limit.clamp(1, 200);
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(SearchSessionsResult {
-                query: String::new(),
-                duration_ms: 0,
-                session_hits: Vec::new(),
-                turn_hits: Vec::new(),
-            });
-        }
-
-        let want_fp = project_fingerprint
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let want_harness = match harness.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(h) => Some(
-                HarnessId::from_str(h)
-                    .map_err(|e| IpcError::invalid_input(format!("Invalid harness: {e}")))?,
-            ),
-            None => None,
-        };
-
-        let fetch_limit = if want_fp.is_some() || want_harness.is_some() {
-            effective_limit.saturating_mul(4).min(400)
-        } else {
-            effective_limit
-        };
-
-        let raw = db
-            .search_sessions_and_turns(trimmed, fetch_limit)
-            .map_err(map_core_err)?;
-
-        let mut session_project_cache: HashMap<SessionId, String> = HashMap::new();
-        let mut session_hits = Vec::new();
-        for hit in raw.sessions {
-            session_project_cache.insert(hit.session_id, hit.project_id.as_str().to_string());
-            if let Some(fp) = want_fp {
-                if hit.project_id.as_str() != fp {
-                    continue;
-                }
-            }
-            if let Some(h) = want_harness {
-                if hit.origin_harness != h {
-                    continue;
-                }
-            }
-            let snippet = format!("{} ({})", hit.title, hit.display_slug);
-            session_hits.push(SearchSessionHit {
-                session_id: hit.session_id.to_string(),
-                project_fingerprint: hit.project_id.as_str().to_string(),
-                title: hit.title,
-                display_slug: hit.display_slug,
-                snippet,
-            });
-            if session_hits.len() >= effective_limit {
-                break;
-            }
-        }
-
-        let mut turn_hits = Vec::new();
-        for hit in raw.turns {
-            if let Some(h) = want_harness {
-                if hit.source_harness != h {
-                    continue;
-                }
-            }
-            if let Some(fp) = want_fp {
-                let proj_fp = if let Some(cached) = session_project_cache.get(&hit.session_id) {
-                    cached.clone()
-                } else {
-                    let fetched = db
-                        .get_session(hit.session_id)
-                        .ok()
-                        .flatten()
-                        .map(|s| s.project_id.as_str().to_string())
-                        .unwrap_or_default();
-                    session_project_cache.insert(hit.session_id, fetched.clone());
-                    fetched
-                };
-                if proj_fp != fp {
-                    continue;
-                }
-            }
-            turn_hits.push(SearchTurnHit {
-                turn_hash: hit.turn_hash.to_string(),
-                session_id: hit.session_id.to_string(),
-                role: hit.role.as_str().to_string(),
-                snippet: hit.content_preview,
-                created_at: hit.created_at,
-            });
-            if turn_hits.len() >= effective_limit {
-                break;
-            }
-        }
-
-        Ok(SearchSessionsResult {
-            query: trimmed.to_string(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            session_hits,
-            turn_hits,
-        })
+        search_sessions_on_db(&db, query, project_fingerprint, harness, limit)
     }
 
     /// Combines local SQLite FTS5 search with Mode B Enterprise KMS server-side global search
@@ -1322,7 +1371,21 @@ impl V2Engine {
         remote_name: Option<&str>,
     ) -> IpcResult<SearchSessionsResult> {
         let started = Instant::now();
-        let mut local = self.search_sessions(query, project_fingerprint, harness, limit)?;
+        let (db, _cas, _clock) = self.open_store()?;
+        let query_owned = query.to_string();
+        let fp_owned = project_fingerprint.map(ToString::to_string);
+        let harness_owned = harness.map(ToString::to_string);
+        let mut local = tokio::task::spawn_blocking(move || {
+            search_sessions_on_db(
+                &db,
+                &query_owned,
+                fp_owned.as_deref(),
+                harness_owned.as_deref(),
+                limit,
+            )
+        })
+        .await
+        .map_err(|e| IpcError::internal(format!("search_sessions task failed: {e}")))??;
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(local);
@@ -1428,7 +1491,7 @@ impl V2Engine {
         }
 
         let events = db
-            .with_raw_connection(|conn| {
+            .with_read_connection(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, session_id, head_id, target_kind, target_ref, rule_id,
                             action_taken, match_count, created_at
@@ -1878,8 +1941,8 @@ impl V2Engine {
         let head_commit = latest_snapshot_hash(&db);
         let pending_count = match default_remote.as_deref() {
             Some(r) => db
-                .list_pending_outbox_events(r, false, 100)
-                .map(|v| v.len())
+                .count_pending_outbox(r)
+                .map(|(events, _sessions)| events)
                 .unwrap_or(0),
             None => 0,
         };
@@ -1901,7 +1964,7 @@ impl V2Engine {
                 committed_at: now_iso_string(),
                 is_device_branch: false,
                 upstream: default_remote.as_ref().map(|r| format!("{r}/v2")),
-                ahead: Some(pending_count as u64),
+                ahead: Some(pending_count),
                 behind: Some(0),
             });
         }
@@ -1914,9 +1977,13 @@ impl V2Engine {
                 ..Default::default()
             })
             .map_err(map_core_err)?;
+        let heads_by_session = db.list_all_heads_grouped().unwrap_or_default();
 
         for item in sessions {
-            let heads = db.list_heads(item.session.session_id).unwrap_or_default();
+            let heads: &[SessionHead] = heads_by_session
+                .get(&item.session.session_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             for head in heads {
                 let name = head.head_id.as_str().to_string();
                 if !seen_heads.insert(name.clone()) {
@@ -2017,7 +2084,7 @@ impl V2Engine {
         }
 
         let rows: Vec<SnapshotLogRow> = db
-            .with_raw_connection(|conn| {
+            .with_read_connection(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT sn.snapshot_hash, sn.head_id, sn.parent_snapshot_hash,
                             sn.snapshot_kind, sn.checkpoint_name, sn.created_at,
@@ -2786,6 +2853,9 @@ impl V2Engine {
         let last_30d_start = today - ChronoDuration::days(29);
         let today_str = today.format("%Y-%m-%d").to_string();
         let last_30d_start_str = last_30d_start.format("%Y-%m-%d").to_string();
+        let last_30d_utc_floor_str = (last_30d_start - ChronoDuration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
 
         if !self.paths.v2_db_path.is_file() {
             let empty_days = (0..days_len)
@@ -2814,6 +2884,16 @@ impl V2Engine {
         }
 
         let (db, _cas, _clock) = self.open_store_inner(true)?;
+        let write_gen = db.write_generation();
+        let cache_key: HeatmapCacheKey =
+            (normalized_harness.clone(), days_len, today_str.clone());
+        if let Ok(cache) = self.heatmap_cache.lock() {
+            if let Some((cached_gen, cached_report)) = cache.get(&cache_key) {
+                if *cached_gen == write_gen {
+                    return Ok(cached_report.clone());
+                }
+            }
+        }
 
         #[derive(Default)]
         struct DayBucket {
@@ -2823,24 +2903,59 @@ impl V2Engine {
         }
 
         let (day_map, total_sessions, total_turns, last_30d_sessions) = db
-            .with_raw_connection(|conn| {
+            .with_read_connection(|conn| {
                 let mut buckets: HashMap<String, DayBucket> = HashMap::new();
                 let mut total_turns_acc = 0u64;
 
-                // 1. Grouped daily turn metrics over turns JOIN sessions (localtime)
-                {
+                // 1. Grouped daily turn metrics over turns CROSS JOIN sessions (localtime).
+                //    Using `t.content_bytes` + `CROSS JOIN` guarantees SQLite satisfies this
+                //    purely via covering index `idx_turns_created_session_bytes` (and
+                //    `idx_sessions_origin_harness` / PK) with zero table-page reads.
+                if let Some(harness_str) = normalized_harness.as_deref() {
                     let mut stmt = conn.prepare_cached(
                         "SELECT
                              COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) AS day_key,
                              COUNT(DISTINCT t.session_id) AS session_cnt,
                              COUNT(*) AS turn_cnt,
-                             COALESCE(SUM(COALESCE(LENGTH(CAST(t.content_text AS BLOB)), LENGTH(CAST(t.content_preview AS BLOB)), 0)), 0) AS byte_cnt
+                             COALESCE(SUM(t.content_bytes), 0) AS byte_cnt
                          FROM turns t
-                         INNER JOIN sessions s ON s.session_id = t.session_id
-                         WHERE (?1 IS NULL OR s.origin_harness = ?1)
+                         CROSS JOIN sessions s
+                         WHERE s.origin_harness = ?1
+                           AND s.session_id = t.session_id
                          GROUP BY day_key",
                     )?;
-                    let rows = stmt.query_map(rusqlite::params![normalized_harness.as_deref()], |r| {
+                    let rows = stmt.query_map(rusqlite::params![harness_str], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (day_key, sess_cnt, turn_cnt, byte_cnt) = row?;
+                        let s_u64 = sess_cnt.max(0) as u64;
+                        let t_u64 = turn_cnt.max(0) as u64;
+                        let b_u64 = byte_cnt.max(0) as u64;
+                        total_turns_acc = total_turns_acc.saturating_add(t_u64);
+                        let entry = buckets.entry(day_key).or_default();
+                        entry.sessions = entry.sessions.saturating_add(s_u64);
+                        entry.turns = entry.turns.saturating_add(t_u64);
+                        entry.bytes = entry.bytes.saturating_add(b_u64);
+                    }
+                } else {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT
+                             COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) AS day_key,
+                             COUNT(DISTINCT t.session_id) AS session_cnt,
+                             COUNT(*) AS turn_cnt,
+                             COALESCE(SUM(t.content_bytes), 0) AS byte_cnt
+                         FROM turns t
+                         CROSS JOIN sessions s
+                         WHERE s.session_id = t.session_id
+                         GROUP BY day_key",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
@@ -2862,46 +2977,92 @@ impl V2Engine {
                 }
 
                 // 2. Total distinct sessions matching optional origin_harness
-                let total_sessions_cnt: u64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM sessions s WHERE (?1 IS NULL OR s.origin_harness = ?1)",
-                        rusqlite::params![normalized_harness.as_deref()],
+                let total_sessions_cnt: u64 = if let Some(harness_str) = normalized_harness.as_deref()
+                {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM sessions s WHERE s.origin_harness = ?1",
+                        rusqlite::params![harness_str],
                         |r| r.get::<_, i64>(0),
                     )?
-                    .max(0) as u64;
+                    .max(0) as u64
+                } else {
+                    conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0))?
+                        .max(0) as u64
+                };
 
-                // 3. Distinct sessions with >= 1 turn in the last 30 local days
-                let mut last_30d_sessions_cnt: u64 = conn
-                    .query_row(
-                        "SELECT COUNT(DISTINCT t.session_id)
-                         FROM turns t
-                         INNER JOIN sessions s ON s.session_id = t.session_id
-                         WHERE (?1 IS NULL OR s.origin_harness = ?1)
-                           AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) >= ?2
-                           AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) <= ?3",
-                        rusqlite::params![
-                            normalized_harness.as_deref(),
-                            &last_30d_start_str,
-                            &today_str
-                        ],
-                        |r| r.get::<_, i64>(0),
-                    )?
-                    .max(0) as u64;
+                // 3. Distinct sessions with >= 1 turn in the last 30 local days.
+                //    `t.created_at >= ?4` (padded by -1 day for UTC±14h safety) turns this into
+                //    a small covering-index range seek on `idx_turns_created_session_bytes`.
+                //    Wrapping `t.session_id` in `COALESCE(t.session_id, '')` prevents SQLite from
+                //    picking a full-table-heap `SCAN t USING INDEX idx_turns_session_hlc` solely
+                //    to avoid a tiny temp B-tree for `COUNT(DISTINCT ...)`.
+                let mut last_30d_sessions_cnt: u64 =
+                    if let Some(harness_str) = normalized_harness.as_deref() {
+                        conn.query_row(
+                            "SELECT COUNT(DISTINCT COALESCE(t.session_id, ''))
+                             FROM turns t
+                             CROSS JOIN sessions s
+                             WHERE s.origin_harness = ?1
+                               AND s.session_id = t.session_id
+                               AND t.created_at >= ?4
+                               AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) >= ?2
+                               AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) <= ?3",
+                            rusqlite::params![
+                                harness_str,
+                                &last_30d_start_str,
+                                &today_str,
+                                &last_30d_utc_floor_str
+                            ],
+                            |r| r.get::<_, i64>(0),
+                        )?
+                        .max(0) as u64
+                    } else {
+                        conn.query_row(
+                            "SELECT COUNT(DISTINCT COALESCE(t.session_id, ''))
+                             FROM turns t
+                             CROSS JOIN sessions s
+                             WHERE s.session_id = t.session_id
+                               AND t.created_at >= ?3
+                               AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) >= ?1
+                               AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) <= ?2",
+                            rusqlite::params![
+                                &last_30d_start_str,
+                                &today_str,
+                                &last_30d_utc_floor_str
+                            ],
+                            |r| r.get::<_, i64>(0),
+                        )?
+                        .max(0) as u64
+                    };
 
                 // 4. Fallback for sessions with 0 turns using session updated_hlc / created_at
                 {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT s.created_at, s.updated_hlc
-                         FROM sessions s
-                         WHERE (?1 IS NULL OR s.origin_harness = ?1)
-                           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id)",
-                    )?;
-                    let rows = stmt.query_map(rusqlite::params![normalized_harness.as_deref()], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?;
-                    for row in rows {
-                        let (created_at, updated_hlc) = row?;
-                        if let Some(d) = parse_session_fallback_local_date(&updated_hlc, &created_at) {
+                    let fallback_rows: Vec<(String, String)> =
+                        if let Some(harness_str) = normalized_harness.as_deref() {
+                            let mut stmt = conn.prepare_cached(
+                                "SELECT s.created_at, s.updated_hlc
+                                 FROM sessions s
+                                 WHERE s.origin_harness = ?1
+                                   AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id)",
+                            )?;
+                            let rows = stmt.query_map(rusqlite::params![harness_str], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?;
+                            rows.collect::<Result<Vec<_>, _>>()?
+                        } else {
+                            let mut stmt = conn.prepare_cached(
+                                "SELECT s.created_at, s.updated_hlc
+                                 FROM sessions s
+                                 WHERE NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id)",
+                            )?;
+                            let rows = stmt.query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?;
+                            rows.collect::<Result<Vec<_>, _>>()?
+                        };
+                    for (created_at, updated_hlc) in fallback_rows {
+                        if let Some(d) = parse_session_fallback_local_date(&updated_hlc, &created_at)
+                        {
                             let key = d.format("%Y-%m-%d").to_string();
                             let entry = buckets.entry(key).or_default();
                             entry.sessions = entry.sessions.saturating_add(1);
@@ -2912,7 +3073,12 @@ impl V2Engine {
                     }
                 }
 
-                Ok((buckets, total_sessions_cnt, total_turns_acc, last_30d_sessions_cnt))
+                Ok((
+                    buckets,
+                    total_sessions_cnt,
+                    total_turns_acc,
+                    last_30d_sessions_cnt,
+                ))
             })
             .map_err(map_core_err)?;
 
@@ -2954,7 +3120,7 @@ impl V2Engine {
             }
         }
 
-        Ok(ActivityHeatmapReport {
+        let report = ActivityHeatmapReport {
             harness: normalized_harness,
             days: days_vec,
             today_sessions,
@@ -2965,8 +3131,128 @@ impl V2Engine {
             total_turns,
             active_days_30d,
             peak_daily_turns,
-        })
+        };
+
+        if let Ok(mut cache) = self.heatmap_cache.lock() {
+            if cache.len() >= 64 && !cache.contains_key(&cache_key) {
+                cache.clear();
+            }
+            cache.insert(cache_key, (write_gen, report.clone()));
+        }
+
+        Ok(report)
     }
+}
+
+fn search_sessions_on_db(
+    db: &V2Database,
+    query: &str,
+    project_fingerprint: Option<&str>,
+    harness: Option<&str>,
+    limit: usize,
+) -> IpcResult<SearchSessionsResult> {
+    let started = Instant::now();
+    let effective_limit = limit.clamp(1, 200);
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(SearchSessionsResult {
+            query: String::new(),
+            duration_ms: 0,
+            session_hits: Vec::new(),
+            turn_hits: Vec::new(),
+        });
+    }
+
+    let want_fp = project_fingerprint
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let want_harness = match harness.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(h) => Some(
+            HarnessId::from_str(h)
+                .map_err(|e| IpcError::invalid_input(format!("Invalid harness: {e}")))?,
+        ),
+        None => None,
+    };
+
+    let fetch_limit = if want_fp.is_some() || want_harness.is_some() {
+        effective_limit.saturating_mul(4).min(400)
+    } else {
+        effective_limit
+    };
+
+    let raw = db
+        .search_sessions_and_turns(trimmed, fetch_limit)
+        .map_err(map_core_err)?;
+
+    let mut session_project_cache: HashMap<SessionId, String> = HashMap::new();
+    let mut session_hits = Vec::new();
+    for hit in raw.sessions {
+        session_project_cache.insert(hit.session_id, hit.project_id.as_str().to_string());
+        if let Some(fp) = want_fp {
+            if hit.project_id.as_str() != fp {
+                continue;
+            }
+        }
+        if let Some(h) = want_harness {
+            if hit.origin_harness != h {
+                continue;
+            }
+        }
+        let snippet = format!("{} ({})", hit.title, hit.display_slug);
+        session_hits.push(SearchSessionHit {
+            session_id: hit.session_id.to_string(),
+            project_fingerprint: hit.project_id.as_str().to_string(),
+            title: hit.title,
+            display_slug: hit.display_slug,
+            snippet,
+        });
+        if session_hits.len() >= effective_limit {
+            break;
+        }
+    }
+
+    let mut turn_hits = Vec::new();
+    for hit in raw.turns {
+        if let Some(h) = want_harness {
+            if hit.source_harness != h {
+                continue;
+            }
+        }
+        if let Some(fp) = want_fp {
+            let proj_fp = if let Some(cached) = session_project_cache.get(&hit.session_id) {
+                cached.clone()
+            } else {
+                let fetched = db
+                    .get_session(hit.session_id)
+                    .ok()
+                    .flatten()
+                    .map(|s| s.project_id.as_str().to_string())
+                    .unwrap_or_default();
+                session_project_cache.insert(hit.session_id, fetched.clone());
+                fetched
+            };
+            if proj_fp != fp {
+                continue;
+            }
+        }
+        turn_hits.push(SearchTurnHit {
+            turn_hash: hit.turn_hash.to_string(),
+            session_id: hit.session_id.to_string(),
+            role: hit.role.as_str().to_string(),
+            snippet: hit.content_preview,
+            created_at: hit.created_at,
+        });
+        if turn_hits.len() >= effective_limit {
+            break;
+        }
+    }
+
+    Ok(SearchSessionsResult {
+        query: trimmed.to_string(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        session_hits,
+        turn_hits,
+    })
 }
 
 fn parse_session_fallback_local_date(updated_hlc: &str, created_at: &str) -> Option<NaiveDate> {
@@ -3285,7 +3571,7 @@ fn snapshot_to_log_entry(
 }
 
 fn latest_snapshot_hash(db: &V2Database) -> Option<String> {
-    db.with_raw_connection(|conn| {
+    db.with_read_connection(|conn| {
         let mut stmt =
             conn.prepare("SELECT snapshot_hash FROM snapshots ORDER BY hlc DESC LIMIT 1")?;
         let mut rows = stmt.query([])?;
@@ -3310,7 +3596,7 @@ fn resolve_snapshot_by_prefix(db: &V2Database, sha_or_prefix: &str) -> IpcResult
         }
     }
     let found_hash: Option<String> = db
-        .with_raw_connection(|conn| {
+        .with_read_connection(|conn| {
             let pattern = format!("{trimmed}%");
             if let Some(h) = conn
                 .prepare(

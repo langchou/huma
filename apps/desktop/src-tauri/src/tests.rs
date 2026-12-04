@@ -7919,3 +7919,900 @@ async fn sync_service_start_seeds_pending_outbox_and_runs_fast_catchup_push() {
 
     svc_catchup.stop(false).await.expect("stop catch-up service");
 }
+
+// ---------------------------------------------------------------------------
+// 37. Desktop Engine Turbo — Heatmap Generation Cache & Covering Index,
+//     Bulk Session Queries + Live Binding States, and Fast SQL Status Counts
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_activity_heatmap_write_generation_cache_content_bytes_and_30d_window() {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone};
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-heatmap-cache"), Some("Heatmap Cache Mac"))
+        .await
+        .expect("init_huma");
+
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-aabbccdd11223344").unwrap(),
+        name: "heatmap-cache-repo".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("aabbccdd11223344aabbccdd11223344aabbccdd".to_string()),
+        git_remote_url: Some("github.com/langchou/heatmap-cache".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+
+    let today_local = Local::now().date_naive();
+    let local_noon_iso = |days_ago: i64| -> String {
+        let d = today_local - ChronoDuration::days(days_ago);
+        let naive_dt = d.and_hms_opt(12, 0, 0).unwrap();
+        Local
+            .from_local_datetime(&naive_dt)
+            .earliest()
+            .expect("local noon")
+            .to_utc()
+            .to_rfc3339()
+    };
+
+    let ts_today = local_noon_iso(0);
+    let ts_10d_ago = local_noon_iso(10);
+    let ts_45d_ago = local_noon_iso(45);
+    let ts_60d_ago = local_noon_iso(60);
+
+    let today_msg_1 = "hello heatmap 🚀";
+    let today_msg_2 = "fresh turn after cache invalidation";
+
+    ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-heatmap-cache".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-cache-claude".to_string()),
+            title: "Cache Claude Session".to_string(),
+            project_identity_override: Some(proj.clone()),
+            created_at: ts_45d_ago.clone(),
+            updated_at: ts_today.clone(),
+            turns: vec![
+                IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "older-turn-45d".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_45d_ago.clone(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(1),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: today_msg_1.to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_today.clone(),
+                    metadata: None,
+                },
+            ],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("ingest initial session");
+
+    let gen_after_first = db.write_generation();
+    let first = engine
+        .get_activity_heatmap(None, Some(30))
+        .expect("cold heatmap");
+    assert_eq!(first.total_sessions, 1);
+    assert_eq!(first.total_turns, 2);
+    assert_eq!(first.today_turns, 1);
+    assert_eq!(first.last_30d_sessions, 1);
+    assert_eq!(
+        first.days.last().unwrap().bytes,
+        today_msg_1.len() as u64,
+        "today bytes must match exact UTF-8 turns.content_bytes"
+    );
+
+    // Mutate content_bytes via raw SQL WITHOUT bumping write_generation() -> cache MUST still hit!
+    db.with_raw_connection(|conn| {
+        conn.execute("UPDATE turns SET content_bytes = 999999", [])?;
+        Ok(())
+    })
+    .expect("raw sql tamper");
+    assert_eq!(db.write_generation(), gen_after_first);
+
+    let cached = engine
+        .get_activity_heatmap(None, Some(30))
+        .expect("cached heatmap");
+    assert_eq!(
+        cached, first,
+        "unchanged write_generation MUST return cached heatmap without re-querying SQLite"
+    );
+    assert_eq!(cached.days.last().unwrap().bytes, today_msg_1.len() as u64);
+
+    // Restore accurate content_bytes before committing new writes via normal ingest
+    db.with_raw_connection(|conn| {
+        conn.execute(
+            "UPDATE turns SET content_bytes = LENGTH(CAST(content_text AS BLOB))",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("restore content_bytes");
+
+    // Ingest new turn on Session 1 (today), Session 2 (codex 10d ago), and Session 3 (codex 60d ago)
+    ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-heatmap-cache".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-cache-claude".to_string()),
+            title: "Cache Claude Session".to_string(),
+            project_identity_override: Some(proj.clone()),
+            created_at: ts_45d_ago.clone(),
+            updated_at: ts_today.clone(),
+            turns: vec![
+                IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "older-turn-45d".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_45d_ago.clone(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(1),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: today_msg_1.to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_today.clone(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(2),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: today_msg_2.to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_today.clone(),
+                    metadata: None,
+                },
+            ],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("ingest updated claude session");
+
+    for (cid, ts, body) in [
+        ("conv-cache-codex-recent", &ts_10d_ago, "codex recent 10d"),
+        ("conv-cache-codex-old", &ts_60d_ago, "codex old 60d"),
+    ] {
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-heatmap-cache".to_string(),
+                harness: HarnessId::Codex,
+                conversation_id: Some(cid.to_string()),
+                title: cid.to_string(),
+                project_identity_override: Some(proj.clone()),
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: body.to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts.clone(),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .expect("ingest codex session");
+    }
+
+    assert!(
+        db.write_generation() > gen_after_first,
+        "ingesting new turns MUST advance write_generation"
+    );
+
+    let refreshed = engine
+        .get_activity_heatmap(None, Some(30))
+        .expect("refreshed heatmap");
+    assert_eq!(refreshed.total_sessions, 3);
+    assert_eq!(refreshed.total_turns, 5);
+    assert_eq!(refreshed.today_turns, 2);
+    assert_eq!(
+        refreshed.last_30d_sessions, 2,
+        "60d-ago codex session MUST be excluded from last_30d_sessions"
+    );
+    assert_eq!(
+        refreshed.days.last().unwrap().bytes,
+        (today_msg_1.len() + today_msg_2.len()) as u64,
+        "refreshed today bytes MUST equal exact sum of today's content_bytes"
+    );
+
+    let codex_rep = engine
+        .get_activity_heatmap(Some("codex"), Some(30))
+        .expect("codex heatmap");
+    assert_eq!(codex_rep.total_sessions, 2);
+    assert_eq!(codex_rep.total_turns, 2);
+    assert_eq!(codex_rep.last_30d_sessions, 1);
+
+    // Verify SQLite uses the covering index idx_turns_created_session_bytes on Query 1 & Query 3
+    // (both unfiltered and harness-filtered!) with range seek (created_at>?) on Query 3.
+    let plan_lines: Vec<String> = db
+        .with_read_connection(|conn| {
+            let mut out = Vec::new();
+            for sql in [
+                "EXPLAIN QUERY PLAN
+                 SELECT COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) AS day_key,
+                        COUNT(DISTINCT t.session_id), COUNT(*), COALESCE(SUM(t.content_bytes), 0)
+                 FROM turns t CROSS JOIN sessions s
+                 WHERE s.session_id = t.session_id
+                 GROUP BY day_key",
+                "EXPLAIN QUERY PLAN
+                 SELECT COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) AS day_key,
+                        COUNT(DISTINCT t.session_id), COUNT(*), COALESCE(SUM(t.content_bytes), 0)
+                 FROM turns t CROSS JOIN sessions s
+                 WHERE s.origin_harness = 'codex' AND s.session_id = t.session_id
+                 GROUP BY day_key",
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(DISTINCT COALESCE(t.session_id, ''))
+                 FROM turns t CROSS JOIN sessions s
+                 WHERE s.session_id = t.session_id
+                   AND t.created_at >= '2026-11-01'
+                   AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) >= '2026-11-02'
+                   AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) <= '2026-12-05'",
+                "EXPLAIN QUERY PLAN
+                 SELECT COUNT(DISTINCT COALESCE(t.session_id, ''))
+                 FROM turns t CROSS JOIN sessions s
+                 WHERE s.origin_harness = 'codex' AND s.session_id = t.session_id
+                   AND t.created_at >= '2026-11-01'
+                   AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) >= '2026-11-02'
+                   AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) <= '2026-12-05'",
+            ] {
+                let mut stmt = conn.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                let mut joined = Vec::new();
+                while let Some(r) = rows.next()? {
+                    joined.push(r.get::<_, String>(3)?);
+                }
+                out.push(joined.join(" | "));
+            }
+            Ok(out)
+        })
+        .expect("explain query plan");
+    for (idx, plan) in plan_lines.iter().enumerate() {
+        assert!(
+            plan.contains("COVERING INDEX idx_turns_created_session_bytes"),
+            "Heatmap query #{idx} MUST use covering index idx_turns_created_session_bytes, got: {plan}"
+        );
+    }
+    assert!(
+        plan_lines[2].contains("created_at>?"),
+        "Unfiltered Query 3 MUST range-seek idx_turns_created_session_bytes on created_at, got: {}",
+        plan_lines[2]
+    );
+    assert!(
+        plan_lines[3].contains("created_at>?"),
+        "Filtered Query 3 MUST range-seek idx_turns_created_session_bytes on created_at, got: {}",
+        plan_lines[3]
+    );
+}
+
+#[tokio::test]
+async fn list_sessions_bulk_queries_counts_heads_tags_dlp_and_live_binding_sync_states() {
+    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
+    use huma_adapters::tier1::claude_code::encode_claude_project_path;
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, OrgId, ProjectId, SessionId};
+    use huma_core::ingest::{
+        create_explicit_fork, ingest_exported_session, ExplicitForkRequest, IngestRequest,
+        IngestTurn,
+    };
+    use huma_core::model::{
+        DlpActionTaken, DlpAuditEvent, DlpTargetKind, ForkReason, Project, ProjectKind,
+        SnapshotKind, TurnRole, TurnStatus, TurnType,
+    };
+    use huma_core::traits::DlpPolicy;
+    use std::str::FromStr;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let alpha_dir = home.join("workspace").join("alpha-bulk");
+    fs::create_dir_all(&alpha_dir).unwrap();
+
+    let env = AdapterEnv::with_home(&home).with_macos(true);
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), env.clone());
+    engine
+        .init_huma(None, Some("dev-bulk"), Some("Bulk Test Mac"))
+        .await
+        .expect("init_huma");
+
+    let encoded_alpha = encode_claude_project_path(&env, &alpha_dir);
+    let claude_proj_dir = home.join(".claude").join("projects").join(&encoded_alpha);
+
+    let write_live_claude = |conv_id: &str, title: &str, text: &str| {
+        let jsonl = claude_proj_dir.join(format!("{conv_id}.jsonl"));
+        write_jsonl_records(
+            &jsonl,
+            &[
+                json!({
+                    "type": "summary",
+                    "summary": title,
+                    "sessionId": conv_id,
+                    "cwd": alpha_dir.to_string_lossy(),
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": format!("{conv_id}-u1"),
+                    "parentUuid": null,
+                    "sessionId": conv_id,
+                    "cwd": alpha_dir.to_string_lossy(),
+                    "timestamp": "2026-12-04T08:00:00.000Z",
+                    "message": { "role": "user", "content": text },
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": format!("{conv_id}-a1"),
+                    "parentUuid": format!("{conv_id}-u1"),
+                    "sessionId": conv_id,
+                    "cwd": alpha_dir.to_string_lossy(),
+                    "timestamp": "2026-12-04T08:00:05.000Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": "Acknowledged." }],
+                    },
+                }),
+            ],
+        )
+        .expect("write claude jsonl");
+    };
+
+    let conv_synced = "aaaaaaaa-1111-4111-8111-111111111111";
+    let conv_modified = "bbbbbbbb-2222-4222-8222-222222222222";
+    let conv_untracked = "cccccccc-3333-4333-8333-333333333333";
+
+    // Seed two live sessions first and ingest them so they receive bindings
+    write_live_claude(conv_synced, "Synced Alpha Session", "Initial synced prompt");
+    write_live_claude(conv_modified, "Modified Alpha Session", "Initial modified prompt");
+
+    let initial_ingest = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("initial ingest");
+    assert_eq!(initial_ingest.created, 2);
+
+    // Seed a third live session AFTER ingest so it remains untracked
+    write_live_claude(
+        conv_untracked,
+        "Untracked Alpha Session",
+        "Never ingested live prompt",
+    );
+
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+
+    // Mark conv_modified's binding with a stale mtime so live scan classifies it as "modified"
+    let mut mod_binding = db
+        .find_binding(HarnessId::ClaudeCode, conv_modified)
+        .expect("find modified binding")
+        .expect("modified binding exists");
+    mod_binding.last_ingested_mtime_ms = Some(1);
+    db.upsert_binding(&mod_binding)
+        .expect("backdate modified binding mtime");
+
+    // Enrich conv_synced session with forked + synthesized heads, OR-Set tags (2 active, 1 removed),
+    // and explicit DLP audit events (match_count 3 + match_count 0 -> max(0,1)=1 => +4)
+    let synced_binding = db
+        .find_binding(HarnessId::ClaudeCode, conv_synced)
+        .expect("find synced binding")
+        .expect("synced binding exists");
+    let synced_sid = synced_binding.session_id;
+    let base_head_id = synced_binding.head_id.clone();
+
+    let fork_outcome = create_explicit_fork(
+        &ExplicitForkRequest {
+            session_id: synced_sid,
+            source_head_id: base_head_id.clone(),
+            target_device_id: "dev-bulk".to_string(),
+            target_owner_actor_id: None,
+            target_harness: HarnessId::ClaudeCode,
+            branch_name: Some("alt-branch".to_string()),
+            fork_reason: ForkReason::ManualFork,
+            target_conversation_id: None,
+            bind_locally: false,
+            created_at: None,
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+    )
+    .expect("create explicit fork");
+
+    let synth_res = engine
+        .synthesize_heads(
+            &synced_sid.to_string(),
+            vec![
+                base_head_id.as_str().to_string(),
+                fork_outcome.head.head_id.as_str().to_string(),
+            ],
+            Some("Merged Plan".to_string()),
+            Some("Combined both heads cleanly.".to_string()),
+            None,
+        )
+        .expect("synthesize heads");
+    assert!(!synth_res.new_head_id.is_empty());
+
+    db.add_session_tag(synced_sid, "billing", clock.tick())
+        .expect("add billing tag");
+    db.add_session_tag(synced_sid, "alpha", clock.tick())
+        .expect("add alpha tag");
+    db.add_session_tag(synced_sid, "obsolete", clock.tick())
+        .expect("add obsolete tag");
+    db.remove_session_tag(synced_sid, "obsolete", clock.tick())
+        .expect("remove obsolete tag");
+
+    db.insert_dlp_audit_event(&DlpAuditEvent {
+        id: None,
+        session_id: synced_sid,
+        head_id: base_head_id.clone(),
+        target_kind: DlpTargetKind::Turn,
+        target_ref: "turn-ref-1".to_string(),
+        rule_id: "test-secret".to_string(),
+        action_taken: DlpActionTaken::Redacted,
+        match_count: 3,
+        created_at: "2026-12-04T08:01:00Z".to_string(),
+    })
+    .expect("insert dlp event 1");
+    db.insert_dlp_audit_event(&DlpAuditEvent {
+        id: None,
+        session_id: synced_sid,
+        head_id: base_head_id.clone(),
+        target_kind: DlpTargetKind::UserArtifact,
+        target_ref: "artifact.txt".to_string(),
+        rule_id: "test-secret-zero".to_string(),
+        action_taken: DlpActionTaken::Stripped,
+        match_count: 0, // max(0, 1) => 1
+        created_at: "2026-12-04T08:01:05Z".to_string(),
+    })
+    .expect("insert dlp event 2");
+
+    // Add a second project (1 session) and a third empty project (0 sessions)
+    let beta_proj = ProjectIdentity {
+        project_id: ProjectId::new("git-5566778899aabbcc").unwrap(),
+        name: "beta-bulk".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("5566778899aabbcc5566778899aabbcc55667788".to_string()),
+        git_remote_url: Some("github.com/langchou/beta-bulk".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+    let beta_ingest = ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-bulk".to_string(),
+            harness: HarnessId::Codex,
+            conversation_id: Some("conv-beta-codex".to_string()),
+            title: "Beta Codex Session".to_string(),
+            project_identity_override: Some(beta_proj.clone()),
+            created_at: "2026-12-04T09:00:00Z".to_string(),
+            updated_at: "2026-12-04T09:01:00Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Beta clean prompt".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-04T09:00:00Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("ingest beta session");
+
+    let empty_pid = ProjectId::new("git-0000000011111111").unwrap();
+    let empty_proj_hlc = clock.tick();
+    db.upsert_project(&Project {
+        project_id: empty_pid.clone(),
+        org_id: OrgId::local(),
+        name: "empty-project".to_string(),
+        name_hlc: empty_proj_hlc,
+        kind: ProjectKind::Git,
+        git_root_commit: None,
+        git_remote_url: None,
+        harnesses: Vec::new(),
+        created_at: "2026-12-04T07:00:00Z".to_string(),
+        updated_hlc: empty_proj_hlc,
+    })
+    .expect("insert empty project");
+
+    // 1. Verify list_projects_sync & list_sessions(include_live = true) bulk queries
+    let sync_projects = engine.list_projects_sync().expect("list_projects_sync");
+    let listed = engine
+        .list_sessions(None, None, true, false)
+        .await
+        .expect("list_sessions include_live");
+
+    assert_eq!(sync_projects.len(), 3);
+    assert_eq!(listed.projects.len(), 3);
+    let counts_map: HashMap<String, usize> = listed
+        .projects
+        .iter()
+        .map(|p| {
+            (
+                p.meta["fingerprint"].as_str().unwrap().to_string(),
+                p.session_count,
+            )
+        })
+        .collect();
+    let sync_counts_map: HashMap<String, usize> = sync_projects
+        .iter()
+        .map(|p| {
+            (
+                p.meta["fingerprint"].as_str().unwrap().to_string(),
+                p.session_count,
+            )
+        })
+        .collect();
+    assert_eq!(counts_map, sync_counts_map);
+    assert_eq!(counts_map.get(empty_pid.as_str()).copied(), Some(0));
+    assert_eq!(
+        counts_map.get(beta_proj.project_id.as_str()).copied(),
+        Some(1)
+    );
+    assert_eq!(
+        counts_map
+            .get(synced_binding.bound_project_id.as_str())
+            .copied(),
+        Some(2)
+    );
+
+    // 2. Verify heads, tags, DLP redaction sums on sessions
+    let synced_item = listed
+        .sessions
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(&synced_sid.to_string()))
+        .expect("synced session in list");
+    assert_eq!(synced_item["headCount"], 3);
+    assert_eq!(synced_item["heads"].as_array().unwrap().len(), 3);
+    assert_eq!(synced_item["mergeCount"], 1);
+    assert_eq!(
+        synced_item["meta"]["tags"],
+        json!(["alpha", "billing", "claude-code"])
+    );
+    assert_eq!(synced_item["dlpRedactionsCount"], 4);
+
+    let beta_item = listed
+        .sessions
+        .iter()
+        .find(|s| s["sessionId"].as_str() == Some(&beta_ingest.session_id.to_string()))
+        .expect("beta session in list");
+    assert_eq!(beta_item["headCount"], 1);
+    assert_eq!(beta_item["meta"]["tags"], json!([]));
+    assert_eq!(beta_item["dlpRedactionsCount"], 0);
+
+    // 3. Verify get_session_detail uses list_synthesize_turns_for_session accurately
+    let synced_slug = synced_item["meta"]["slug"].as_str().unwrap();
+    let detail = engine
+        .get_session_detail(
+            synced_binding.bound_project_id.as_str(),
+            synced_slug,
+            Some(&synced_sid.to_string()),
+            Some(&synth_res.new_head_id),
+            None,
+        )
+        .expect("get_session_detail");
+    assert_eq!(
+        detail.merges.len(),
+        1,
+        "get_session_detail MUST return synthesize turn via list_synthesize_turns_for_session"
+    );
+    assert_eq!(detail.merges[0]["strategy"], "synthesize");
+
+    // 4. Verify live_sessions sync states (synced / modified / untracked) & trackedSlug
+    assert_eq!(listed.live_sessions.len(), 3);
+    assert_eq!(listed.untracked_live_sessions.len(), 1);
+    assert_eq!(
+        listed.untracked_live_sessions[0]["summary"]["conversationId"],
+        conv_untracked
+    );
+
+    let find_live = |cid: &str| {
+        listed
+            .live_sessions
+            .iter()
+            .find(|e| e["summary"]["conversationId"].as_str() == Some(cid))
+            .unwrap_or_else(|| panic!("missing live entry {cid}"))
+    };
+    let live_synced = find_live(conv_synced);
+    assert_eq!(live_synced["syncState"], "synced");
+    assert_eq!(live_synced["trackedSlug"], synced_slug);
+    assert!(live_synced["trackedTurnCount"].as_u64().unwrap_or(0) >= 2);
+
+    let live_modified = find_live(conv_modified);
+    assert_eq!(live_modified["syncState"], "modified");
+    let mod_sess = db
+        .get_session(SessionId::from_str(&mod_binding.session_id.to_string()).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(live_modified["trackedSlug"], mod_sess.display_slug);
+
+    let live_untracked = find_live(conv_untracked);
+    assert_eq!(live_untracked["syncState"], "untracked");
+    assert!(live_untracked["trackedSlug"].is_null());
+
+    // 5. Verify ingest_sessions fast-skips synced session using bulk bindings map + cached identity
+    let second_ingest = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("second ingest with bulk bindings");
+    assert_eq!(second_ingest.created, 1, "only conv_untracked created");
+    assert!(
+        second_ingest.unchanged >= 1,
+        "conv_synced MUST fast-skip as unchanged"
+    );
+}
+
+#[tokio::test]
+async fn get_status_fast_sql_counts_projects_and_pending_outbox() {
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, OrgId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{Project, ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-status");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(Some("main"), Some("dev-status-fast"), Some("Status Mac"))
+        .await
+        .expect("init_huma");
+
+    // 1. Fresh empty store with defaultRemote = null
+    let empty_status = engine.get_status(false).await.expect("empty get_status");
+    assert_eq!(empty_status.total_projects, 0);
+    assert_eq!(empty_status.total_sessions, 0);
+    assert_eq!(empty_status.pending_files_count, 0);
+    assert!(empty_status.is_clean);
+    assert!(empty_status.head_commit.is_none());
+
+    // 2. Seed 3 projects (2 with sessions + 1 empty)
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+
+    for (idx, fp) in [
+        (1usize, "git-1111222233334444"),
+        (2usize, "git-5555666677778888"),
+    ] {
+        let proj = ProjectIdentity {
+            project_id: ProjectId::new(fp).unwrap(),
+            name: format!("status-proj-{idx}"),
+            kind: ProjectKind::Git,
+            root_path: None,
+            git_root_commit: Some(format!("{idx:040}")),
+            git_remote_url: Some(format!("github.com/langchou/status-proj-{idx}")),
+            raw_git_remote_url: None,
+            code_commit_sha: None,
+            code_branch: None,
+        };
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-status-fast".to_string(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some(format!("conv-status-{idx}")),
+                title: format!("Status Session {idx}"),
+                project_identity_override: Some(proj),
+                created_at: format!("2026-12-04T10:0{idx}:00Z"),
+                updated_at: format!("2026-12-04T10:0{idx}:10Z"),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: format!("Status turn {idx}"),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: format!("2026-12-04T10:0{idx}:05Z"),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .expect("ingest status session");
+    }
+
+    let empty_status_hlc = clock.tick();
+    db.upsert_project(&Project {
+        project_id: ProjectId::new("git-99990000aaaabbbb").unwrap(),
+        org_id: OrgId::local(),
+        name: "status-empty-proj".to_string(),
+        name_hlc: empty_status_hlc,
+        kind: ProjectKind::Git,
+        git_root_commit: None,
+        git_remote_url: None,
+        harnesses: Vec::new(),
+        created_at: "2026-12-04T10:00:00Z".to_string(),
+        updated_hlc: empty_status_hlc,
+    })
+    .expect("upsert empty project");
+
+    // Without defaultRemote -> pending_files_count equals total rows in outbox_events
+    let expected_all_outbox: u64 = db
+        .with_read_connection(|conn| {
+            let cnt: i64 = conn.query_row("SELECT COUNT(*) FROM outbox_events", [], |r| r.get(0))?;
+            Ok(cnt.max(0) as u64)
+        })
+        .expect("count outbox_events");
+    assert!(expected_all_outbox > 0);
+
+    let status_no_remote = engine
+        .get_status(false)
+        .await
+        .expect("get_status without default remote");
+    assert_eq!(status_no_remote.total_projects, 3);
+    assert_eq!(status_no_remote.total_sessions, 2);
+    assert_eq!(status_no_remote.pending_files_count, expected_all_outbox);
+    assert!(!status_no_remote.is_clean);
+    assert!(status_no_remote.head_commit.is_some());
+    assert_eq!(
+        status_no_remote.head_short_sha.as_deref().map(str::len),
+        Some(7)
+    );
+
+    // 3. Configure default remote -> pending_files_count uses count_pending_outbox("origin")
+    upsert_remote(
+        &paths,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert origin remote");
+
+    let (expected_remote_pending, expected_remote_sessions) =
+        db.count_pending_outbox("origin").expect("count_pending_outbox");
+    assert!(expected_remote_pending > 0);
+    assert_eq!(expected_remote_sessions, 2);
+
+    let status_with_remote = engine
+        .get_status(false)
+        .await
+        .expect("get_status with default remote");
+    assert_eq!(status_with_remote.total_projects, 3);
+    assert_eq!(status_with_remote.total_sessions, 2);
+    assert_eq!(
+        status_with_remote.pending_files_count,
+        expected_remote_pending
+    );
+    assert!(!status_with_remote.is_clean);
+
+    // 4. Push to origin -> pending drops to 0 and is_clean becomes true
+    push_remote(&paths, &engine, Some("origin"))
+        .await
+        .expect("push_remote");
+
+    let status_clean = engine
+        .get_status(false)
+        .await
+        .expect("get_status after push");
+    assert_eq!(status_clean.total_projects, 3);
+    assert_eq!(status_clean.total_sessions, 2);
+    assert_eq!(status_clean.pending_files_count, 0);
+    assert!(status_clean.is_clean);
+}
