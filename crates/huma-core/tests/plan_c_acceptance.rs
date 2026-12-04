@@ -815,6 +815,7 @@ fn acceptance_local_coalesce_fixes_27_duplicate_spam_while_protecting_turn_blobs
             dry_run: false,
             keep_recent_hours: 24,
             prune_orphan_cas: true,
+            min_orphan_age_secs: 0,
         },
         now,
     )

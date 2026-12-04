@@ -938,3 +938,85 @@ async fn single_session_exceeding_wave_byte_cap_still_uploads_in_single_wave() {
     assert_eq!(captured[0].total_waves, 1);
     assert_monotonic_progress(&captured, "origin");
 }
+
+// ---------------------------------------------------------------------------
+// 6. Missing local `.hpack` self-heal during ModeASyncEngine::push_pending
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn push_pending_self_heals_missing_local_pack_from_sqlite_and_syncs_losslessly_to_second_device() {
+    let remote = Arc::new(InMemoryObjectStore::new());
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::default();
+    let project = make_project_identity("git-a1b2c3d4e5f60718", "self-heal-repo");
+
+    // Device 1: ingest a session containing both a normal turn and a large >= 4 KiB code turn
+    // (which produces a disaggregated TurnBlob `.hchk`).
+    let tmp1 = tempfile::tempdir().unwrap();
+    let db1 = V2Database::open(tmp1.path().join("index.db")).unwrap();
+    let cas1 = LocalCasStore::open(tmp1.path()).unwrap();
+    let clock1 = HlcClock::for_device("mac-heal-1");
+
+    let large_block: String = (0..200)
+        .map(|i| format!("let entry_{i:03}: usize = {i} * 2 + 1;\n"))
+        .collect();
+    let big_turn_content = format!("Code snapshot:\n```rust\n{large_block}```\nEnd.");
+    assert!(big_turn_content.len() > huma_core::TURN_BLOB_THRESHOLD_BYTES);
+
+    let req = IngestRequest {
+        device_id: "mac-heal-1".to_string(),
+        harness: HarnessId::ClaudeCode,
+        conversation_id: Some("conv-missing-pack".to_string()),
+        title: "Self-Healed Session".to_string(),
+        project_identity_override: Some(project),
+        created_at: "2026-12-04T04:00:00Z".to_string(),
+        updated_at: "2026-12-04T04:01:00Z".to_string(),
+        turns: vec![
+            make_turn(0, TurnRole::User, "Please write the table.", "2026-12-04T04:00:00Z"),
+            make_turn(1, TurnRole::Assistant, big_turn_content.clone(), "2026-12-04T04:01:00Z"),
+        ],
+        snapshot_kind: SnapshotKind::HeadLatest,
+        ..Default::default()
+    };
+    let out = ingest_exported_session(&req, &db1, &cas1, &clock1, &dlp, &policy).unwrap();
+
+    // Delete the pending session's `.hpack` file on disk before push_pending (reproducing the
+    // v2.1.1 TOCTOU race that wedged Wave 1 with StorageError::NotFound).
+    let pack_path = cas1.pack_path(out.pack_hash.as_str()).unwrap();
+    assert!(pack_path.is_file());
+    std::fs::remove_file(&pack_path).unwrap();
+    assert!(!pack_path.exists());
+
+    // Push from Device 1: MUST self-heal from SQLite and succeed with 0 errors!
+    let engine1 = ModeASyncEngine::new(Arc::new(ModeACatalog::new(remote.clone())));
+    let push_rep = engine1
+        .push_pending(&db1, &cas1, "origin", &PushOptions::new("mac-heal-1"))
+        .await
+        .expect("push_pending must self-heal missing local .hpack from SQLite");
+    assert!(push_rep.events_pushed >= 3);
+    assert_eq!(push_rep.packs_uploaded, 1);
+    assert!(
+        db1.list_pending_outbox_events("origin", false, 100)
+            .unwrap()
+            .is_empty(),
+        "all pending outbox events must drain cleanly after self-heal"
+    );
+
+    // Device 2: pull from remote and verify 100% of turns (including full rehydrated large block!)
+    let tmp2 = tempfile::tempdir().unwrap();
+    let db2 = V2Database::open(tmp2.path().join("index.db")).unwrap();
+    let cas2 = LocalCasStore::open(tmp2.path()).unwrap();
+    let clock2 = HlcClock::for_device("mac-heal-2");
+    let engine2 = ModeASyncEngine::new(Arc::new(ModeACatalog::new(remote.clone())));
+
+    let pull_rep = engine2
+        .pull_and_apply(&db2, &cas2, &clock2, "origin", HydrationMode::OnDemand)
+        .await
+        .expect("device 2 pull_and_apply must succeed");
+    assert_eq!(pull_rep.turns_indexed, 2);
+
+    let hydrated = hydrate_head_snapshot(&db2, &cas2, out.session_id, &out.head_id).unwrap();
+    assert_eq!(hydrated.turns.len(), 2);
+    assert_eq!(hydrated.turns[0].content, "Please write the table.");
+    assert_eq!(hydrated.turns[1].content, big_turn_content);
+}

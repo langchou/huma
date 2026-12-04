@@ -43,8 +43,9 @@ pub mod packfile;
 pub mod wal;
 
 pub use compact_local::{
-    coalesce_local_storage, coalesce_local_storage_at, LocalCoalesceOptions, LocalCoalesceReport,
-    DEFAULT_KEEP_RECENT_HOURS,
+    coalesce_local_storage, coalesce_local_storage_at, repair_missing_local_packs,
+    LocalCoalesceOptions, LocalCoalesceReport, MissingPackRepairReport, DEFAULT_KEEP_RECENT_HOURS,
+    DEFAULT_MIN_ORPHAN_AGE_SECS,
 };
 pub use disagg::{
     disaggregate_turn_content, extract_turn_blob_hashes, rehydrate_turn_content, DisaggBlobRef,

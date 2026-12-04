@@ -7081,7 +7081,8 @@ async fn compact_local_storage_dry_run_live_and_v210_boot_auto_heal() {
     let home = tmp.path().join("home");
     fs::create_dir_all(&home).unwrap();
     let paths = HumaPaths::from_home(home.join(".huma"));
-    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home))
+        .with_min_orphan_age_secs(0);
     engine
         .init_huma(None, Some("dev-coalesce"), Some("Coalesce Mac"))
         .await
@@ -7297,6 +7298,33 @@ async fn compact_local_storage_dry_run_live_and_v210_boot_auto_heal() {
         surviving_turns.len(),
         2,
         "coalescing MUST NEVER delete any conversation turns"
+    );
+
+    // 5. v2.1.3 boot self-heal STILL runs even when `.coalesced-v211` already exists and rebuilds
+    //    a missing local `.hpack` referenced by a pending `head_advance` outbox event.
+    let pending_pack_path = cas.pack_path(ingested.pack_hash.as_str()).unwrap();
+    assert!(pending_pack_path.is_file());
+    fs::remove_file(&pending_pack_path).expect("simulate missing pending .hpack");
+    assert!(!pending_pack_path.exists());
+
+    let third_boot = engine
+        .run_v210_boot_auto_heal_if_needed()
+        .expect("v2.1.3 boot self-heal after .coalesced-v211 exists");
+    assert!(
+        third_boot.is_none(),
+        "coalesce remains skipped when .coalesced-v211 exists"
+    );
+    let repaired_turns = db.list_turns_for_session(ingested.session_id).unwrap();
+    assert_eq!(repaired_turns.len(), 2);
+    let repaired_pack_hash = repaired_turns[0].pack_hash.as_ref().expect("rebuilt pack_hash");
+    assert!(
+        cas.pack_path(repaired_pack_hash.as_str()).unwrap().is_file(),
+        "rebuilt .hpack must exist on disk after v2.1.3 boot self-heal"
+    );
+    let sync_log_after = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
+    assert!(
+        sync_log_after.contains("[auto-heal v2.1.3] repaired missing local packs:"),
+        "boot auto-heal must log [auto-heal v2.1.3] repair summary to sync.log, got:\n{sync_log_after}"
     );
 }
 

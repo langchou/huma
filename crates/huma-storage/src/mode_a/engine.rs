@@ -241,6 +241,7 @@ impl ModeASyncEngine {
         remote_name: &str,
         opts: &PushOptions,
     ) -> StorageResult<PushReport> {
+        let _ = huma_core::repair_missing_local_packs(db, cas, Some(remote_name))?;
         let fetch_limit = if opts.batch_limit == 0 {
             usize::MAX
         } else {

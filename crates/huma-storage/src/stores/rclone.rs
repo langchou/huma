@@ -17,9 +17,12 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-/// Default timeout for single-object `rclone` operations (`put`, `get`, `exists`, `list_prefix`,
+/// Default timeout for single-object `rclone` operations (`put`, `get`, `exists`,
 /// `delete`, `about`, `verify`).
 pub const RCLONE_SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Default timeout for recursive `rclone lsjson` prefix listings in [`RcloneObjectStore::list_prefix`].
+pub const RCLONE_LIST_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Default timeout for wave batch `rclone copy` uploads in [`RcloneObjectStore::put_many`] (10 min).
 pub const RCLONE_BATCH_COPY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -298,6 +301,7 @@ pub struct RcloneObjectStore {
     remote_name: String,
     remote_path: String,
     single_op_timeout: Duration,
+    list_timeout: Duration,
     batch_copy_timeout: Duration,
     rate_limit_max_attempts: usize,
     rate_limit_backoff: Vec<Duration>,
@@ -333,6 +337,7 @@ impl RcloneObjectStore {
             remote_name,
             remote_path: config.remote_path.trim_matches('/').to_string(),
             single_op_timeout: RCLONE_SINGLE_OP_TIMEOUT,
+            list_timeout: RCLONE_LIST_TIMEOUT,
             batch_copy_timeout: RCLONE_BATCH_COPY_TIMEOUT,
             rate_limit_max_attempts: RCLONE_RATE_LIMIT_MAX_ATTEMPTS,
             rate_limit_backoff: RCLONE_RATE_LIMIT_BACKOFF_DELAYS.to_vec(),
@@ -342,7 +347,14 @@ impl RcloneObjectStore {
     /// Overrides subprocess execution timeouts (useful for tuning or deterministic timeout tests).
     pub fn with_timeouts(mut self, single_op: Duration, batch_copy: Duration) -> Self {
         self.single_op_timeout = single_op;
+        self.list_timeout = single_op;
         self.batch_copy_timeout = batch_copy;
+        self
+    }
+
+    /// Overrides the subprocess timeout dedicated to [`ObjectStore::list_prefix`].
+    pub fn with_list_timeout(mut self, list_timeout: Duration) -> Self {
+        self.list_timeout = list_timeout;
         self
     }
 
@@ -843,19 +855,33 @@ impl ObjectStore for RcloneObjectStore {
 
     async fn list_prefix(&self, prefix: &str) -> StorageResult<Vec<ObjectMeta>> {
         let norm_prefix = normalize_prefix(prefix)?;
-        let base_target = self.target("");
+        let list_dir = if norm_prefix.is_empty() {
+            ""
+        } else if let Some(dir) = norm_prefix.strip_suffix('/') {
+            dir
+        } else if let Some((parent, _)) = norm_prefix.rsplit_once('/') {
+            parent
+        } else {
+            ""
+        };
+        let target = self.target(list_dir);
         let stdout_opt = self
             .retry_on_rate_limit(|| async {
                 let out = self
-                    .run_args(&[
+                    .run_args_with_timeout(
+                        [
+                            "lsjson",
+                            "--recursive",
+                            "--files-only",
+                            "--fast-list",
+                            "--log-level",
+                            "ERROR",
+                            "--",
+                            target.as_str(),
+                        ],
+                        self.list_timeout,
                         "lsjson",
-                        "--recursive",
-                        "--files-only",
-                        "--log-level",
-                        "ERROR",
-                        "--",
-                        &base_target,
-                    ])
+                    )
                     .await?;
                 if out.status.success() {
                     return Ok(Some(out.stdout));
@@ -865,7 +891,7 @@ impl ObjectStore for RcloneObjectStore {
                     return Ok(None);
                 }
                 Err(classify_rclone_error(
-                    &format!("rclone lsjson '{base_target}' failed"),
+                    &format!("rclone lsjson '{target}' failed"),
                     &stderr,
                 ))
             })
@@ -880,7 +906,14 @@ impl ObjectStore for RcloneObjectStore {
             .into_iter()
             .filter(|e| !e.is_dir)
             .filter_map(|e| {
-                let key = e.path.trim_matches('/').to_string();
+                let rel = e.path.trim_matches('/');
+                let key = if list_dir.is_empty() {
+                    rel.to_string()
+                } else if rel.is_empty() {
+                    list_dir.to_string()
+                } else {
+                    format!("{list_dir}/{rel}")
+                };
                 if key.starts_with(&norm_prefix) {
                     Some(ObjectMeta {
                         key,
@@ -1026,7 +1059,7 @@ mod tests {
                 "rcat --log-level ERROR -- myremote:vault/v2/test.txt",
                 "cat --log-level ERROR -- myremote:vault/v2/test.txt",
                 "lsjson --stat --log-level ERROR -- myremote:vault/v2/test.txt",
-                "lsjson --recursive --files-only --log-level ERROR -- myremote:vault",
+                "lsjson --recursive --files-only --fast-list --log-level ERROR -- myremote:vault/v2",
                 "deletefile --log-level ERROR -- myremote:vault/v2/test.txt",
                 "about --json --log-level ERROR -- myremote:",
             ]
@@ -1417,6 +1450,108 @@ exit 0
         assert_eq!(
             lines[1],
             "rcat --log-level ERROR -- huma-gdrive:HumaSync/v2/tiny.txt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_prefix_targets_narrow_subdir_with_fast_list_reconstructs_keys_and_handles_missing_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-rclone-list");
+        let log_file = dir.path().join("list_args.log");
+
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{log}'
+target=""
+for arg in "$@"; do
+  target="$arg"
+done
+case "$target" in
+  "huma-gdrive:HumaSync/v2/writers")
+    printf '%s' '[{{"Path":"dev-mac/0001.hwal","Size":128,"ModTime":"2026-12-04T08:00:00Z","IsDir":false}},{{"Path":"dev-win/cursor.json","Size":64,"ModTime":"2026-12-04T08:01:00Z","IsDir":false}},{{"Path":"other-host/0001.hwal","Size":96,"ModTime":"2026-12-04T08:02:00Z","IsDir":false}},{{"Path":"dev-mac","Size":-1,"IsDir":true}}]'
+    exit 0
+    ;;
+  "huma-gdrive:HumaSync/v2/epochs")
+    echo "2026/12/04 08:00:00 ERROR : : error listing: directory not found" >&2
+    exit 3
+    ;;
+  "huma-gdrive:HumaSync")
+    printf '%s' '[{{"Path":"v2/manifest.json","Size":42,"IsDir":false}},{{"Path":"v2/writers/dev-mac/0001.hwal","Size":128,"IsDir":false}}]'
+    exit 0
+    ;;
+  *)
+    echo "ERROR : unexpected lsjson target: $target" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log_file.display()
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let store = RcloneObjectStore::new(RcloneConfig {
+            remote_name: "huma-gdrive".to_string(),
+            remote_path: "HumaSync".to_string(),
+            rclone_bin: Some(fake_bin.to_string_lossy().into_owned()),
+        })
+        .unwrap();
+
+        // 1. Trailing-slash subdir prefix targets `v2/writers` with `--fast-list` & reconstructs full keys
+        let writers = store.list_prefix("v2/writers/").await.unwrap();
+        let writer_keys: Vec<&str> = writers.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            writer_keys,
+            vec![
+                "v2/writers/dev-mac/0001.hwal",
+                "v2/writers/dev-win/cursor.json",
+                "v2/writers/other-host/0001.hwal",
+            ]
+        );
+        assert_eq!(writers[0].size_bytes, 128);
+
+        // 2. Partial-name prefix targets parent dir `v2/writers` and filters strictly to `dev-*`
+        let dev_only = store.list_prefix("v2/writers/dev-").await.unwrap();
+        let dev_keys: Vec<&str> = dev_only.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            dev_keys,
+            vec![
+                "v2/writers/dev-mac/0001.hwal",
+                "v2/writers/dev-win/cursor.json",
+            ]
+        );
+
+        // 3. Missing directory (rclone exit code 3) maps cleanly to Ok(vec![])
+        let epochs = store.list_prefix("v2/epochs/").await.unwrap();
+        assert!(epochs.is_empty());
+
+        // 4. Empty prefix targets remote root `huma-gdrive:HumaSync`
+        let root_items = store.list_prefix("").await.unwrap();
+        let root_keys: Vec<&str> = root_items.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(
+            root_keys,
+            vec!["v2/manifest.json", "v2/writers/dev-mac/0001.hwal"]
+        );
+
+        let lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "lsjson --recursive --files-only --fast-list --log-level ERROR -- huma-gdrive:HumaSync/v2/writers",
+                "lsjson --recursive --files-only --fast-list --log-level ERROR -- huma-gdrive:HumaSync/v2/writers",
+                "lsjson --recursive --files-only --fast-list --log-level ERROR -- huma-gdrive:HumaSync/v2/epochs",
+                "lsjson --recursive --files-only --fast-list --log-level ERROR -- huma-gdrive:HumaSync",
+            ]
         );
     }
 }

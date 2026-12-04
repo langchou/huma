@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -90,6 +90,11 @@ pub struct V2Engine {
     cas_slot: Mutex<Option<Arc<LocalCasStore>>>,
     clock_slot: Mutex<Option<Arc<HlcClock>>>,
     dlp_scanner: Arc<DefaultDlpScanner>,
+    /// Coordinates concurrent CAS writers (shared `read` lock) with exclusive local maintenance
+    /// (`write` lock in `compact_local_storage` & boot auto-heal) so orphan pruning never races
+    /// with active session ingestion/forking/checkpointing.
+    maintenance_lock: RwLock<()>,
+    min_orphan_age_secs: u64,
 }
 
 impl V2Engine {
@@ -101,6 +106,8 @@ impl V2Engine {
             cas_slot: Mutex::new(None),
             clock_slot: Mutex::new(None),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
+            maintenance_lock: RwLock::new(()),
+            min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
         }
     }
 
@@ -112,7 +119,15 @@ impl V2Engine {
             cas_slot: Mutex::new(None),
             clock_slot: Mutex::new(None),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
+            maintenance_lock: RwLock::new(()),
+            min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_min_orphan_age_secs(mut self, secs: u64) -> Self {
+        self.min_orphan_age_secs = secs;
+        self
     }
 
     pub fn paths(&self) -> &HumaPaths {
@@ -1088,15 +1103,21 @@ impl V2Engine {
             }
 
             let ingest_req = exported_session_to_ingest_request(&exported, &bridge_opts);
-            let outcome = ingest_exported_session(
-                &ingest_req,
-                &db,
-                cas.as_ref(),
-                &clock,
-                self.dlp_scanner.as_ref(),
-                &dlp_policy,
-            )
-            .map_err(map_core_err)?;
+            let outcome = {
+                let _ingest_guard = self
+                    .maintenance_lock
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                ingest_exported_session(
+                    &ingest_req,
+                    &db,
+                    cas.as_ref(),
+                    &clock,
+                    self.dlp_scanner.as_ref(),
+                    &dlp_policy,
+                )
+                .map_err(map_core_err)?
+            };
 
             if outcome.created_new_session {
                 summary.created += 1;
@@ -1531,6 +1552,10 @@ impl V2Engine {
             mark_sources_synthesized: false,
         };
 
+        let _ingest_guard = self
+            .maintenance_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let outcome = core_synthesize_heads(
             &req,
             &db,
@@ -2322,6 +2347,10 @@ impl V2Engine {
             Some(sha)
         } else {
             // If no live session was matched, create a checkpoint snapshot on the latest tracked head
+            let _ingest_guard = self
+                .maintenance_lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             let (db, cas, clock) = self.open_store()?;
             create_checkpoint_on_latest_head(&db, cas.as_ref(), &clock, &cp_name, project_fingerprint, session_slug)?
         };
@@ -2363,6 +2392,10 @@ impl V2Engine {
                 .or_else(|| pick_primary_head(&heads));
 
             if let Some(src) = source_head {
+                let _ingest_guard = self
+                    .maintenance_lock
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 let outcome = create_explicit_fork(
                     &ExplicitForkRequest {
                         session_id: first.session.session_id,
@@ -2535,6 +2568,10 @@ impl V2Engine {
             ..Default::default()
         };
 
+        let _ingest_guard = self
+            .maintenance_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let report = migrate_v1_repo(
             &self.paths.home,
             &self.paths.v2_home,
@@ -2632,63 +2669,98 @@ impl V2Engine {
         keep_recent_hours: u64,
         prune_orphan_cas: bool,
     ) -> IpcResult<LocalCoalesceResult> {
+        let _maint_guard = self
+            .maintenance_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let (db, cas, _clock) = self.open_store()?;
         let opts = huma_core::LocalCoalesceOptions {
             dry_run,
             keep_recent_hours,
             prune_orphan_cas,
+            min_orphan_age_secs: self.min_orphan_age_secs,
         };
         let report = huma_core::coalesce_local_storage(&db, &cas, &opts).map_err(map_core_err)?;
         Ok(LocalCoalesceResult::from(report))
     }
 
-    /// One-time safe v2.1.1 boot auto-heal guarded by `~/.huma/v2/.coalesced-v211`.
+    /// One-time safe v2.1.1 boot auto-heal guarded by `~/.huma/v2/.coalesced-v211`, followed by
+    /// v2.1.3 lossless missing-pack self-heal whenever `~/.huma/v2/index.db` exists.
     ///
     /// If `~/.huma/v2/index.db` already exists and the v2.1.1 marker file has not been written yet
     /// (including users upgrading from v2.1.0 whose `.coalesced-v210` ran prior to dead-pack
-    /// outbox pruning), runs `coalesce_local_storage({ dry_run: false, keep_recent_hours: 24, prune_orphan_cas: true })`,
-    /// logs reclaimed stats to `sync.log`, and atomically writes `.coalesced-v211` so subsequent launches skip it.
+    /// outbox pruning), runs `coalesce_local_storage`, logs reclaimed stats to `sync.log`, and
+    /// atomically writes `.coalesced-v211` so subsequent launches skip coalescing.
+    /// Even when `.coalesced-v211` already exists, runs [`huma_core::repair_missing_local_packs`]
+    /// under the exclusive maintenance lock to self-heal any missing pending `.hpack` from SQLite.
     pub fn run_v210_boot_auto_heal_if_needed(&self) -> IpcResult<Option<LocalCoalesceResult>> {
-        let marker_path = self.paths.v2_home.join(".coalesced-v211");
-        if !self.paths.v2_db_path.is_file() || marker_path.exists() {
+        if !self.paths.v2_db_path.is_file() {
             return Ok(None);
         }
 
+        let _maint_guard = self
+            .maintenance_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let (db, cas, _clock) = self.open_store_inner(true)?;
-        let opts = huma_core::LocalCoalesceOptions {
-            dry_run: false,
-            keep_recent_hours: huma_core::DEFAULT_KEEP_RECENT_HOURS,
-            prune_orphan_cas: true,
+
+        let marker_path = self.paths.v2_home.join(".coalesced-v211");
+        let coalesce_result = if !marker_path.exists() {
+            let opts = huma_core::LocalCoalesceOptions {
+                dry_run: false,
+                keep_recent_hours: huma_core::DEFAULT_KEEP_RECENT_HOURS,
+                prune_orphan_cas: true,
+                min_orphan_age_secs: self.min_orphan_age_secs,
+            };
+            let report =
+                huma_core::coalesce_local_storage(&db, &cas, &opts).map_err(map_core_err)?;
+            let result = LocalCoalesceResult::from(report);
+
+            crate::sync_service::append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!(
+                    "[auto-heal v2.1.1] coalesced local storage: snapshots_removed={} (identical={}), outbox_pruned={}, orphan_packs={}, orphan_chunks={}, bytes_reclaimed={}",
+                    result.snapshots_removed,
+                    result.identical_snapshots_removed,
+                    result.outbox_events_pruned,
+                    result.orphan_packs_removed,
+                    result.orphan_chunks_removed,
+                    result.bytes_reclaimed,
+                ),
+            );
+
+            let marker_doc = json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "coalescedAt": now_iso_string(),
+                "snapshotsRemoved": result.snapshots_removed,
+                "identicalSnapshotsRemoved": result.identical_snapshots_removed,
+                "outboxEventsPruned": result.outbox_events_pruned,
+                "orphanPacksRemoved": result.orphan_packs_removed,
+                "orphanChunksRemoved": result.orphan_chunks_removed,
+                "bytesReclaimed": result.bytes_reclaimed,
+            });
+            write_json_atomic(&marker_path, &marker_doc, 0o644)?;
+            Some(result)
+        } else {
+            None
         };
-        let report = huma_core::coalesce_local_storage(&db, &cas, &opts).map_err(map_core_err)?;
-        let result = LocalCoalesceResult::from(report);
 
-        crate::sync_service::append_sync_log(
-            &self.paths.v2_sync_log_path,
-            &format!(
-                "[auto-heal v2.1.1] coalesced local storage: snapshots_removed={} (identical={}), outbox_pruned={}, orphan_packs={}, orphan_chunks={}, bytes_reclaimed={}",
-                result.snapshots_removed,
-                result.identical_snapshots_removed,
-                result.outbox_events_pruned,
-                result.orphan_packs_removed,
-                result.orphan_chunks_removed,
-                result.bytes_reclaimed,
-            ),
-        );
+        let repair =
+            huma_core::repair_missing_local_packs(&db, &cas, None).map_err(map_core_err)?;
+        if repair.packs_rebuilt > 0 || repair.dangling_outbox_pruned > 0 {
+            crate::sync_service::append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!(
+                    "[auto-heal v2.1.3] repaired missing local packs: packs_rebuilt={}, turns_preserved={}, turn_blob_chunks_restored={}, dangling_outbox_pruned={}",
+                    repair.packs_rebuilt,
+                    repair.turns_preserved,
+                    repair.turn_blob_chunks_restored,
+                    repair.dangling_outbox_pruned,
+                ),
+            );
+        }
 
-        let marker_doc = json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "coalescedAt": now_iso_string(),
-            "snapshotsRemoved": result.snapshots_removed,
-            "identicalSnapshotsRemoved": result.identical_snapshots_removed,
-            "outboxEventsPruned": result.outbox_events_pruned,
-            "orphanPacksRemoved": result.orphan_packs_removed,
-            "orphanChunksRemoved": result.orphan_chunks_removed,
-            "bytesReclaimed": result.bytes_reclaimed,
-        });
-        write_json_atomic(&marker_path, &marker_doc, 0o644)?;
-
-        Ok(Some(result))
+        Ok(coalesce_result)
     }
 
     /// Aggregates dense local-time daily activity across SQLite `turns` + `sessions` for the

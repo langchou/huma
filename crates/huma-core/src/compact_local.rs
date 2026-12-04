@@ -10,24 +10,30 @@
 //! - Every `.hchk` chunk referenced by surviving `snapshot_artifacts`, pending `outbox_events`,
 //!   or disaggregated `<<HUMA_BLOB:...>>` tokens inside surviving `.hpack` batches
 
-use crate::cas::LocalCasStore;
-use crate::db::V2Database;
+use crate::cas::{pack_entry_for_snapshot, pack_entry_for_turn, LocalCasStore};
+use crate::db::{LocalChunkRecord, V2Database};
 use crate::disagg::extract_turn_blob_hashes;
 use crate::error::CoreResult;
 use crate::ids::ContentHash;
 use crate::ingest::{canonical_artifact_signatures, ArtifactSignature};
 use crate::model::{ArtifactEntry, HwalEventPayload, SnapshotKind, TurnObject};
-use crate::traits::{CasStore, PackEntryKind};
+use crate::traits::{CasStore, PackEntry, PackEntryKind};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration as StdDuration, SystemTime};
 
 /// Default retention window (in hours) for non-duplicate linear-chain intermediate snapshots.
 pub const DEFAULT_KEEP_RECENT_HOURS: u64 = 24;
+
+/// Default minimum age (in seconds) an unreferenced `.hpack` / `.hchk` CAS file must reach before
+/// local coalescing will consider it an orphan and delete it (prevents deleting files written by
+/// concurrent ingestion or sync activity).
+pub const DEFAULT_MIN_ORPHAN_AGE_SECS: u64 = 120;
 
 const fn default_keep_recent_hours() -> u64 {
     DEFAULT_KEEP_RECENT_HOURS
@@ -52,6 +58,11 @@ pub struct LocalCoalesceOptions {
     /// `snapshots`, `turns`, `snapshot_artifacts`, and pending `outbox_events`.
     #[serde(default = "default_prune_orphan_cas")]
     pub prune_orphan_cas: bool,
+    /// Minimum age (in seconds) an unreferenced CAS file must have before orphan pruning may
+    /// delete it (default `0` for deterministic unit tests; production callers pass
+    /// [`DEFAULT_MIN_ORPHAN_AGE_SECS`]).
+    #[serde(default)]
+    pub min_orphan_age_secs: u64,
 }
 
 impl Default for LocalCoalesceOptions {
@@ -60,8 +71,19 @@ impl Default for LocalCoalesceOptions {
             dry_run: false,
             keep_recent_hours: DEFAULT_KEEP_RECENT_HOURS,
             prune_orphan_cas: true,
+            min_orphan_age_secs: 0,
         }
     }
+}
+
+/// Summary returned by [`repair_missing_local_packs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingPackRepairReport {
+    pub packs_rebuilt: u64,
+    pub turns_preserved: u64,
+    pub turn_blob_chunks_restored: u64,
+    pub dangling_outbox_pruned: u64,
 }
 
 /// Summary returned by [`coalesce_local_storage`] (matches desktop IPC `LocalCoalesceResult`).
@@ -126,6 +148,10 @@ pub fn coalesce_local_storage_at(
     opts: &LocalCoalesceOptions,
     now: DateTime<Utc>,
 ) -> CoreResult<LocalCoalesceReport> {
+    // Capture wall-clock start BEFORE Step 1 so any CAS file created concurrently while
+    // coalescing runs is never eligible for orphan deletion.
+    let coalesce_started_wall = SystemTime::now();
+
     // 1. Read snapshot DAG, head pointers, turn pack references, and outbox rows.
     let (snaps, head_snapshots, turn_pack_hashes, outbox_rows) = db.with_raw_connection(|conn| {
         let mut head_snaps = HashSet::new();
@@ -619,6 +645,101 @@ pub fn coalesce_local_storage_at(
             }
         }
 
+        // Fresh SQLite query AFTER Step 4 commits: union ALL currently referenced pack_hash
+        // values from turns, surviving snapshots, and surviving outbox_events (both pack_hash
+        // column and HeadAdvance payload) plus ALL chunk_hash values from surviving
+        // snapshot_artifacts and outbox_events so concurrently written objects are NEVER pruned.
+        let (live_packs, live_chunks) = db.with_raw_connection(|conn| {
+            let mut packs: HashSet<String> = HashSet::new();
+            let mut chunks: HashSet<String> = HashSet::new();
+
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT pack_hash FROM turns WHERE pack_hash IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    packs.insert(r?);
+                }
+            }
+
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT snapshot_hash, pack_hash FROM snapshots WHERE pack_hash IS NOT NULL",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    let (snap_hash, ph) = r?;
+                    if !removed.contains(&snap_hash) {
+                        packs.insert(ph);
+                    }
+                }
+            }
+
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT snapshot_hash, chunk_hashes_json FROM snapshot_artifacts",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for r in rows {
+                    let (snap_hash, chunks_json) = r?;
+                    if removed.contains(&snap_hash) {
+                        continue;
+                    }
+                    if let Ok(chunk_list) = serde_json::from_str::<Vec<ContentHash>>(&chunks_json) {
+                        for ch in chunk_list {
+                            chunks.insert(ch.as_str().to_string());
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT event_id, event_type, pack_hash, payload_json FROM outbox_events",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
+                for r in rows {
+                    let (ev_id, ev_type, ph_opt, payload_json) = r?;
+                    if pruned_outbox_ids.contains(&ev_id) {
+                        continue;
+                    }
+                    if let Some(ph) = ph_opt {
+                        packs.insert(ph);
+                    }
+                    if ev_type == "head_advance" {
+                        if let Ok(HwalEventPayload::HeadAdvance {
+                            pack_hash,
+                            required_chunks,
+                            turn_blob_chunks,
+                            ..
+                        }) = serde_json::from_str::<HwalEventPayload>(&payload_json)
+                        {
+                            packs.insert(pack_hash.as_str().to_string());
+                            for ch in required_chunks.iter().chain(turn_blob_chunks.iter()) {
+                                chunks.insert(ch.as_str().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok((packs, chunks))
+        })?;
+        referenced_packs.extend(live_packs);
+        referenced_chunks.extend(live_chunks);
+
         // Also protect any TurnBlob chunks referenced via `<<HUMA_BLOB:...>>` inside surviving packs.
         for pack_hash in &referenced_packs {
             if let Ok(Some(entries)) = cas.read_pack(pack_hash) {
@@ -634,14 +755,26 @@ pub fn coalesce_local_storage_at(
             }
         }
 
+        let grace_cutoff = if opts.min_orphan_age_secs > 0 {
+            SystemTime::now().checked_sub(StdDuration::from_secs(opts.min_orphan_age_secs))
+        } else {
+            None
+        };
+        let is_protected_by_mtime = |mtime: Option<SystemTime>| -> bool {
+            if mtime.is_some_and(|m| m > coalesce_started_wall) {
+                return true;
+            }
+            grace_cutoff.is_some_and(|cutoff| mtime.is_none_or(|m| m > cutoff))
+        };
+
         // Scan packs directory
         let packs_root = cas.root_dir().join("objects").join("packs");
-        for (hash, path, file_len) in scan_cas_files(&packs_root, "hpack")? {
-            if !referenced_packs.contains(&hash) {
+        for entry in scan_cas_files(&packs_root, "hpack")? {
+            if !referenced_packs.contains(&entry.hash) && !is_protected_by_mtime(entry.mtime) {
                 orphan_packs_removed += 1;
-                bytes_reclaimed = bytes_reclaimed.saturating_add(file_len);
+                bytes_reclaimed = bytes_reclaimed.saturating_add(entry.len);
                 if !opts.dry_run {
-                    let _ = fs::remove_file(&path);
+                    let _ = fs::remove_file(&entry.path);
                 }
             }
         }
@@ -649,12 +782,12 @@ pub fn coalesce_local_storage_at(
         // Scan chunks directory
         let chunks_root = cas.root_dir().join("objects").join("chunks");
         let mut deleted_chunk_hashes: Vec<String> = Vec::new();
-        for (hash, path, file_len) in scan_cas_files(&chunks_root, "hchk")? {
-            if !referenced_chunks.contains(&hash) {
+        for entry in scan_cas_files(&chunks_root, "hchk")? {
+            if !referenced_chunks.contains(&entry.hash) && !is_protected_by_mtime(entry.mtime) {
                 orphan_chunks_removed += 1;
-                bytes_reclaimed = bytes_reclaimed.saturating_add(file_len);
-                if !opts.dry_run && fs::remove_file(&path).is_ok() {
-                    deleted_chunk_hashes.push(hash);
+                bytes_reclaimed = bytes_reclaimed.saturating_add(entry.len);
+                if !opts.dry_run && fs::remove_file(&entry.path).is_ok() {
+                    deleted_chunk_hashes.push(entry.hash);
                 }
             }
         }
@@ -683,11 +816,15 @@ pub fn coalesce_local_storage_at(
     })
 }
 
+struct CasDiskEntry {
+    hash: String,
+    path: PathBuf,
+    len: u64,
+    mtime: Option<SystemTime>,
+}
+
 /// Scans `<cas_dir>/<prefix2>/<64hex>.<ext>` ignoring temporary files or unexpected entries.
-fn scan_cas_files(
-    base_dir: &Path,
-    expected_ext: &str,
-) -> CoreResult<Vec<(String, std::path::PathBuf, u64)>> {
+fn scan_cas_files(base_dir: &Path, expected_ext: &str) -> CoreResult<Vec<CasDiskEntry>> {
     let mut found = Vec::new();
     let Ok(buckets) = fs::read_dir(base_dir) else {
         return Ok(found);
@@ -718,16 +855,203 @@ fn scan_cas_files(
             if ContentHash::parse(stem).is_err() {
                 continue;
             }
-            found.push((stem.to_string(), path, meta.len()));
+            found.push(CasDiskEntry {
+                hash: stem.to_string(),
+                path,
+                len: meta.len(),
+                mtime: meta.modified().ok(),
+            });
         }
     }
     Ok(found)
 }
 
+fn merge_turn_blob_chunks(
+    turn_blob_chunks: &mut Vec<ContentHash>,
+    required_chunks: &mut Vec<ContentHash>,
+    rebuilt_turn_blobs: &BTreeSet<ContentHash>,
+) {
+    if rebuilt_turn_blobs.is_empty() {
+        return;
+    }
+    let mut merged_turn_blobs: BTreeSet<ContentHash> = turn_blob_chunks.iter().cloned().collect();
+    merged_turn_blobs.extend(rebuilt_turn_blobs.iter().cloned());
+    *turn_blob_chunks = merged_turn_blobs.into_iter().collect();
+
+    let mut merged_required: BTreeSet<ContentHash> = required_chunks.iter().cloned().collect();
+    merged_required.extend(rebuilt_turn_blobs.iter().cloned());
+    *required_chunks = merged_required.into_iter().collect();
+}
+
+/// Losslessly rebuilds missing local `.hpack` files (and any disaggregated `TurnBlob` `.hchk`
+/// chunks) referenced by pending `head_advance` outbox events using SQLite `turns` + `snapshots`,
+/// and prunes unrecoverable 0-turn / 0-snapshot dangling outbox rows.
+pub fn repair_missing_local_packs(
+    db: &V2Database,
+    cas: &LocalCasStore,
+    remote_name: Option<&str>,
+) -> CoreResult<MissingPackRepairReport> {
+    let candidates: Vec<(String, String, String)> = db.with_raw_connection(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT event_id, payload_json, uploaded_mask
+             FROM outbox_events
+             WHERE event_type = 'head_advance'
+             ORDER BY hlc ASC, event_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    })?;
+
+    let mut report = MissingPackRepairReport::default();
+    let mut rebuilt_map: HashMap<ContentHash, (ContentHash, BTreeSet<ContentHash>)> =
+        HashMap::new();
+    let now_iso = Utc::now().to_rfc3339();
+
+    for (event_id, payload_json, mask_json) in candidates {
+        let mask: BTreeMap<String, String> =
+            serde_json::from_str(&mask_json).unwrap_or_default();
+        if let Some(rn) = remote_name {
+            if mask.contains_key(rn) {
+                continue;
+            }
+        } else if !mask.is_empty() {
+            continue;
+        }
+
+        let Ok(mut payload) = serde_json::from_str::<HwalEventPayload>(&payload_json) else {
+            continue;
+        };
+        let HwalEventPayload::HeadAdvance {
+            session_id,
+            snapshot_hash,
+            pack_hash,
+            required_chunks,
+            turn_blob_chunks,
+            ..
+        } = &mut payload
+        else {
+            continue;
+        };
+
+        let old_pack_hash = pack_hash.clone();
+        if let Some(rn) = remote_name {
+            if db.has_remote_object(rn, "pack", old_pack_hash.as_str())? {
+                continue;
+            }
+        }
+
+        if let Some((rebuilt_pack_hash, rebuilt_turn_blobs)) = rebuilt_map.get(&old_pack_hash) {
+            *pack_hash = rebuilt_pack_hash.clone();
+            merge_turn_blob_chunks(turn_blob_chunks, required_chunks, rebuilt_turn_blobs);
+            let updated_payload_json = serde_json::to_string(&payload)?;
+            db.with_immediate_tx(|tx| {
+                tx.raw_conn().execute(
+                    "UPDATE outbox_events SET pack_hash = ?2, payload_json = ?3 WHERE event_id = ?1",
+                    params![event_id, rebuilt_pack_hash.as_str(), updated_payload_json],
+                )?;
+                Ok(())
+            })?;
+            continue;
+        }
+
+        if cas.pack_path(old_pack_hash.as_str())?.is_file() {
+            continue;
+        }
+
+        let turns_for_pack: Vec<TurnObject> = db
+            .list_turns_for_session(*session_id)?
+            .into_iter()
+            .filter(|t| t.pack_hash.as_ref() == Some(&old_pack_hash))
+            .collect();
+        let snap_opt = db.get_snapshot(snapshot_hash)?;
+
+        if turns_for_pack.is_empty() && snap_opt.is_none() {
+            db.with_immediate_tx(|tx| {
+                tx.raw_conn().execute(
+                    "DELETE FROM outbox_events WHERE event_id = ?1",
+                    params![event_id],
+                )?;
+                Ok(())
+            })?;
+            report.dangling_outbox_pruned += 1;
+            continue;
+        }
+
+        let mut pack_entries: Vec<PackEntry> =
+            Vec::with_capacity(turns_for_pack.len() + usize::from(snap_opt.is_some()));
+        let mut rebuilt_turn_blobs: BTreeSet<ContentHash> = BTreeSet::new();
+        let mut chunk_records: Vec<LocalChunkRecord> = Vec::new();
+
+        for turn in &turns_for_pack {
+            let mut wire_turn = turn.clone();
+            wire_turn.pack_hash = None;
+            let disagg =
+                crate::disagg::disaggregate_turn_content(&wire_turn.content, cas, &now_iso)?;
+            if disagg.blobs_extracted > 0 {
+                for ch in disagg.turn_blob_chunks {
+                    rebuilt_turn_blobs.insert(ch);
+                }
+                chunk_records.extend(disagg.chunk_records);
+                wire_turn.content = disagg.wire_text;
+            }
+            pack_entries.push(pack_entry_for_turn(&wire_turn)?);
+        }
+
+        if let Some(mut snap) = snap_opt {
+            snap.pack_hash = None;
+            pack_entries.push(pack_entry_for_snapshot(&snap)?);
+        }
+
+        let receipt = cas.write_pack(&pack_entries)?;
+        let new_pack_hash = receipt.pack_hash;
+
+        *pack_hash = new_pack_hash.clone();
+        merge_turn_blob_chunks(turn_blob_chunks, required_chunks, &rebuilt_turn_blobs);
+        let updated_payload_json = serde_json::to_string(&payload)?;
+
+        db.with_immediate_tx(|tx| {
+            for chunk_rec in &chunk_records {
+                tx.upsert_local_chunk(chunk_rec)?;
+            }
+            if new_pack_hash != old_pack_hash {
+                tx.raw_conn().execute(
+                    "UPDATE turns SET pack_hash = ?2 WHERE pack_hash = ?1",
+                    params![old_pack_hash.as_str(), new_pack_hash.as_str()],
+                )?;
+                tx.raw_conn().execute(
+                    "UPDATE snapshots SET pack_hash = ?2 WHERE pack_hash = ?1",
+                    params![old_pack_hash.as_str(), new_pack_hash.as_str()],
+                )?;
+            }
+            tx.raw_conn().execute(
+                "UPDATE outbox_events SET pack_hash = ?2, payload_json = ?3 WHERE event_id = ?1",
+                params![event_id, new_pack_hash.as_str(), updated_payload_json],
+            )?;
+            Ok(())
+        })?;
+
+        report.packs_rebuilt += 1;
+        report.turns_preserved += turns_for_pack.len() as u64;
+        report.turn_blob_chunks_restored += rebuilt_turn_blobs.len() as u64;
+        rebuilt_map.insert(old_pack_hash, (new_pack_hash, rebuilt_turn_blobs));
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cas::pack_entry_for_snapshot;
     use crate::dlp::DefaultDlpScanner;
     use crate::hash::{hash_snapshot, SnapshotHashInput};
     use crate::hlc::HlcClock;
@@ -1029,6 +1353,7 @@ mod tests {
                 dry_run: true,
                 keep_recent_hours: 24,
                 prune_orphan_cas: true,
+                min_orphan_age_secs: 0,
             },
             now,
         )
@@ -1059,6 +1384,7 @@ mod tests {
                 dry_run: false,
                 keep_recent_hours: 24,
                 prune_orphan_cas: true,
+                min_orphan_age_secs: 0,
             },
             now,
         )
@@ -1292,6 +1618,7 @@ mod tests {
                 dry_run: true,
                 keep_recent_hours: 24,
                 prune_orphan_cas: true,
+                min_orphan_age_secs: 0,
             },
             now,
         )
@@ -1317,6 +1644,7 @@ mod tests {
                 dry_run: false,
                 keep_recent_hours: 24,
                 prune_orphan_cas: true,
+                min_orphan_age_secs: 0,
             },
             now,
         )
@@ -1355,5 +1683,267 @@ mod tests {
         .unwrap();
         assert_eq!(second.outbox_events_pruned, 0);
         assert_eq!(second.orphan_packs_removed, 0);
+    }
+
+    #[test]
+    fn repair_missing_local_packs_rebuilds_deleted_pack_and_turn_blobs_losslessly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+        let clock = HlcClock::for_device("mac-repair");
+        let dlp = DefaultDlpScanner::new();
+        let policy = DlpPolicy::enterprise_default();
+        let proj = test_project();
+        let ts = "2026-12-04T11:00:00Z";
+
+        // Build a large fenced code block (>= 4 KiB) so semantic turn disaggregation extracts a TurnBlob `.hchk`.
+        let large_code_body: String = (0..220)
+            .map(|i| format!("pub fn generated_step_{i:03}(x: u64) -> u64 {{ x.wrapping_add({i}) }}\n"))
+            .collect();
+        let large_turn_text = format!(
+            "Here is the full implementation:\n```rust\n{large_code_body}```\nAll invariants verified."
+        );
+        assert!(large_turn_text.len() > crate::disagg::TURN_BLOB_THRESHOLD_BYTES);
+
+        let out = ingest_exported_session(
+            &IngestRequest {
+                device_id: "mac-repair".to_string(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some("conv-repair".to_string()),
+                title: "Missing Pack Self-Heal".to_string(),
+                project_identity_override: Some(proj),
+                created_at: ts.to_string(),
+                updated_at: ts.to_string(),
+                turns: vec![
+                    make_turn(0, "Please implement the module.", ts),
+                    make_turn(1, &large_turn_text, ts),
+                ],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            &cas,
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        let original_pack_hash = out.pack_hash.clone();
+        let pack_path = cas.pack_path(original_pack_hash.as_str()).unwrap();
+        assert!(pack_path.is_file());
+
+        // Find the disaggregated TurnBlob chunk hash(es) referenced by the pending HeadAdvance row.
+        let pending_before = db.list_pending_outbox_events("origin", false, 100).unwrap();
+        let head_ev_before = pending_before
+            .iter()
+            .find(|ev| ev.event_type == "head_advance")
+            .expect("pending head_advance exists");
+        let orig_turn_blobs = match serde_json::from_str::<HwalEventPayload>(&head_ev_before.payload_json).unwrap() {
+            HwalEventPayload::HeadAdvance { turn_blob_chunks, .. } => turn_blob_chunks,
+            other => panic!("unexpected payload: {other:?}"),
+        };
+        assert!(
+            !orig_turn_blobs.is_empty(),
+            "large code turn should have disaggregated TurnBlob chunk(s)"
+        );
+
+        // Simulate v2.1.1 TOCTOU race deleting BOTH the `.hpack` AND its disaggregated `.hchk` chunk(s)!
+        fs::remove_file(&pack_path).unwrap();
+        for ch in &orig_turn_blobs {
+            let chunk_path = cas.chunk_path(ch.as_str()).unwrap();
+            assert!(chunk_path.is_file());
+            fs::remove_file(&chunk_path).unwrap();
+        }
+        assert!(!cas.has_pack(original_pack_hash.as_str()));
+        for ch in &orig_turn_blobs {
+            assert!(!cas.has_chunk(ch.as_str()));
+        }
+
+        // Run lossless self-heal!
+        let report = repair_missing_local_packs(&db, &cas, Some("origin")).unwrap();
+        assert_eq!(report.packs_rebuilt, 1);
+        assert_eq!(report.turns_preserved, 2);
+        assert_eq!(report.turn_blob_chunks_restored, orig_turn_blobs.len() as u64);
+        assert_eq!(report.dangling_outbox_pruned, 0);
+
+        // Verify updated outbox row, turns, snapshots, and CAS files are 100% healthy & lossless!
+        let pending_after = db.list_pending_outbox_events("origin", false, 100).unwrap();
+        let head_ev_after = pending_after
+            .iter()
+            .find(|ev| ev.event_type == "head_advance")
+            .expect("repaired head_advance exists");
+        let (rebuilt_pack_hash, rebuilt_turn_blobs, rebuilt_required) =
+            match serde_json::from_str::<HwalEventPayload>(&head_ev_after.payload_json).unwrap() {
+                HwalEventPayload::HeadAdvance {
+                    pack_hash,
+                    turn_blob_chunks,
+                    required_chunks,
+                    ..
+                } => (pack_hash, turn_blob_chunks, required_chunks),
+                other => panic!("unexpected payload: {other:?}"),
+            };
+
+        assert_eq!(
+            head_ev_after.pack_hash.as_ref(),
+            Some(&rebuilt_pack_hash),
+            "outbox_events.pack_hash column must match updated HeadAdvance payload"
+        );
+        assert!(cas.has_pack(rebuilt_pack_hash.as_str()));
+        for ch in &rebuilt_turn_blobs {
+            assert!(cas.has_chunk(ch.as_str()), "TurnBlob chunk must be restored on disk");
+            assert!(rebuilt_required.contains(ch));
+        }
+
+        // Verify turns & snapshot rows point to `rebuilt_pack_hash`
+        let turns = db.list_turns_for_session(out.session_id).unwrap();
+        assert_eq!(turns.len(), 2);
+        for t in &turns {
+            assert_eq!(t.pack_hash.as_ref(), Some(&rebuilt_pack_hash));
+        }
+        let snap = db.get_snapshot(&out.snapshot_hash).unwrap().unwrap();
+        assert_eq!(snap.pack_hash.as_ref(), Some(&rebuilt_pack_hash));
+
+        // Decode rebuilt `.hpack`, rehydrate TurnBlob tokens, and assert 100% byte-for-byte text & snapshot fidelity
+        let entries = cas.read_pack(rebuilt_pack_hash.as_str()).unwrap().unwrap();
+        let mut decoded_turns = Vec::new();
+        let mut decoded_snaps = Vec::new();
+        for entry in entries {
+            match entry.kind {
+                PackEntryKind::TurnObject => {
+                    let mut t: TurnObject = serde_json::from_slice(&entry.payload).unwrap();
+                    let (restored, all_ok) =
+                        crate::disagg::rehydrate_turn_content(&t.content, &cas).unwrap();
+                    assert!(all_ok);
+                    t.content = restored;
+                    decoded_turns.push(t);
+                }
+                PackEntryKind::SnapshotObject => {
+                    let s: SnapshotObject = serde_json::from_slice(&entry.payload).unwrap();
+                    decoded_snaps.push(s);
+                }
+                PackEntryKind::SynthesizeNote => {}
+            }
+        }
+        assert_eq!(decoded_turns.len(), 2);
+        assert_eq!(decoded_turns[0].content, "Please implement the module.");
+        assert_eq!(decoded_turns[1].content, large_turn_text);
+        assert_eq!(decoded_snaps.len(), 1);
+        assert_eq!(decoded_snaps[0].snapshot_hash, out.snapshot_hash);
+
+        // Second call is a clean 0-op!
+        let second = repair_missing_local_packs(&db, &cas, Some("origin")).unwrap();
+        assert_eq!(second, MissingPackRepairReport::default());
+    }
+
+    #[test]
+    fn repair_missing_local_packs_prunes_unrecoverable_dangling_zero_turn_outbox_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+        let clock = HlcClock::for_device("mac-dangling");
+
+        let missing_pack = ContentHash::from_bytes([0x44; 32]);
+        let missing_snap = ContentHash::from_bytes([0x55; 32]);
+        let dangling_ev = HwalEvent {
+            event_id: Uuid::now_v7(),
+            hlc: clock.tick(),
+            payload: HwalEventPayload::HeadAdvance {
+                project_id: ProjectId::new("git-1122334455667788").unwrap(),
+                session_id: crate::ids::SessionId::new_random_v7(),
+                head_id: crate::ids::HeadId::parse("mac-dangling-main").unwrap(),
+                harness: HarnessId::ClaudeCode,
+                source_conversation_id: Some("conv-gone".to_string()),
+                snapshot_hash: missing_snap,
+                tip_turn_hash: None,
+                pack_hash: missing_pack,
+                required_chunks: Vec::new(),
+                turn_blob_chunks: Vec::new(),
+                forked_from: None,
+            },
+        };
+        db.enqueue_outbox_event(
+            &hwal_event_to_outbox_record(&dangling_ev, "2026-12-04T10:00:00Z").unwrap(),
+        )
+        .unwrap();
+
+        let report = repair_missing_local_packs(&db, &cas, None).unwrap();
+        assert_eq!(report.packs_rebuilt, 0);
+        assert_eq!(report.turns_preserved, 0);
+        assert_eq!(report.turn_blob_chunks_restored, 0);
+        assert_eq!(report.dangling_outbox_pruned, 1);
+        assert!(db.list_all_outbox_events(100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn coalesce_local_storage_with_min_orphan_age_protects_recently_created_cas_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+        let clock = HlcClock::for_device("mac-grace");
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Write a brand-new unreferenced `.hpack` and `.hchk` directly to CAS (simulating
+        // files written just moments ago by an overlapping/recent operation).
+        let fresh_snap = SnapshotObject {
+            snapshot_hash: ContentHash::from_bytes([0x77; 32]),
+            session_id: crate::ids::SessionId::new_random_v7(),
+            head_id: crate::ids::HeadId::parse("mac-grace-main").unwrap(),
+            parent_snapshot_hash: None,
+            tip_turn_hash: None,
+            snapshot_kind: SnapshotKind::Auto,
+            checkpoint_name: None,
+            context_blob_sha256: None,
+            artifacts: Vec::new(),
+            pack_hash: None,
+            created_at: "2026-12-04T11:59:59Z".to_string(),
+            hlc: clock.tick(),
+        };
+        let fresh_pack = cas
+            .write_pack(&[pack_entry_for_snapshot(&fresh_snap).unwrap()])
+            .unwrap();
+        let fresh_chunk = cas.put_chunk_raw(b"freshly created orphan chunk").unwrap();
+        assert!(cas.has_pack(fresh_pack.pack_hash.as_str()));
+        assert!(cas.has_chunk(fresh_chunk.chunk_hash.as_str()));
+
+        // With `min_orphan_age_secs = DEFAULT_MIN_ORPHAN_AGE_SECS` (120s), NEITHER file may be deleted!
+        let protected = coalesce_local_storage_at(
+            &db,
+            &cas,
+            &LocalCoalesceOptions {
+                dry_run: false,
+                keep_recent_hours: 24,
+                prune_orphan_cas: true,
+                min_orphan_age_secs: DEFAULT_MIN_ORPHAN_AGE_SECS,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(protected.orphan_packs_removed, 0);
+        assert_eq!(protected.orphan_chunks_removed, 0);
+        assert_eq!(protected.bytes_reclaimed, 0);
+        assert!(cas.has_pack(fresh_pack.pack_hash.as_str()));
+        assert!(cas.has_chunk(fresh_chunk.chunk_hash.as_str()));
+
+        // With `min_orphan_age_secs = 0`, both unreferenced files are cleanly reclaimed.
+        let reclaimed = coalesce_local_storage_at(
+            &db,
+            &cas,
+            &LocalCoalesceOptions {
+                dry_run: false,
+                keep_recent_hours: 24,
+                prune_orphan_cas: true,
+                min_orphan_age_secs: 0,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(reclaimed.orphan_packs_removed, 1);
+        assert_eq!(reclaimed.orphan_chunks_removed, 1);
+        assert!(reclaimed.bytes_reclaimed > 0);
+        assert!(!cas.has_pack(fresh_pack.pack_hash.as_str()));
+        assert!(!cas.has_chunk(fresh_chunk.chunk_hash.as_str()));
     }
 }
