@@ -10,7 +10,8 @@ pub use catalog::{ModeACatalog, ModeACatalogOptions, PulledEventWithWriter};
 pub use codec::VaultEncryptionConfig;
 pub use engine::{
     BidirectionalSyncReport, HydrateHeadReport, HydrationMode, ModeASyncEngine, PullReport,
-    PushOptions, PushReport,
+    PushOptions, PushProgress, PushProgressCallback, PushReport, DEFAULT_MAX_EVENTS_PER_WAVE,
+    DEFAULT_MAX_WAVE_BYTES, DEFAULT_MAX_WAVE_OBJECTS,
 };
 pub use layout::{
     chunk_key, epoch_filename, epoch_key, pack_key, parse_chunk_key, parse_epoch_key,

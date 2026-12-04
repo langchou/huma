@@ -1,5 +1,5 @@
 //! Optional `rclone://` [`ObjectStore`] channel via `tokio::process::Command`
-//! (`cat`, `rcat`, `lsjson`, `deletefile`, `about --json`), gracefully returning
+//! (`cat`, `rcat`, `copy`, `lsjson`, `deletefile`, `about --json`), gracefully returning
 //! [`StorageError::InvalidConfig`] when the `rclone` binary is unavailable.
 
 use crate::stores::{normalize_object_key, normalize_prefix, sanitize_error_snippet};
@@ -8,11 +8,19 @@ use crate::{
     RemoteKind, StorageError, StorageResult, VerifyReport,
 };
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+/// Default timeout for single-object `rclone` operations (`put`, `get`, `exists`, `list_prefix`,
+/// `delete`, `about`, `verify`).
+pub const RCLONE_SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Default timeout for wave batch `rclone copy` uploads in [`RcloneObjectStore::put_many`].
+pub const RCLONE_BATCH_COPY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Configuration for [`RcloneObjectStore`].
 #[derive(Debug, Clone)]
@@ -175,12 +183,104 @@ pub fn parse_rclone_about_json(raw_stdout: &str) -> Option<ProviderStorageQuota>
     None
 }
 
+fn strip_rclone_timestamp(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    // Matches rclone's standard `YYYY/MM/DD HH:MM:SS ` prefix (20 ASCII bytes).
+    if bytes.len() >= 20
+        && bytes[4] == b'/'
+        && bytes[7] == b'/'
+        && bytes[10] == b' '
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && bytes[19] == b' '
+    {
+        line[20..].trim_start()
+    } else {
+        line
+    }
+}
+
+fn is_rclone_priority_error_line(stripped: &str) -> bool {
+    stripped.contains("ERROR")
+        || stripped.contains("CRITICAL")
+        || stripped.contains("FATAL")
+        || stripped.contains("Failed")
+        || stripped.contains("failed to")
+}
+
+fn is_rclone_notice_line(stripped: &str) -> bool {
+    stripped.starts_with("NOTICE:")
+        || stripped.starts_with("NOTICE :")
+        || stripped.starts_with("INFO  :")
+        || stripped.starts_with("INFO:")
+        || (!is_rclone_priority_error_line(stripped) && stripped.contains("NOTICE:"))
+}
+
+/// Extracts the real root-cause error from `rclone` stderr, prioritizing `ERROR` / `Failed` lines
+/// and stripping noisy `NOTICE:` banners (such as Google Drive's shared `client_id` deprecation
+/// warning) before truncating via [`sanitize_error_snippet`].
+pub fn extract_rclone_error(stderr: &str) -> String {
+    let mut priority_lines: Vec<&str> = Vec::new();
+    let mut other_lines: Vec<&str> = Vec::new();
+
+    for raw_line in stderr.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stripped = strip_rclone_timestamp(trimmed);
+        if is_rclone_notice_line(stripped) {
+            continue;
+        }
+        if is_rclone_priority_error_line(stripped) {
+            if !priority_lines.contains(&stripped) {
+                priority_lines.push(stripped);
+            }
+        } else if !other_lines.contains(&stripped) {
+            other_lines.push(stripped);
+        }
+    }
+
+    if !priority_lines.is_empty() {
+        return sanitize_error_snippet(&priority_lines.join(" | "));
+    }
+    if !other_lines.is_empty() {
+        return sanitize_error_snippet(&other_lines.join(" | "));
+    }
+    sanitize_error_snippet(stderr)
+}
+
+fn classify_rclone_error(context: &str, stderr: &str) -> StorageError {
+    let detail = extract_rclone_error(stderr);
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("ratelimit")
+        || lower.contains("rate limit")
+        || lower.contains("quotaexceeded")
+        || lower.contains("quota exceeded")
+        || lower.contains("too many requests")
+        || lower.contains("error 429")
+    {
+        StorageError::QuotaOrRateLimit(format!("{context}: {detail}"))
+    } else if lower.contains("invalid_grant")
+        || lower.contains("token expired")
+        || lower.contains("couldn't fetch token")
+        || lower.contains("error 401")
+        || lower.contains("unauthorized")
+    {
+        StorageError::Auth(format!("{context}: {detail}"))
+    } else {
+        StorageError::Transport(format!("{context}: {detail}"))
+    }
+}
+
 /// Optional `rclone://` [`ObjectStore`] backed by `tokio::process::Command`.
 #[derive(Debug, Clone)]
 pub struct RcloneObjectStore {
     bin: PathBuf,
     remote_name: String,
     remote_path: String,
+    single_op_timeout: Duration,
+    batch_copy_timeout: Duration,
 }
 
 impl RcloneObjectStore {
@@ -212,7 +312,16 @@ impl RcloneObjectStore {
             bin,
             remote_name,
             remote_path: config.remote_path.trim_matches('/').to_string(),
+            single_op_timeout: RCLONE_SINGLE_OP_TIMEOUT,
+            batch_copy_timeout: RCLONE_BATCH_COPY_TIMEOUT,
         })
+    }
+
+    /// Overrides subprocess execution timeouts (useful for tuning or deterministic timeout tests).
+    pub fn with_timeouts(mut self, single_op: Duration, batch_copy: Duration) -> Self {
+        self.single_op_timeout = single_op;
+        self.batch_copy_timeout = batch_copy;
+        self
     }
 
     fn target(&self, sub_path: &str) -> String {
@@ -226,14 +335,29 @@ impl RcloneObjectStore {
     }
 
     async fn run_args(&self, args: &[&str]) -> StorageResult<std::process::Output> {
-        Command::new(&self.bin)
+        let label = args.first().copied().unwrap_or("command");
+        self.run_args_with_timeout(args.iter().copied(), self.single_op_timeout, label)
+            .await
+    }
+
+    async fn run_args_with_timeout<I, S>(
+        &self,
+        args: I,
+        timeout: Duration,
+        label: &str,
+    ) -> StorageResult<std::process::Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let child = Command::new(&self.bin)
             .args(args)
             .env("NO_COLOR", "1")
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .await
+            .spawn()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     StorageError::InvalidConfig(format!(
@@ -241,9 +365,20 @@ impl RcloneObjectStore {
                         self.bin.display()
                     ))
                 } else {
-                    StorageError::Transport(format!("failed spawning rclone: {e}"))
+                    StorageError::Transport(format!("failed spawning rclone {label}: {e}"))
                 }
-            })
+            })?;
+
+        match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(e)) => Err(StorageError::Transport(format!(
+                "rclone {label} wait failed: {e}"
+            ))),
+            Err(_) => Err(StorageError::Transport(format!(
+                "rclone {label} timed out after {}s",
+                timeout.as_secs()
+            ))),
+        }
     }
 }
 
@@ -280,7 +415,7 @@ impl ObjectStore for RcloneObjectStore {
                 supports_conditional_put: false,
                 details: Some(format!(
                     "rclone version failed: {}",
-                    sanitize_error_snippet(&stderr)
+                    extract_rclone_error(&stderr)
                 )),
             });
         }
@@ -295,7 +430,7 @@ impl ObjectStore for RcloneObjectStore {
                 supports_conditional_put: false,
                 details: Some(format!(
                     "rclone listremotes failed: {}",
-                    sanitize_error_snippet(&stderr)
+                    extract_rclone_error(&stderr)
                 )),
             });
         }
@@ -333,7 +468,9 @@ impl ObjectStore for RcloneObjectStore {
     async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>> {
         let norm = normalize_object_key(key)?;
         let target = self.target(&norm);
-        let out = self.run_args(&["cat", "--", &target]).await?;
+        let out = self
+            .run_args(&["cat", "--log-level", "ERROR", "--", &target])
+            .await?;
         if out.status.success() {
             return Ok(Some(ObjectPayload {
                 bytes: out.stdout,
@@ -346,10 +483,10 @@ impl ObjectStore for RcloneObjectStore {
         if is_rclone_not_found(out.status.code(), &stderr) {
             return Ok(None);
         }
-        Err(StorageError::Transport(format!(
-            "rclone cat '{target}' failed: {}",
-            sanitize_error_snippet(&stderr)
-        )))
+        Err(classify_rclone_error(
+            &format!("rclone cat '{target}' failed"),
+            &stderr,
+        ))
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {
@@ -361,30 +498,48 @@ impl ObjectStore for RcloneObjectStore {
         let target = self.target(&norm);
         let bytes_written = bytes.len() as u64;
         let mut child = Command::new(&self.bin)
-            .args(["rcat", "--", &target])
+            .args(["rcat", "--log-level", "ERROR", "--", &target])
             .env("NO_COLOR", "1")
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| StorageError::Transport(format!("failed spawning rclone rcat: {e}")))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&bytes).await?;
-            stdin.shutdown().await?;
-        }
-
-        let out = child
-            .wait_with_output()
-            .await
-            .map_err(|e| StorageError::Transport(format!("rclone rcat wait failed: {e}")))?;
+        let timeout = self.single_op_timeout;
+        let out = tokio::time::timeout(timeout, async move {
+            if let Some(mut stdin) = child.stdin.take() {
+                match stdin.write_all(&bytes).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(StorageError::Io(e)),
+                }
+                match stdin.shutdown().await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(e) => return Err(StorageError::Io(e)),
+                }
+            }
+            child
+                .wait_with_output()
+                .await
+                .map_err(|e| StorageError::Transport(format!("rclone rcat wait failed: {e}")))
+        })
+        .await
+        .map_err(|_| {
+            StorageError::Transport(format!(
+                "rclone rcat '{target}' timed out after {}s",
+                timeout.as_secs()
+            ))
+        })??;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(StorageError::Transport(format!(
-                "rclone rcat '{target}' failed: {}",
-                sanitize_error_snippet(&stderr)
-            )));
+            return Err(classify_rclone_error(
+                &format!("rclone rcat '{target}' failed"),
+                &stderr,
+            ));
         }
 
         Ok(PutReceipt {
@@ -395,10 +550,112 @@ impl ObjectStore for RcloneObjectStore {
         })
     }
 
+    async fn put_many(
+        &self,
+        items: Vec<(String, Vec<u8>, PutOptions)>,
+        _concurrency: usize,
+    ) -> StorageResult<Vec<PutReceipt>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (key, bytes, opts) = items.into_iter().next().expect("items has 1 element");
+            let receipt = self.put(&key, bytes, opts).await?;
+            return Ok(vec![receipt]);
+        }
+
+        let mut validated: Vec<(String, Vec<u8>)> = Vec::with_capacity(items.len());
+        for (key, bytes, opts) in items {
+            if key.starts_with('/') || Path::new(&key).is_absolute() {
+                return Err(StorageError::InvalidConfig(format!(
+                    "object key '{key}' must be a relative path"
+                )));
+            }
+            let norm = normalize_object_key(&key)?;
+            let norm_path = Path::new(&norm);
+            if norm_path.is_absolute()
+                || !norm_path
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                return Err(StorageError::InvalidConfig(format!(
+                    "object key '{key}' contains unsafe path components"
+                )));
+            }
+            if opts.if_none_match && self.exists(&norm).await? {
+                return Err(StorageError::PreconditionFailed { key: norm });
+            }
+            validated.push((norm, bytes));
+        }
+
+        let (temp_dir, receipts) = tokio::task::spawn_blocking(move || -> StorageResult<_> {
+            let temp_dir = tempfile::tempdir()?;
+            let mut receipts = Vec::with_capacity(validated.len());
+            for (norm, bytes) in validated {
+                let dest = temp_dir.path().join(&norm);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let bytes_written = bytes.len() as u64;
+                std::fs::write(&dest, &bytes)?;
+                receipts.push(PutReceipt {
+                    key: norm,
+                    etag: None,
+                    bytes_written,
+                    created: true,
+                });
+            }
+            Ok((temp_dir, receipts))
+        })
+        .await
+        .map_err(|e| StorageError::Transport(format!("failed staging rclone copy wave: {e}")))??;
+
+        let remote_root = self.target("");
+        let staging_os = temp_dir.path().as_os_str();
+        let args: [&OsStr; 18] = [
+            OsStr::new("copy"),
+            OsStr::new("--transfers"),
+            OsStr::new("4"),
+            OsStr::new("--checkers"),
+            OsStr::new("4"),
+            OsStr::new("--no-traverse"),
+            OsStr::new("--fast-list"),
+            OsStr::new("--retries"),
+            OsStr::new("3"),
+            OsStr::new("--low-level-retries"),
+            OsStr::new("5"),
+            OsStr::new("--drive-chunk-size"),
+            OsStr::new("16M"),
+            OsStr::new("--log-level"),
+            OsStr::new("ERROR"),
+            OsStr::new("--"),
+            staging_os,
+            OsStr::new(&remote_root),
+        ];
+
+        let out = self
+            .run_args_with_timeout(args, self.batch_copy_timeout, "copy")
+            .await?;
+
+        drop(temp_dir);
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(classify_rclone_error(
+                &format!("rclone copy to '{remote_root}' failed"),
+                &stderr,
+            ));
+        }
+
+        Ok(receipts)
+    }
+
     async fn exists(&self, key: &str) -> StorageResult<bool> {
         let norm = normalize_object_key(key)?;
         let target = self.target(&norm);
-        let out = self.run_args(&["lsjson", "--stat", "--", &target]).await?;
+        let out = self
+            .run_args(&["lsjson", "--stat", "--log-level", "ERROR", "--", &target])
+            .await?;
         if out.status.success() {
             return Ok(true);
         }
@@ -406,17 +663,25 @@ impl ObjectStore for RcloneObjectStore {
         if is_rclone_not_found(out.status.code(), &stderr) {
             return Ok(false);
         }
-        Err(StorageError::Transport(format!(
-            "rclone lsjson --stat '{target}' failed: {}",
-            sanitize_error_snippet(&stderr)
-        )))
+        Err(classify_rclone_error(
+            &format!("rclone lsjson --stat '{target}' failed"),
+            &stderr,
+        ))
     }
 
     async fn list_prefix(&self, prefix: &str) -> StorageResult<Vec<ObjectMeta>> {
         let norm_prefix = normalize_prefix(prefix)?;
         let base_target = self.target("");
         let out = self
-            .run_args(&["lsjson", "--recursive", "--files-only", "--", &base_target])
+            .run_args(&[
+                "lsjson",
+                "--recursive",
+                "--files-only",
+                "--log-level",
+                "ERROR",
+                "--",
+                &base_target,
+            ])
             .await?;
 
         if !out.status.success() {
@@ -424,10 +689,10 @@ impl ObjectStore for RcloneObjectStore {
             if is_rclone_not_found(out.status.code(), &stderr) {
                 return Ok(Vec::new());
             }
-            return Err(StorageError::Transport(format!(
-                "rclone lsjson '{base_target}' failed: {}",
-                sanitize_error_snippet(&stderr)
-            )));
+            return Err(classify_rclone_error(
+                &format!("rclone lsjson '{base_target}' failed"),
+                &stderr,
+            ));
         }
 
         let entries: Vec<RcloneLsJsonEntry> = serde_json::from_slice(&out.stdout)?;
@@ -455,7 +720,9 @@ impl ObjectStore for RcloneObjectStore {
     async fn delete(&self, key: &str) -> StorageResult<()> {
         let norm = normalize_object_key(key)?;
         let target = self.target(&norm);
-        let out = self.run_args(&["deletefile", "--", &target]).await?;
+        let out = self
+            .run_args(&["deletefile", "--log-level", "ERROR", "--", &target])
+            .await?;
         if out.status.success() {
             return Ok(());
         }
@@ -463,15 +730,17 @@ impl ObjectStore for RcloneObjectStore {
         if is_rclone_not_found(out.status.code(), &stderr) {
             return Ok(());
         }
-        Err(StorageError::Transport(format!(
-            "rclone deletefile '{target}' failed: {}",
-            sanitize_error_snippet(&stderr)
-        )))
+        Err(classify_rclone_error(
+            &format!("rclone deletefile '{target}' failed"),
+            &stderr,
+        ))
     }
 
     async fn storage_quota(&self) -> StorageResult<Option<ProviderStorageQuota>> {
         let root_remote = format!("{}:", self.remote_name);
-        let out = self.run_args(&["about", "--json", "--", &root_remote]).await?;
+        let out = self
+            .run_args(&["about", "--json", "--log-level", "ERROR", "--", &root_remote])
+            .await?;
         if !out.status.success() {
             return Ok(None);
         }
@@ -571,12 +840,12 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "rcat -- myremote:vault/v2/test.txt",
-                "cat -- myremote:vault/v2/test.txt",
-                "lsjson --stat -- myremote:vault/v2/test.txt",
-                "lsjson --recursive --files-only -- myremote:vault",
-                "deletefile -- myremote:vault/v2/test.txt",
-                "about --json -- myremote:",
+                "rcat --log-level ERROR -- myremote:vault/v2/test.txt",
+                "cat --log-level ERROR -- myremote:vault/v2/test.txt",
+                "lsjson --stat --log-level ERROR -- myremote:vault/v2/test.txt",
+                "lsjson --recursive --files-only --log-level ERROR -- myremote:vault",
+                "deletefile --log-level ERROR -- myremote:vault/v2/test.txt",
+                "about --json --log-level ERROR -- myremote:",
             ]
         );
     }
