@@ -15,6 +15,8 @@ import {
   isR2Remote,
 } from "./quota-helpers.ts";
 import type {
+  ActivityHeatmapDay,
+  ActivityHeatmapReport,
   AppBootstrap,
   AutostartStatus,
   BidirectionalSyncResult,
@@ -183,6 +185,7 @@ type EventPayloadMap = {
 
 let demoStoreInstance: DemoStore | null = null;
 let demoDownloadTimer: ReturnType<typeof setInterval> | null = null;
+let demoPopoverPinned = false;
 const demoListeners = new Map<string, Set<(payload: unknown) => void>>();
 
 function getDemoStore(): DemoStore {
@@ -203,7 +206,128 @@ export function __resetDemoStateForTests(): void {
   }
   demoListeners.clear();
   demoStoreInstance = null;
+  demoPopoverPinned = false;
   __resetQuotaCacheForTests();
+}
+
+function hashDemoSeed(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function formatDemoLocalDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function buildDemoActivityHeatmap(
+  rawHarness: string | null,
+  rawDays: number,
+): ActivityHeatmapReport {
+  const harness = rawHarness && rawHarness.trim() ? rawHarness.trim() : null;
+  const totalDays = Math.max(1, Math.min(366, Math.round(Number.isFinite(rawDays) ? rawDays : 182)));
+
+  const scaleByHarness: Record<string, number> = {
+    all: 1.0,
+    antigravity: 0.42,
+    "claude-code": 0.36,
+    codex: 0.28,
+    opencode: 0.22,
+    cursor: 0.2,
+    pi: 0.16,
+    "gemini-cli": 0.18,
+  };
+  const scale = harness ? (scaleByHarness[harness] ?? 0.2) : 1.0;
+
+  let seed = hashDemoSeed(`huma-heatmap:${harness ?? "all"}`);
+  const nextRand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  const today = new Date();
+  const baseYear = today.getFullYear();
+  const baseMonth = today.getMonth();
+  const baseDay = today.getDate();
+
+  const days: ActivityHeatmapDay[] = [];
+  for (let offset = totalDays - 1; offset >= 0; offset -= 1) {
+    const dt = new Date(baseYear, baseMonth, baseDay - offset, 12, 0, 0, 0);
+    const dow = dt.getDay(); // 0=Sun..6=Sat
+    const isWeekend = dow === 0 || dow === 6;
+    const recencyBoost = 0.55 + 0.65 * ((totalDays - 1 - offset) / Math.max(1, totalDays - 1));
+    const wave = 0.65 + 0.45 * Math.sin((totalDays - offset) * 0.27 + (scale * 7));
+    const r1 = nextRand();
+    const r2 = nextRand();
+
+    // Occasional quiet rest days, more frequent on weekends, never empty on today
+    const quietChance = offset === 0 ? 0 : isWeekend ? 0.42 : 0.14;
+    if (r1 < quietChance) {
+      days.push({
+        date: formatDemoLocalDate(dt),
+        sessions: 0,
+        turns: 0,
+        bytes: 0,
+      });
+      continue;
+    }
+
+    // Occasional intense sprint spikes for high-contrast peak heatmap squares
+    const spike = r2 > 0.91 ? 2.15 : r2 > 0.78 ? 1.45 : 1.0;
+    const weekdayFactor = isWeekend ? 0.52 : 1.0;
+    const rawTurns = Math.round(
+      (36 + r1 * 210) * scale * recencyBoost * wave * weekdayFactor * spike,
+    );
+    const turns = offset === 0 ? Math.max(18, rawTurns) : Math.max(4, rawTurns);
+    const sessions = Math.max(1, Math.round(turns / (14 + r2 * 14)));
+    const bytes = turns * Math.round(4_200 + r1 * 3_800);
+
+    days.push({
+      date: formatDemoLocalDate(dt),
+      sessions,
+      turns,
+      bytes,
+    });
+  }
+
+  const todayEntry = days[days.length - 1] ?? { date: formatDemoLocalDate(today), sessions: 0, turns: 0, bytes: 0 };
+  const last30 = days.slice(-30);
+  let last30dSessions = 0;
+  let last30dTurns = 0;
+  let activeDays30d = 0;
+  for (const d of last30) {
+    last30dSessions += d.sessions;
+    last30dTurns += d.turns;
+    if (d.turns > 0 || d.sessions > 0) activeDays30d += 1;
+  }
+
+  let totalSessions = 0;
+  let totalTurns = 0;
+  let peakDailyTurns = 0;
+  for (const d of days) {
+    totalSessions += d.sessions;
+    totalTurns += d.turns;
+    if (d.turns > peakDailyTurns) peakDailyTurns = d.turns;
+  }
+
+  return {
+    harness,
+    days,
+    todaySessions: todayEntry.sessions,
+    todayTurns: todayEntry.turns,
+    last30dSessions,
+    last30dTurns,
+    totalSessions,
+    totalTurns,
+    activeDays30d,
+    peakDailyTurns,
+  };
 }
 
 function emitDemoEvent<K extends EventName>(event: K, payload: EventPayloadMap[K]): void {
@@ -2139,6 +2263,18 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     case "quit_app":
       return undefined as T;
 
+    case "set_popover_pinned": {
+      demoPopoverPinned = Boolean(args.pinned);
+      return { pinned: demoPopoverPinned } as T;
+    }
+
+    case "get_activity_heatmap": {
+      const harness =
+        typeof args.harness === "string" && args.harness.trim() ? args.harness.trim() : null;
+      const days = typeof args.days === "number" ? args.days : 182;
+      return buildDemoActivityHeatmap(harness, days) as T;
+    }
+
     case "preview_uninstall": {
       const options = (args.options ?? {}) as Partial<UninstallOptions>;
       const removeCli = options.removeCli !== false;
@@ -2574,4 +2710,11 @@ export const humaApi = {
     }),
   hidePopover: () => invokeCommand<void>("hide_popover"),
   quitApp: () => invokeCommand<void>("quit_app"),
+  getActivityHeatmap: (options?: { harness?: string | null; days?: number }) =>
+    invokeCommand<ActivityHeatmapReport>("get_activity_heatmap", {
+      harness: options?.harness ?? null,
+      days: options?.days ?? 182,
+    }),
+  setPopoverPinned: (pinned: boolean) =>
+    invokeCommand<{ pinned: boolean }>("set_popover_pinned", { pinned }),
 };

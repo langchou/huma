@@ -1192,3 +1192,23 @@ export interface NavNavigateEvent {
   harness?: HarnessType | "all" | null;
   openUpdateModal?: boolean;
 }
+
+export interface ActivityHeatmapDay {
+  date: string; // "YYYY-MM-DD"
+  sessions: number;
+  turns: number;
+  bytes: number;
+}
+
+export interface ActivityHeatmapReport {
+  harness: string | null;
+  days: ActivityHeatmapDay[];
+  todaySessions: number;
+  todayTurns: number;
+  last30dSessions: number;
+  last30dTurns: number;
+  totalSessions: number;
+  totalTurns: number;
+  activeDays30d: number;
+  peakDailyTurns: number;
+}

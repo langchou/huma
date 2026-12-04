@@ -330,10 +330,30 @@ export function IconChevronUp({ size = 12, ...rest }: IconProps) {
   );
 }
 
+export function IconChevronLeft({ size = 12, ...rest }: IconProps) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <polyline points="15 18 9 12 15 6" />
+    </svg>
+  );
+}
+
 export function IconChevronRight({ size = 12, ...rest }: IconProps) {
   return (
     <svg {...baseProps(size)} {...rest}>
       <polyline points="9 6 15 12 9 18" />
+    </svg>
+  );
+}
+
+export function IconPin({ size = 13, filled = false, ...rest }: IconProps & { filled?: boolean }) {
+  return (
+    <svg {...baseProps(size)} {...rest}>
+      <path
+        d="M9 3h6l-1 5.5 2.5 2.5v1.5h-9V11L10 8.5 9 3Z"
+        fill={filled ? "currentColor" : "none"}
+      />
+      <line x1="12" y1="12.5" x2="12" y2="21" />
     </svg>
   );
 }

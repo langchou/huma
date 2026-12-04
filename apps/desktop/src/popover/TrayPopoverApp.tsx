@@ -1,39 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
-import {
-  ActivityTrendChart,
-  HumaIsometricIllustration,
-  QuotaDonutRing,
-} from "../components/EditorialVisuals.tsx";
 import {
   HumaBirdMark,
   IconAlert,
-  IconArrowUp,
   IconBranch,
-  IconCheck,
+  IconChevronLeft,
+  IconChevronUp,
   IconCloudflare,
   IconEnterpriseServer,
   IconGoogleDrive,
   IconLocalFolderColor,
-  IconMoreHorizontal,
   IconOssCloud,
-  IconPause,
-  IconPlay,
-  IconPower,
+  IconPin,
   IconRclone,
   IconS3Bucket,
   IconSettings,
   IconSync,
   IconWebDavNas,
 } from "../components/Icons.tsx";
-import {
-  buildActivitySeries,
-  filterCommitsByHarness,
-  type ActivityMode,
-} from "../lib/activity.ts";
-import { filterConnectedAgents } from "../lib/agent-icons-data.ts";
+import { formatCompactCount, type HeatmapMode } from "../lib/activity.ts";
+import { filterConnectedAgents, filterDetectedAgents } from "../lib/agent-icons-data.ts";
 import { getHarnessMeta, getTranslations } from "../lib/i18n.ts";
-import { formatIpcError, humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
+import { formatIpcError, humaApi, isTauriRuntime, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
 import {
   formatQuotaBytes,
   getQuotaMeterSummary,
@@ -49,25 +37,28 @@ import {
   THEME_STORAGE_KEY,
 } from "../lib/tauri.ts";
 import type {
+  ActivityHeatmapDay,
+  ActivityHeatmapReport,
   AppBootstrap,
   ConfiguredRemote,
   DaemonStatusReport,
   DesktopUpdateState,
   DetectedHarnessInfo,
-  GitLogEntry,
   HarnessType,
   HumaConfig,
   ListSessionsResult,
   Locale,
   RemoteQuotaReport,
-  StatusReport,
   ThemePreference,
 } from "../lib/types.ts";
-import { buildUnifiedSessions } from "../views/SessionsView.tsx";
+import { buildUnifiedSessions, type UnifiedSessionRow } from "../views/SessionsView.tsx";
+import { ActivityHeatmap } from "./ActivityHeatmap.tsx";
+import { ActivityHistogram } from "./ActivityHistogram.tsx";
+import { ConcaveShell } from "./ConcaveShell.tsx";
 
-const MAX_INLINE_AGENTS = 4;
+const HEATMAP_WINDOW_DAYS = 182;
 
-function renderPopoverProviderIcon(icon: OverviewProviderIconKind, size = 12) {
+function renderPopoverProviderIcon(icon: OverviewProviderIconKind, size = 16) {
   switch (icon) {
     case "gdrive":
       return <IconGoogleDrive size={size} />;
@@ -90,33 +81,146 @@ function renderPopoverProviderIcon(icon: OverviewProviderIconKind, size = 12) {
   }
 }
 
+function readPreviewQueryOverride(key: string): string | null {
+  if (typeof window === "undefined" || isTauriRuntime()) return null;
+  try {
+    return new URLSearchParams(window.location.search).get(key);
+  } catch {
+    return null;
+  }
+}
+
+function detectInitialMacPlatform(): boolean {
+  const override = readPreviewQueryOverride("platform");
+  if (override === "macos") return true;
+  if (override === "windows" || override === "linux") return false;
+  if (typeof navigator === "undefined") return true;
+  return /Mac|Darwin/i.test(navigator.platform || navigator.userAgent);
+}
+
+function formatLocalHourMinute(ts: Date): string {
+  const hh = String(ts.getHours()).padStart(2, "0");
+  const mm = String(ts.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function toLocalYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Fallback heatmap synthesizer when `get_activity_heatmap` is temporarily unavailable.
+ * Derives per-day session & turn totals directly from loaded local sessions.
+ */
+function synthesizeFallbackHeatmap(
+  sessions: ReadonlyArray<UnifiedSessionRow>,
+  harness: HarnessType | "all",
+): ActivityHeatmapReport {
+  const scoped = harness === "all" ? sessions : sessions.filter((s) => s.harness === harness);
+  const byDate = new Map<string, ActivityHeatmapDay>();
+  const now = new Date();
+  const todayKey = toLocalYmd(now);
+
+  for (const s of scoped) {
+    const parsed = Date.parse(s.updatedAt);
+    if (Number.isNaN(parsed)) continue;
+    const key = toLocalYmd(new Date(parsed));
+    const existing = byDate.get(key) ?? { date: key, sessions: 0, turns: 0, bytes: 0 };
+    existing.sessions += 1;
+    existing.turns += Math.max(0, s.turnsCount || 0);
+    byDate.set(key, existing);
+  }
+
+  const days: ActivityHeatmapDay[] = [];
+  for (let offset = HEATMAP_WINDOW_DAYS - 1; offset >= 0; offset -= 1) {
+    const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset, 12, 0, 0, 0);
+    const key = toLocalYmd(dt);
+    days.push(byDate.get(key) ?? { date: key, sessions: 0, turns: 0, bytes: 0 });
+  }
+
+  const todayEntry = byDate.get(todayKey);
+  const last30 = days.slice(-30);
+  let last30dSessions = 0;
+  let last30dTurns = 0;
+  let activeDays30d = 0;
+  for (const d of last30) {
+    last30dSessions += d.sessions;
+    last30dTurns += d.turns;
+    if (d.turns > 0 || d.sessions > 0) activeDays30d += 1;
+  }
+
+  let totalSessions = 0;
+  let totalTurns = 0;
+  let peakDailyTurns = 0;
+  for (const s of scoped) {
+    totalSessions += 1;
+    totalTurns += Math.max(0, s.turnsCount || 0);
+  }
+  for (const d of days) {
+    if (d.turns > peakDailyTurns) peakDailyTurns = d.turns;
+  }
+
+  return {
+    harness: harness === "all" ? null : harness,
+    days,
+    todaySessions: todayEntry?.sessions ?? 0,
+    todayTurns: todayEntry?.turns ?? 0,
+    last30dSessions,
+    last30dTurns,
+    totalSessions,
+    totalTurns,
+    activeDays30d,
+    peakDailyTurns,
+  };
+}
+
 export function TrayPopoverApp() {
   const [theme, setTheme] = useState<ThemePreference>(readInitialTheme);
-  const [locale, setLocale] = useState<Locale>("en");
+  const [locale, setLocale] = useState<Locale>(() => {
+    const override = readPreviewQueryOverride("lang");
+    return override === "zh-CN" || override === "en" ? override : "en";
+  });
   const [bootstrap, setBootstrap] = useState<AppBootstrap | null>(null);
   const [config, setConfig] = useState<HumaConfig | null>(null);
-  const [status, setStatus] = useState<StatusReport | null>(null);
   const [harnesses, setHarnesses] = useState<DetectedHarnessInfo[]>([]);
   const [daemon, setDaemon] = useState<DaemonStatusReport | null>(null);
   const [sessionsData, setSessionsData] = useState<ListSessionsResult | null>(null);
-  const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [remotes, setRemotes] = useState<ConfiguredRemote[]>([]);
   const [quotaReport, setQuotaReport] = useState<RemoteQuotaReport | null>(null);
+  const [heatmapReport, setHeatmapReport] = useState<ActivityHeatmapReport | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
 
   const [selectedHarness, setSelectedHarness] = useState<HarnessType | "all">("all");
-  const [activityMode, setActivityMode] = useState<ActivityMode>("day");
+  const [heatmapMode, setHeatmapMode] = useState<HeatmapMode>("daily");
+  const [pinned, setPinned] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [daemonBusy, setDaemonBusy] = useState(false);
-  const [moreAgentsOpen, setMoreAgentsOpen] = useState(false);
-  const [utilMenuOpen, setUtilMenuOpen] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date>(() => new Date());
   const [ipcError, setIpcError] = useState<string | null>(null);
+  const [stripFade, setStripFade] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
 
-  const shellRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
+  const heatmapSeqRef = useRef(0);
+  const selectedHarnessRef = useRef<HarnessType | "all">("all");
+  const pillStripRef = useRef<HTMLDivElement | null>(null);
+
+  selectedHarnessRef.current = selectedHarness;
   const tr = useMemo(() => getTranslations(locale), [locale]);
 
-  // Apply theme to document root & stay synced when main window changes theme
+  const isMacDocked = useMemo(() => {
+    const override = readPreviewQueryOverride("platform");
+    if (override === "macos") return true;
+    if (override === "windows" || override === "linux") return false;
+    if (bootstrap) return bootstrap.platform === "macos";
+    return detectInitialMacPlatform();
+  }, [bootstrap]);
+
+  // Sync theme & lang attributes on documentElement
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -150,11 +254,28 @@ export function TrayPopoverApp() {
         const rep = await humaApi.getRemoteQuota(target.name);
         setQuotaReport(rep.supported ? rep : null);
       } catch {
-        // Non-fatal; popover renders cleanly without blocking
+        // Non-fatal; popover stays responsive
       }
     },
     [],
   );
+
+  const fetchHeatmap = useCallback(async (harness: HarnessType | "all") => {
+    const seq = ++heatmapSeqRef.current;
+    try {
+      const report = await humaApi.getActivityHeatmap({
+        harness: harness === "all" ? null : harness,
+        days: HEATMAP_WINDOW_DAYS,
+      });
+      if (heatmapSeqRef.current === seq) {
+        setHeatmapReport(report);
+      }
+    } catch {
+      if (heatmapSeqRef.current === seq) {
+        setHeatmapReport(null);
+      }
+    }
+  }, []);
 
   const loadPopoverData = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -162,11 +283,14 @@ export function TrayPopoverApp() {
       const boot = await humaApi.getAppBootstrap();
       if (loadSeqRef.current !== seq) return;
       setBootstrap(boot);
-      setLocale(boot.locale);
+      const langOverride = readPreviewQueryOverride("lang");
+      setLocale(
+        langOverride === "zh-CN" || langOverride === "en" ? langOverride : boot.locale,
+      );
       setIpcError(null);
 
       if (!boot.onboardingCompleted || !boot.initialized) {
-        const tasks: Promise<unknown>[] = [
+        await Promise.allSettled([
           humaApi
             .getDaemonStatus()
             .then((dae) => {
@@ -179,24 +303,19 @@ export function TrayPopoverApp() {
               if (loadSeqRef.current === seq) setUpdateState(upd);
             })
             .catch(() => {}),
-        ];
-        await Promise.allSettled(tasks);
+        ]);
+        if (loadSeqRef.current === seq) setLastUpdatedAt(new Date());
         return;
       }
 
-      // Progressive non-blocking load using sub-20ms pure-Rust repo reader (`includeLive: false`).
-      // NEVER spawns heavy live harness scans on popover open!
-      const tasks: Promise<unknown>[] = [
+      const activeHarness = selectedHarnessRef.current;
+
+      // Progressive sub-20ms pure-Rust reads (`includeLive: false` — never blocks popover open)
+      await Promise.allSettled([
         humaApi
           .getConfig()
           .then((cfg) => {
             if (loadSeqRef.current === seq) setConfig(cfg);
-          })
-          .catch(() => {}),
-        humaApi
-          .getStatus({ includeLive: false })
-          .then((st) => {
-            if (loadSeqRef.current === seq) setStatus(st);
           })
           .catch(() => {}),
         humaApi
@@ -218,12 +337,6 @@ export function TrayPopoverApp() {
           })
           .catch(() => {}),
         humaApi
-          .gitLog({ limit: 200, all: true })
-          .then((log) => {
-            if (loadSeqRef.current === seq) setCommits(log.entries);
-          })
-          .catch(() => {}),
-        humaApi
           .listRemotes()
           .then((rem) => {
             if (loadSeqRef.current !== seq) return;
@@ -237,35 +350,32 @@ export function TrayPopoverApp() {
             if (loadSeqRef.current === seq) setUpdateState(upd);
           })
           .catch(() => {}),
-      ];
+        fetchHeatmap(activeHarness),
+      ]);
 
-      await Promise.allSettled(tasks);
+      if (loadSeqRef.current === seq) {
+        setLastUpdatedAt(new Date());
+      }
     } catch (err) {
       if (loadSeqRef.current === seq) {
         setIpcError(formatIpcError(err));
       }
     }
-  }, [refreshQuotaAsync]);
-
-  const refreshPopoverLiveInBackground = useCallback(() => {
-    const seq = ++loadSeqRef.current;
-    void humaApi
-      .getStatus({ includeLive: true })
-      .then((st) => {
-        if (loadSeqRef.current === seq) setStatus(st);
-      })
-      .catch(() => {});
-    void humaApi
-      .listSessions({ includeLive: true })
-      .then((sess) => {
-        if (loadSeqRef.current === seq) setSessionsData(sess);
-      })
-      .catch(() => {});
-  }, []);
+  }, [fetchHeatmap, refreshQuotaAsync]);
 
   useEffect(() => {
     void loadPopoverData();
   }, [loadPopoverData]);
+
+  // Refetch activity heatmap live whenever user switches the agent filter pill
+  const handleSelectHarness = useCallback(
+    (next: HarnessType | "all") => {
+      if (next === selectedHarnessRef.current) return;
+      setSelectedHarness(next);
+      void fetchHeatmap(next);
+    },
+    [fetchHeatmap],
+  );
 
   // Subscribe to Tauri push events
   useEffect(() => {
@@ -277,8 +387,6 @@ export function TrayPopoverApp() {
         subscribeEvent("popover:shown", () => {
           if (!active) return;
           setTheme(readInitialTheme());
-          setMoreAgentsOpen(false);
-          setUtilMenuOpen(false);
           void loadPopoverData();
         }),
         subscribeEvent("harnesses:changed", () => {
@@ -291,7 +399,10 @@ export function TrayPopoverApp() {
             .catch(() => {});
         }),
         subscribeEvent("daemon:state-changed", (payload) => {
-          if (active) setDaemon(payload);
+          if (active) {
+            setDaemon(payload);
+            setLastUpdatedAt(new Date());
+          }
         }),
         subscribeEvent("update:state-changed", (payload) => {
           if (active) setUpdateState(payload);
@@ -316,42 +427,19 @@ export function TrayPopoverApp() {
     };
   }, [loadPopoverData]);
 
-  // Esc hides open dropdown first, then hides popover window; outside click closes dropdowns
+  // Esc collapses popover cleanly
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape") {
-        if (moreAgentsOpen || utilMenuOpen) {
-          ev.preventDefault();
-          setMoreAgentsOpen(false);
-          setUtilMenuOpen(false);
-          return;
-        }
         ev.preventDefault();
         void hidePopover();
       }
     };
-    const onPointerDown = (ev: MouseEvent) => {
-      if (!moreAgentsOpen && !utilMenuOpen) return;
-      const target = ev.target as HTMLElement | null;
-      if (
-        target?.closest(".pop-float-menu") ||
-        target?.closest(".pop-more-trigger") ||
-        target?.closest(".pop-util-trigger")
-      ) {
-        return;
-      }
-      setMoreAgentsOpen(false);
-      setUtilMenuOpen(false);
-    };
     window.addEventListener("keydown", onKeyDown);
-    document.addEventListener("mousedown", onPointerDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("mousedown", onPointerDown);
-    };
-  }, [moreAgentsOpen, utilMenuOpen]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
-  // Derived real Huma session, agent, and commit metrics
+  // Derived sessions & agent filter list
   const unifiedSessions = useMemo(
     () => buildUnifiedSessions(sessionsData),
     [sessionsData],
@@ -365,94 +453,39 @@ export function TrayPopoverApp() {
     return map;
   }, [unifiedSessions]);
 
-  const slugToHarness = useMemo(() => {
-    const map = new Map<string, HarnessType>();
-    for (const s of unifiedSessions) {
-      map.set(s.slug, s.harness);
-      map.set(`${s.projectFingerprint}/${s.slug}`, s.harness);
-    }
-    return map;
-  }, [unifiedSessions]);
-
-  // Top switcher shows ONLY connected (`enabled === true`) agents, ranked by session count descending
-  const connectedAgents = useMemo(() => {
-    const active = filterConnectedAgents(harnesses, sessionCountsByHarness);
-    return [...active].sort(
-      (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
+  const filterAgents = useMemo(() => {
+    const connected = filterConnectedAgents(harnesses, sessionCountsByHarness);
+    const pool =
+      connected.length > 0 ? connected : filterDetectedAgents(harnesses, sessionCountsByHarness);
+    return [...pool].sort(
+      (a, b) =>
+        (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
     );
   }, [harnesses, sessionCountsByHarness]);
 
-  // Reset selectedHarness back to "all" if the user disconnects the currently selected agent
+  // Reset selectedHarness back to "all" if disconnected & removed from pool
   useEffect(() => {
     if (
       selectedHarness !== "all" &&
-      !connectedAgents.some((agent) => agent.harness === selectedHarness)
+      filterAgents.length > 0 &&
+      !filterAgents.some((agent) => agent.harness === selectedHarness)
     ) {
       setSelectedHarness("all");
+      void fetchHeatmap("all");
     }
-  }, [selectedHarness, connectedAgents]);
+  }, [selectedHarness, filterAgents, fetchHeatmap]);
 
-  // Keep selected agent visible in the top inline pills (max 4 inline + overflow dropdown)
-  const { inlineAgents, overflowAgents } = useMemo(() => {
-    const primary = connectedAgents.slice(0, MAX_INLINE_AGENTS);
-    const rest = connectedAgents.slice(MAX_INLINE_AGENTS);
+  const effectiveHeatmap = useMemo(() => {
     if (
-      selectedHarness !== "all" &&
-      !primary.some((a) => a.harness === selectedHarness) &&
-      rest.some((a) => a.harness === selectedHarness)
+      heatmapReport &&
+      (heatmapReport.harness ?? "all") === (selectedHarness === "all" ? "all" : selectedHarness)
     ) {
-      const picked = rest.find((a) => a.harness === selectedHarness)!;
-      const displaced = primary[primary.length - 1];
-      const nextPrimary = [...primary.slice(0, MAX_INLINE_AGENTS - 1), picked];
-      const nextRest = [
-        ...(displaced ? [displaced] : []),
-        ...rest.filter((a) => a.harness !== selectedHarness),
-      ];
-      return { inlineAgents: nextPrimary, overflowAgents: nextRest };
+      return heatmapReport;
     }
-    return { inlineAgents: primary, overflowAgents: rest };
-  }, [connectedAgents, selectedHarness]);
+    return synthesizeFallbackHeatmap(unifiedSessions, selectedHarness);
+  }, [heatmapReport, unifiedSessions, selectedHarness]);
 
-  const scopedCommits = useMemo(
-    () => filterCommitsByHarness(commits, selectedHarness, slugToHarness),
-    [commits, selectedHarness, slugToHarness],
-  );
-
-  const activitySeries = useMemo(
-    () => buildActivitySeries(scopedCommits, activityMode, Date.now(), locale),
-    [scopedCommits, activityMode, locale],
-  );
-
-  const totalSessions = unifiedSessions.length;
-  const syncedSessions = useMemo(
-    () => unifiedSessions.filter((s) => s.state === "synced").length,
-    [unifiedSessions],
-  );
-  const modifiedOrUntrackedCount = Math.max(0, totalSessions - syncedSessions);
-  const pendingUploadCommits = daemon?.state?.pendingUploadCommits ?? 0;
-  const totalPending = pendingUploadCommits + modifiedOrUntrackedCount;
-
-  const selectedAgentInfo =
-    selectedHarness === "all"
-      ? null
-      : connectedAgents.find((a) => a.harness === selectedHarness) ?? null;
-  const selectedAgentCount =
-    selectedHarness === "all" ? syncedSessions : sessionCountsByHarness[selectedHarness] ?? 0;
-  const heroLabel =
-    selectedHarness === "all"
-      ? tr.popover.syncedSessions
-      : selectedAgentInfo?.displayName || getHarnessMeta(selectedHarness).displayName;
-  const heroValue = selectedHarness === "all" ? syncedSessions : selectedAgentCount;
-  const heroPct =
-    selectedHarness === "all"
-      ? totalSessions > 0
-        ? Math.round((syncedSessions / totalSessions) * 100)
-        : 0
-      : totalSessions > 0
-        ? Math.round((selectedAgentCount / totalSessions) * 100)
-        : 0;
-
-  // Quota card derivation
+  // Cloud Remote & Quota derivation
   const defaultRemote =
     remotes.find((r) => r.isDefault) ??
     (config?.defaultRemote ? remotes.find((r) => r.name === config.defaultRemote) : undefined) ??
@@ -468,72 +501,181 @@ export function TrayPopoverApp() {
       : null;
 
   const quotaDisplay = resolveOverviewQuotaDisplay(defaultRemote, quotaReport, quotaSummary, tr);
-  const quotaCardLabel = quotaDisplay.providerBadge?.label ?? tr.popover.quotaTitle;
-  const quotaCardTitle = quotaDisplay.providerBadge?.tooltip ?? quotaDisplay.subtitleTooltip;
 
-  const quotaDisplayValue = (() => {
-    if (!defaultRemote) return tr.popover.quotaLocal;
-    if (!quotaSummary) {
-      return isQuotaSupportedRemote(defaultRemote) ? "—" : tr.popover.quotaLocal;
-    }
-    if (quotaSummary.displayPercent !== null) {
-      const pct = quotaSummary.displayPercent;
-      return pct >= 10 || pct === 0 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
-    }
-    return formatQuotaBytes(quotaReport?.totalUsedBytes ?? 0);
-  })();
-
-  const quotaSubText = quotaDisplay.subtitle;
-
-  // Daemon sync card derivation
+  // Daemon & upload state derivation
   const isRunning = Boolean(daemon?.running);
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
   const cleanDaemonError = daemon?.state?.lastError
     ? stripAnsi(daemon.state.lastError).trim()
     : "";
   const isError = Boolean(daemon?.state?.phase === "error" || cleanDaemonError);
+  const uploadProgress = daemon?.state?.uploadProgress ?? null;
   const isUploading =
     syncing ||
     daemon?.state?.phase === "uploading" ||
-    daemon?.state?.phase === "snapshotting";
-  const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
-  const transportTag =
+    daemon?.state?.phase === "snapshotting" ||
+    Boolean(uploadProgress && uploadProgress.totalObjects > 0);
+  const pendingUploadCommits = daemon?.state?.pendingUploadCommits ?? 0;
+
+  // Hero sync coverage / cloud storage calculation
+  const scopedSessions = useMemo(
+    () =>
+      selectedHarness === "all"
+        ? unifiedSessions
+        : unifiedSessions.filter((s) => s.harness === selectedHarness),
+    [unifiedSessions, selectedHarness],
+  );
+  const scopedTotal = scopedSessions.length;
+  const scopedSynced = useMemo(
+    () => scopedSessions.filter((s) => s.state === "synced").length,
+    [scopedSessions],
+  );
+  const scopedPending =
+    Math.max(0, scopedTotal - scopedSynced) +
+    (selectedHarness === "all" ? pendingUploadCommits : 0);
+
+  const selectedAgentInfo =
+    selectedHarness === "all"
+      ? null
+      : filterAgents.find((a) => a.harness === selectedHarness) ?? null;
+  const scopeTitle =
+    selectedHarness === "all"
+      ? tr.popover.allAgentsTitle
+      : selectedAgentInfo?.displayName || getHarnessMeta(selectedHarness).displayName;
+
+  const heroMetric = useMemo(() => {
+    if (isUploading && uploadProgress && uploadProgress.totalObjects > 0) {
+      const pct = Math.min(
+        100,
+        Math.max(4, Math.round((uploadProgress.completedObjects / uploadProgress.totalObjects) * 100)),
+      );
+      return {
+        label: tr.popover.syncCoverage,
+        rightMeta: tr.popover.daemonUploading(
+          uploadProgress.completedObjects,
+          uploadProgress.totalObjects,
+        ),
+        percentText: `${pct}%`,
+        statusText: tr.popover.stateSyncing,
+        baselineNote: `${uploadProgress.completedObjects}/${uploadProgress.totalObjects}`,
+        barPercent: pct,
+        tone: "warn" as const,
+      };
+    }
+
+    if (scopedTotal > 0) {
+      let pct = Math.round((scopedSynced / scopedTotal) * 100);
+      if (scopedPending > 0 && pct >= 100) pct = 99;
+      const rightMeta =
+        scopedPending > 0
+          ? tr.popover.pendingCount(scopedPending)
+          : selectedHarness === "all" && quotaSummary
+            ? quotaDisplay.subtitle
+            : tr.popover.pendingCount(0);
+      return {
+        label: tr.popover.syncCoverage,
+        rightMeta,
+        percentText: `${pct}%`,
+        statusText: tr.popover.syncedStatus,
+        baselineNote: tr.popover.syncedRatio(scopedSynced, scopedTotal),
+        barPercent: pct,
+        tone: isError ? ("danger" as const) : scopedPending > 0 ? ("warn" as const) : ("healthy" as const),
+      };
+    }
+
+    if (selectedHarness === "all" && quotaSummary && quotaSummary.displayPercent !== null) {
+      const remainingPct = Math.max(0, Math.min(100, Math.round(100 - quotaSummary.displayPercent)));
+      return {
+        label: tr.popover.cloudStorage,
+        rightMeta: quotaDisplay.subtitle,
+        percentText: `${remainingPct}%`,
+        statusText: tr.popover.availableStatus,
+        baselineNote: quotaSummary.compactLabel,
+        barPercent: remainingPct,
+        tone:
+          quotaSummary.tone === "danger"
+            ? ("danger" as const)
+            : quotaSummary.tone === "warn"
+              ? ("warn" as const)
+              : ("healthy" as const),
+      };
+    }
+
+    return {
+      label: tr.popover.syncCoverage,
+      rightMeta: tr.popover.pendingCount(0),
+      percentText: "100%",
+      statusText: tr.popover.syncedStatus,
+      baselineNote: tr.popover.noSessionsYet,
+      barPercent: 100,
+      tone: isError ? ("danger" as const) : ("healthy" as const),
+    };
+  }, [
+    isUploading,
+    uploadProgress,
+    scopedTotal,
+    scopedSynced,
+    scopedPending,
+    selectedHarness,
+    quotaSummary,
+    quotaDisplay.subtitle,
+    isError,
+    tr,
+  ]);
+
+  // Right Cloud Remote card fields
+  const remoteTitle =
+    quotaDisplay.providerBadge?.label ?? (defaultRemote?.name || tr.popover.localMode);
+
+  const daemonLiveText =
+    isUploading && uploadProgress && uploadProgress.totalObjects > 0
+      ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
+      : isUploading
+        ? tr.popover.stateSyncing
+        : isError
+          ? tr.popover.daemonSyncError
+          : isPaused
+            ? tr.popover.statePaused
+            : isRunning
+              ? tr.popover.daemonWatching
+              : tr.popover.stateStopped;
+
+  const daemonDotTone = isError
+    ? "danger"
+    : isUploading || isPaused
+      ? "warn"
+      : isRunning
+        ? "healthy"
+        : "muted";
+
+  const transportBadge =
     defaultRemote?.encTier === "enterprise-kms"
       ? "KMS"
       : defaultRemote?.hasEncryptionPassphrase || defaultRemote?.encTier === "e2ee-passphrase"
         ? "E2EE"
-        : "Zstd";
+        : (quotaReport?.packfileCount ?? 0) > 0
+          ? tr.popover.packfileBadge
+          : "Zstd";
 
-  const syncDotClass = !isRunning
-    ? "muted"
-    : isError
-      ? "crimson"
-      : isPaused
-        ? "terracotta"
-        : "sage";
-  const syncBadgeLabel = !isRunning
-    ? tr.popover.offBadge
-    : isError
-      ? tr.popover.errorBadge
-      : isPaused
-        ? tr.popover.pausedBadge
-        : tr.popover.liveBadge;
-  const syncBigState = !isRunning
-    ? tr.popover.stateStopped
-    : isError
-      ? tr.popover.errorBadge
-      : isUploading
-        ? tr.popover.stateSyncing
-        : isPaused
-          ? tr.popover.statePaused
-          : tr.popover.stateAuto;
-  const syncSubText = !isRunning
-    ? tr.popover.clickToStart
-    : isError && cleanDaemonError
-      ? cleanDaemonError
-      : isPaused
-        ? tr.popover.clickToResume
-        : tr.popover.idleSub(idleSeconds, transportTag);
+  const remoteFooterStat = useMemo(() => {
+    if (quotaSummary?.capBytes) {
+      return {
+        label: tr.popover.cloudCapacityLabel,
+        value: formatQuotaBytes(quotaSummary.capBytes),
+      };
+    }
+    if (quotaReport && quotaReport.totalUsedBytes > 0) {
+      return {
+        label: tr.popover.cloudCapacityLabel,
+        value: formatQuotaBytes(quotaReport.totalUsedBytes),
+      };
+    }
+    const count = Math.max(0, daemon?.state?.totalSyncs ?? effectiveHeatmap.todaySessions);
+    return {
+      label: tr.popover.todaySyncsLabel,
+      value: tr.popover.todaySyncsCount(count),
+    };
+  }, [quotaSummary, quotaReport, daemon, effectiveHeatmap.todaySessions, tr]);
 
   const hasUpdate = Boolean(
     updateState &&
@@ -541,6 +683,17 @@ export function TrayPopoverApp() {
   );
 
   // Actions
+  const handleTogglePin = async () => {
+    const next = !pinned;
+    setPinned(next);
+    try {
+      const res = await humaApi.setPopoverPinned(next);
+      setPinned(Boolean(res.pinned));
+    } catch {
+      // Keep UI responsive even if backend command is not yet registered
+    }
+  };
+
   const handleQuickSync = async () => {
     if (syncing) return;
     setSyncing(true);
@@ -548,7 +701,10 @@ export function TrayPopoverApp() {
     try {
       await humaApi.daemonSyncNow();
       await loadPopoverData();
-      refreshPopoverLiveInBackground();
+      void humaApi
+        .listSessions({ includeLive: true })
+        .then((sess) => setSessionsData(sess))
+        .catch(() => {});
     } catch (err) {
       setIpcError(formatIpcError(err));
     } finally {
@@ -556,476 +712,346 @@ export function TrayPopoverApp() {
     }
   };
 
-  const handleToggleSyncCard = async () => {
-    if (daemonBusy) return;
-    setDaemonBusy(true);
-    setIpcError(null);
-    try {
-      if (!isRunning) {
-        await humaApi.daemonStart({
-          idleSeconds: config?.idleSeconds,
-          intervalSeconds: config?.intervalSeconds,
-        });
-      } else if (isPaused) {
-        await humaApi.daemonResume();
-      } else {
-        await humaApi.daemonPause();
-      }
-      const next = await humaApi.getDaemonStatus();
-      setDaemon(next);
-    } catch (err) {
-      setIpcError(formatIpcError(err));
-    } finally {
-      setDaemonBusy(false);
+  const updateStripFade = useCallback(() => {
+    const el = pillStripRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 2;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setStripFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    updateStripFade();
+    const el = pillStripRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(updateStripFade);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [updateStripFade, filterAgents.length, locale]);
+
+  const handlePillStripWheel = (ev: WheelEvent<HTMLDivElement>) => {
+    const el = pillStripRef.current;
+    if (!el) return;
+    if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX) && el.scrollWidth > el.clientWidth) {
+      el.scrollLeft += ev.deltaY;
+      updateStripFade();
     }
   };
 
-  // Non-blocking window handoff to Settings › Updates (mirrors tray.rs:ID_UPDATE)
-  const handleCheckUpdates = () => {
-    setUtilMenuOpen(false);
-    void openMainWindow("settings", undefined, "updates", hasUpdate);
-    void humaApi.updateCheck(true).catch(() => {});
-  };
+  const footerStatusText = useMemo(() => {
+    if (isUploading && uploadProgress && uploadProgress.totalObjects > 0) {
+      return tr.popover.daemonUploading(
+        uploadProgress.completedObjects,
+        uploadProgress.totalObjects,
+      );
+    }
+    if (isUploading) return tr.popover.syncingLive;
+    return tr.popover.updatedAt(formatLocalHourMinute(lastUpdatedAt));
+  }, [isUploading, uploadProgress, lastUpdatedAt, tr]);
 
   const needsSetup = Boolean(bootstrap && (!bootstrap.onboardingCompleted || !bootstrap.initialized));
 
   return (
-    <div className="popover-viewport chrome">
-      <div ref={shellRef} className="popover-shell">
-        {needsSetup ? (
-          <>
-            <div className="pop-topbar">
-              <div className="pop-agent-track">
-                <span className="pop-agent-btn active" style={{ cursor: "default" }}>
-                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                    <HumaBirdMark size={13} />
-                  </span>
-                  <span className="pop-agent-btn-label">{tr.appName}</span>
-                </span>
-              </div>
-              <div className="pop-util-track">
-                <button
-                  type="button"
-                  className="pop-util-btn pop-util-trigger"
-                  title={tr.popover.moreMenuTip}
-                  aria-label={tr.popover.moreMenuTip}
-                  onClick={() => setUtilMenuOpen((v) => !v)}
-                >
-                  <IconMoreHorizontal size={15} />
-                </button>
-              </div>
-            </div>
+    <ConcaveShell docked={isMacDocked}>
+      {/* Row 1: Top Action Bar */}
+      <header className="pop-action-bar">
+        <div className="pop-action-left">
+          <button
+            type="button"
+            className="pop-open-pill"
+            onClick={() =>
+              void openMainWindow(
+                selectedHarness === "all" ? "overview" : "sessions",
+                selectedHarness === "all" ? undefined : selectedHarness,
+              )
+            }
+          >
+            <IconChevronLeft size={13} />
+            <span>{tr.popover.openMainBtn}</span>
+          </button>
+          <span className="pop-action-title truncate">{tr.popover.syncInsightsTitle}</span>
+        </div>
 
-            <div className="pop-card pop-setup-card">
-              <HumaIsometricIllustration width={128} height={92} />
-              <h2 className="pop-setup-title">{tr.popover.setupTitle}</h2>
-              <p className="pop-setup-desc">{tr.popover.setupDesc}</p>
+        <div className="pop-action-right">
+          <button
+            type="button"
+            className={`pop-circle-btn ${pinned ? "is-pinned" : ""}`}
+            aria-pressed={pinned}
+            aria-label={pinned ? tr.popover.unpinTip : tr.popover.pinTip}
+            title={pinned ? tr.popover.unpinTip : tr.popover.pinTip}
+            onClick={() => void handleTogglePin()}
+          >
+            <IconPin size={13} filled={pinned} />
+          </button>
+          <button
+            type="button"
+            className="pop-circle-btn"
+            aria-label={tr.popover.collapseTip}
+            title={tr.popover.collapseTip}
+            onClick={() => void hidePopover()}
+          >
+            <IconChevronUp size={14} />
+          </button>
+        </div>
+      </header>
+
+      {needsSetup ? (
+        <>
+          <div className="pop-setup-panel">
+            <span className="pop-setup-emblem" aria-hidden="true">
+              <HumaBirdMark size={28} />
+            </span>
+            <h2 className="pop-setup-title">{tr.popover.setupTitle}</h2>
+            <p className="pop-setup-desc">{tr.popover.setupDesc}</p>
+            <button
+              type="button"
+              className="pop-btn-primary"
+              onClick={() => void openMainWindow("overview")}
+            >
+              {tr.popover.setupAction}
+            </button>
+          </div>
+
+          <footer className="pop-footer">
+            <button
+              type="button"
+              className="pop-footer-link"
+              onClick={() => void quitApp()}
+            >
+              {tr.popover.menuQuit}
+            </button>
+            <div className="pop-footer-actions">
               <button
                 type="button"
-                className="pop-btn-primary"
-                style={{ marginTop: 4 }}
-                onClick={() => void openMainWindow("overview")}
+                className="pop-circle-btn"
+                title={tr.popover.menuSettings}
+                aria-label={tr.popover.menuSettings}
+                onClick={() => void openMainWindow("settings")}
               >
-                {tr.popover.setupAction}
+                <IconSettings size={13} />
               </button>
             </div>
+          </footer>
+        </>
+      ) : (
+        <>
+          {/* Row 2: Horizontal Single-Line Agent Filter Pill Strip */}
+          <nav
+            ref={pillStripRef}
+            className={`pop-agent-strip ${stripFade.left ? "fade-left" : ""} ${stripFade.right ? "fade-right" : ""}`}
+            role="tablist"
+            aria-label={tr.sessions.filterByAgent}
+            onScroll={updateStripFade}
+            onWheel={handlePillStripWheel}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={selectedHarness === "all"}
+              className={`pop-agent-btn ${selectedHarness === "all" ? "active" : ""}`}
+              title={tr.sessions.allAgents}
+              onClick={() => handleSelectHarness("all")}
+            >
+              <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                <HumaBirdMark size={13} />
+              </span>
+              <span className="pop-agent-btn-label">{tr.popover.overviewTab}</span>
+            </button>
 
-            <div className="pop-footer">
-              <button
-                type="button"
-                className="pop-btn-tonal"
-                onClick={() => void quitApp()}
-              >
-                {tr.popover.menuQuit}
-              </button>
-              <button
-                type="button"
-                className="pop-btn-primary"
-                onClick={() => void openMainWindow("overview")}
-              >
-                {tr.popover.openHumaBtn}
-              </button>
-            </div>
-          </>
-        ) : (
-          <>
-            {/* Row 1: Top Agent Switcher Pill Bar + Quick Sync & Overflow Menu */}
-            <div className="pop-topbar">
-              <div className="pop-agent-track" role="tablist" aria-label={tr.sessions.filterByAgent}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={selectedHarness === "all"}
-                  className={`pop-agent-btn ${selectedHarness === "all" ? "active" : ""}`}
-                  title={tr.sessions.allAgents}
-                  onClick={() => {
-                    setSelectedHarness("all");
-                    setMoreAgentsOpen(false);
-                  }}
-                >
-                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                    <HumaBirdMark size={13} />
-                  </span>
-                  {selectedHarness === "all" && (
-                    <span className="pop-agent-btn-label">{tr.popover.allAgents}</span>
-                  )}
-                </button>
-
-                {inlineAgents.map((agent) => {
-                  const active = selectedHarness === agent.harness;
-                  const label = agent.displayName || getHarnessMeta(agent.harness).displayName;
-                  return (
-                    <button
-                      key={agent.harness}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      className={`pop-agent-btn ${active ? "active" : ""}`}
-                      title={label}
-                      onClick={() => {
-                        setSelectedHarness(agent.harness);
-                        setMoreAgentsOpen(false);
-                      }}
-                    >
-                      <AgentIcon
-                        harness={agent.harness}
-                        variant="bare"
-                        size={16}
-                        inheritColor
-                      />
-                      {active && <span className="pop-agent-btn-label">{label}</span>}
-                    </button>
-                  );
-                })}
-
-                {overflowAgents.length > 0 && (
-                  <button
-                    type="button"
-                    className="pop-agent-btn pop-more-count pop-more-trigger tabular"
-                    title={tr.popover.moreAgents}
-                    aria-label={tr.popover.moreAgents}
-                    aria-expanded={moreAgentsOpen}
-                    onClick={() => {
-                      setUtilMenuOpen(false);
-                      setMoreAgentsOpen((v) => !v);
-                    }}
-                  >
-                    +{overflowAgents.length}
-                  </button>
-                )}
-              </div>
-
-              <div className="pop-util-track">
-                <button
-                  type="button"
-                  className="pop-util-btn"
-                  title={tr.popover.syncNowTip}
-                  aria-label={tr.popover.syncNowTip}
-                  disabled={syncing}
-                  onClick={() => void handleQuickSync()}
-                >
-                  <IconSync size={14} className={syncing ? "spin" : undefined} />
-                </button>
-                <button
-                  type="button"
-                  className="pop-util-btn pop-util-trigger"
-                  title={tr.popover.moreMenuTip}
-                  aria-label={tr.popover.moreMenuTip}
-                  aria-expanded={utilMenuOpen}
-                  onClick={() => {
-                    setMoreAgentsOpen(false);
-                    setUtilMenuOpen((v) => !v);
-                  }}
-                >
-                  <IconMoreHorizontal size={15} />
-                </button>
-              </div>
-            </div>
-
-            {/* Inline IPC Error Banner (shown only on transient IPC failure) */}
-            {ipcError && (
-              <div className="pop-error-banner" role="alert">
-                <span className="pop-error-copy truncate" title={ipcError}>
-                  <IconAlert size={12} />
-                  <span className="truncate">{ipcError}</span>
-                </span>
-                <button
-                  type="button"
-                  className="pop-error-retry"
-                  onClick={() => void loadPopoverData()}
-                >
-                  {tr.popover.retryBtn}
-                </button>
-              </div>
-            )}
-
-            {/* Row 2: Hero Metric + Delicate Hairline Isometric Wireframe */}
-            <div className="pop-hero">
-              <div className="pop-hero-left">
-                <div className="pop-hero-label truncate">{heroLabel}</div>
-                <div className="pop-hero-value tabular">{heroValue}</div>
-                <div className="pop-hero-sub">
-                  <span className="pop-ratio-pill tabular">
-                    <span
-                      className="pop-ratio-pill-fill"
-                      style={{ width: `${Math.min(100, Math.max(0, heroPct))}%` }}
-                    />
-                    <span className="pop-ratio-pill-text">{heroPct}%</span>
-                  </span>
-                  <span className="pop-hero-context tabular">
-                    {selectedHarness === "all" ? (
-                      totalSessions === 0 ? (
-                        tr.popover.noSessionsYet
-                      ) : totalPending > 0 ? (
-                        tr.popover.pendingSuffix(totalPending)
-                      ) : (
-                        tr.popover.allSyncedNote
-                      )
-                    ) : (
-                      tr.popover.ofTotal(totalSessions)
-                    )}
-                  </span>
-                </div>
-              </div>
-              <HumaIsometricIllustration width={118} height={84} />
-            </div>
-
-            {/* Row 3: Activity Trend Bento Card */}
-            <div className="pop-card">
-              <div className="pop-chart-head">
-                <span className="pop-card-label">
-                  {activityMode === "day" ? tr.popover.todaySoFar : tr.popover.thisWeek}
-                </span>
-                <div className="pop-seg-pill" role="group" aria-label="Activity range">
-                  <button
-                    type="button"
-                    className={`pop-seg-btn ${activityMode === "day" ? "active" : ""}`}
-                    onClick={() => setActivityMode("day")}
-                  >
-                    {tr.popover.day}
-                  </button>
-                  <button
-                    type="button"
-                    className={`pop-seg-btn ${activityMode === "week" ? "active" : ""}`}
-                    onClick={() => setActivityMode("week")}
-                  >
-                    {tr.popover.week}
-                  </button>
-                </div>
-              </div>
-              <ActivityTrendChart series={activitySeries} tr={tr} compact />
-            </div>
-
-            {/* Row 4: 2-Column Interactive Bento Cards (Cloud Quota + Daemon Sync) */}
-            <div className="pop-pair-grid">
-              <button
-                type="button"
-                className="pop-mini-card"
-                title={quotaCardTitle}
-                onClick={() => void openMainWindow("remotes")}
-              >
-                <div className="pop-mini-head">
-                  <span className="pop-card-label">
-                    {quotaDisplay.providerBadge &&
-                      renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 12)}
-                    <span className="truncate">{quotaCardLabel}</span>
-                  </span>
-                  <QuotaDonutRing
-                    percent={quotaSummary?.displayPercent ?? null}
-                    tone={quotaSummary?.tone}
-                    size={26}
-                    strokeWidth={3.6}
-                  />
-                </div>
-                <div className="pop-mini-value tabular truncate">{quotaDisplayValue}</div>
-                <div className="pop-mini-sub tabular" title={quotaDisplay.subtitleTooltip}>
-                  {quotaSubText}
-                </div>
-              </button>
-
-              <button
-                type="button"
-                className="pop-mini-card"
-                disabled={daemonBusy}
-                onClick={() => void handleToggleSyncCard()}
-              >
-                <div className="pop-mini-head">
-                  <span className="pop-card-label">{tr.popover.syncTitle}</span>
-                  <span className="pop-live-chip">
-                    <span className={`pop-live-dot ${syncDotClass}`} />
-                    <span>{syncBadgeLabel}</span>
-                  </span>
-                </div>
-                <div className="pop-mini-value truncate">{syncBigState}</div>
-                <div
-                  className="pop-mini-sub tabular"
-                  title={syncSubText}
-                  style={isError ? { color: "var(--red)" } : undefined}
-                >
-                  {syncSubText}
-                </div>
-              </button>
-            </div>
-
-            {/* Row 5: 4-Column Stat Strip Card */}
-            <div className="pop-card pop-stat-strip tabular">
-              <div className="pop-stat-cell">
-                <span className="pop-stat-label">{tr.popover.statProjects}</span>
-                <span className="pop-stat-value">
-                  {status?.totalProjects ?? sessionsData?.projects.length ?? 0}
-                </span>
-              </div>
-              <div className="pop-stat-cell">
-                <span className="pop-stat-label">{tr.popover.statSessions}</span>
-                <span className="pop-stat-value">{totalSessions}</span>
-              </div>
-              <div className="pop-stat-cell">
-                <span className="pop-stat-label">{tr.popover.statCommits}</span>
-                <span className="pop-stat-value">{commits.length}</span>
-              </div>
-              <div className="pop-stat-cell">
-                <span className="pop-stat-label">{tr.popover.statPending}</span>
-                <span className={`pop-stat-value ${totalPending > 0 ? "warn" : ""}`}>
-                  {totalPending}
-                </span>
-              </div>
-            </div>
-
-            {/* Row 6: Footer Action Pills */}
-            <div className="pop-footer">
-              <button
-                type="button"
-                className="pop-btn-tonal"
-                onClick={() => void openMainWindow("history")}
-              >
-                {tr.popover.historyBtn}
-              </button>
-              <button
-                type="button"
-                className="pop-btn-primary"
-                onClick={() =>
-                  void openMainWindow(
-                    selectedHarness === "all" ? "overview" : "sessions",
-                    selectedHarness === "all" ? undefined : selectedHarness,
-                  )
-                }
-              >
-                {tr.popover.openHumaBtn}
-              </button>
-            </div>
-          </>
-        )}
-
-        {/* Overflow Connected Agents Popover Dropdown */}
-        {moreAgentsOpen && overflowAgents.length > 0 && (
-          <div className="pop-float-menu align-left" role="menu">
-            {overflowAgents.map((agent) => {
-              const label = agent.displayName || getHarnessMeta(agent.harness).displayName;
-              const count = sessionCountsByHarness[agent.harness] ?? 0;
+            {filterAgents.map((agent) => {
               const active = selectedHarness === agent.harness;
+              const label = agent.displayName || getHarnessMeta(agent.harness).displayName;
               return (
                 <button
                   key={agent.harness}
                   type="button"
-                  role="menuitem"
-                  className={`pop-menu-item ${active ? "selected" : ""}`}
-                  onClick={() => {
-                    setSelectedHarness(agent.harness);
-                    setMoreAgentsOpen(false);
-                  }}
+                  role="tab"
+                  aria-selected={active}
+                  className={`pop-agent-btn ${active ? "active" : ""}`}
+                  title={label}
+                  onClick={() => handleSelectHarness(agent.harness)}
                 >
-                  <span className="pop-menu-item-main">
-                    <AgentIcon harness={agent.harness} variant="bare" size={15} inheritColor />
-                    <span className="truncate">{label}</span>
-                  </span>
-                  <span className="tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
-                    {active ? <IconCheck size={12} /> : count}
-                  </span>
+                  <AgentIcon harness={agent.harness} variant="bare" size={14} inheritColor />
+                  <span className="pop-agent-btn-label">{label}</span>
                 </button>
               );
             })}
-          </div>
-        )}
+          </nav>
 
-        {/* Top-Right Utility Dropdown Menu */}
-        {utilMenuOpen && (
-          <div className="pop-float-menu align-right" role="menu">
-            <button
-              type="button"
-              role="menuitem"
-              className="pop-menu-item"
-              onClick={() => {
-                setUtilMenuOpen(false);
-                void openMainWindow("settings");
-              }}
-            >
-              <span className="pop-menu-item-main">
-                <IconSettings size={14} />
-                <span>{tr.popover.menuSettings}</span>
+          {/* Compact Inline IPC Error Banner (shown only on transient IPC failure) */}
+          {ipcError && (
+            <div className="pop-error-banner" role="alert">
+              <span className="pop-error-copy truncate" title={ipcError}>
+                <IconAlert size={12} />
+                <span className="truncate">{ipcError}</span>
               </span>
-            </button>
-
-            {!needsSetup && (
               <button
                 type="button"
-                role="menuitem"
-                className="pop-menu-item"
-                disabled={daemonBusy}
-                onClick={() => {
-                  setUtilMenuOpen(false);
-                  void handleToggleSyncCard();
-                }}
+                className="pop-error-retry"
+                onClick={() => void loadPopoverData()}
               >
-                <span className="pop-menu-item-main">
-                  {isRunning && !isPaused ? <IconPause size={13} /> : <IconPlay size={13} />}
-                  <span>
-                    {!isRunning
-                      ? tr.popover.menuStart
-                      : isPaused
-                        ? tr.popover.menuResume
-                        : tr.popover.menuPause}
-                  </span>
-                </span>
+                {tr.popover.retryBtn}
               </button>
-            )}
+            </div>
+          )}
 
-            <button
-              type="button"
-              role="menuitem"
-              className="pop-menu-item"
-              onClick={handleCheckUpdates}
-            >
-              <span className="pop-menu-item-main">
-                <IconArrowUp size={13} />
-                <span>{tr.popover.menuCheckUpdates}</span>
-              </span>
-              {hasUpdate && (
+          {/* Row 3: Hero Dual-Column Section */}
+          <section className="pop-hero-grid" aria-label={scopeTitle}>
+            {/* Left Hero Column */}
+            <div className="pop-hero-left">
+              <div className="pop-scope-head">
+                <span className="pop-scope-icon" aria-hidden="true">
+                  {selectedHarness === "all" ? (
+                    <HumaBirdMark size={17} />
+                  ) : (
+                    <AgentIcon harness={selectedHarness} variant="bare" size={18} />
+                  )}
+                </span>
+                <span className="pop-scope-title truncate" title={scopeTitle}>
+                  {scopeTitle}
+                </span>
+              </div>
+
+              <div className="pop-metric-meta-row">
+                <span className="pop-metric-label truncate">{heroMetric.label}</span>
                 <span
-                  className="pop-live-dot terracotta"
-                  aria-label="Update available"
+                  className="pop-metric-meta tabular truncate"
+                  title={quotaDisplay.subtitleTooltip || heroMetric.rightMeta}
+                >
+                  {heroMetric.rightMeta}
+                </span>
+              </div>
+
+              <div className="pop-metric-value-row">
+                <div className="pop-metric-pct-group">
+                  <span className="pop-metric-pct tabular">{heroMetric.percentText}</span>
+                  <span className="pop-metric-status">{heroMetric.statusText}</span>
+                </div>
+                <span className="pop-metric-baseline tabular truncate">
+                  {heroMetric.baselineNote}
+                </span>
+              </div>
+
+              <div className="pop-progress-track" aria-hidden="true">
+                <span
+                  className={`pop-progress-fill tone-${heroMetric.tone}`}
+                  style={{ width: `${Math.min(100, Math.max(0, heroMetric.barPercent))}%` }}
                 />
-              )}
-            </button>
+              </div>
 
-            <div className="pop-menu-sep" role="separator" />
+              <div className="pop-kpi-strip tabular">
+                <div className="pop-kpi-cell">
+                  <span className="pop-kpi-label truncate">{tr.popover.kpiTurns1d}</span>
+                  <span className="pop-kpi-value">
+                    {formatCompactCount(effectiveHeatmap.todayTurns)}
+                  </span>
+                </div>
+                <div className="pop-kpi-cell">
+                  <span className="pop-kpi-label truncate">{tr.popover.kpiSessions30d}</span>
+                  <span className="pop-kpi-value">
+                    {formatCompactCount(effectiveHeatmap.last30dSessions)}
+                  </span>
+                </div>
+                <div className="pop-kpi-cell">
+                  <span className="pop-kpi-label truncate">{tr.popover.kpiTotalTurns}</span>
+                  <span className="pop-kpi-value">
+                    {formatCompactCount(effectiveHeatmap.totalTurns)}
+                  </span>
+                </div>
+              </div>
+            </div>
 
+            {/* Right Elevated Frosted Glass Cloud Remote Card */}
             <button
               type="button"
-              role="menuitem"
-              className="pop-menu-item danger"
-              onClick={() => {
-                setUtilMenuOpen(false);
-                void quitApp();
-              }}
+              className="pop-remote-card"
+              title={quotaDisplay.subtitleTooltip || tr.popover.openRemotesTip}
+              onClick={() => void openMainWindow("remotes")}
             >
-              <span className="pop-menu-item-main">
-                <IconPower size={13} />
-                <span>{tr.popover.menuQuit}</span>
-              </span>
+              <div className="pop-remote-top">
+                <div className="pop-mini-head">
+                  <span className="pop-card-label">
+                    <span className="truncate">{tr.popover.cloudRemoteHeading}</span>
+                  </span>
+                </div>
+                <div className="pop-remote-name truncate" title={remoteTitle}>
+                  {remoteTitle}
+                </div>
+              </div>
+
+              <div className="pop-remote-mid">
+                <span className="pop-remote-state truncate" title={cleanDaemonError || daemonLiveText}>
+                  <span className={`pop-live-dot ${daemonDotTone}`} />
+                  <span className="truncate">{daemonLiveText}</span>
+                </span>
+                <span className="pop-remote-chip-pill">{transportBadge}</span>
+              </div>
+
+              <div className="pop-remote-bottom">
+                <span className="pop-remote-emblem" aria-hidden="true">
+                  {quotaDisplay.providerBadge ? (
+                    renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 16)
+                  ) : (
+                    <HumaBirdMark size={15} />
+                  )}
+                </span>
+                <div className="pop-remote-stat tabular">
+                  <span className="pop-remote-stat-label truncate">{remoteFooterStat.label}</span>
+                  <span className="pop-remote-stat-val truncate">{remoteFooterStat.value}</span>
+                </div>
+              </div>
             </button>
-          </div>
-        )}
-      </div>
-    </div>
+          </section>
+
+          {/* Row 4: 30-Day Activity 24-Bar Monochrome Histogram Strip */}
+          <ActivityHistogram
+            days={effectiveHeatmap.days}
+            last30dTurns={effectiveHeatmap.last30dTurns}
+            todayTurns={effectiveHeatmap.todayTurns}
+            tr={tr}
+          />
+
+          {/* Row 5: Interactive 7x26 Session Activity Heatmap */}
+          <ActivityHeatmap
+            days={effectiveHeatmap.days}
+            mode={heatmapMode}
+            onModeChange={setHeatmapMode}
+            locale={locale}
+            tr={tr}
+          />
+
+          {/* Row 6: Minimal Footer */}
+          <footer className="pop-footer">
+            <span className="pop-footer-status tabular truncate" title={footerStatusText}>
+              {isUploading && <span className="pop-live-dot warn pulse" aria-hidden="true" />}
+              <span className="truncate">{footerStatusText}</span>
+            </span>
+
+            <div className="pop-footer-actions">
+              <button
+                type="button"
+                className="pop-circle-btn"
+                title={tr.popover.syncNowTip}
+                aria-label={tr.popover.syncNowTip}
+                disabled={syncing}
+                onClick={() => void handleQuickSync()}
+              >
+                <IconSync size={13} className={isUploading ? "spin" : undefined} />
+              </button>
+              <button
+                type="button"
+                className="pop-circle-btn"
+                title={tr.popover.menuSettings}
+                aria-label={tr.popover.menuSettings}
+                onClick={() => void openMainWindow("settings")}
+              >
+                <IconSettings size={13} />
+                {hasUpdate && <span className="pop-update-dot" aria-hidden="true" />}
+              </button>
+            </div>
+          </footer>
+        </>
+      )}
+    </ConcaveShell>
   );
 }

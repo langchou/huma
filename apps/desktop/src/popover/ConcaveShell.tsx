@@ -1,0 +1,149 @@
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { buildConcaveShellPaths } from "../lib/activity.ts";
+
+export interface ConcaveShellProps {
+  /** True on macOS for seamless zero-gap top menu-bar concave ear docking. */
+  docked: boolean;
+  /** Concave ear flare width on left & right top edges (default 14px). */
+  shoulder?: number;
+  /** Bottom corner radius (default 22px). */
+  bottomRadius?: number;
+  children: ReactNode;
+}
+
+const DEFAULT_DOCKED_WIDTH = 448;
+const DEFAULT_DOCKED_HEIGHT = 576;
+
+/**
+ * Precision obsidian/alabaster glass container for the macOS menubar dropdown popover.
+ *
+ * When `docked` is true (macOS):
+ * - Spans full width at `y = 0` so the top edge docks flush (`gap = 0`) into the menu bar
+ * - Flares cleanly via 14px concave quadratic shoulders (`Q 14,0 14,14` & mirror right)
+ * - Renders a responsive SVG obsidian/alabaster fill + ambient radial glow + open 1px
+ *   luminous hairline rim along sides & bottom (ZERO top stroke!) + organic drop-shadow
+ * - Clips frosted `backdrop-filter` glass strictly inside the concave silhouette
+ *
+ * When `docked` is false (Windows / Linux):
+ * - Falls back cleanly to an 18px rounded floating glass card without top ears.
+ */
+export function ConcaveShell({
+  docked,
+  shoulder = 14,
+  bottomRadius = 22,
+  children,
+}: ConcaveShellProps) {
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState<{ width: number; height: number }>({
+    width: DEFAULT_DOCKED_WIDTH,
+    height: DEFAULT_DOCKED_HEIGHT,
+  });
+  const uid = useId().replace(/:/g, "");
+
+  useEffect(() => {
+    if (!docked) return;
+    const node = shellRef.current;
+    if (!node) return;
+
+    const measure = () => {
+      const rect = node.getBoundingClientRect();
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (w >= 64 && h >= 64) {
+        setSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }));
+      }
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [docked]);
+
+  const geom = useMemo(
+    () => buildConcaveShellPaths(size.width, size.height, shoulder, bottomRadius),
+    [size.width, size.height, shoulder, bottomRadius],
+  );
+
+  const bgGradId = `pop-bg-${uid}`;
+  const glowGradId = `pop-glow-${uid}`;
+  const strokeGradId = `pop-stroke-${uid}`;
+
+  if (!docked) {
+    return (
+      <div className="popover-viewport is-floating chrome">
+        <div ref={shellRef} className="popover-shell is-floating">
+          <div className="pop-shell-content">{children}</div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="popover-viewport is-docked chrome">
+      <div ref={shellRef} className="popover-shell is-docked">
+        {/* Backplate SVG: organic drop-shadow + deep obsidian/alabaster glass fill + ambient depth */}
+        <svg
+          className="pop-shell-svg"
+          width={geom.width}
+          height={geom.height}
+          viewBox={`0 0 ${geom.width} ${geom.height}`}
+          fill="none"
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id={bgGradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--pop-shell-top)" />
+              <stop offset="52%" stopColor="var(--pop-shell-mid)" />
+              <stop offset="100%" stopColor="var(--pop-shell-bottom)" />
+            </linearGradient>
+            <radialGradient id={glowGradId} cx="50%" cy="0%" r="82%" fx="50%" fy="0%">
+              <stop offset="0%" stopColor="var(--pop-shell-ambient)" />
+              <stop offset="68%" stopColor="transparent" />
+            </radialGradient>
+          </defs>
+
+          <path d={geom.fillPath} fill={`url(#${bgGradId})`} />
+          <path d={geom.fillPath} fill={`url(#${glowGradId})`} />
+        </svg>
+
+        {/* Live backdrop-filter layer clipped strictly to the concave silhouette */}
+        <div
+          className="pop-shell-glass"
+          style={{ clipPath: geom.clipPath, WebkitClipPath: geom.clipPath }}
+          aria-hidden="true"
+        />
+
+        {/* Interactive content layer */}
+        <div className="pop-shell-content">{children}</div>
+
+        {/* Crisp 1px specular rim overlay (sides + bottom ONLY — zero top border) */}
+        <svg
+          className="pop-shell-rim"
+          width={geom.width}
+          height={geom.height}
+          viewBox={`0 0 ${geom.width} ${geom.height}`}
+          fill="none"
+          aria-hidden="true"
+        >
+          <defs>
+            <linearGradient id={strokeGradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--pop-shell-rim-top)" stopOpacity="0" />
+              <stop offset="3.5%" stopColor="var(--pop-shell-rim-side)" stopOpacity="1" />
+              <stop offset="86%" stopColor="var(--pop-shell-rim-side)" stopOpacity="0.88" />
+              <stop offset="100%" stopColor="var(--pop-shell-rim-bottom)" stopOpacity="0.92" />
+            </linearGradient>
+          </defs>
+          <path
+            d={geom.strokePath}
+            stroke={`url(#${strokeGradId})`}
+            strokeWidth="1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      </div>
+    </div>
+  );
+}
