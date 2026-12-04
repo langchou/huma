@@ -1,0 +1,153 @@
+import { useMemo, useState } from "react";
+import {
+  buildHeatmapGrid,
+  formatCompactCount,
+  type HeatmapCell,
+  type HeatmapMode,
+} from "../lib/activity.ts";
+import type { TranslationBundle } from "../lib/i18n.ts";
+import type { ActivityHeatmapDay, Locale } from "../lib/types.ts";
+
+export interface ActivityHeatmapProps {
+  days: ReadonlyArray<ActivityHeatmapDay>;
+  mode: HeatmapMode;
+  onModeChange: (mode: HeatmapMode) => void;
+  locale: Locale;
+  tr: TranslationBundle;
+}
+
+const HEATMAP_MODES: ReadonlyArray<HeatmapMode> = ["daily", "weekly", "cumulative"];
+
+/**
+ * Row 5: Interactive 7-row x 26-column (182-day / 6-month) GitHub-style rounded-square
+ * monochrome activity heatmap with Daily / Weekly / Cumulative shading & hover readouts.
+ */
+export function ActivityHeatmap({
+  days,
+  mode,
+  onModeChange,
+  locale,
+  tr,
+}: ActivityHeatmapProps) {
+  const grid = useMemo(
+    () => buildHeatmapGrid(days, mode, locale, { columns: 26 }),
+    [days, mode, locale],
+  );
+  const [hovered, setHovered] = useState<HeatmapCell | null>(null);
+
+  const formatCellTooltip = (cell: HeatmapCell): string => {
+    if (mode === "weekly") {
+      const weekMonday = grid.weeks[cell.col]?.[0]?.date ?? cell.date;
+      return tr.popover.heatmapWeeklyTooltip(
+        weekMonday,
+        cell.weekSessions,
+        formatCompactCount(cell.weekTurns),
+      );
+    }
+    if (mode === "cumulative") {
+      return tr.popover.heatmapCumulativeTooltip(
+        cell.date,
+        formatCompactCount(cell.cumulativeTurns),
+      );
+    }
+    return tr.popover.heatmapDailyTooltip(
+      cell.date,
+      cell.sessions,
+      formatCompactCount(cell.turns),
+    );
+  };
+
+  const tooltipLeftPct = hovered
+    ? Math.max(16, Math.min(84, ((hovered.col + 0.5) / grid.columns) * 100))
+    : 50;
+
+  return (
+    <section className="pop-heatmap-section" aria-label={tr.popover.heatmapTitle}>
+      <div className="pop-heatmap-head">
+        <span className="pop-heatmap-title">{tr.popover.heatmapTitle}</span>
+        <div className="pop-heatmap-modes" role="tablist" aria-label={tr.popover.heatmapTitle}>
+          {HEATMAP_MODES.map((m) => {
+            const active = mode === m;
+            const label =
+              m === "daily"
+                ? tr.popover.heatmapDaily
+                : m === "weekly"
+                  ? tr.popover.heatmapWeekly
+                  : tr.popover.heatmapCumulative;
+            return (
+              <button
+                key={m}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`pop-mode-pill ${active ? "active" : ""}`}
+                onClick={() => onModeChange(m)}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="pop-heatmap-body" onMouseLeave={() => setHovered(null)}>
+        {hovered && (
+          <div
+            className="pop-chart-tooltip pop-heatmap-tooltip tabular"
+            style={{ left: `${tooltipLeftPct}%` }}
+            role="status"
+          >
+            {formatCellTooltip(hovered)}
+          </div>
+        )}
+
+        <div
+          className="pop-heatmap-grid"
+          style={{ gridTemplateColumns: `repeat(${grid.columns}, minmax(0, 1fr))` }}
+        >
+          {grid.weeks.map((week, colIdx) => (
+            <div key={week[0]?.date ?? colIdx} className="pop-heatmap-col">
+              {week.map((cell) => {
+                if (cell.isFuture) {
+                  return <span key={cell.date} className="pop-heatmap-cell is-future" aria-hidden="true" />;
+                }
+                const isSelected =
+                  hovered &&
+                  (mode === "weekly" ? hovered.col === cell.col : hovered.date === cell.date);
+                const tip = formatCellTooltip(cell);
+                return (
+                  <button
+                    key={cell.date}
+                    type="button"
+                    className={`pop-heatmap-cell level-${cell.level} ${isSelected ? "is-hovered" : ""}`}
+                    aria-label={tip}
+                    onMouseEnter={() => setHovered(cell)}
+                    onFocus={() => setHovered(cell)}
+                    onBlur={() =>
+                      setHovered((prev) => (prev?.date === cell.date ? null : prev))
+                    }
+                  />
+                );
+              })}
+            </div>
+          ))}
+        </div>
+
+        {/* Bottom Month Axis */}
+        <div className="pop-heatmap-months" aria-hidden="true">
+          {grid.monthLabels.map((m) => {
+            const isNearEnd = m.col >= grid.columns - 2;
+            const style = isNearEnd
+              ? { right: 0 }
+              : { left: `${(m.col / grid.columns) * 100}%` };
+            return (
+              <span key={`${m.col}-${m.month}`} className="pop-heatmap-month" style={style}>
+                {m.label}
+              </span>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
+}

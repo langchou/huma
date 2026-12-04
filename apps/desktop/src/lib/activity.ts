@@ -1,5 +1,5 @@
 import type { TranslationBundle } from "./i18n.ts";
-import type { GitLogEntry, HarnessType, Locale } from "./types.ts";
+import type { ActivityHeatmapDay, GitLogEntry, HarnessType, Locale } from "./types.ts";
 
 export type ActivityMode = "day" | "week";
 
@@ -328,4 +328,488 @@ export function formatActivityDelta(
       : tr.popover.deltaWeekTooltip(series.currentTotal, series.previousAtSamePoint);
 
   return { label, tooltip };
+}
+
+// =============================================================================
+// Menubar Popover Redesign Helpers (v2.1.0):
+// Compact KPI formatting, 24-bar histogram, 7x26 activity heatmap, concave shell
+// =============================================================================
+
+export type HeatmapMode = "daily" | "weekly" | "cumulative";
+export type HeatmapLevel = 0 | 1 | 2 | 3 | 4;
+
+export interface HeatmapCell {
+  date: string; // YYYY-MM-DD
+  col: number; // 0..columns-1
+  row: number; // 0..6 (Mon..Sun)
+  sessions: number;
+  turns: number;
+  bytes: number;
+  metricValue: number;
+  level: HeatmapLevel;
+  isFuture: boolean;
+  weekSessions: number;
+  weekTurns: number;
+  cumulativeSessions: number;
+  cumulativeTurns: number;
+}
+
+export interface HeatmapMonthLabel {
+  col: number;
+  month: number; // 1..12
+  label: string;
+}
+
+export interface HeatmapGrid {
+  mode: HeatmapMode;
+  columns: number;
+  rows: 7;
+  cells: HeatmapCell[];
+  weeks: HeatmapCell[][];
+  monthLabels: HeatmapMonthLabel[];
+  maxValue: number;
+  totalSessions: number;
+  totalTurns: number;
+}
+
+export interface RecentActivityBar {
+  index: number;
+  date: string;
+  sessions: number;
+  turns: number;
+  bytes: number;
+  value: number;
+  ratio: number;
+  heightPercent: number;
+  level: HeatmapLevel;
+}
+
+export interface ConcaveShellGeometry {
+  width: number;
+  height: number;
+  shoulder: number;
+  bottomRadius: number;
+  bodyWidth: number;
+  fillPath: string;
+  strokePath: string;
+  clipPath: string;
+}
+
+const UTC_DAY_MS = 86_400_000;
+const MONTHS_EN = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+function trimCompactDecimal(val: number): string {
+  return val.toFixed(1).replace(/\.0$/, "");
+}
+
+/**
+ * Compact tabular numeral formatter for popover KPIs:
+ * `0 -> "0"`, `842 -> "842"`, `14200 -> "14.2K"`, `169843 -> "169.8K"`,
+ * `16900000 -> "16.9M"`, `2600000000 -> "2.6B"`.
+ */
+export function formatCompactCount(n: number): string {
+  if (!Number.isFinite(n) || n === 0) return "0";
+  const sign = n < 0 ? "-" : "";
+  const abs = Math.abs(n);
+  if (abs < 1_000) {
+    return `${sign}${Math.round(abs)}`;
+  }
+  if (abs < 1_000_000) {
+    const k = Math.round((abs / 1_000) * 10) / 10;
+    if (k >= 1_000) return `${sign}1M`;
+    return `${sign}${trimCompactDecimal(k)}K`;
+  }
+  if (abs < 1_000_000_000) {
+    const m = Math.round((abs / 1_000_000) * 10) / 10;
+    if (m >= 1_000) return `${sign}1B`;
+    return `${sign}${trimCompactDecimal(m)}M`;
+  }
+  const b = Math.round((abs / 1_000_000_000) * 10) / 10;
+  return `${sign}${trimCompactDecimal(b)}B`;
+}
+
+/**
+ * Maps an activity value against `max` onto 5 calibrated monochrome luminance levels (`0..4`).
+ */
+export function computeHeatmapLevel(value: number, max: number): HeatmapLevel {
+  if (!Number.isFinite(value) || !Number.isFinite(max) || value <= 0 || max <= 0) {
+    return 0;
+  }
+  const ratio = value / max;
+  if (ratio <= 0.25) return 1;
+  if (ratio <= 0.5) return 2;
+  if (ratio <= 0.75) return 3;
+  return 4;
+}
+
+function parseYmdUtc(dateStr: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utc = Date.UTC(year, month - 1, day);
+  const dt = new Date(utc);
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return utc;
+}
+
+function formatYmdUtc(utcMs: number): string {
+  const dt = new Date(utcMs);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function todayLocalAsYmdUtc(): number {
+  const now = new Date();
+  return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function formatMonthLabel(month1Based: number, locale: Locale): string {
+  const clamped = Math.max(1, Math.min(12, month1Based));
+  return locale === "zh-CN" ? `${clamped}月` : MONTHS_EN[clamped - 1];
+}
+
+function indexDaysByDate(days: ReadonlyArray<ActivityHeatmapDay>): {
+  byDate: Map<string, ActivityHeatmapDay>;
+  maxUtc: number | null;
+} {
+  const byDate = new Map<string, ActivityHeatmapDay>();
+  let maxUtc: number | null = null;
+  for (const raw of days) {
+    const utc = parseYmdUtc(raw.date);
+    if (utc === null) continue;
+    const key = formatYmdUtc(utc);
+    const sessions = Math.max(0, Number.isFinite(raw.sessions) ? raw.sessions : 0);
+    const turns = Math.max(0, Number.isFinite(raw.turns) ? raw.turns : 0);
+    const bytes = Math.max(0, Number.isFinite(raw.bytes) ? raw.bytes : 0);
+    const prev = byDate.get(key);
+    if (prev) {
+      prev.sessions += sessions;
+      prev.turns += turns;
+      prev.bytes += bytes;
+    } else {
+      byDate.set(key, { date: key, sessions, turns, bytes });
+    }
+    if (maxUtc === null || utc > maxUtc) {
+      maxUtc = utc;
+    }
+  }
+  return { byDate, maxUtc };
+}
+
+function dayMetric(day: { turns: number; sessions: number }): number {
+  return day.turns > 0 ? day.turns : day.sessions;
+}
+
+/**
+ * Pure builder for the 7-row (Mon..Sun) x 26-column (182-day / 6-month) GitHub-style
+ * rounded-square activity heatmap supporting Daily, Weekly, and Cumulative shading modes
+ * plus localized non-overlapping bottom month labels.
+ */
+export function buildHeatmapGrid(
+  days: ReadonlyArray<ActivityHeatmapDay>,
+  mode: HeatmapMode,
+  locale: Locale = "en",
+  options?: { columns?: number; referenceDate?: string },
+): HeatmapGrid {
+  const columns = Math.max(1, Math.min(53, Math.round(options?.columns ?? 26)));
+  const { byDate, maxUtc } = indexDaysByDate(days);
+  const refUtc = options?.referenceDate ? parseYmdUtc(options.referenceDate) : null;
+  const endUtc = refUtc ?? maxUtc ?? todayLocalAsYmdUtc();
+
+  // Align columns to ISO weeks (Mon=0 .. Sun=6) ending on the week containing `endUtc`
+  const endDow = (new Date(endUtc).getUTCDay() + 6) % 7;
+  const lastWeekMondayUtc = endUtc - endDow * UTC_DAY_MS;
+  const startMondayUtc = lastWeekMondayUtc - (columns - 1) * 7 * UTC_DAY_MS;
+
+  type RawCell = {
+    date: string;
+    utc: number;
+    col: number;
+    row: number;
+    sessions: number;
+    turns: number;
+    bytes: number;
+    dailyVal: number;
+    isFuture: boolean;
+  };
+
+  const rawWeeks: RawCell[][] = [];
+  const weekMetricTotals = new Array<number>(columns).fill(0);
+  const weekTurnsTotals = new Array<number>(columns).fill(0);
+  const weekSessionsTotals = new Array<number>(columns).fill(0);
+
+  let maxDaily = 0;
+  let totalSessions = 0;
+  let totalTurns = 0;
+
+  for (let col = 0; col < columns; col += 1) {
+    const colCells: RawCell[] = [];
+    for (let row = 0; row < 7; row += 1) {
+      const utc = startMondayUtc + (col * 7 + row) * UTC_DAY_MS;
+      const date = formatYmdUtc(utc);
+      const isFuture = utc > endUtc;
+      const entry = isFuture ? undefined : byDate.get(date);
+      const sessions = entry?.sessions ?? 0;
+      const turns = entry?.turns ?? 0;
+      const bytes = entry?.bytes ?? 0;
+      const dailyVal = isFuture ? 0 : dayMetric({ turns, sessions });
+
+      if (!isFuture) {
+        if (dailyVal > maxDaily) maxDaily = dailyVal;
+        weekMetricTotals[col] += dailyVal;
+        weekTurnsTotals[col] += turns;
+        weekSessionsTotals[col] += sessions;
+        totalSessions += sessions;
+        totalTurns += turns;
+      }
+
+      colCells.push({
+        date,
+        utc,
+        col,
+        row,
+        sessions,
+        turns,
+        bytes,
+        dailyVal,
+        isFuture,
+      });
+    }
+    rawWeeks.push(colCells);
+  }
+
+  let maxWeekly = 0;
+  for (let col = 0; col < columns; col += 1) {
+    if (weekMetricTotals[col] > maxWeekly) maxWeekly = weekMetricTotals[col];
+  }
+
+  let totalMetricCumulative = 0;
+  for (let col = 0; col < columns; col += 1) {
+    totalMetricCumulative += weekMetricTotals[col];
+  }
+
+  const maxValue =
+    mode === "daily" ? maxDaily : mode === "weekly" ? maxWeekly : totalMetricCumulative;
+
+  const weeks: HeatmapCell[][] = [];
+  const cells: HeatmapCell[] = [];
+  let runningMetric = 0;
+  let runningTurns = 0;
+  let runningSessions = 0;
+
+  for (let col = 0; col < columns; col += 1) {
+    const outCol: HeatmapCell[] = [];
+    for (let row = 0; row < 7; row += 1) {
+      const raw = rawWeeks[col][row];
+      if (!raw.isFuture) {
+        runningMetric += raw.dailyVal;
+        runningTurns += raw.turns;
+        runningSessions += raw.sessions;
+      }
+
+      let metricValue = 0;
+      let level: HeatmapLevel = 0;
+      if (!raw.isFuture) {
+        if (mode === "daily") {
+          metricValue = raw.dailyVal;
+          level = computeHeatmapLevel(raw.dailyVal, maxDaily);
+        } else if (mode === "weekly") {
+          metricValue = weekMetricTotals[col];
+          level = computeHeatmapLevel(weekMetricTotals[col], maxWeekly);
+        } else {
+          metricValue = runningMetric;
+          level = computeHeatmapLevel(runningMetric, totalMetricCumulative);
+        }
+      }
+
+      const cell: HeatmapCell = {
+        date: raw.date,
+        col,
+        row,
+        sessions: raw.sessions,
+        turns: raw.turns,
+        bytes: raw.bytes,
+        metricValue,
+        level,
+        isFuture: raw.isFuture,
+        weekSessions: weekSessionsTotals[col],
+        weekTurns: weekTurnsTotals[col],
+        cumulativeSessions: raw.isFuture ? runningSessions : runningSessions,
+        cumulativeTurns: raw.isFuture ? runningTurns : runningTurns,
+      };
+      outCol.push(cell);
+      cells.push(cell);
+    }
+    weeks.push(outCol);
+  }
+
+  // Build non-overlapping month labels positioned at each month's starting column
+  const monthLabels: HeatmapMonthLabel[] = [];
+  let lastLabelCol = -10;
+  for (let col = 0; col < columns; col += 1) {
+    const colDays = rawWeeks[col];
+    const firstOfMonth = colDays.find((d) => !d.isFuture && new Date(d.utc).getUTCDate() === 1);
+    if (firstOfMonth) {
+      const month = new Date(firstOfMonth.utc).getUTCMonth() + 1;
+      if (col - lastLabelCol >= 2) {
+        monthLabels.push({ col, month, label: formatMonthLabel(month, locale) });
+        lastLabelCol = col;
+      }
+      continue;
+    }
+    if (col === 0) {
+      // Check if col 1 already contains day 1 of next month to avoid crowding
+      const col1HasFirst =
+        columns > 1 &&
+        rawWeeks[1].some((d) => !d.isFuture && new Date(d.utc).getUTCDate() === 1);
+      if (!col1HasFirst) {
+        const month = new Date(colDays[0].utc).getUTCMonth() + 1;
+        monthLabels.push({ col: 0, month, label: formatMonthLabel(month, locale) });
+        lastLabelCol = 0;
+      }
+    }
+  }
+
+  return {
+    mode,
+    columns,
+    rows: 7,
+    cells,
+    weeks,
+    monthLabels,
+    maxValue,
+    totalSessions,
+    totalTurns,
+  };
+}
+
+/**
+ * Builds the 24-bar monochrome vertical histogram for the last `barCount` days,
+ * padding missing days with zero-activity baseline nubs.
+ */
+export function buildRecentBars(
+  days: ReadonlyArray<ActivityHeatmapDay>,
+  barCount = 24,
+  referenceDate?: string,
+): RecentActivityBar[] {
+  const count = Math.max(1, Math.min(90, Math.round(barCount)));
+  const { byDate, maxUtc } = indexDaysByDate(days);
+  const refUtc = referenceDate ? parseYmdUtc(referenceDate) : null;
+  const endUtc = refUtc ?? maxUtc ?? todayLocalAsYmdUtc();
+
+  const entries: Array<{
+    date: string;
+    sessions: number;
+    turns: number;
+    bytes: number;
+    value: number;
+  }> = [];
+
+  let maxVal = 0;
+  for (let offset = count - 1; offset >= 0; offset -= 1) {
+    const utc = endUtc - offset * UTC_DAY_MS;
+    const date = formatYmdUtc(utc);
+    const entry = byDate.get(date);
+    const sessions = entry?.sessions ?? 0;
+    const turns = entry?.turns ?? 0;
+    const bytes = entry?.bytes ?? 0;
+    const value = dayMetric({ turns, sessions });
+    if (value > maxVal) maxVal = value;
+    entries.push({ date, sessions, turns, bytes, value });
+  }
+
+  return entries.map((e, index) => {
+    const ratio = maxVal > 0 ? e.value / maxVal : 0;
+    const heightPercent = e.value <= 0 || maxVal <= 0 ? 0 : Math.max(12, Math.round(ratio * 100));
+    return {
+      index,
+      date: e.date,
+      sessions: e.sessions,
+      turns: e.turns,
+      bytes: e.bytes,
+      value: e.value,
+      ratio,
+      heightPercent,
+      level: computeHeatmapLevel(e.value, maxVal),
+    };
+  });
+}
+
+/**
+ * Generates precision concave-flared top-docking SVG paths for the macOS menubar popover:
+ * - Full width along y=0 (seamless zero-gap merge with the menu bar)
+ * - Inverted 14px concave quadratic fillets (`Q 14,0 14,14` left & mirror right)
+ * - Smooth 22px bottom corners
+ * - Open hairline stroke path with ZERO top border so the ears melt into the menu bar
+ */
+export function buildConcaveShellPaths(
+  width: number,
+  height: number,
+  shoulder = 14,
+  bottomRadius = 22,
+): ConcaveShellGeometry {
+  const w = Math.max(64, Math.round(width));
+  const h = Math.max(64, Math.round(height));
+  const s = Math.max(4, Math.min(shoulder, Math.floor(w / 6)));
+  const r = Math.max(4, Math.min(bottomRadius, Math.floor((w - s * 2) / 2), Math.floor(h - s)));
+  const bodyWidth = w - s * 2;
+
+  const fillPath = [
+    `M 0,0`,
+    `Q ${s},0 ${s},${s}`,
+    `L ${s},${h - r}`,
+    `A ${r},${r} 0 0 0 ${s + r},${h}`,
+    `L ${w - s - r},${h}`,
+    `A ${r},${r} 0 0 0 ${w - s},${h - r}`,
+    `L ${w - s},${s}`,
+    `Q ${w - s},0 ${w},0`,
+    `Z`,
+  ].join(" ");
+
+  const sr = Math.max(1, r - 0.5);
+  const strokePath = [
+    `M 0.5,0.5`,
+    `Q ${s + 0.5},0.5 ${s + 0.5},${s + 0.5}`,
+    `L ${s + 0.5},${h - r}`,
+    `A ${sr},${sr} 0 0 0 ${s + r},${h - 0.5}`,
+    `L ${w - s - r},${h - 0.5}`,
+    `A ${sr},${sr} 0 0 0 ${w - s - 0.5},${h - r}`,
+    `L ${w - s - 0.5},${s + 0.5}`,
+    `Q ${w - s - 0.5},0.5 ${w - 0.5},0.5`,
+  ].join(" ");
+
+  return {
+    width: w,
+    height: h,
+    shoulder: s,
+    bottomRadius: r,
+    bodyWidth,
+    fillPath,
+    strokePath,
+    clipPath: `path("${fillPath}")`,
+  };
 }
