@@ -253,6 +253,9 @@ export interface RemoteQuotaReport {
   epochsBytes?: number;
   walCount?: number;
   epochCount?: number;
+  // Optional server/disk quota cache metadata
+  cachedAt?: string | null;
+  fromCache?: boolean;
 }
 
 export interface RemoteRotateResult {
@@ -394,6 +397,20 @@ export interface DaemonSyncSummary {
   error?: string | null;
 }
 
+export interface UploadProgressReport {
+  remoteName: string;
+  stage: "preparing" | "uploading" | "committing";
+  completedObjects: number;
+  totalObjects: number;
+  completedBytes: number;
+  totalBytes: number;
+  completedEvents: number;
+  totalEvents: number;
+  waveIndex: number;
+  totalWaves: number;
+  detail?: string | null;
+}
+
 export interface DaemonState {
   status: "running" | "stopped";
   pid: number | null;
@@ -418,6 +435,8 @@ export interface DaemonState {
   trackedSessionsCount: number;
   lastSyncNowNonce: string | null;
   sseActive?: boolean;
+  uploadProgress?: UploadProgressReport | null;
+  activeRemote?: string | null;
 }
 
 export interface DaemonStatusReport {
@@ -445,6 +464,7 @@ export interface DaemonSyncNowResult {
   mode: "daemon" | "direct";
   triggered: boolean;
   completed: boolean;
+  alreadyInProgress?: boolean;
   pid: number | null;
   summary: DaemonSyncSummary | null;
   state: DaemonState | null;
@@ -984,9 +1004,12 @@ export interface BidirectionalSyncResult {
   pulled?: boolean;
   pushed?: boolean;
   diverged?: boolean;
+  alreadyInProgress?: boolean;
   message?: string;
   localSnapshot?: unknown;
 }
+
+export type GitSyncResult = BidirectionalSyncResult;
 
 export interface ConfiguredRemote {
   name: string;

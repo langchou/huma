@@ -433,3 +433,80 @@ export function clampInt(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
   return Math.min(max, Math.max(min, Math.round(val)));
 }
+
+// =============================================================================
+// Zero-Reload In-Memory Remote Quota Cache (5-minute TTL across tab switches)
+// =============================================================================
+
+export const QUOTA_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export interface CachedQuotaEntry {
+  report: RemoteQuotaReport;
+  fetchedAt: number;
+}
+
+const remoteQuotaCache = new Map<string, CachedQuotaEntry>();
+
+export function getCachedRemoteQuota(remoteName: string): CachedQuotaEntry | null {
+  return remoteQuotaCache.get(remoteName) ?? null;
+}
+
+export function getCachedRemoteQuotasSnapshot(): Record<string, RemoteQuotaReport> {
+  const out: Record<string, RemoteQuotaReport> = {};
+  for (const [name, entry] of remoteQuotaCache.entries()) {
+    out[name] = entry.report;
+  }
+  return out;
+}
+
+export function setCachedRemoteQuota(
+  remoteName: string,
+  report: RemoteQuotaReport,
+  nowMs = Date.now(),
+): void {
+  remoteQuotaCache.set(remoteName, { report, fetchedAt: nowMs });
+}
+
+export function invalidateCachedRemoteQuota(remoteName?: string): void {
+  if (remoteName) {
+    remoteQuotaCache.delete(remoteName);
+  } else {
+    remoteQuotaCache.clear();
+  }
+}
+
+export function isRemoteQuotaCacheFresh(
+  remoteName: string,
+  nowMs = Date.now(),
+  ttlMs = QUOTA_CACHE_TTL_MS,
+): boolean {
+  const entry = remoteQuotaCache.get(remoteName);
+  if (!entry) return false;
+  return nowMs - entry.fetchedAt < ttlMs;
+}
+
+export function __resetQuotaCacheForTests(): void {
+  remoteQuotaCache.clear();
+}
+
+export async function fetchRemoteQuotaCached(
+  remoteName: string,
+  fetcher: (
+    name: string,
+    options?: { forceRefresh?: boolean },
+  ) => Promise<RemoteQuotaReport>,
+  options?: { forceRefresh?: boolean; nowMs?: number; ttlMs?: number },
+): Promise<{ report: RemoteQuotaReport; fromMemoryCache: boolean }> {
+  const forceRefresh = Boolean(options?.forceRefresh);
+  const nowMs = options?.nowMs ?? Date.now();
+  const ttlMs = options?.ttlMs ?? QUOTA_CACHE_TTL_MS;
+  const existing = remoteQuotaCache.get(remoteName);
+
+  if (!forceRefresh && existing && nowMs - existing.fetchedAt < ttlMs) {
+    return { report: existing.report, fromMemoryCache: true };
+  }
+
+  const report = await fetcher(remoteName, { forceRefresh });
+  remoteQuotaCache.set(remoteName, { report, fetchedAt: nowMs });
+  return { report, fromMemoryCache: false };
+}

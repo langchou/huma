@@ -2,6 +2,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { createDemoStore, type DemoStore } from "./demo-data.ts";
 import { buildGdriveRemoteUrl } from "./gdrive.ts";
 import {
+  __resetQuotaCacheForTests,
   CLOUDFLARE_R2_FREE_CLASS_A_OPS,
   CLOUDFLARE_R2_FREE_CLASS_B_OPS,
   CLOUDFLARE_R2_FREE_STORAGE_BYTES,
@@ -201,6 +202,7 @@ export function __resetDemoStateForTests(): void {
   }
   demoListeners.clear();
   demoStoreInstance = null;
+  __resetQuotaCacheForTests();
 }
 
 function emitDemoEvent<K extends EventName>(event: K, payload: EventPayloadMap[K]): void {
@@ -375,15 +377,52 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     }
 
     case "daemon_sync_now": {
+      const targetRemote =
+        (typeof args.remoteName === "string" && args.remoteName.trim()) ||
+        s.config.defaultRemote ||
+        s.remotes[0]?.name ||
+        "origin";
       emitDemoEvent("git:operation-status", { op: "sync", running: true });
       if (s.daemon.state) {
         s.daemon.running = true;
         s.daemon.state.status = "running";
         s.daemon.state.paused = false;
         s.daemon.state.phase = "uploading";
+        s.daemon.state.lastError = null;
+        s.daemon.state.activeRemote = targetRemote;
+        s.daemon.state.uploadProgress = {
+          remoteName: targetRemote,
+          stage: "uploading",
+          completedObjects: 42,
+          totalObjects: 180,
+          completedBytes: 14_200_000,
+          totalBytes: 68_500_000,
+          completedEvents: 12,
+          totalEvents: 48,
+          waveIndex: 2,
+          totalWaves: 8,
+          detail: null,
+        };
       }
       emitDemoEvent("daemon:state-changed", s.daemon);
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 250));
+      if (s.daemon.state) {
+        s.daemon.state.uploadProgress = {
+          remoteName: targetRemote,
+          stage: "committing",
+          completedObjects: 180,
+          totalObjects: 180,
+          completedBytes: 68_500_000,
+          totalBytes: 68_500_000,
+          completedEvents: 48,
+          totalEvents: 48,
+          waveIndex: 8,
+          totalWaves: 8,
+          detail: null,
+        };
+      }
+      emitDemoEvent("daemon:state-changed", s.daemon);
+      await new Promise((r) => setTimeout(r, 250));
       const nowIso = new Date().toISOString();
       if (s.daemon.state) {
         s.daemon.state.phase = "idle";
@@ -391,12 +430,14 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         s.daemon.state.pendingUploadCommits = 0;
         s.daemon.state.lastUploadAt = nowIso;
         s.daemon.state.totalSyncs += 1;
+        s.daemon.state.uploadProgress = null;
+        s.daemon.state.activeRemote = null;
       }
       for (const live of s.sessionsData.liveSessions) {
         if (live.syncState === "modified") live.syncState = "synced";
       }
       s.daemonLogs.push(
-        `${nowIso.slice(0, 19)}Z [sync] manual sync completed cleanly -> ${s.config.defaultRemote ?? "origin"}`,
+        `${nowIso.slice(0, 19)}Z [sync] manual sync completed cleanly -> ${targetRemote}`,
       );
       emitDemoEvent("daemon:state-changed", s.daemon);
       emitDemoEvent("git:operation-status", { op: "sync", running: false });
@@ -404,6 +445,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         mode: "daemon",
         triggered: true,
         completed: true,
+        alreadyInProgress: false,
         pid: s.daemon.pid,
         summary: s.daemon.state?.lastSync ?? null,
         state: s.daemon.state,
@@ -1391,6 +1433,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         pulled: true,
         pushed: true,
         diverged: false,
+        alreadyInProgress: false,
         message: "Synced cleanly",
       } satisfies BidirectionalSyncResult as T;
     }
@@ -1757,12 +1800,15 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         s.config.defaultRemote ||
         s.remotes[0]?.name ||
         "origin";
+      const forceRefresh = Boolean(args.forceRefresh);
       const remote = s.remotes.find((r) => r.name === targetName);
       if (!remote) {
         throw { code: "NOT_FOUND", message: `Remote not found: ${targetName}` };
       }
+      const hadCached = Boolean(s.remoteQuotas[remote.name]);
 
       const recompute = (report: RemoteQuotaReport): RemoteQuotaReport => {
+        const nowIso = new Date().toISOString();
         const policy = remote.quota ?? report.policy ?? {};
         const maxBytes =
           typeof policy.maxBytes === "number" && policy.maxBytes > 0 ? policy.maxBytes : null;
@@ -1794,12 +1840,15 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
               }
             : null;
 
+        const fromCache = !forceRefresh && hadCached;
         return {
           ...report,
           remoteName: remote.name,
           remoteUrl: remote.url,
           kind: remote.kind,
-          measuredAt: new Date().toISOString(),
+          measuredAt: fromCache ? report.measuredAt : nowIso,
+          cachedAt: fromCache ? (report.cachedAt ?? report.measuredAt) : nowIso,
+          fromCache,
           policy,
           freeTier,
           capUsagePercent,
@@ -2359,11 +2408,11 @@ export const humaApi = {
   }) => invokeCommand<MountCloudflareResult>("mount_cloudflare_oauth", args),
   mountGoogleDriveOauth: (input: MountGoogleDriveOauthInput) =>
     invokeCommand<MountGoogleDriveOauthResponse>("mount_google_drive_oauth", { input }),
-  getRemoteQuota: (remoteName?: string) =>
-    invokeCommand<RemoteQuotaReport>(
-      "get_remote_quota",
-      remoteName ? { remoteName } : {},
-    ),
+  getRemoteQuota: (remoteName?: string, options?: { forceRefresh?: boolean }) =>
+    invokeCommand<RemoteQuotaReport>("get_remote_quota", {
+      ...(remoteName ? { remoteName } : {}),
+      ...(options?.forceRefresh !== undefined ? { forceRefresh: options.forceRefresh } : {}),
+    }),
   setRemoteQuota: (remoteName: string, policy: RemoteQuotaPolicy) =>
     invokeCommand<RemoteQuotaPolicy>("set_remote_quota", { remoteName, policy }),
   rotateRemote: (args?: {

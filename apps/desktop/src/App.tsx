@@ -19,7 +19,13 @@ import {
   shouldShowPermissionBanner,
   summarizeDirectoryAudit,
 } from "./lib/permissions-helper.ts";
-import { isQuotaSupportedRemote } from "./lib/quota-helpers.ts";
+import {
+  fetchRemoteQuotaCached,
+  getCachedRemoteQuotasSnapshot,
+  invalidateCachedRemoteQuota,
+  isQuotaSupportedRemote,
+  setCachedRemoteQuota,
+} from "./lib/quota-helpers.ts";
 import { persistThemePreference, readInitialTheme } from "./lib/tauri.ts";
 import type {
   AppBootstrap,
@@ -99,7 +105,9 @@ export function App() {
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [hasMoreCommits, setHasMoreCommits] = useState(false);
   const [remotes, setRemotes] = useState<ConfiguredRemote[]>([]);
-  const [defaultRemoteQuota, setDefaultRemoteQuota] = useState<RemoteQuotaReport | null>(null);
+  const [remoteQuotas, setRemoteQuotas] = useState<Record<string, RemoteQuotaReport>>(() =>
+    getCachedRemoteQuotasSnapshot(),
+  );
   const [tools, setTools] = useState<ToolAvailability | null>(null);
   const [updateState, setUpdateState] = useState<DesktopUpdateState | null>(null);
   const [permissions, setPermissions] = useState<PermissionsStatusReport | null>(null);
@@ -120,6 +128,7 @@ export function App() {
   const [initializing, setInitializing] = useState(false);
   const [checkingPermissions, setCheckingPermissions] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [syncingRemoteName, setSyncingRemoteName] = useState<string | null>(null);
   const [snapshotting, setSnapshotting] = useState(false);
   const [daemonOp, setDaemonOp] = useState(false);
   const [gitBusyOp, setGitBusyOp] = useState<string | null>(null);
@@ -259,30 +268,58 @@ export function App() {
       .catch(flagPermissionError);
   }, [flagPermissionError]);
 
+  const refreshRemoteQuota = useCallback(
+    async (remoteName: string, options?: { forceRefresh?: boolean }) => {
+      try {
+        const { report } = await fetchRemoteQuotaCached(
+          remoteName,
+          (name, opts) => humaApi.getRemoteQuota(name, opts),
+          { forceRefresh: options?.forceRefresh },
+        );
+        setRemoteQuotas((prev) => ({ ...prev, [remoteName]: report }));
+      } catch {
+        // Non-fatal; UI continues cleanly without blocking
+      }
+    },
+    [],
+  );
+
   const refreshDefaultRemoteQuota = useCallback(
-    async (remoteList: ConfiguredRemote[], defaultName?: string | null) => {
+    async (
+      remoteList: ConfiguredRemote[],
+      defaultName?: string | null,
+      options?: { forceRefresh?: boolean },
+    ) => {
       const target =
         remoteList.find((r) => r.isDefault) ??
         (defaultName ? remoteList.find((r) => r.name === defaultName) : undefined) ??
         remoteList[0] ??
         null;
       if (!target || !isQuotaSupportedRemote(target)) {
-        setDefaultRemoteQuota(null);
         return;
       }
-      try {
-        const report = await humaApi.getRemoteQuota(target.name);
-        setDefaultRemoteQuota(report.supported ? report : null);
-      } catch {
-        // Non-fatal; Overview continues cleanly without blocking
-      }
+      await refreshRemoteQuota(target.name, options);
     },
-    [],
+    [refreshRemoteQuota],
   );
 
   const refreshRemotes = useCallback(async () => {
     const res = await humaApi.listRemotes();
     setRemotes(res.remotes);
+    const activeNames = new Set(res.remotes.map((r) => r.name));
+    setRemoteQuotas((prev) => {
+      let changed = false;
+      const next: Record<string, RemoteQuotaReport> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (activeNames.has(k)) {
+          next[k] = v;
+        } else {
+          changed = true;
+          invalidateCachedRemoteQuota(k);
+        }
+      }
+      return changed ? next : prev;
+    });
     void refreshDefaultRemoteQuota(res.remotes, res.defaultRemote);
   }, [refreshDefaultRemoteQuota]);
 
@@ -498,23 +535,51 @@ export function App() {
   };
 
   const handleSyncNow = async (remoteName?: string) => {
+    const targetName =
+      remoteName ??
+      remotes.find((r) => r.isDefault)?.name ??
+      config?.defaultRemote ??
+      "default";
     setSyncing(true);
+    setSyncingRemoteName(targetName);
     setGitBusyOp("sync");
+    notify(tr.toasts.syncStarted(targetName), "info");
     try {
+      let alreadyInProgress = false;
       if (remoteName) {
-        await humaApi.gitSync({ remoteName });
+        const res = await humaApi.gitSync({ remoteName });
+        alreadyInProgress = Boolean(res?.alreadyInProgress);
       } else {
-        await humaApi.daemonSyncNow();
+        const res = await humaApi.daemonSyncNow();
+        alreadyInProgress = Boolean(res?.alreadyInProgress);
+      }
+      if (alreadyInProgress) {
+        notify(tr.toasts.syncAlreadyInProgress(targetName), "info");
+        return;
       }
       await refreshGitAndSessions({ includeLive: false });
-      await refreshRemotes();
+      const remotesRes = await humaApi.listRemotes();
+      setRemotes(remotesRes.remotes);
+      const quotaTarget =
+        remotesRes.remotes.find((r) => r.name === targetName) ??
+        remotesRes.remotes.find((r) => r.isDefault) ??
+        null;
+      if (quotaTarget && isQuotaSupportedRemote(quotaTarget)) {
+        invalidateCachedRemoteQuota(quotaTarget.name);
+        void refreshRemoteQuota(quotaTarget.name, { forceRefresh: true });
+      }
       refreshLiveOverlayInBackground();
-      notify(tr.toasts.syncDone, "success");
+      notify(
+        remoteName ? tr.toasts.syncRemoteDone(remoteName) : tr.toasts.syncDone,
+        "success",
+      );
     } catch (err) {
       notifyError(err);
     } finally {
       setSyncing(false);
+      setSyncingRemoteName(null);
       setGitBusyOp(null);
+      void humaApi.getDaemonStatus().then(setDaemon).catch(() => {});
     }
   };
 
@@ -913,6 +978,19 @@ export function App() {
   const defaultRemoteName =
     remotes.find((r) => r.isDefault)?.name ?? config?.defaultRemote ?? null;
 
+  const defaultRemoteQuota = useMemo(() => {
+    const target =
+      remotes.find((r) => r.isDefault) ??
+      (config?.defaultRemote
+        ? remotes.find((r) => r.name === config.defaultRemote)
+        : undefined) ??
+      remotes[0] ??
+      null;
+    if (!target) return null;
+    const report = remoteQuotas[target.name];
+    return report && report.supported ? report : null;
+  }, [remotes, config?.defaultRemote, remoteQuotas]);
+
   const showPermissionBanner = shouldShowPermissionBanner({
     onboardingOpen,
     dismissed: permissionBannerDismissed,
@@ -1106,14 +1184,16 @@ export function App() {
             <RemotesView
               remotes={remotes}
               tools={tools}
+              daemon={daemon}
+              syncingRemoteName={syncingRemoteName}
+              cachedQuotas={remoteQuotas}
               locale={locale}
               tr={tr}
               onRefreshRemotes={refreshRemotes}
               onSyncRemote={(remoteName) => handleSyncNow(remoteName)}
               onQuotaUpdated={(remoteName, report) => {
-                if (remoteName === defaultRemoteName) {
-                  setDefaultRemoteQuota(report.supported ? report : null);
-                }
+                setCachedRemoteQuota(remoteName, report);
+                setRemoteQuotas((prev) => ({ ...prev, [remoteName]: report }));
               }}
               onNotify={notify}
             />

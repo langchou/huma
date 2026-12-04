@@ -1,18 +1,24 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { __resetDemoStateForTests, humaApi } from "../ipc.ts";
 import {
+  __resetQuotaCacheForTests,
   CLOUDFLARE_R2_FREE_STORAGE_BYTES,
   CLOUDFLARE_R2_SAFE_CAP_BYTES,
   DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
   DEFAULT_R2_FREE_QUOTA_POLICY,
   draftToQuotaPolicy,
+  fetchRemoteQuotaCached,
   formatQuotaBytes,
+  getCachedRemoteQuotasSnapshot,
   getQuotaMeterSummary,
   GOOGLE_DRIVE_FREE_STORAGE_BYTES,
   GOOGLE_DRIVE_SAFE_CAP_BYTES,
+  invalidateCachedRemoteQuota,
   isGdriveRemote,
   isQuotaSupportedRemote,
   isR2Remote,
+  isRemoteQuotaCacheFresh,
+  QUOTA_CACHE_TTL_MS,
   quotaPolicyToDraft,
   resolveGoogleDriveCapacity,
 } from "../quota-helpers.ts";
@@ -311,10 +317,12 @@ describe("quota editor draft conversion & clamping", () => {
 describe("quota & rotate browser-preview IPC mocks", () => {
   beforeEach(() => {
     __resetDemoStateForTests();
+    __resetQuotaCacheForTests();
   });
 
   afterEach(() => {
     __resetDemoStateForTests();
+    __resetQuotaCacheForTests();
   });
 
   test("supports getRemoteQuota, setRemoteQuota, dry-run preview, and live rotate", async () => {
@@ -365,5 +373,73 @@ describe("quota & rotate browser-preview IPC mocks", () => {
     expect(rotated.freedBytes).toBeGreaterThan(0);
     expect(rotated.quotaAfter.totalUsedBytes).toBe(rotated.afterBytes);
     expect(rotated.quotaAfter.reclaimableBytes).toBe(0);
+  });
+
+  test("zero-reload quota cache avoids redundant IPC calls across simulated tab switches while forceRefresh bypasses cache", async () => {
+    const calls: Array<{ name: string; forceRefresh?: boolean }> = [];
+    let measuredBytes = 100_000_000;
+
+    const fetcher = async (name: string, options?: { forceRefresh?: boolean }) => {
+      calls.push({ name, forceRefresh: options?.forceRefresh });
+      measuredBytes += 25_000_000;
+      return makeReport({
+        remoteName: name,
+        totalUsedBytes: measuredBytes,
+        cachedAt: new Date().toISOString(),
+        fromCache: !options?.forceRefresh,
+      });
+    };
+
+    const t0 = 1_700_000_000_000;
+    // Initial mount fetches once
+    const first = await fetchRemoteQuotaCached("origin", fetcher, { nowMs: t0 });
+    expect(first.fromMemoryCache).toBe(false);
+    expect(first.report.totalUsedBytes).toBe(125_000_000);
+    expect(calls).toEqual([{ name: "origin", forceRefresh: false }]);
+    expect(isRemoteQuotaCacheFresh("origin", t0 + 30_000)).toBe(true);
+    expect(getCachedRemoteQuotasSnapshot().origin?.totalUsedBytes).toBe(125_000_000);
+
+    // Simulated remounts / tab switches within 5-minute TTL hit memory cache with 0 IPC calls
+    const second = await fetchRemoteQuotaCached("origin", fetcher, { nowMs: t0 + 60_000 });
+    const third = await fetchRemoteQuotaCached("origin", fetcher, { nowMs: t0 + 180_000 });
+    expect(second.fromMemoryCache).toBe(true);
+    expect(third.fromMemoryCache).toBe(true);
+    expect(second.report.totalUsedBytes).toBe(125_000_000);
+    expect(calls.length).toBe(1);
+
+    // Manual refresh button explicitly bypasses cache with forceRefresh: true
+    const forced = await fetchRemoteQuotaCached("origin", fetcher, {
+      forceRefresh: true,
+      nowMs: t0 + 190_000,
+    });
+    expect(forced.fromMemoryCache).toBe(false);
+    expect(forced.report.totalUsedBytes).toBe(150_000_000);
+    expect(calls).toEqual([
+      { name: "origin", forceRefresh: false },
+      { name: "origin", forceRefresh: true },
+    ]);
+
+    // Stale entry (> 5 minutes) refreshes automatically while keeping prior values available beforehand
+    expect(isRemoteQuotaCacheFresh("origin", t0 + 190_000 + QUOTA_CACHE_TTL_MS + 1)).toBe(false);
+    const staleRefresh = await fetchRemoteQuotaCached("origin", fetcher, {
+      nowMs: t0 + 190_000 + QUOTA_CACHE_TTL_MS + 1,
+    });
+    expect(staleRefresh.fromMemoryCache).toBe(false);
+    expect(staleRefresh.report.totalUsedBytes).toBe(175_000_000);
+    expect(calls.length).toBe(3);
+
+    // Invalidating a single remote forces next call to refetch
+    invalidateCachedRemoteQuota("origin");
+    expect(isRemoteQuotaCacheFresh("origin", t0 + 190_000 + QUOTA_CACHE_TTL_MS + 2)).toBe(false);
+
+    // Demo IPC mock accepts optional { forceRefresh } flag and reports fromCache/cachedAt
+    const demoCached = await humaApi.getRemoteQuota("origin", { forceRefresh: false });
+    expect(demoCached.supported).toBe(true);
+    expect(typeof demoCached.cachedAt).toBe("string");
+    expect(demoCached.fromCache).toBe(true);
+
+    const demoForced = await humaApi.getRemoteQuota("origin", { forceRefresh: true });
+    expect(demoForced.fromCache).toBe(false);
+    expect(typeof demoForced.cachedAt).toBe("string");
   });
 });

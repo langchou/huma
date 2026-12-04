@@ -22,6 +22,7 @@ import {
   IconSliders,
   IconSync,
   IconWebDavNas,
+  IconX,
 } from "../components/Icons.tsx";
 import {
   buildGdriveRemoteUrl,
@@ -34,12 +35,17 @@ import {
   DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
   DEFAULT_R2_FREE_QUOTA_POLICY,
   draftToQuotaPolicy,
+  fetchRemoteQuotaCached,
   formatQuotaBytes,
+  getCachedRemoteQuota,
+  getCachedRemoteQuotasSnapshot,
   getQuotaMeterSummary,
+  invalidateCachedRemoteQuota,
   isEnterpriseServerRemote,
   isGdriveRemote,
   isQuotaSupportedRemote,
   isR2Remote,
+  isRemoteQuotaCacheFresh,
   quotaPolicyToDraft,
   resolveGoogleDriveCapacity,
   supportsModeAMaintenance,
@@ -48,6 +54,7 @@ import {
 import type {
   CompactRemoteResult,
   ConfiguredRemote,
+  DaemonStatusReport,
   EncTier,
   GcRemoteResult,
   HydrationMode,
@@ -56,12 +63,16 @@ import type {
   RemoteQuotaPreset,
   RemoteQuotaReport,
   ToolAvailability,
+  UploadProgressReport,
   UpsertRemoteRequest,
 } from "../lib/types.ts";
 
 interface RemotesViewProps {
   remotes: ConfiguredRemote[];
   tools: ToolAvailability | null;
+  daemon?: DaemonStatusReport | null;
+  syncingRemoteName?: string | null;
+  cachedQuotas?: Record<string, RemoteQuotaReport>;
   locale: Locale;
   tr: TranslationBundle;
   onRefreshRemotes: () => Promise<void>;
@@ -345,6 +356,9 @@ function buildRemoteUrl(form: WizardFormState): string {
 export function RemotesView({
   remotes,
   tools,
+  daemon = null,
+  syncingRemoteName = null,
+  cachedQuotas,
   locale,
   tr,
   onRefreshRemotes,
@@ -367,9 +381,13 @@ export function RemotesView({
   const [busyRemote, setBusyRemote] = useState<string | null>(null);
 
   // Per-remote storage quota & explicit v2 Compact / 7-Day GC drawer state
-  const [quotas, setQuotas] = useState<Record<string, RemoteQuotaReport>>({});
+  const [quotas, setQuotas] = useState<Record<string, RemoteQuotaReport>>(() => ({
+    ...getCachedRemoteQuotasSnapshot(),
+    ...(cachedQuotas ?? {}),
+  }));
   const [loadingQuotas, setLoadingQuotas] = useState<Record<string, boolean>>({});
   const [quotaErrors, setQuotaErrors] = useState<Record<string, string | null>>({});
+  const [dismissedErrors, setDismissedErrors] = useState<Record<string, boolean>>({});
   const [expandedQuotaRemote, setExpandedQuotaRemote] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, QuotaEditorDraft>>({});
   const [savingQuotaRemote, setSavingQuotaRemote] = useState<string | null>(null);
@@ -382,12 +400,33 @@ export function RemotesView({
   const [gcBusy, setGcBusy] = useState<{ name: string; dryRun: boolean } | null>(null);
   const requestedQuotasRef = useRef<Set<string>>(new Set());
 
+  // Mirror lifted cache updates from App (e.g., post-sync force refresh) immediately
+  useEffect(() => {
+    if (!cachedQuotas) return;
+    setQuotas((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const [name, report] of Object.entries(cachedQuotas)) {
+        if (prev[name] !== report) {
+          next[name] = report;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [cachedQuotas]);
+
   const loadQuota = useCallback(
-    async (remoteName: string) => {
+    async (remoteName: string, options?: { forceRefresh?: boolean }) => {
+      const forceRefresh = Boolean(options?.forceRefresh);
       setLoadingQuotas((prev) => ({ ...prev, [remoteName]: true }));
       setQuotaErrors((prev) => ({ ...prev, [remoteName]: null }));
       try {
-        const report = await humaApi.getRemoteQuota(remoteName);
+        const { report } = await fetchRemoteQuotaCached(
+          remoteName,
+          (name, opts) => humaApi.getRemoteQuota(name, opts),
+          { forceRefresh },
+        );
         setQuotas((prev) => ({ ...prev, [remoteName]: report }));
         onQuotaUpdated?.(remoteName, report);
       } catch (err) {
@@ -399,7 +438,7 @@ export function RemotesView({
     [onQuotaUpdated],
   );
 
-  // Measure object-store remotes lazily on mount / when new remotes appear
+  // Hydrate immediately from 5-minute quota cache; only fetch missing or stale entries
   useEffect(() => {
     const activeNames = new Set(remotes.map((r) => r.name));
     for (const seen of requestedQuotasRef.current) {
@@ -409,9 +448,23 @@ export function RemotesView({
     }
     for (const remote of remotes) {
       if (!isQuotaSupportedRemote(remote)) continue;
+      const cached = getCachedRemoteQuota(remote.name);
+      if (cached && isRemoteQuotaCacheFresh(remote.name)) {
+        setQuotas((prev) =>
+          prev[remote.name] === cached.report ? prev : { ...prev, [remote.name]: cached.report },
+        );
+        requestedQuotasRef.current.add(remote.name);
+        continue;
+      }
       if (requestedQuotasRef.current.has(remote.name)) continue;
       requestedQuotasRef.current.add(remote.name);
-      void loadQuota(remote.name);
+      if (cached) {
+        // Keep stale values visible while silently refreshing in the background
+        setQuotas((prev) =>
+          prev[remote.name] ? prev : { ...prev, [remote.name]: cached.report },
+        );
+      }
+      void loadQuota(remote.name, { forceRefresh: false });
     }
   }, [remotes, loadQuota]);
 
@@ -468,7 +521,7 @@ export function RemotesView({
         ),
       }));
       await onRefreshRemotes();
-      await loadQuota(remote.name);
+      await loadQuota(remote.name, { forceRefresh: true });
       onNotify(tr.quota.savedToast(remote.name), "success");
     } catch (err) {
       onNotify(formatIpcError(err), "error");
@@ -490,7 +543,7 @@ export function RemotesView({
       });
       setCompactResults((prev) => ({ ...prev, [remote.name]: result }));
       if (!dryRun) {
-        await loadQuota(remote.name);
+        await loadQuota(remote.name, { forceRefresh: true });
         onNotify(
           result.walSegmentsCompacted > 0 && result.epochId
             ? tr.maintenance.compactDoneResult(
@@ -529,7 +582,7 @@ export function RemotesView({
       });
       setGcResults((prev) => ({ ...prev, [remote.name]: result }));
       if (!dryRun) {
-        await loadQuota(remote.name);
+        await loadQuota(remote.name, { forceRefresh: true });
         onNotify(
           tr.maintenance.gcDoneResult(
             result.walsDeleted,
@@ -772,7 +825,7 @@ export function RemotesView({
         form.provider === "rclone"
       ) {
         requestedQuotasRef.current.add(remoteName);
-        void loadQuota(remoteName);
+        void loadQuota(remoteName, { forceRefresh: true });
       }
       setWizardOpen(false);
       onNotify(successToast, "success");
@@ -834,6 +887,7 @@ export function RemotesView({
     setBusyRemote(name);
     try {
       await humaApi.removeRemote(name);
+      invalidateCachedRemoteQuota(name);
       await onRefreshRemotes();
       onNotify(tr.toasts.remoteRemoved(name), "info");
     } catch (err) {
@@ -2041,6 +2095,64 @@ export function RemotesView({
                   report.chunksBytes !== undefined ||
                   report.walsBytes !== undefined);
 
+              const isSyncingThis =
+                syncingRemoteName === r.name ||
+                (daemon?.state?.phase === "uploading" && daemon?.state?.activeRemote === r.name) ||
+                (daemon?.state?.phase === "uploading" &&
+                  daemon?.state?.uploadProgress?.remoteName === r.name);
+
+              const uploadProgress: UploadProgressReport | null =
+                daemon?.state?.uploadProgress?.remoteName === r.name
+                  ? daemon.state.uploadProgress
+                  : null;
+
+              const uploadPct = (() => {
+                if (!uploadProgress) return null;
+                if (uploadProgress.totalBytes > 0 && uploadProgress.completedBytes > 0) {
+                  return Math.min(
+                    100,
+                    Math.max(
+                      2,
+                      Math.round((uploadProgress.completedBytes / uploadProgress.totalBytes) * 100),
+                    ),
+                  );
+                }
+                if (uploadProgress.totalObjects > 0) {
+                  return Math.min(
+                    100,
+                    Math.max(
+                      2,
+                      Math.round(
+                        (uploadProgress.completedObjects / uploadProgress.totalObjects) * 100,
+                      ),
+                    ),
+                  );
+                }
+                return null;
+              })();
+
+              const uploadStageLabel = uploadProgress
+                ? uploadProgress.stage === "preparing"
+                  ? tr.remotes.uploadStagePreparing
+                  : uploadProgress.stage === "committing"
+                    ? tr.remotes.uploadStageCommitting
+                    : tr.remotes.uploadStageUploading
+                : null;
+
+              const cleanDaemonError = daemon?.state?.lastError
+                ? stripAnsi(daemon.state.lastError).trim()
+                : "";
+              const daemonErrTarget =
+                daemon?.state?.activeRemote ??
+                daemon?.state?.lastSync?.remoteName ??
+                daemon?.state?.remoteName ??
+                null;
+              const errorMatchesRemote =
+                Boolean(cleanDaemonError) &&
+                (daemonErrTarget === r.name || (!daemonErrTarget && r.isDefault));
+              const errorDismissKey = `${r.name}::${cleanDaemonError}`;
+              const showRemoteError = errorMatchesRemote && !dismissedErrors[errorDismissKey];
+
               return (
                 <div key={r.name} className="remote-entry">
                   <div className="remote-entry-head" style={{ flexWrap: "wrap" }}>
@@ -2138,10 +2250,11 @@ export function RemotesView({
                       <button
                         type="button"
                         className="btn btn-sm chrome"
-                        onClick={() => onSyncRemote(r.name)}
-                        disabled={busyRemote === r.name}
+                        onClick={() => void onSyncRemote(r.name)}
+                        disabled={busyRemote === r.name || isSyncingThis}
                       >
-                        {tr.remotes.syncThis}
+                        {isSyncingThis && <IconSync size={12} className="spin" />}
+                        <span>{isSyncingThis ? tr.remotes.syncing : tr.remotes.syncThis}</span>
                       </button>
                       {r.providerHint !== "git-remote" && (
                         <button
@@ -2173,6 +2286,101 @@ export function RemotesView({
                       </button>
                     </div>
                   </div>
+
+                  {/* Live Upload Progress Strip (per-remote wave & byte progress) */}
+                  {uploadProgress && uploadStageLabel && (
+                    <div className="remote-upload-strip" role="status" aria-live="polite">
+                      <div className="remote-upload-head">
+                        <div className="remote-upload-main">
+                          <IconSync size={12} className="spin" />
+                          <span className="remote-upload-stage">{uploadStageLabel}</span>
+                          <div className="remote-upload-metrics tabular">
+                            {uploadProgress.totalObjects > 0 && (
+                              <>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="mono">
+                                  {tr.remotes.uploadObjectsCount(
+                                    uploadProgress.completedObjects,
+                                    uploadProgress.totalObjects,
+                                  )}
+                                </span>
+                              </>
+                            )}
+                            {uploadProgress.totalBytes > 0 && (
+                              <>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="mono">
+                                  {formatQuotaBytes(uploadProgress.completedBytes)} /{" "}
+                                  {formatQuotaBytes(uploadProgress.totalBytes)}
+                                </span>
+                              </>
+                            )}
+                            {uploadProgress.totalWaves > 0 && (
+                              <>
+                                <span className="quota-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span>
+                                  {tr.remotes.uploadWaveLabel(
+                                    uploadProgress.waveIndex,
+                                    uploadProgress.totalWaves,
+                                  )}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        {uploadPct !== null && (
+                          <span className="remote-upload-pct mono tabular">{uploadPct}%</span>
+                        )}
+                      </div>
+
+                      {uploadProgress.detail && (
+                        <div className="remote-upload-detail truncate" title={uploadProgress.detail}>
+                          {uploadProgress.detail}
+                        </div>
+                      )}
+
+                      <div className="upload-progress-track" aria-hidden="true">
+                        <div
+                          className={`upload-progress-fill ${
+                            uploadPct === null ? "indeterminate" : ""
+                          }`}
+                          style={uploadPct !== null ? { width: `${uploadPct}%` } : undefined}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Readable Dismissible Upload Error Strip (never hides root cause) */}
+                  {showRemoteError && (
+                    <div className="remote-error-strip" role="alert">
+                      <div className="remote-error-copy">
+                        <span className="remote-error-icon" aria-hidden="true">
+                          <IconAlert size={13} />
+                        </span>
+                        <div className="remote-error-text selectable">
+                          <span className="remote-error-label">{tr.remotes.syncErrorLabel}:</span>
+                          <span>{cleanDaemonError}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-btn plain chrome"
+                        aria-label={tr.remotes.dismissError}
+                        title={tr.remotes.dismissError}
+                        onClick={() =>
+                          setDismissedErrors((prev) => ({ ...prev, [errorDismissKey]: true }))
+                        }
+                      >
+                        <IconX size={11} />
+                      </button>
+                    </div>
+                  )}
 
                   {/* Live Storage Usage & Real Capacity Meter (R2 10 GB / Google Drive 30 TB & Unlimited) */}
                   {quotaSupported && enterpriseRemote && (
@@ -2254,7 +2462,7 @@ export function RemotesView({
                           title={tr.quota.refresh}
                           aria-label={tr.quota.refresh}
                           disabled={isLoadingQuota}
-                          onClick={() => void loadQuota(r.name)}
+                          onClick={() => void loadQuota(r.name, { forceRefresh: true })}
                         >
                           <IconSync size={12} className={isLoadingQuota ? "spin" : undefined} />
                         </button>

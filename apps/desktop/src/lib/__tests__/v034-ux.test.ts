@@ -333,24 +333,32 @@ describe("uninstall preview & execute IPC mocks", () => {
     await humaApi.removeRemote("tmp-local-folder");
   });
 
-  test("Huma brand logo tiles stay clean white-background (#ffffff) + black Huma (#0a0a0a) in Light & Dark themes", () => {
+  test("Huma in-app brand marks use theme-adaptive tokens (no forced white square in Dark Mode)", () => {
     const appCss = readFileSync(resolve(import.meta.dir, "../../styles/app.css"), "utf-8");
     const popoverCss = readFileSync(resolve(import.meta.dir, "../../styles/popover.css"), "utf-8");
-    const indexHtml = readFileSync(resolve(import.meta.dir, "../../../index.html"), "utf-8");
 
     const inlineMarkBlock = /\.huma-inline-mark\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(inlineMarkBlock).toContain("background: #ffffff;");
-    expect(inlineMarkBlock).toContain("color: #0a0a0a;");
+    expect(inlineMarkBlock).toContain("background: transparent;");
+    expect(inlineMarkBlock).toContain("color: var(--fg);");
+    expect(inlineMarkBlock).not.toContain("#ffffff");
+    expect(inlineMarkBlock).not.toContain("#0a0a0a");
+
+    const inlineMarkLgBlock = /\.huma-inline-mark-lg\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
+    expect(inlineMarkLgBlock).toContain("background: var(--pill);");
+    expect(inlineMarkLgBlock).not.toContain("#ffffff");
 
     const onboardingMarkBlock = /\.onboarding-mark\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(onboardingMarkBlock).toContain("background: #ffffff;");
-    expect(onboardingMarkBlock).toContain("color: #0a0a0a;");
+    expect(onboardingMarkBlock).toContain("background: var(--pill);");
+    expect(onboardingMarkBlock).toContain("color: var(--fg);");
+    expect(onboardingMarkBlock).not.toContain("#ffffff");
+    expect(onboardingMarkBlock).not.toContain("#0a0a0a");
 
-    const popoverMarkBlock = /\.pop-agent-btn\s+\.huma-inline-mark\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
-    expect(popoverMarkBlock).toContain("background: #ffffff;");
-    expect(popoverMarkBlock).toContain("color: #0a0a0a;");
-
-    expect(indexHtml).toContain("fill='%23ffffff'");
-    expect(indexHtml).toContain("stroke='%230a0a0a'");
+    const popoverMarkBlock =
+      /\.pop-agent-btn\s+\.huma-inline-mark(?:,\s*\.brand-mark)?\s*\{([^}]+)\}/.exec(
+        popoverCss,
+      )?.[1] ?? "";
+    expect(popoverMarkBlock).toContain("background: transparent;");
+    expect(popoverMarkBlock).not.toContain("#ffffff");
+    expect(popoverMarkBlock).not.toContain("#0a0a0a");
   });
 });
