@@ -136,10 +136,11 @@ export function ActivityHeatmap({
         {/* Bottom Month Axis */}
         <div className="pop-heatmap-months" aria-hidden="true">
           {grid.monthLabels.map((m) => {
-            const isNearEnd = m.col >= grid.columns - 2;
+            const colPct = (m.col / grid.columns) * 100;
+            const isNearEnd = m.col >= grid.columns - 3 || colPct > 88;
             const style = isNearEnd
               ? { right: 0 }
-              : { left: `${(m.col / grid.columns) * 100}%` };
+              : { left: `${colPct}%` };
             return (
               <span key={`${m.col}-${m.month}`} className="pop-heatmap-month" style={style}>
                 {m.label}

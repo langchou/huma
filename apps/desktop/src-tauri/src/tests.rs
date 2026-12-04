@@ -2247,116 +2247,116 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
 
 #[test]
 fn popover_position_macos_windows_hidpi_and_multimonitor() {
-    assert_eq!(POPOVER_LOGICAL_WIDTH, 448.0);
-    assert_eq!(POPOVER_LOGICAL_HEIGHT, 596.0);
+    assert_eq!(POPOVER_LOGICAL_WIDTH, 368.0);
+    assert_eq!(POPOVER_LOGICAL_HEIGHT, 468.0);
 
     // 1. macOS top bar centered (1.0x) — FLUSH docking (`gap = 0`, `y == tray_y + tray_h`)
-    // tray center x = 1100 + 14 = 1114; pop_w = 448 -> x = 1114 - 224 = 890
+    // tray center x = 1100 + 14 = 1114; pop_w = 368 -> x = 1114 - 184 = 930
     // y = tray_y(0) + tray_h(24) + gap(0) = 24
     assert_eq!(
         compute_popover_position(
-            1100.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+            1100.0, 0.0, 28.0, 24.0, 368.0, 468.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
         ),
-        (890, 24)
+        (930, 24)
     );
 
-    // 2. macOS right-edge clamping (1.0x): max_x = 1440 - 448 - 8 = 984, flush y = 24
+    // 2. macOS right-edge clamping (1.0x): max_x = 1440 - 368 - 8 = 1064, flush y = 24
     assert_eq!(
         compute_popover_position(
-            1400.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+            1400.0, 0.0, 28.0, 24.0, 368.0, 468.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
         ),
-        (984, 24)
+        (1064, 24)
     );
 
     // 3. macOS left-edge clamping (1.0x): min_x = 0 + 8 = 8, flush y = 24
     assert_eq!(
         compute_popover_position(
-            12.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+            12.0, 0.0, 28.0, 24.0, 368.0, 468.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
         ),
         (8, 24)
     );
 
     // 4. Windows bottom taskbar (1.0x): tray in bottom half -> place ABOVE tray with 4pt gap
-    // raw_x = 1750 + 16 - 224 = 1542 -> clamped to 1920 - 448 - 8 = 1464
-    // raw_y = 1040 - 596 - 4 = 440 (within [8, 1080 - 596 - 8 = 476])
+    // raw_x = 1750 + 16 - 184 = 1582 -> clamped to 1920 - 368 - 8 = 1544
+    // raw_y = 1040 - 468 - 4 = 568 (within [8, 1080 - 468 - 8 = 604])
     assert_eq!(
         compute_popover_position(
-            1750.0, 1040.0, 32.0, 40.0, 448.0, 596.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+            1750.0, 1040.0, 32.0, 40.0, 368.0, 468.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
         ),
-        (1464, 440)
+        (1544, 568)
     );
 
     // 5. Linux / non-macOS top bar (1.0x): tray in upper half -> place BELOW tray with 4pt gap
-    // raw_x = 1200 + 14 - 224 = 990; raw_y = 0 + 28 + 4 = 32
+    // raw_x = 1200 + 14 - 184 = 1030; raw_y = 0 + 28 + 4 = 32
     assert_eq!(
         compute_popover_position(
-            1200.0, 0.0, 28.0, 28.0, 448.0, 596.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+            1200.0, 0.0, 28.0, 28.0, 368.0, 468.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
         ),
-        (990, 32)
+        (1030, 32)
     );
 
     // 6. HiDPI 2.0x scale factor (macOS Retina): margin = 16, flush gap = 0
-    // Centered: raw_x = 2200 + 28 - 448 = 1780, y = 0 + 48 + 0 = 48
+    // Centered: raw_x = 2200 + 28 - 368 = 1860, y = 0 + 48 + 0 = 48
     assert_eq!(
         compute_popover_position(
-            2200.0, 0.0, 56.0, 48.0, 896.0, 1192.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+            2200.0, 0.0, 56.0, 48.0, 736.0, 936.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
         ),
-        (1780, 48)
+        (1860, 48)
     );
-    // Right-edge clamp at 2.0x: max_x = 2880 - 896 - 16 = 1968, flush y = 48
+    // Right-edge clamp at 2.0x: max_x = 2880 - 736 - 16 = 2128, flush y = 48
     assert_eq!(
         compute_popover_position(
-            2810.0, 0.0, 56.0, 48.0, 896.0, 1192.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+            2810.0, 0.0, 56.0, 48.0, 736.0, 936.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
         ),
-        (1968, 48)
+        (2128, 48)
     );
     // Left-edge clamp at 2.0x: min_x = 16, flush y = 48
     assert_eq!(
         compute_popover_position(
-            10.0, 0.0, 56.0, 48.0, 896.0, 1192.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+            10.0, 0.0, 56.0, 48.0, 736.0, 936.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
         ),
         (16, 48)
     );
 
     // 7. Multi-monitor negative mon_x (secondary display left of primary), macOS flush
-    // mon_x = -1920, mon_w = 1920 -> right edge = 0 -> max_x = 0 - 448 - 8 = -456, y = 24
+    // mon_x = -1920, mon_w = 1920 -> right edge = 0 -> max_x = 0 - 368 - 8 = -376, y = 24
     assert_eq!(
         compute_popover_position(
-            -50.0, 0.0, 28.0, 24.0, 448.0, 596.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+            -50.0, 0.0, 28.0, 24.0, 368.0, 468.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
         ),
-        (-456, 24)
+        (-376, 24)
     );
-    // Centered on negative-x monitor: raw_x = -960 + 14 - 224 = -1170, y = 24
+    // Centered on negative-x monitor: raw_x = -960 + 14 - 184 = -1130, y = 24
     assert_eq!(
         compute_popover_position(
-            -960.0, 0.0, 28.0, 24.0, 448.0, 596.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+            -960.0, 0.0, 28.0, 24.0, 368.0, 468.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
         ),
-        (-1170, 24)
+        (-1130, 24)
     );
 
     // 8. Multi-monitor positive offset (mon_x = 2880, mon_y = 120), macOS flush
-    // raw_x = 4600 + 14 - 224 = 4390, max_x = 2880 + 1920 - 448 - 8 = 4344 -> clamped to 4344
+    // raw_x = 4600 + 14 - 184 = 4430, max_x = 2880 + 1920 - 368 - 8 = 4424 -> clamped to 4424
     // raw_y = 120 + 24 + 0 = 144 (flush against menu bar bottom on secondary monitor!)
     assert_eq!(
         compute_popover_position(
-            4600.0, 120.0, 28.0, 24.0, 448.0, 596.0, 2880.0, 120.0, 1920.0, 1080.0, 1.0, true
+            4600.0, 120.0, 28.0, 24.0, 368.0, 468.0, 2880.0, 120.0, 1920.0, 1080.0, 1.0, true
         ),
-        (4344, 144)
+        (4424, 144)
     );
 
     // 9. Defensive edge cases: invalid scale & tiny monitor must never panic
     // On macOS, min_y = mon_y (0) so tiny monitor clamps cleanly to (8, 0).
     assert_eq!(
         compute_popover_position(
-            50.0, 0.0, 20.0, 20.0, 448.0, 596.0, 0.0, 0.0, 300.0, 400.0, 0.0, true
+            50.0, 0.0, 20.0, 20.0, 368.0, 468.0, 0.0, 0.0, 300.0, 400.0, 0.0, true
         ),
         (8, 0)
     );
     assert_eq!(
         compute_popover_position(
-            1100.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, f64::NAN, true
+            1100.0, 0.0, 28.0, 24.0, 368.0, 468.0, 0.0, 0.0, 1440.0, 900.0, f64::NAN, true
         ),
-        (890, 24)
+        (930, 24)
     );
 }
 

@@ -5,6 +5,7 @@ import type {
   RemoteQuotaPolicy,
   RemoteQuotaPreset,
   RemoteQuotaReport,
+  UploadProgressReport,
 } from "./types.ts";
 
 export const CLOUDFLARE_R2_FREE_STORAGE_BYTES = 10_000_000_000;
@@ -635,6 +636,139 @@ export function computeHonestSyncCoverage(
     hasCloudPending,
     hasPendingWork,
     percent,
+  };
+}
+
+export type PopoverHeroTone = "healthy" | "warn" | "danger";
+
+export interface PopoverHeroMetricInput {
+  syncCoverage: HonestSyncCoverageResult;
+  scopedTotal: number;
+  isAllScope: boolean;
+  isUploading: boolean;
+  isError: boolean;
+  uploadProgress: Pick<UploadProgressReport, "completedObjects" | "totalObjects"> | null | undefined;
+  pendingUploadSessions: number;
+  quotaSummary: QuotaMeterSummary | null;
+  quotaSubtitle: string;
+}
+
+export interface PopoverHeroMetricResult {
+  label: string;
+  rightMeta: string;
+  percentText: string;
+  statusText: string;
+  baselineNote: string;
+  barPercent: number;
+  tone: PopoverHeroTone;
+}
+
+/**
+ * Resolves the menubar popover's Hero sync coverage / cloud storage display.
+ *
+ * Strictly monotonic invariant (v2.1.2):
+ * NEVER replaces the hero `percentText` / `barPercent` / `baselineNote` with per-run
+ * `uploadProgress.completedObjects / uploadProgress.totalObjects` (which only tracks
+ * remaining objects in the current wave/run and previously bounced `96% -> 4% -> 59% -> 96%`).
+ * When `scopedTotal > 0`, percentage & ratio stay anchored to `computeHonestSyncCoverage(...)`
+ * while active wave/object progress surfaces in `statusText` and `rightMeta`.
+ */
+export function resolvePopoverHeroMetric(
+  input: PopoverHeroMetricInput,
+  tr: TranslationBundle,
+): PopoverHeroMetricResult {
+  const {
+    syncCoverage,
+    scopedTotal,
+    isAllScope,
+    isUploading,
+    isError,
+    uploadProgress,
+    pendingUploadSessions,
+    quotaSummary,
+    quotaSubtitle,
+  } = input;
+
+  const hasActiveObjectProgress = Boolean(
+    isUploading && uploadProgress && uploadProgress.totalObjects > 0,
+  );
+  const liveUploadMeta =
+    hasActiveObjectProgress && uploadProgress
+      ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
+      : null;
+
+  if (scopedTotal > 0) {
+    const pendingOrQuotaMeta = syncCoverage.hasCloudPending
+      ? pendingUploadSessions > 0
+        ? tr.popover.pendingUploadSessionsCount(
+            isAllScope ? syncCoverage.cloudPendingSessions : pendingUploadSessions,
+          )
+        : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
+      : syncCoverage.localPendingSessions > 0
+        ? tr.popover.pendingCount(syncCoverage.localPendingSessions)
+        : isAllScope && quotaSummary
+          ? quotaSubtitle
+          : tr.popover.pendingCount(0);
+
+    return {
+      label: tr.popover.syncCoverage,
+      rightMeta: liveUploadMeta ?? pendingOrQuotaMeta,
+      percentText: `${syncCoverage.percent}%`,
+      statusText: isUploading ? tr.popover.stateSyncing : tr.popover.syncedStatus,
+      baselineNote: tr.popover.syncedRatio(syncCoverage.syncedCount, syncCoverage.totalCount),
+      barPercent: syncCoverage.percent,
+      tone: isError
+        ? "danger"
+        : isUploading || syncCoverage.hasPendingWork
+          ? "warn"
+          : "healthy",
+    };
+  }
+
+  if (syncCoverage.hasCloudPending || hasActiveObjectProgress) {
+    const pendingMeta =
+      pendingUploadSessions > 0
+        ? tr.popover.pendingUploadSessionsCount(pendingUploadSessions)
+        : syncCoverage.pendingUploadCommits > 0
+          ? tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
+          : liveUploadMeta ?? tr.popover.pendingCount(0);
+    return {
+      label: tr.popover.syncCoverage,
+      rightMeta: liveUploadMeta ?? pendingMeta,
+      percentText: "0%",
+      statusText: isUploading ? tr.popover.stateSyncing : tr.popover.syncedStatus,
+      baselineNote: pendingMeta,
+      barPercent: 0,
+      tone: isError ? "danger" : "warn",
+    };
+  }
+
+  if (isAllScope && quotaSummary && quotaSummary.displayPercent !== null) {
+    const remainingPct = Math.max(0, Math.min(100, Math.round(100 - quotaSummary.displayPercent)));
+    return {
+      label: tr.popover.cloudStorage,
+      rightMeta: quotaSubtitle,
+      percentText: `${remainingPct}%`,
+      statusText: tr.popover.availableStatus,
+      baselineNote: quotaSummary.compactLabel,
+      barPercent: remainingPct,
+      tone:
+        quotaSummary.tone === "danger"
+          ? "danger"
+          : quotaSummary.tone === "warn"
+            ? "warn"
+            : "healthy",
+    };
+  }
+
+  return {
+    label: tr.popover.syncCoverage,
+    rightMeta: tr.popover.pendingCount(0),
+    percentText: "100%",
+    statusText: isUploading ? tr.popover.stateSyncing : tr.popover.syncedStatus,
+    baselineNote: tr.popover.noSessionsYet,
+    barPercent: 100,
+    tone: isError ? "danger" : isUploading ? "warn" : "healthy",
   };
 }
 

@@ -11,6 +11,7 @@ import {
 import {
   buildHumanQuotaBreakdownItems,
   computeHonestSyncCoverage,
+  resolvePopoverHeroMetric,
 } from "../quota-helpers.ts";
 
 describe("v2.1.1 Pillar 1 — Native macOS translucent glass popover & zero ear smudge", () => {
@@ -265,5 +266,151 @@ describe("v2.1.1 Pillar 3B — Plain-language Remotes storage UI & quota invalid
     const zhPopKeys = Object.keys(TRANSLATIONS["zh-CN"].popover).sort();
     const enPopKeys = Object.keys(TRANSLATIONS.en.popover).sort();
     expect(zhPopKeys).toEqual(enPopKeys);
+  });
+});
+
+describe("v2.1.2 — Compact 368x468 popover & strictly monotonic hero sync coverage", () => {
+  test("hero sync coverage stays strictly monotonic across upload waves, restarts, and retries (never drops to 4%)", () => {
+    const trZh = getTranslations("zh-CN");
+    const trEn = getTranslations("en");
+
+    // Simulate 600 sessions syncing across 4 waves with per-wave remaining object counters
+    // restarting from 0/1 on every new wave or retry.
+    const timeline = [
+      { pendingSessions: 48, pendingCommits: 180, uploading: true, obj: { completedObjects: 0, totalObjects: 120 }, expectedPct: 92 },
+      { pendingSessions: 48, pendingCommits: 180, uploading: true, obj: { completedObjects: 40, totalObjects: 120 }, expectedPct: 92 },
+      // Wave 2 starts: only 25 sessions left, remaining objects reset to 1/60 — MUST stay 96%, NEVER drop to 4%!
+      { pendingSessions: 25, pendingCommits: 90, uploading: true, obj: { completedObjects: 1, totalObjects: 60 }, expectedPct: 96 },
+      // Brief pause / retry gap where uploadProgress becomes null — MUST stay 96%
+      { pendingSessions: 25, pendingCommits: 90, uploading: false, obj: null, expectedPct: 96 },
+      // Wave 3 starts with 12 sessions left and 0/28 objects — climbs smoothly to 98%
+      { pendingSessions: 12, pendingCommits: 32, uploading: true, obj: { completedObjects: 0, totalObjects: 28 }, expectedPct: 98 },
+      // Final session uploading (2/4 objects) — honest cap at 99%
+      { pendingSessions: 1, pendingCommits: 4, uploading: true, obj: { completedObjects: 2, totalObjects: 4 }, expectedPct: 99 },
+      // Complete!
+      { pendingSessions: 0, pendingCommits: 0, uploading: false, obj: null, expectedPct: 100 },
+    ] as const;
+
+    let prevPct = -1;
+    for (const step of timeline) {
+      const coverage = computeHonestSyncCoverage({
+        scopedTotal: 600,
+        scopedLocallySynced: 600,
+        isAllScope: true,
+        hasCloudRemote: true,
+        pendingUploadCommits: step.pendingCommits,
+        pendingUploadSessions: step.pendingSessions,
+      });
+      const hero = resolvePopoverHeroMetric(
+        {
+          syncCoverage: coverage,
+          scopedTotal: 600,
+          isAllScope: true,
+          isUploading: step.uploading,
+          isError: false,
+          uploadProgress: step.obj,
+          pendingUploadSessions: step.pendingSessions,
+          quotaSummary: null,
+          quotaSubtitle: "4.5 MB / 32.99 TB",
+        },
+        trZh,
+      );
+
+      expect(hero.barPercent).toBe(step.expectedPct);
+      expect(hero.percentText).toBe(`${step.expectedPct}%`);
+      expect(hero.barPercent).toBeGreaterThanOrEqual(prevPct);
+      expect(hero.baselineNote).toBe(trZh.popover.syncedRatio(coverage.syncedCount, 600));
+
+      if (step.uploading) {
+        expect(hero.statusText).toBe(trZh.popover.stateSyncing);
+        expect(hero.tone).toBe("warn");
+        if (step.obj) {
+          expect(hero.rightMeta).toBe(
+            trZh.popover.daemonUploading(step.obj.completedObjects, step.obj.totalObjects),
+          );
+        }
+      } else if (step.pendingSessions === 0) {
+        expect(hero.statusText).toBe(trZh.popover.syncedStatus);
+        expect(hero.tone).toBe("healthy");
+      }
+
+      prevPct = hero.barPercent;
+    }
+
+    // Verify English locale & uploading without object counts (falls back to pending sessions) + error tone
+    const cov25 = computeHonestSyncCoverage({
+      scopedTotal: 600,
+      scopedLocallySynced: 600,
+      isAllScope: true,
+      hasCloudRemote: true,
+      pendingUploadCommits: 40,
+      pendingUploadSessions: 25,
+    });
+    const uploadingNoObjects = resolvePopoverHeroMetric(
+      {
+        syncCoverage: cov25,
+        scopedTotal: 600,
+        isAllScope: true,
+        isUploading: true,
+        isError: false,
+        uploadProgress: null,
+        pendingUploadSessions: 25,
+        quotaSummary: null,
+        quotaSubtitle: "4.5 MB / 32.99 TB",
+      },
+      trEn,
+    );
+    expect(uploadingNoObjects.percentText).toBe("96%");
+    expect(uploadingNoObjects.statusText).toBe(trEn.popover.stateSyncing);
+    expect(uploadingNoObjects.rightMeta).toBe(trEn.popover.pendingUploadSessionsCount(25));
+    expect(uploadingNoObjects.baselineNote).toBe("575/600 synced");
+    expect(uploadingNoObjects.tone).toBe("warn");
+
+    const errorDuringUpload = resolvePopoverHeroMetric(
+      {
+        syncCoverage: cov25,
+        scopedTotal: 600,
+        isAllScope: true,
+        isUploading: true,
+        isError: true,
+        uploadProgress: { completedObjects: 1, totalObjects: 50 },
+        pendingUploadSessions: 25,
+        quotaSummary: null,
+        quotaSubtitle: "4.5 MB / 32.99 TB",
+      },
+      trZh,
+    );
+    expect(errorDuringUpload.percentText).toBe("96%");
+    expect(errorDuringUpload.tone).toBe("danger");
+    expect(errorDuringUpload.rightMeta).toBe("上传中 1/50");
+  });
+
+  test("TrayPopoverApp delegates hero metric to resolvePopoverHeroMetric and never divides uploadProgress objects for hero %", () => {
+    const popoverTsx = readFileSync(
+      resolve(import.meta.dir, "../../popover/TrayPopoverApp.tsx"),
+      "utf-8",
+    );
+    expect(popoverTsx).toContain("resolvePopoverHeroMetric");
+    expect(popoverTsx).not.toContain("uploadProgress.completedObjects / uploadProgress.totalObjects");
+  });
+
+  test("tauri.conf.json, popover.css, and ActivityHeatmap enforce exact 368x468 compact geometry and zero right-edge clipping", () => {
+    const tauriConf = JSON.parse(
+      readFileSync(resolve(import.meta.dir, "../../../src-tauri/tauri.conf.json"), "utf-8"),
+    ) as { app: { windows: Array<{ label: string; width: number; height: number }> } };
+    const popoverWin = tauriConf.app.windows.find((w) => w.label === "popover");
+    expect(popoverWin?.width).toBe(368);
+    expect(popoverWin?.height).toBe(468);
+
+    const popoverCss = readFileSync(resolve(import.meta.dir, "../../styles/popover.css"), "utf-8");
+    const heatmapTsx = readFileSync(
+      resolve(import.meta.dir, "../../popover/ActivityHeatmap.tsx"),
+      "utf-8",
+    );
+
+    expect(popoverCss).toContain(".popover-viewport *::after {\n  box-sizing: border-box;");
+    expect(popoverCss).toContain("height: calc(100% + 16px);");
+    expect(popoverCss).toContain("grid-template-columns: 58px minmax(0, 1fr) 54px;");
+    expect(heatmapTsx).toContain("colPct > 88");
   });
 });

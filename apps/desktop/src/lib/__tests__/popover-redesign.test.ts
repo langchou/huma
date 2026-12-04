@@ -180,45 +180,59 @@ describe("buildRecentBars", () => {
 });
 
 describe("Concave-flared top docking SVG geometry & CSS", () => {
-  test("buildConcaveShellPaths generates exact 14px concave fillets, 420px body, 22px bottom radius, and zero top stroke", () => {
-    const geom = buildConcaveShellPaths(448, 576, 14, 22);
-    expect(geom.width).toBe(448);
-    expect(geom.height).toBe(576);
-    expect(geom.shoulder).toBe(14);
-    expect(geom.bottomRadius).toBe(22);
-    expect(geom.bodyWidth).toBe(420);
+  test("buildConcaveShellPaths generates exact 10px concave fillets, 348px body, 18px bottom radius, and zero top stroke", () => {
+    const geom = buildConcaveShellPaths(368, 452, 10, 18);
+    expect(geom.width).toBe(368);
+    expect(geom.height).toBe(452);
+    expect(geom.shoulder).toBe(10);
+    expect(geom.bottomRadius).toBe(18);
+    expect(geom.bodyWidth).toBe(348);
 
-    // Closed fill starts at top-left menu-bar edge with exact 14px concave fillet & mirror right ear
-    expect(geom.fillPath).toContain("M 0,0 Q 14,0 14,14");
-    expect(geom.fillPath).toContain("Q 434,0 448,0 Z");
-    expect(geom.fillPath).toContain("A 22,22 0 0 0 36,576");
-    expect(geom.fillPath).toContain("A 22,22 0 0 0 434,554");
+    // Closed fill starts at top-left menu-bar edge with exact 10px concave fillet & mirror right ear
+    expect(geom.fillPath).toContain("M 0,0 Q 10,0 10,10");
+    expect(geom.fillPath).toContain("Q 358,0 368,0 Z");
+    expect(geom.fillPath).toContain("A 18,18 0 0 0 28,452");
+    expect(geom.fillPath).toContain("A 18,18 0 0 0 358,434");
 
     // Hairline rim stroke is open (no closing Z -> ZERO top seam along menu bar!)
     expect(geom.strokePath.trim().endsWith("Z")).toBe(false);
-    expect(geom.strokePath).toContain("Q 14.5,0.5 14.5,14.5");
-    expect(geom.strokePath).toContain("Q 433.5,0.5 447.5,0.5");
+    expect(geom.strokePath).toContain("Q 10.5,0.5 10.5,10.5");
+    expect(geom.strokePath).toContain("Q 357.5,0.5 367.5,0.5");
     expect(geom.clipPath).toBe(`path("${geom.fillPath}")`);
   });
 
-  test("popover.css & ConcaveShell enforce flush top docking, obsidian/alabaster glass, and non-macOS 18px fallback", () => {
+  test("popover.css & ConcaveShell enforce compact 368x452 flush top docking, obsidian/alabaster glass, and 16px floating fallback", () => {
     const popoverCss = readFileSync(resolve(import.meta.dir, "../../styles/popover.css"), "utf-8");
     const shellTsx = readFileSync(resolve(import.meta.dir, "../../popover/ConcaveShell.tsx"), "utf-8");
 
+    expect(popoverCss).toContain("box-sizing: border-box;");
+
     const dockedViewport = /\.popover-viewport\.is-docked\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
-    expect(dockedViewport).toContain("padding: 0 0 20px 0;");
+    expect(dockedViewport).toContain("padding: 0 0 16px 0;");
 
     const dockedShell = /\.popover-shell\.is-docked\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
-    expect(dockedShell).toContain("width: 448px;");
+    expect(dockedShell).toContain("width: 368px;");
+    expect(dockedShell).toContain("height: min(452px, calc(100vh - 16px));");
+
+    const dockedContent =
+      /\.popover-shell\.is-docked\s+\.pop-shell-content\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
+    expect(dockedContent).toContain("padding: 10px 24px 11px 24px;");
 
     const floatingShell = /\.popover-shell\.is-floating\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
-    expect(floatingShell).toContain("border-radius: 18px;");
+    expect(floatingShell).toContain("width: 348px;");
+    expect(floatingShell).toContain("border-radius: 16px;");
 
     expect(popoverCss).toContain("--pop-shell-top: rgba(14, 16, 24, 0.44);");
     expect(popoverCss).toContain("--pop-shell-top: rgba(250, 251, 255, 0.42);");
     expect(popoverCss).not.toContain("filter: var(--pop-drop-shadow);");
     expect(popoverCss).toContain("--pop-emerald: #10e956;");
     expect(popoverCss).toContain("--pop-emerald: #16a34a;");
+
+    expect(shellTsx).toContain("const DEFAULT_DOCKED_WIDTH = 368;");
+    expect(shellTsx).toContain("const DEFAULT_DOCKED_HEIGHT = 452;");
+    expect(shellTsx).toContain("shoulder = 10");
+    expect(shellTsx).toContain("bottomRadius = 18");
+    expect(shellTsx).toContain("const shadowApron = 16;");
     expect(shellTsx).toContain("buildConcaveShellPaths");
     expect(shellTsx).toContain("pop-shell-shadow");
   });

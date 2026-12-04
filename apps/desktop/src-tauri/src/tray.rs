@@ -14,11 +14,11 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub const TRAY_ID: &str = "huma-tray";
 pub const POPOVER_WINDOW_LABEL: &str = "popover";
-pub const POPOVER_LOGICAL_WIDTH: f64 = 448.0;
-pub const POPOVER_LOGICAL_HEIGHT: f64 = 596.0;
-pub const POPOVER_SHELL_HEIGHT_LOGICAL: u32 = 576;
-pub const POPOVER_SHOULDER_LOGICAL: u32 = 14;
-pub const POPOVER_BOTTOM_RADIUS_LOGICAL: u32 = 22;
+pub const POPOVER_LOGICAL_WIDTH: f64 = 368.0;
+pub const POPOVER_LOGICAL_HEIGHT: f64 = 468.0;
+pub const POPOVER_SHELL_HEIGHT_LOGICAL: u32 = 452;
+pub const POPOVER_SHOULDER_LOGICAL: u32 = 10;
+pub const POPOVER_BOTTOM_RADIUS_LOGICAL: u32 = 18;
 pub const POPOVER_EDGE_MARGIN_LOGICAL: f64 = 8.0;
 pub const POPOVER_TRAY_GAP_LOGICAL: f64 = 4.0;
 pub const POPOVER_BLUR_DEBOUNCE_MS: u64 = 260;
@@ -902,47 +902,47 @@ mod tests {
 
     #[test]
     fn concave_mask_png_matches_exact_retina_geometry_and_transparent_apron() {
-        let bytes = generate_concave_mask_png(448, 596, 576, 14, 22, 2);
+        let bytes = generate_concave_mask_png(368, 468, 452, 10, 18, 2);
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
         let (w, h, rgba) = decode_rgba(&bytes);
-        assert_eq!((w, h), (896, 1192));
+        assert_eq!((w, h), (736, 936));
 
-        // Top-left concave ear flare interior (x=10.25pt < 14pt shoulder, y=0.75pt => x_left=5.73pt)
-        assert_eq!(alpha_at(&rgba, w, 20, 1), 255);
+        // Top-left concave ear flare interior (x=7.25pt < 10pt shoulder, y=0.75pt => x_left=4.73pt)
+        assert_eq!(alpha_at(&rgba, w, 14, 1), 255);
         // Mirror right concave ear flare interior
-        assert_eq!(alpha_at(&rgba, w, w - 21, 1), 255);
+        assert_eq!(alpha_at(&rgba, w, w - 15, 1), 255);
         // Top-center along menu bar seam is fully opaque
-        assert_eq!(alpha_at(&rgba, w, 448, 1), 255);
+        assert_eq!(alpha_at(&rgba, w, 368, 1), 255);
         // Exterior directly beneath the left concave ear is fully transparent
-        assert_eq!(alpha_at(&rgba, w, 2, 22), 0);
+        assert_eq!(alpha_at(&rgba, w, 2, 16), 0);
         // Mirror exterior directly beneath the right concave ear is fully transparent
-        assert_eq!(alpha_at(&rgba, w, w - 3, 22), 0);
+        assert_eq!(alpha_at(&rgba, w, w - 3, 16), 0);
         // Center body is fully opaque
-        assert_eq!(alpha_at(&rgba, w, 448, 400), 255);
-        // Left & right side gutters outside the 420pt body are transparent
-        assert_eq!(alpha_at(&rgba, w, 10, 400), 0);
-        assert_eq!(alpha_at(&rgba, w, w - 11, 400), 0);
-        // Bottom-left rounded corner exterior (`x=14.75pt, y=575.75pt`) is transparent
-        assert_eq!(alpha_at(&rgba, w, 28 + 1, 576 * 2 - 1), 0);
+        assert_eq!(alpha_at(&rgba, w, 368, 350), 255);
+        // Left & right side gutters outside the 348pt body are transparent
+        assert_eq!(alpha_at(&rgba, w, 8, 350), 0);
+        assert_eq!(alpha_at(&rgba, w, w - 9, 350), 0);
+        // Bottom-left rounded corner exterior (`x=10.75pt, y=451.75pt`) is transparent
+        assert_eq!(alpha_at(&rgba, w, 20 + 1, 452 * 2 - 1), 0);
         // Mirror bottom-right rounded corner exterior is transparent
-        assert_eq!(alpha_at(&rgba, w, w - 30, 576 * 2 - 1), 0);
+        assert_eq!(alpha_at(&rgba, w, w - 22, 452 * 2 - 1), 0);
         // Bottom center just inside shell bottom edge is opaque
-        assert_eq!(alpha_at(&rgba, w, 448, 576 * 2 - 2), 255);
-        // Bottom 20pt shadow apron (`y >= 576pt`) is completely transparent
-        assert_eq!(alpha_at(&rgba, w, 448, 576 * 2), 0);
-        assert_eq!(alpha_at(&rgba, w, 448, 585 * 2), 0);
-        assert_eq!(alpha_at(&rgba, w, 448, 596 * 2 - 1), 0);
+        assert_eq!(alpha_at(&rgba, w, 368, 452 * 2 - 2), 255);
+        // Bottom 16pt shadow apron (`y >= 452pt`) is completely transparent
+        assert_eq!(alpha_at(&rgba, w, 368, 452 * 2), 0);
+        assert_eq!(alpha_at(&rgba, w, 368, 460 * 2), 0);
+        assert_eq!(alpha_at(&rgba, w, 368, 468 * 2 - 1), 0);
     }
 
     #[test]
     fn concave_mask_png_has_smooth_antialiased_boundary_and_exact_bezier_symmetry() {
-        let bytes = generate_concave_mask_png(448, 596, 576, 14, 22, 2);
+        let bytes = generate_concave_mask_png(368, 468, 452, 10, 18, 2);
         let (w, _h, rgba) = decode_rgba(&bytes);
 
         // Verify exact left-right mirror symmetry across top concave ears and bottom corners
-        for py in [1u32, 4, 10, 18, 26, 1120, 1140, 1150] {
-            for px in 0..448u32 {
+        for py in [1u32, 4, 8, 14, 19, 870, 890, 902] {
+            for px in 0..368u32 {
                 assert_eq!(
                     alpha_at(&rgba, w, px, py),
                     alpha_at(&rgba, w, w - 1 - px, py),
@@ -953,8 +953,8 @@ mod tests {
 
         // Verify 4x4 supersampling produces intermediate anti-aliased alpha along the ear curve
         let mut saw_antialiased_ear = false;
-        for py in 0..28u32 {
-            for px in 0..28u32 {
+        for py in 0..20u32 {
+            for px in 0..20u32 {
                 let a = alpha_at(&rgba, w, px, py);
                 if a > 0 && a < 255 {
                     saw_antialiased_ear = true;

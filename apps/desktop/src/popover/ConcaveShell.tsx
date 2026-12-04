@@ -4,33 +4,33 @@ import { buildConcaveShellPaths } from "../lib/activity.ts";
 export interface ConcaveShellProps {
   /** True on macOS for seamless zero-gap top menu-bar concave ear docking. */
   docked: boolean;
-  /** Concave ear flare width on left & right top edges (default 14px). */
+  /** Concave ear flare width on left & right top edges (default 10px). */
   shoulder?: number;
-  /** Bottom corner radius (default 22px). */
+  /** Bottom corner radius (default 18px). */
   bottomRadius?: number;
   children: ReactNode;
 }
 
-const DEFAULT_DOCKED_WIDTH = 448;
-const DEFAULT_DOCKED_HEIGHT = 576;
+const DEFAULT_DOCKED_WIDTH = 368;
+const DEFAULT_DOCKED_HEIGHT = 452;
 
 /**
  * Precision obsidian/alabaster glass container for the macOS menubar dropdown popover.
  *
  * When `docked` is true (macOS):
  * - Spans full width at `y = 0` so the top edge docks flush (`gap = 0`) into the menu bar
- * - Flares cleanly via 14px concave quadratic shoulders (`Q 14,0 14,14` & mirror right)
+ * - Flares cleanly via 10px concave quadratic shoulders (`Q 10,0 10,10` & mirror right)
  * - Renders a responsive SVG obsidian/alabaster fill + ambient radial glow + open 1px
  *   luminous hairline rim along sides & bottom (ZERO top stroke!) + organic drop-shadow
  * - Clips frosted `backdrop-filter` glass strictly inside the concave silhouette
  *
  * When `docked` is false (Windows / Linux):
- * - Falls back cleanly to an 18px rounded floating glass card without top ears.
+ * - Falls back cleanly to a 16px rounded floating glass card without top ears.
  */
 export function ConcaveShell({
   docked,
-  shoulder = 14,
-  bottomRadius = 22,
+  shoulder = 10,
+  bottomRadius = 18,
   children,
 }: ConcaveShellProps) {
   const shellRef = useRef<HTMLDivElement | null>(null);
@@ -71,7 +71,7 @@ export function ConcaveShell({
   const strokeGradId = `pop-stroke-${uid}`;
   const shadowBlurId = `pop-shadow-blur-${uid}`;
   const shadowMaskId = `pop-shadow-mask-${uid}`;
-  const shadowApron = 20;
+  const shadowApron = 16;
   const shadowCanvasHeight = geom.height + shadowApron;
   const shadowClipTop = geom.shoulder + 2;
 
@@ -100,7 +100,7 @@ export function ConcaveShell({
         >
           <defs>
             <filter id={shadowBlurId} x="-15%" y="-15%" width="130%" height="130%">
-              <feGaussianBlur in="SourceGraphic" stdDeviation="5.5" />
+              <feGaussianBlur in="SourceGraphic" stdDeviation="4.5" />
             </filter>
             <mask
               id={shadowMaskId}
@@ -122,10 +122,10 @@ export function ConcaveShell({
           </defs>
           <g mask={`url(#${shadowMaskId})`}>
             <rect
-              x={geom.shoulder + 1}
-              y={geom.shoulder + 20}
-              width={Math.max(16, geom.bodyWidth - 2)}
-              height={Math.max(16, geom.height - geom.shoulder - 13)}
+              x={geom.shoulder + 2}
+              y={geom.shoulder + 16}
+              width={Math.max(16, geom.bodyWidth - 4)}
+              height={Math.max(16, geom.height - geom.shoulder - 11)}
               rx={geom.bottomRadius}
               ry={geom.bottomRadius}
               fill="var(--pop-shadow-fill)"

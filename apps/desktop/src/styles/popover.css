@@ -13,6 +13,13 @@ html.popover-mode #root {
   -webkit-user-select: none;
 }
 
+.popover-viewport,
+.popover-viewport *,
+.popover-viewport *::before,
+.popover-viewport *::after {
+  box-sizing: border-box;
+}
+
 /* Scoped Popover Surface Palette — Light Mode (Translucent Frosted Alabaster Glass) */
 .popover-viewport {
   --pop-shell-top: rgba(250, 251, 255, 0.42);
@@ -233,11 +240,11 @@ html.popover-mode #root {
 
 .popover-viewport.is-docked {
   /* Zero top/side gap so concave ears fuse seamlessly against the macOS menu bar */
-  padding: 0 0 20px 0;
+  padding: 0 0 16px 0;
 }
 
 .popover-viewport.is-floating {
-  padding: 10px;
+  padding: 8px;
 }
 
 .popover-shell {
@@ -248,18 +255,18 @@ html.popover-mode #root {
 }
 
 .popover-shell.is-docked {
-  width: 448px;
+  width: 368px;
   max-width: 100vw;
-  height: min(576px, calc(100vh - 20px));
+  height: min(452px, calc(100vh - 16px));
   background: transparent;
   overflow: visible;
 }
 
 .popover-shell.is-floating {
-  width: 420px;
-  max-width: calc(100vw - 20px);
-  height: min(576px, calc(100vh - 20px));
-  border-radius: 18px;
+  width: 348px;
+  max-width: calc(100vw - 16px);
+  height: min(452px, calc(100vh - 16px));
+  border-radius: 16px;
   background: var(--pop-float-bg);
   backdrop-filter: blur(26px) saturate(160%);
   -webkit-backdrop-filter: blur(26px) saturate(160%);
@@ -273,7 +280,7 @@ html.popover-mode #root {
   top: 0;
   left: 0;
   width: 100%;
-  height: calc(100% + 20px);
+  height: calc(100% + 16px);
   z-index: 0;
   pointer-events: none;
   overflow: visible;
@@ -314,17 +321,17 @@ html.popover-mode #root {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 13px;
+  gap: 9px;
   overflow: hidden;
 }
 
 .popover-shell.is-docked .pop-shell-content {
-  /* 14px concave shoulder + 18px editorial inner inset = 32px each side (384px inner width) */
-  padding: 13px 32px 14px 32px;
+  /* 10px concave shoulder + 14px crisp inner inset = 24px each side (320px inner width) */
+  padding: 10px 24px 11px 24px;
 }
 
 .popover-shell.is-floating .pop-shell-content {
-  padding: 14px 18px 14px 18px;
+  padding: 10px 14px 11px 14px;
 }
 
 .popover-shell button:focus-visible {
@@ -340,33 +347,35 @@ html.popover-mode #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 28px;
+  gap: 8px;
+  min-height: 24px;
+  width: 100%;
+  min-width: 0;
   flex-shrink: 0;
 }
 
 .pop-action-left {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   flex: 1;
 }
 
 .pop-open-pill {
-  height: 28px;
-  padding: 0 11px 0 8px;
+  height: 24px;
+  padding: 0 9px 0 6px;
   border-radius: 999px;
   border: 1px solid var(--pop-pill-active-border);
   background: var(--pop-pill-active-bg);
   box-shadow: var(--pop-pill-active-shadow);
   color: var(--pop-fg);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 560;
   letter-spacing: -0.01em;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   cursor: pointer;
   flex-shrink: 0;
   transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 120ms ease-out;
@@ -382,7 +391,7 @@ html.popover-mode #root {
 }
 
 .pop-action-title {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 500;
   color: var(--pop-muted);
   letter-spacing: -0.01em;
@@ -391,14 +400,14 @@ html.popover-mode #root {
 .pop-action-right {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .pop-circle-btn {
   position: relative;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid var(--pop-pill-border);
@@ -433,10 +442,10 @@ html.popover-mode #root {
 
 .pop-update-dot {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 6px;
-  height: 6px;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
   border-radius: 999px;
   background: var(--pop-amber);
 }
@@ -448,8 +457,10 @@ html.popover-mode #root {
 .pop-agent-strip {
   display: flex;
   align-items: center;
-  gap: 5px;
-  min-height: 30px;
+  gap: 4px;
+  min-height: 25px;
+  width: 100%;
+  max-width: 100%;
   flex-shrink: 0;
   overflow-x: auto;
   overflow-y: hidden;
@@ -490,19 +501,19 @@ html.popover-mode #root {
 }
 
 .pop-agent-btn {
-  height: 27px;
-  padding: 0 9.5px 0 7.5px;
+  height: 24px;
+  padding: 0 8px 0 6px;
   border-radius: 999px;
   border: 1px solid var(--pop-pill-border);
   background: var(--pop-pill-bg);
   color: var(--pop-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 520;
   letter-spacing: -0.01em;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   cursor: pointer;
   flex-shrink: 0;
   white-space: nowrap;
@@ -534,7 +545,7 @@ html.popover-mode #root {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 112px;
+  max-width: 96px;
 }
 
 /* ============================================================================
@@ -543,9 +554,11 @@ html.popover-mode #root {
 
 .pop-hero-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.46fr) minmax(0, 1fr);
-  gap: 13px;
+  grid-template-columns: minmax(0, 1.42fr) minmax(0, 1fr);
+  gap: 10px;
   align-items: stretch;
+  width: 100%;
+  min-width: 0;
   flex-shrink: 0;
 }
 
@@ -554,22 +567,22 @@ html.popover-mode #root {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 7px;
-  padding: 2px 0;
+  gap: 4px;
+  padding: 1px 0;
 }
 
 .pop-scope-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  margin-bottom: 2px;
+  margin-bottom: 1px;
 }
 
 .pop-scope-icon {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   background: var(--pop-pill-bg);
   border: 1px solid var(--pop-pill-border);
   color: var(--pop-fg);
@@ -580,7 +593,7 @@ html.popover-mode #root {
 }
 
 .pop-scope-title {
-  font-size: 14.5px;
+  font-size: 13px;
   font-weight: 650;
   letter-spacing: -0.02em;
   color: var(--pop-fg);
@@ -591,28 +604,30 @@ html.popover-mode #root {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
 .pop-metric-label {
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 540;
   color: var(--pop-fg-2);
+  flex-shrink: 0;
 }
 
 .pop-metric-meta {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 500;
   color: var(--pop-muted);
   text-align: right;
+  min-width: 0;
 }
 
 .pop-metric-value-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   margin-top: -1px;
 }
@@ -620,12 +635,13 @@ html.popover-mode #root {
 .pop-metric-pct-group {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .pop-metric-pct {
-  font-size: 31px;
+  font-size: 25px;
   font-weight: 730;
   letter-spacing: -0.04em;
   line-height: 1.02;
@@ -633,24 +649,26 @@ html.popover-mode #root {
 }
 
 .pop-metric-status {
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 520;
   color: var(--pop-muted);
+  white-space: nowrap;
 }
 
 .pop-metric-baseline {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--pop-faint);
   text-align: right;
+  min-width: 0;
 }
 
 .pop-progress-track {
   width: 100%;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: var(--pop-track-bg);
   overflow: hidden;
-  margin: 2px 0 5px;
+  margin: 1px 0 3px;
 }
 
 .pop-progress-fill {
@@ -674,20 +692,20 @@ html.popover-mode #root {
 
 .pop-kpi-strip {
   display: grid;
-  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.24fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.06fr) minmax(0, 1.12fr) minmax(0, 0.92fr);
   gap: 4px;
-  margin-top: 2px;
+  margin-top: 1px;
 }
 
 .pop-kpi-cell {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .pop-kpi-label {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 500;
   letter-spacing: -0.015em;
   color: var(--pop-muted);
@@ -695,7 +713,7 @@ html.popover-mode #root {
 }
 
 .pop-kpi-value {
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 700;
   letter-spacing: -0.025em;
   color: var(--pop-fg);
@@ -706,17 +724,17 @@ html.popover-mode #root {
 .pop-remote-card {
   position: relative;
   min-width: 0;
-  border-radius: 16px;
+  border-radius: 13px;
   background: var(--pop-card-bg);
   border: 1px solid var(--pop-card-border);
   box-shadow: var(--pop-card-shadow);
-  padding: 12px 13px;
+  padding: 9px 10px;
   text-align: left;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 10px;
+  gap: 7px;
   overflow: hidden;
   transition: border-color 140ms ease-out, transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -729,7 +747,7 @@ html.popover-mode #root {
 .pop-remote-top {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -737,13 +755,13 @@ html.popover-mode #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
 }
 
 .pop-card-label {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 520;
   color: var(--pop-muted);
 }
@@ -751,14 +769,14 @@ html.popover-mode #root {
 .pop-mini-head .pop-card-label {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
 }
 
 .pop-remote-name {
-  font-size: 15.5px;
+  font-size: 13.5px;
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.2;
@@ -769,23 +787,23 @@ html.popover-mode #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
 .pop-remote-state {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 520;
   color: var(--pop-fg-2);
 }
 
 .pop-live-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 999px;
   flex-shrink: 0;
 }
@@ -821,12 +839,12 @@ html.popover-mode #root {
 }
 
 .pop-remote-chip-pill {
-  padding: 2px 6px;
-  border-radius: 6px;
+  padding: 1.5px 5px;
+  border-radius: 5px;
   border: 1px solid var(--pop-pill-border);
   background: var(--pop-pill-bg);
   color: var(--pop-fg-2);
-  font-size: 10px;
+  font-size: 9px;
   font-weight: 620;
   letter-spacing: 0.01em;
   flex-shrink: 0;
@@ -836,19 +854,19 @@ html.popover-mode #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
 /* Miniature Silver / Frosted Glass Card Emblem (matching Reference Image 1) */
 .pop-remote-emblem {
-  width: 46px;
-  height: 29px;
-  border-radius: 7px;
+  width: 38px;
+  height: 24px;
+  border-radius: 6px;
   background: var(--pop-emblem-bg);
   border: 1px solid var(--pop-emblem-border);
   color: var(--pop-emblem-fg);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 3px 10px rgba(0, 0, 0, 0.22);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 8px rgba(0, 0, 0, 0.2);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -865,14 +883,14 @@ html.popover-mode #root {
 }
 
 .pop-remote-stat-label {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 500;
   color: var(--pop-muted);
   max-width: 100%;
 }
 
 .pop-remote-stat-val {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 680;
   letter-spacing: -0.02em;
   color: var(--pop-fg);
@@ -885,18 +903,21 @@ html.popover-mode #root {
 
 .pop-bar-strip {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr) 66px;
-  gap: 10px;
+  grid-template-columns: 58px minmax(0, 1fr) 54px;
+  gap: 8px;
   align-items: end;
+  width: 100%;
+  min-width: 0;
   flex-shrink: 0;
-  padding-top: 2px;
+  padding-top: 1px;
 }
 
 .pop-bar-kpi {
   min-width: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
 }
 
 .pop-bar-kpi.align-right {
@@ -905,29 +926,38 @@ html.popover-mode #root {
 }
 
 .pop-bar-kpi-label {
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 520;
   color: var(--pop-muted);
   line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .pop-bar-kpi-value {
-  font-size: 17.5px;
+  font-size: 14.5px;
   font-weight: 720;
   letter-spacing: -0.03em;
   line-height: 1.15;
   color: var(--pop-fg);
+  white-space: nowrap;
 }
 
 .pop-bar-kpi-sub {
-  font-size: 10.5px;
+  font-size: 9.5px;
   color: var(--pop-faint);
   line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
 }
 
 .pop-bars-stage {
   position: relative;
-  height: 58px;
+  height: 42px;
   display: flex;
   align-items: flex-end;
   min-width: 0;
@@ -935,15 +965,19 @@ html.popover-mode #root {
 
 .pop-bars-track {
   width: 100%;
-  height: 52px;
+  height: 38px;
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 3px;
+  gap: 2.5px;
   align-items: stretch;
+  min-width: 0;
 }
 
 .pop-bar-col {
+  width: 100%;
+  min-width: 0;
   height: 100%;
+  margin: 0;
   padding: 0;
   border: none;
   background: transparent;
@@ -955,9 +989,12 @@ html.popover-mode #root {
 
 .pop-bar-pill {
   width: 100%;
-  min-height: 4px;
+  min-height: 3px;
   height: 4px;
-  border-radius: 3px 3px 2px 2px;
+  border-radius: 2.5px 2.5px 1.5px 1.5px;
+  transform: scaleY(0.73);
+  transform-origin: bottom;
+  pointer-events: none;
   transition: height 240ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease-out,
     transform 120ms ease-out;
 }
@@ -984,7 +1021,7 @@ html.popover-mode #root {
 
 .pop-bar-col.is-hovered .pop-bar-pill {
   background: var(--pop-fg);
-  transform: scaleY(1.04);
+  transform: scaleY(0.78);
   transform-origin: bottom;
 }
 
@@ -994,12 +1031,12 @@ html.popover-mode #root {
   bottom: calc(100% + 4px);
   transform: translateX(-50%);
   z-index: 20;
-  padding: 4px 9px;
-  border-radius: 8px;
+  padding: 3px 7px;
+  border-radius: 7px;
   background: var(--pop-tooltip-bg);
   border: 1px solid var(--pop-tooltip-border);
   color: var(--pop-tooltip-fg);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 560;
   white-space: nowrap;
   pointer-events: none;
@@ -1013,7 +1050,9 @@ html.popover-mode #root {
 .pop-heatmap-section {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
   flex-shrink: 0;
 }
 
@@ -1021,11 +1060,12 @@ html.popover-mode #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .pop-heatmap-title {
-  font-size: 12.5px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--pop-fg);
@@ -1034,17 +1074,18 @@ html.popover-mode #root {
 .pop-heatmap-modes {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
+  flex-shrink: 0;
 }
 
 .pop-mode-pill {
-  height: 22px;
-  padding: 0 9px;
+  height: 20px;
+  padding: 0 7.5px;
   border-radius: 999px;
   border: 1px solid var(--pop-pill-border);
   background: var(--pop-pill-bg);
   color: var(--pop-muted);
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 520;
   cursor: pointer;
   transition: background-color 130ms ease-out, border-color 130ms ease-out, color 130ms ease-out;
@@ -1067,31 +1108,37 @@ html.popover-mode #root {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
 }
 
 .pop-heatmap-tooltip {
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 5px);
 }
 
 .pop-heatmap-grid {
   display: grid;
-  gap: 3.5px;
+  gap: 2.5px;
   width: 100%;
+  min-width: 0;
 }
 
 .pop-heatmap-col {
   display: grid;
   grid-template-rows: repeat(7, minmax(0, 1fr));
-  gap: 3.5px;
+  gap: 2.5px;
+  min-width: 0;
 }
 
 .pop-heatmap-cell {
   width: 100%;
+  min-width: 0;
+  margin: 0;
   aspect-ratio: 1;
   padding: 0;
   border: none;
-  border-radius: 3px;
+  border-radius: 2.5px;
   background: var(--pop-heat-0);
   cursor: pointer;
   transition: transform 110ms ease-out, box-shadow 110ms ease-out, background-color 160ms ease-out;
@@ -1131,17 +1178,18 @@ html.popover-mode #root {
 
 .pop-heatmap-months {
   position: relative;
-  height: 14px;
+  height: 13px;
   width: 100%;
+  overflow: hidden;
 }
 
 .pop-heatmap-month {
   position: absolute;
   top: 0;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 500;
   color: var(--pop-faint);
-  line-height: 14px;
+  line-height: 13px;
   white-space: nowrap;
 }
 
@@ -1153,18 +1201,20 @@ html.popover-mode #root {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  min-height: 28px;
+  gap: 8px;
+  min-height: 24px;
+  width: 100%;
+  min-width: 0;
   flex-shrink: 0;
-  padding-top: 2px;
+  padding-top: 1px;
 }
 
 .pop-footer-status {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--pop-muted);
 }
@@ -1172,7 +1222,7 @@ html.popover-mode #root {
 .pop-footer-actions {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -1180,10 +1230,10 @@ html.popover-mode #root {
   border: none;
   background: transparent;
   color: var(--pop-muted);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 520;
-  padding: 4px 6px;
-  border-radius: 8px;
+  padding: 3px 6px;
+  border-radius: 7px;
   cursor: pointer;
 }
 
@@ -1203,14 +1253,14 @@ html.popover-mode #root {
   align-items: center;
   justify-content: center;
   text-align: center;
-  gap: 10px;
-  padding: 20px 14px;
+  gap: 8px;
+  padding: 14px 10px;
 }
 
 .pop-setup-emblem {
-  width: 52px;
-  height: 52px;
-  border-radius: 16px;
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
   background: var(--pop-card-bg);
   border: 1px solid var(--pop-card-border);
   box-shadow: var(--pop-card-shadow);
@@ -1218,12 +1268,12 @@ html.popover-mode #root {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
 .pop-setup-title {
   margin: 0;
-  font-size: 15.5px;
+  font-size: 14px;
   font-weight: 660;
   letter-spacing: -0.02em;
   color: var(--pop-fg);
@@ -1231,21 +1281,21 @@ html.popover-mode #root {
 
 .pop-setup-desc {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 11.5px;
+  line-height: 1.5;
   color: var(--pop-muted);
-  max-width: 34ch;
+  max-width: 32ch;
 }
 
 .pop-btn-primary {
-  margin-top: 6px;
-  height: 34px;
-  padding: 0 20px;
+  margin-top: 4px;
+  height: 30px;
+  padding: 0 16px;
   border-radius: 999px;
   border: none;
   background: var(--pop-fg);
   color: var(--bg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 620;
   display: inline-flex;
   align-items: center;

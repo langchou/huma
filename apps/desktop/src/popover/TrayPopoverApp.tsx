@@ -29,6 +29,7 @@ import {
   invalidateCachedRemoteQuota,
   isQuotaSupportedRemote,
   resolveOverviewQuotaDisplay,
+  resolvePopoverHeroMetric,
   setCachedRemoteQuota,
   type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
@@ -603,108 +604,35 @@ export function TrayPopoverApp() {
       ? tr.popover.allAgentsTitle
       : selectedAgentInfo?.displayName || getHarnessMeta(selectedHarness).displayName;
 
-  const heroMetric = useMemo(() => {
-    if (isUploading && uploadProgress && uploadProgress.totalObjects > 0) {
-      const pct = Math.min(
-        100,
-        Math.max(4, Math.round((uploadProgress.completedObjects / uploadProgress.totalObjects) * 100)),
-      );
-      return {
-        label: tr.popover.syncCoverage,
-        rightMeta: tr.popover.daemonUploading(
-          uploadProgress.completedObjects,
-          uploadProgress.totalObjects,
-        ),
-        percentText: `${pct}%`,
-        statusText: tr.popover.stateSyncing,
-        baselineNote: `${uploadProgress.completedObjects}/${uploadProgress.totalObjects}`,
-        barPercent: pct,
-        tone: "warn" as const,
-      };
-    }
-
-    if (scopedTotal > 0) {
-      const rightMeta = syncCoverage.hasCloudPending
-        ? pendingUploadSessions > 0
-          ? tr.popover.pendingUploadSessionsCount(
-              selectedHarness === "all" ? syncCoverage.cloudPendingSessions : pendingUploadSessions,
-            )
-          : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
-        : syncCoverage.localPendingSessions > 0
-          ? tr.popover.pendingCount(syncCoverage.localPendingSessions)
-          : selectedHarness === "all" && quotaSummary
-            ? quotaDisplay.subtitle
-            : tr.popover.pendingCount(0);
-      return {
-        label: tr.popover.syncCoverage,
-        rightMeta,
-        percentText: `${syncCoverage.percent}%`,
-        statusText: tr.popover.syncedStatus,
-        baselineNote: tr.popover.syncedRatio(syncCoverage.syncedCount, syncCoverage.totalCount),
-        barPercent: syncCoverage.percent,
-        tone: isError
-          ? ("danger" as const)
-          : syncCoverage.hasPendingWork || isUploading
-            ? ("warn" as const)
-            : ("healthy" as const),
-      };
-    }
-
-    if (syncCoverage.hasCloudPending) {
-      const rightMeta =
-        pendingUploadSessions > 0
-          ? tr.popover.pendingUploadSessionsCount(pendingUploadSessions)
-          : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits);
-      return {
-        label: tr.popover.syncCoverage,
-        rightMeta,
-        percentText: "0%",
-        statusText: tr.popover.syncedStatus,
-        baselineNote: rightMeta,
-        barPercent: 0,
-        tone: isError ? ("danger" as const) : ("warn" as const),
-      };
-    }
-
-    if (selectedHarness === "all" && quotaSummary && quotaSummary.displayPercent !== null) {
-      const remainingPct = Math.max(0, Math.min(100, Math.round(100 - quotaSummary.displayPercent)));
-      return {
-        label: tr.popover.cloudStorage,
-        rightMeta: quotaDisplay.subtitle,
-        percentText: `${remainingPct}%`,
-        statusText: tr.popover.availableStatus,
-        baselineNote: quotaSummary.compactLabel,
-        barPercent: remainingPct,
-        tone:
-          quotaSummary.tone === "danger"
-            ? ("danger" as const)
-            : quotaSummary.tone === "warn"
-              ? ("warn" as const)
-              : ("healthy" as const),
-      };
-    }
-
-    return {
-      label: tr.popover.syncCoverage,
-      rightMeta: tr.popover.pendingCount(0),
-      percentText: "100%",
-      statusText: tr.popover.syncedStatus,
-      baselineNote: tr.popover.noSessionsYet,
-      barPercent: 100,
-      tone: isError ? ("danger" as const) : ("healthy" as const),
-    };
-  }, [
-    isUploading,
-    uploadProgress,
-    scopedTotal,
-    syncCoverage,
-    pendingUploadSessions,
-    selectedHarness,
-    quotaSummary,
-    quotaDisplay.subtitle,
-    isError,
-    tr,
-  ]);
+  const heroMetric = useMemo(
+    () =>
+      resolvePopoverHeroMetric(
+        {
+          syncCoverage,
+          scopedTotal,
+          isAllScope: selectedHarness === "all",
+          isUploading,
+          isError,
+          uploadProgress,
+          pendingUploadSessions,
+          quotaSummary,
+          quotaSubtitle: quotaDisplay.subtitle,
+        },
+        tr,
+      ),
+    [
+      syncCoverage,
+      scopedTotal,
+      selectedHarness,
+      isUploading,
+      isError,
+      uploadProgress,
+      pendingUploadSessions,
+      quotaSummary,
+      quotaDisplay.subtitle,
+      tr,
+    ],
+  );
 
   // Right Cloud Remote card fields
   const remoteTitle =
@@ -851,7 +779,7 @@ export function TrayPopoverApp() {
               )
             }
           >
-            <IconChevronLeft size={13} />
+            <IconChevronLeft size={12} />
             <span>{tr.popover.openMainBtn}</span>
           </button>
           <span className="pop-action-title truncate">{tr.popover.syncInsightsTitle}</span>
@@ -866,7 +794,7 @@ export function TrayPopoverApp() {
             title={pinned ? tr.popover.unpinTip : tr.popover.pinTip}
             onClick={() => void handleTogglePin()}
           >
-            <IconPin size={13} filled={pinned} />
+            <IconPin size={12} filled={pinned} />
           </button>
           <button
             type="button"
@@ -875,7 +803,7 @@ export function TrayPopoverApp() {
             title={tr.popover.collapseTip}
             onClick={() => void hidePopover()}
           >
-            <IconChevronUp size={14} />
+            <IconChevronUp size={13} />
           </button>
         </div>
       </header>
@@ -913,7 +841,7 @@ export function TrayPopoverApp() {
                 aria-label={tr.popover.menuSettings}
                 onClick={() => void openMainWindow("settings")}
               >
-                <IconSettings size={13} />
+                <IconSettings size={12} />
               </button>
             </div>
           </footer>
@@ -938,7 +866,7 @@ export function TrayPopoverApp() {
               onClick={() => handleSelectHarness("all")}
             >
               <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                <HumaBirdMark size={13} />
+                <HumaBirdMark size={12} />
               </span>
               <span className="pop-agent-btn-label">{tr.popover.overviewTab}</span>
             </button>
@@ -956,7 +884,7 @@ export function TrayPopoverApp() {
                   title={label}
                   onClick={() => handleSelectHarness(agent.harness)}
                 >
-                  <AgentIcon harness={agent.harness} variant="bare" size={14} inheritColor />
+                  <AgentIcon harness={agent.harness} variant="bare" size={13} inheritColor />
                   <span className="pop-agent-btn-label">{label}</span>
                 </button>
               );
@@ -987,9 +915,9 @@ export function TrayPopoverApp() {
               <div className="pop-scope-head">
                 <span className="pop-scope-icon" aria-hidden="true">
                   {selectedHarness === "all" ? (
-                    <HumaBirdMark size={17} />
+                    <HumaBirdMark size={14} />
                   ) : (
-                    <AgentIcon harness={selectedHarness} variant="bare" size={18} />
+                    <AgentIcon harness={selectedHarness} variant="bare" size={15} />
                   )}
                 </span>
                 <span className="pop-scope-title truncate" title={scopeTitle}>
@@ -1075,9 +1003,9 @@ export function TrayPopoverApp() {
               <div className="pop-remote-bottom">
                 <span className="pop-remote-emblem" aria-hidden="true">
                   {quotaDisplay.providerBadge ? (
-                    renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 16)
+                    renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 14)
                   ) : (
-                    <HumaBirdMark size={15} />
+                    <HumaBirdMark size={13} />
                   )}
                 </span>
                 <div className="pop-remote-stat tabular">
@@ -1121,7 +1049,7 @@ export function TrayPopoverApp() {
                 disabled={syncing}
                 onClick={() => void handleQuickSync()}
               >
-                <IconSync size={13} className={isUploading ? "spin" : undefined} />
+                <IconSync size={12} className={isUploading ? "spin" : undefined} />
               </button>
               <button
                 type="button"
@@ -1130,7 +1058,7 @@ export function TrayPopoverApp() {
                 aria-label={tr.popover.menuSettings}
                 onClick={() => void openMainWindow("settings")}
               >
-                <IconSettings size={13} />
+                <IconSettings size={12} />
                 {hasUpdate && <span className="pop-update-dot" aria-hidden="true" />}
               </button>
             </div>
