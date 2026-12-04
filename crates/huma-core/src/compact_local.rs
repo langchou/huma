@@ -105,6 +105,7 @@ struct OutboxScanRow {
     event_type: String,
     pack_hash: Option<String>,
     payload_json: String,
+    hlc: String,
     is_pending: bool,
 }
 
@@ -269,8 +270,9 @@ pub fn coalesce_local_storage_at(
         let mut outbox = Vec::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT event_id, event_type, pack_hash, payload_json, uploaded_mask
-                 FROM outbox_events",
+                "SELECT event_id, event_type, pack_hash, payload_json, uploaded_mask, hlc
+                 FROM outbox_events
+                 ORDER BY hlc ASC, event_id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -279,10 +281,11 @@ pub fn coalesce_local_storage_at(
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })?;
             for r in rows {
-                let (event_id, event_type, pack_hash, payload_json, mask_json) = r?;
+                let (event_id, event_type, pack_hash, payload_json, mask_json, hlc) = r?;
                 let mask: BTreeMap<String, String> =
                     serde_json::from_str(&mask_json).unwrap_or_default();
                 outbox.push(OutboxScanRow {
@@ -290,6 +293,7 @@ pub fn coalesce_local_storage_at(
                     event_type,
                     pack_hash,
                     payload_json,
+                    hlc,
                     is_pending: mask.is_empty(),
                 });
             }
@@ -487,8 +491,20 @@ pub fn coalesce_local_storage_at(
         }
     }
 
-    // 3. Identify superseded pending HeadAdvance outbox events safe to prune (0-turn packs only!).
+    // 3. Identify superseded, dangling, or duplicate pending HeadAdvance outbox events safe to prune.
+    //    NEVER prune a pack referenced by any `turns` row (100% turn preservation), except when
+    //    deduplicating multiple identical `(snapshot_hash, pack_hash)` pending rows where the newest
+    //    row is preserved.
+    let surviving_snap_packs: HashMap<&str, Option<&str>> = snaps
+        .iter()
+        .filter(|s| !removed.contains(&s.snapshot_hash))
+        .map(|s| (s.snapshot_hash.as_str(), s.pack_hash.as_deref()))
+        .collect();
+
     let mut pruned_outbox_ids: HashSet<String> = HashSet::new();
+    // Tracks the newest kept pending `head_advance` event per `(snapshot_hash, pack_hash)`.
+    // `outbox_rows` is already ordered by `(hlc ASC, event_id ASC)`, so later entries are newer.
+    let mut latest_by_snap_pack: HashMap<(String, String), (&str, &str)> = HashMap::new();
     for row in &outbox_rows {
         if !row.is_pending || row.event_type != "head_advance" {
             continue;
@@ -499,10 +515,29 @@ pub fn coalesce_local_storage_at(
             ..
         }) = serde_json::from_str::<HwalEventPayload>(&row.payload_json)
         {
-            if removed.contains(snapshot_hash.as_str())
-                && !turn_pack_hashes.contains(pack_hash.as_str())
-            {
+            let has_turns = turn_pack_hashes.contains(pack_hash.as_str());
+            let snap_removed = removed.contains(snapshot_hash.as_str());
+            let snap_missing = !surviving_snap_packs.contains_key(snapshot_hash.as_str());
+            let pack_superseded = surviving_snap_packs
+                .get(snapshot_hash.as_str())
+                .and_then(|p| *p)
+                != Some(pack_hash.as_str());
+
+            if !has_turns && (snap_removed || snap_missing || pack_superseded) {
                 pruned_outbox_ids.insert(row.event_id.clone());
+                continue;
+            }
+
+            let key = (snapshot_hash.to_string(), pack_hash.to_string());
+            if let Some((prev_hlc, prev_event_id)) = latest_by_snap_pack.get(&key).copied() {
+                if (row.hlc.as_str(), row.event_id.as_str()) >= (prev_hlc, prev_event_id) {
+                    pruned_outbox_ids.insert(prev_event_id.to_string());
+                    latest_by_snap_pack.insert(key, (row.hlc.as_str(), row.event_id.as_str()));
+                } else {
+                    pruned_outbox_ids.insert(row.event_id.clone());
+                }
+            } else {
+                latest_by_snap_pack.insert(key, (row.hlc.as_str(), row.event_id.as_str()));
             }
         }
     }
@@ -1075,5 +1110,250 @@ mod tests {
         assert_eq!(second.orphan_packs_removed, 0);
         assert_eq!(second.orphan_chunks_removed, 0);
         let _ = t_2h_ago;
+    }
+
+    #[test]
+    fn prunes_dangling_snapshot_superseded_pack_hash_and_duplicate_outbox_rows_and_reclaims_dead_packs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path().join("cas")).unwrap();
+        let clock = HlcClock::for_device("mac-dead-packs");
+        let dlp = DefaultDlpScanner::new();
+        let policy = DlpPolicy::enterprise_default();
+        let proj = test_project();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ts_live = "2026-12-04T11:30:00Z";
+
+        // 1. Ingest a real live session with 2 turns so `snapshots` has 1 live snapshot & pack
+        let live = ingest_exported_session(
+            &IngestRequest {
+                device_id: "mac-dead-packs".to_string(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some("conv-dead-packs".to_string()),
+                title: "Dead Pack Pruning".to_string(),
+                project_identity_override: Some(proj),
+                created_at: ts_live.to_string(),
+                updated_at: ts_live.to_string(),
+                turns: vec![
+                    make_turn(0, "Live user turn must survive", ts_live),
+                    make_turn(1, "Live assistant turn must survive", ts_live),
+                ],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            &cas,
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        let live_snap = db.get_snapshot(&live.snapshot_hash).unwrap().unwrap();
+        let live_pack_hash = live.pack_hash.clone();
+        assert_eq!(live_snap.pack_hash.as_ref(), Some(&live_pack_hash));
+
+        // 2. Create a dead pack for a DANGLING snapshot_hash (absent from `snapshots` table!)
+        //    with 0 turns referencing it.
+        let dangling_snap_hash = ContentHash::from_bytes([0xAB; 32]);
+        let dangling_snap = SnapshotObject {
+            snapshot_hash: dangling_snap_hash.clone(),
+            session_id: live.session_id,
+            head_id: live.head_id.clone(),
+            parent_snapshot_hash: None,
+            tip_turn_hash: None,
+            snapshot_kind: SnapshotKind::Auto,
+            checkpoint_name: None,
+            context_blob_sha256: None,
+            artifacts: Vec::new(),
+            pack_hash: None,
+            created_at: "2026-12-04T11:00:00Z".to_string(),
+            hlc: clock.tick(),
+        };
+        let dangling_pack = cas
+            .write_pack(&[pack_entry_for_snapshot(&dangling_snap).unwrap()])
+            .unwrap();
+        let dangling_pack_bytes = fs::metadata(cas.pack_path(dangling_pack.pack_hash.as_str()).unwrap())
+            .unwrap()
+            .len();
+        let dangling_ev = HwalEvent {
+            event_id: Uuid::now_v7(),
+            hlc: clock.tick(),
+            payload: HwalEventPayload::HeadAdvance {
+                project_id: live.project_id.clone(),
+                session_id: live.session_id,
+                head_id: live.head_id.clone(),
+                harness: HarnessId::ClaudeCode,
+                source_conversation_id: Some("conv-dead-packs".to_string()),
+                snapshot_hash: dangling_snap_hash,
+                tip_turn_hash: None,
+                pack_hash: dangling_pack.pack_hash.clone(),
+                required_chunks: Vec::new(),
+                turn_blob_chunks: Vec::new(),
+                forked_from: None,
+            },
+        };
+        db.enqueue_outbox_event(&hwal_event_to_outbox_record(&dangling_ev, "2026-12-04T11:00:00Z").unwrap())
+            .unwrap();
+
+        // 3. Create a dead SUPERSEDED pack pointing to the EXISTING live `snapshot_hash`
+        //    whose `pack_hash` != `snapshots.pack_hash` and is referenced by 0 `turns`.
+        let mut superseded_snap_stub = live_snap.clone();
+        superseded_snap_stub.created_at = "2026-12-04T11:05:00Z".to_string();
+        let superseded_pack = cas
+            .write_pack(&[pack_entry_for_snapshot(&superseded_snap_stub).unwrap()])
+            .unwrap();
+        assert_ne!(superseded_pack.pack_hash, live_pack_hash);
+        let superseded_pack_bytes =
+            fs::metadata(cas.pack_path(superseded_pack.pack_hash.as_str()).unwrap())
+                .unwrap()
+                .len();
+        let superseded_ev = HwalEvent {
+            event_id: Uuid::now_v7(),
+            hlc: clock.tick(),
+            payload: HwalEventPayload::HeadAdvance {
+                project_id: live.project_id.clone(),
+                session_id: live.session_id,
+                head_id: live.head_id.clone(),
+                harness: HarnessId::ClaudeCode,
+                source_conversation_id: Some("conv-dead-packs".to_string()),
+                snapshot_hash: live.snapshot_hash.clone(),
+                tip_turn_hash: live_snap.tip_turn_hash.clone(),
+                pack_hash: superseded_pack.pack_hash.clone(),
+                required_chunks: Vec::new(),
+                turn_blob_chunks: Vec::new(),
+                forked_from: None,
+            },
+        };
+        db.enqueue_outbox_event(
+            &hwal_event_to_outbox_record(&superseded_ev, "2026-12-04T11:05:00Z").unwrap(),
+        )
+        .unwrap();
+
+        // 4. Enqueue a DUPLICATE pending `head_advance` with the EXACT same `(live.snapshot_hash, live_pack_hash)`
+        //    at a newer HLC -> older duplicate must be pruned while newest survives!
+        let dup_newer_ev = HwalEvent {
+            event_id: Uuid::now_v7(),
+            hlc: clock.tick(),
+            payload: HwalEventPayload::HeadAdvance {
+                project_id: live.project_id.clone(),
+                session_id: live.session_id,
+                head_id: live.head_id.clone(),
+                harness: HarnessId::ClaudeCode,
+                source_conversation_id: Some("conv-dead-packs".to_string()),
+                snapshot_hash: live.snapshot_hash.clone(),
+                tip_turn_hash: live_snap.tip_turn_hash.clone(),
+                pack_hash: live_pack_hash.clone(),
+                required_chunks: Vec::new(),
+                turn_blob_chunks: Vec::new(),
+                forked_from: None,
+            },
+        };
+        db.enqueue_outbox_event(
+            &hwal_event_to_outbox_record(&dup_newer_ev, "2026-12-04T11:35:00Z").unwrap(),
+        )
+        .unwrap();
+
+        // 5. Enqueue a dangling-snapshot outbox row whose `pack_hash` IS referenced by `turns`
+        //    (live_pack_hash) -> MUST NOT be pruned!
+        let turn_carrying_dangling_ev = HwalEvent {
+            event_id: Uuid::now_v7(),
+            hlc: clock.tick(),
+            payload: HwalEventPayload::HeadAdvance {
+                project_id: live.project_id.clone(),
+                session_id: live.session_id,
+                head_id: live.head_id.clone(),
+                harness: HarnessId::ClaudeCode,
+                source_conversation_id: Some("conv-dead-packs".to_string()),
+                snapshot_hash: ContentHash::from_bytes([0xCD; 32]),
+                tip_turn_hash: live_snap.tip_turn_hash.clone(),
+                pack_hash: live_pack_hash.clone(),
+                required_chunks: Vec::new(),
+                turn_blob_chunks: Vec::new(),
+                forked_from: None,
+            },
+        };
+        db.enqueue_outbox_event(
+            &hwal_event_to_outbox_record(&turn_carrying_dangling_ev, "2026-12-04T11:36:00Z")
+                .unwrap(),
+        )
+        .unwrap();
+
+        let expected_reclaimed = dangling_pack_bytes + superseded_pack_bytes;
+
+        // Dry run previews exact pruning & byte reclamation without mutating DB or CAS
+        let dry = coalesce_local_storage_at(
+            &db,
+            &cas,
+            &LocalCoalesceOptions {
+                dry_run: true,
+                keep_recent_hours: 24,
+                prune_orphan_cas: true,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(dry.snapshots_removed, 0);
+        assert_eq!(
+            dry.outbox_events_pruned, 3,
+            "must prune dangling + superseded + older exact-duplicate head_advance rows"
+        );
+        assert_eq!(
+            dry.orphan_packs_removed, 2,
+            "must reclaim both dangling and superseded dead .hpack files"
+        );
+        assert_eq!(dry.bytes_reclaimed, expected_reclaimed);
+        assert!(cas.has_pack(dangling_pack.pack_hash.as_str()));
+        assert!(cas.has_pack(superseded_pack.pack_hash.as_str()));
+
+        // Live run executes identically
+        let live_rep = coalesce_local_storage_at(
+            &db,
+            &cas,
+            &LocalCoalesceOptions {
+                dry_run: false,
+                keep_recent_hours: 24,
+                prune_orphan_cas: true,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(live_rep.outbox_events_pruned, 3);
+        assert_eq!(live_rep.orphan_packs_removed, 2);
+        assert_eq!(live_rep.bytes_reclaimed, expected_reclaimed);
+
+        // Both dead packs are gone from disk; live pack & 100% of turns remain intact!
+        assert!(!cas.has_pack(dangling_pack.pack_hash.as_str()));
+        assert!(!cas.has_pack(superseded_pack.pack_hash.as_str()));
+        assert!(cas.has_pack(live_pack_hash.as_str()));
+        assert_eq!(db.list_turns_for_session(live.session_id).unwrap().len(), 2);
+
+        // Verify surviving pending head_advance rows: newest `(live_snap, live_pack)` + turn-carrying row
+        let remaining_head_advances: Vec<Uuid> = db
+            .list_pending_outbox_events("origin", false, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.event_type == "head_advance")
+            .map(|ev| ev.event_id)
+            .collect();
+        assert_eq!(remaining_head_advances.len(), 2);
+        assert!(remaining_head_advances.contains(&dup_newer_ev.event_id));
+        assert!(remaining_head_advances.contains(&turn_carrying_dangling_ev.event_id));
+        assert!(!remaining_head_advances.contains(&dangling_ev.event_id));
+        assert!(!remaining_head_advances.contains(&superseded_ev.event_id));
+
+        // Second run is a clean 0-op
+        let second = coalesce_local_storage_at(
+            &db,
+            &cas,
+            &LocalCoalesceOptions::default(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(second.outbox_events_pruned, 0);
+        assert_eq!(second.orphan_packs_removed, 0);
     }
 }

@@ -698,6 +698,13 @@ impl V2Database {
         DbTx::new(&conn).list_pending_outbox_events(remote_name, include_local_only, limit)
     }
 
+    /// Fast, lightweight aggregate count returning `(pending_events_count, pending_distinct_sessions_count)`
+    /// for `remote_name` (excluding local-only `pack_ready` rows), without deserializing JSON payloads.
+    pub fn count_pending_outbox(&self, remote_name: &str) -> CoreResult<(u64, u64)> {
+        let conn = self.lock_conn();
+        DbTx::new(&conn).count_pending_outbox(remote_name)
+    }
+
     pub fn list_all_outbox_events(&self, limit: usize) -> CoreResult<Vec<OutboxEventRecord>> {
         let conn = self.lock_conn();
         DbTx::new(&conn).list_all_outbox_events(limit)
@@ -2403,6 +2410,32 @@ impl<'a> DbTx<'a> {
         Ok(out)
     }
 
+    /// Fast, lightweight SQL count returning `(pending_events_count, pending_distinct_sessions_count)`
+    /// for `remote_name` (matching `list_pending_outbox_events(remote_name, false, ...)` without
+    /// deserializing `payload_json`).
+    pub fn count_pending_outbox(&self, remote_name: &str) -> CoreResult<(u64, u64)> {
+        let (events, sessions): (i64, i64) = self.conn.query_row(
+            "SELECT
+                COUNT(*),
+                COUNT(DISTINCT NULLIF(session_id, ''))
+             FROM outbox_events
+             WHERE event_type != 'pack_ready'
+               AND (
+                   uploaded_mask = '{}'
+                   OR NOT json_valid(uploaded_mask)
+                   OR json_type(uploaded_mask) != 'object'
+                   OR NOT EXISTS (
+                       SELECT 1
+                       FROM json_each(outbox_events.uploaded_mask)
+                       WHERE key = ?1
+                   )
+               )",
+            params![remote_name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((events.max(0) as u64, sessions.max(0) as u64))
+    }
+
     pub fn list_all_outbox_events(&self, limit: usize) -> CoreResult<Vec<OutboxEventRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT event_id, event_type, session_id, head_id, pack_hash,
@@ -3657,5 +3690,80 @@ mod tests {
             .unwrap();
         assert!(res_ops.used_fts5);
         assert_eq!(res_ops.turns.len(), 1);
+    }
+
+    #[test]
+    fn count_pending_outbox_tracks_events_and_distinct_sessions_across_uploads() {
+        let db = V2Database::open_in_memory().unwrap();
+        let clock = HlcClock::for_device("pc-1");
+        let remote = "huma-gdrive.prod-1";
+        let other_remote = "cf-r2";
+
+        // Empty table returns (0, 0)
+        assert_eq!(db.count_pending_outbox(remote).unwrap(), (0, 0));
+
+        let sid1 = SessionId::new_random_v7();
+        let sid2 = SessionId::new_random_v7();
+
+        let make_ev = |event_type: &str, session_id: Option<SessionId>| OutboxEventRecord {
+            event_id: Uuid::now_v7(),
+            event_type: event_type.to_string(),
+            session_id,
+            head_id: None,
+            pack_hash: None,
+            payload_json: "{\"opaque\":true}".to_string(),
+            hlc: clock.tick(),
+            uploaded_mask: BTreeMap::new(),
+            created_at: "2026-12-04T06:00:00Z".to_string(),
+        };
+
+        // 1 project_upsert (session_id = None), 2 events for sid1, 1 event for sid2, 1 local-only pack_ready
+        let ev_proj = make_ev("project_upsert", None);
+        let ev_s1_a = make_ev("session_upsert", Some(sid1));
+        let ev_s1_b = make_ev("head_advance", Some(sid1));
+        let ev_s2_a = make_ev("head_advance", Some(sid2));
+        let ev_local_only = make_ev("pack_ready", Some(sid2));
+
+        for ev in [&ev_proj, &ev_s1_a, &ev_s1_b, &ev_s2_a, &ev_local_only] {
+            db.enqueue_outbox_event(ev).unwrap();
+        }
+
+        // Excludes `pack_ready`; counts 4 remote events across 2 distinct non-NULL sessions
+        assert_eq!(db.count_pending_outbox(remote).unwrap(), (4, 2));
+        assert_eq!(
+            db.list_pending_outbox_events(remote, false, 100).unwrap().len() as u64,
+            4
+        );
+
+        // Marking 1 of sid1's 2 events uploaded reduces event count to 3, distinct sessions stays 2
+        db.mark_outbox_events_uploaded(&[ev_s1_a.event_id], remote, "2026-12-04T06:01:00Z")
+            .unwrap();
+        assert_eq!(db.count_pending_outbox(remote).unwrap(), (3, 2));
+        // Other remote is unaffected
+        assert_eq!(db.count_pending_outbox(other_remote).unwrap(), (4, 2));
+
+        // Marking sid1's second event uploaded drops both counts to (2, 1)
+        db.mark_outbox_events_uploaded(&[ev_s1_b.event_id], remote, "2026-12-04T06:02:00Z")
+            .unwrap();
+        assert_eq!(db.count_pending_outbox(remote).unwrap(), (2, 1));
+
+        // Marking sid2's event uploaded leaves only project_upsert -> (1, 0)
+        db.mark_outbox_events_uploaded(&[ev_s2_a.event_id], remote, "2026-12-04T06:03:00Z")
+            .unwrap();
+        assert_eq!(db.count_pending_outbox(remote).unwrap(), (1, 0));
+
+        // Marking project_upsert uploaded reaches (0, 0) while other_remote still has (4, 2)
+        db.mark_outbox_events_uploaded(&[ev_proj.event_id], remote, "2026-12-04T06:04:00Z")
+            .unwrap();
+        assert_eq!(db.count_pending_outbox(remote).unwrap(), (0, 0));
+        assert_eq!(db.count_pending_outbox(other_remote).unwrap(), (4, 2));
+
+        // DbTx::count_pending_outbox matches V2Database::count_pending_outbox inside a transaction
+        db.with_immediate_tx(|tx| {
+            assert_eq!(tx.count_pending_outbox(remote)?, (0, 0));
+            assert_eq!(tx.count_pending_outbox(other_remote)?, (4, 2));
+            Ok(())
+        })
+        .unwrap();
     }
 }
