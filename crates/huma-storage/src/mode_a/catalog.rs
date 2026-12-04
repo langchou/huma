@@ -840,14 +840,16 @@ impl ModeACatalog {
         let mut seen_event_ids: HashSet<Uuid> = HashSet::new();
         let mut loc_map: BTreeMap<(String, String), PackObjectLoc> = BTreeMap::new();
 
-        // 1. Always list `v2/epochs/` metadata; whenever the highest valid `.hepoch` filename
-        //    differs from `cursor.epoch_cursor`, fetch and idempotently include its events and
-        //    advance `epoch_cursor` + `writer_cursors` so devices returning offline past a
-        //    compaction + GC cycle recover 100% of GC'd WALs with zero data loss.
-        if let Some((ep_meta, epoch_doc)) = self
-            .load_latest_valid_epoch_if_changed(cursor.epoch_cursor.as_deref())
-            .await?
-        {
+        // 1 & 2. Concurrently check `v2/epochs/` metadata (fetching `.hepoch` only when the
+        //    highest valid epoch filename differs from `cursor.epoch_cursor`) AND list
+        //    `v2/writers/` so cloud pulls issue both prefix listings in parallel instead of
+        //    two sequential round-trips.
+        let (latest_epoch, writer_objects) = tokio::try_join!(
+            self.load_latest_valid_epoch_if_changed(cursor.epoch_cursor.as_deref()),
+            self.store.list_prefix(WRITERS_PREFIX),
+        )?;
+
+        if let Some((ep_meta, epoch_doc)) = latest_epoch {
             updated_cursors.epoch_cursor = Some(ep_meta.filename);
             for (writer, wm) in epoch_doc.writer_watermarks {
                 let entry = updated_cursors
@@ -878,52 +880,17 @@ impl ModeACatalog {
             }
         }
 
-        // 2. Discover writers & WAL segments under `v2/writers/`
-        let writer_objects = self.store.list_prefix(WRITERS_PREFIX).await?;
-        let mut writer_cursors_present: BTreeSet<String> = BTreeSet::new();
+        // Partition discovered `.hwal` segments by writer directly from the `v2/writers/` listing.
+        // Because `list_prefix(WRITERS_PREFIX)` already returns every writer's `.hwal` filenames,
+        // checking each writer's highest listed filename against `updated_cursors.writer_cursors`
+        // skips idle writers in-memory with zero redundant `cursor.json` network GETs.
         let mut writer_wals: BTreeMap<String, Vec<ParsedWalKey>> = BTreeMap::new();
-
         for meta in &writer_objects {
-            if let Some(dev) = layout::parse_writer_cursor_key(&meta.key) {
-                writer_cursors_present.insert(dev);
-            } else if let Some(parsed_wal) = layout::parse_wal_segment_key(&meta.key) {
+            if let Some(parsed_wal) = layout::parse_wal_segment_key(&meta.key) {
                 writer_wals
                     .entry(parsed_wal.writer_device_id.clone())
                     .or_default()
                     .push(parsed_wal);
-            }
-        }
-
-        // Fast-skip incremental check using each known writer's `cursor.json`
-        let is_incremental = !cursor.writer_cursors.is_empty();
-        let mut cursor_checked_unchanged: HashSet<String> = HashSet::new();
-        if is_incremental {
-            let writers_to_check: Vec<(String, String)> = writer_cursors_present
-                .iter()
-                .filter_map(|dev| {
-                    updated_cursors
-                        .writer_cursors
-                        .get(dev)
-                        .map(|wm| (dev.clone(), wm.clone()))
-                })
-                .collect();
-
-            let checked: Vec<(String, bool)> = stream::iter(writers_to_check)
-                .map(|(dev, wm)| async move {
-                    if let Ok(Some(remote_cur)) = self.read_writer_cursor(&dev).await {
-                        Ok::<(String, bool), StorageError>((dev, remote_cur.latest_wal <= wm))
-                    } else {
-                        Ok((dev, false))
-                    }
-                })
-                .buffer_unordered(self.options.concurrency)
-                .try_collect()
-                .await?;
-
-            for (dev, unchanged) in checked {
-                if unchanged {
-                    cursor_checked_unchanged.insert(dev);
-                }
             }
         }
 
@@ -933,12 +900,10 @@ impl ModeACatalog {
             wals.sort_by(|a, b| a.filename.cmp(&b.filename));
             let known_wm = updated_cursors.writer_cursors.get(&writer_id);
 
-            // Fast skip when `cursor.json` matched AND no listed WAL exceeds watermark
-            if cursor_checked_unchanged.contains(&writer_id) {
-                let max_listed = wals.last().map(|w| w.filename.as_str());
-                if max_listed.is_none_or(|m| known_wm.is_some_and(|wm| m <= wm.as_str())) {
-                    continue;
-                }
+            // Fast skip when no listed WAL exceeds the known watermark
+            let max_listed = wals.last().map(|w| w.filename.as_str());
+            if max_listed.is_none_or(|m| known_wm.is_some_and(|wm| m <= wm.as_str())) {
+                continue;
             }
 
             for wal in wals {

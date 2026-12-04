@@ -201,7 +201,7 @@ esac
     );
     assert!(
         lines[0].starts_with(
-            "copy --transfers 4 --checkers 4 --no-traverse --fast-list --retries 5 --retries-sleep 3s --low-level-retries 10 --drive-pacer-min-sleep 100ms --drive-chunk-size 8M --log-level ERROR -- "
+            "copy --transfers 8 --checkers 8 --no-traverse --no-check-dest --fast-list --retries 5 --retries-sleep 3s --low-level-retries 10 --drive-pacer-min-sleep 100ms --drive-chunk-size 8M --log-level ERROR -- "
         ),
         "unexpected rclone copy flags: {}",
         lines[0]

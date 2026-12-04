@@ -1792,3 +1792,203 @@ async fn gc_preserves_superseded_wals_with_missing_or_unparseable_last_modified(
         assert!(inner.exists(w).await.unwrap(), "WAL {w} must be preserved");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Cloud Sync Speedup: Concurrent Epochs+Writers Listing & Zero Idle cursor.json GETs
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pull_lists_epochs_and_writers_concurrently_with_zero_idle_cursor_gets() {
+    use huma_storage::{
+        ObjectMeta, ObjectPayload, ProviderStorageQuota, PutReceipt, RemoteKind, StorageResult,
+        VerifyReport,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Barrier;
+
+    struct ConcurrentListProbeStore {
+        inner: Arc<InMemoryObjectStore>,
+        barrier_enabled: AtomicBool,
+        list_barrier: Arc<Barrier>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ConcurrentListProbeStore {
+        fn kind(&self) -> RemoteKind {
+            self.inner.kind()
+        }
+        fn supports_conditional_put(&self) -> bool {
+            self.inner.supports_conditional_put()
+        }
+        async fn verify(&self) -> StorageResult<VerifyReport> {
+            self.inner.verify().await
+        }
+        async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>> {
+            self.inner.get(key).await
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: u64,
+        ) -> StorageResult<Option<Vec<u8>>> {
+            self.inner.get_range(key, offset, length).await
+        }
+        async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {
+            self.inner.put(key, bytes, opts).await
+        }
+        async fn exists(&self, key: &str) -> StorageResult<bool> {
+            self.inner.exists(key).await
+        }
+        async fn list_prefix(&self, prefix: &str) -> StorageResult<Vec<ObjectMeta>> {
+            if self.barrier_enabled.load(Ordering::SeqCst)
+                && (prefix == layout::EPOCHS_PREFIX || prefix == layout::WRITERS_PREFIX)
+            {
+                // Both `v2/epochs/` and `v2/writers/` MUST arrive concurrently via `tokio::try_join!`.
+                // If called sequentially, this 2-party barrier will time out and fail the test.
+                tokio::time::timeout(Duration::from_secs(2), self.list_barrier.wait())
+                    .await
+                    .expect("pull_events_detailed must list epochs and writers concurrently");
+            }
+            self.inner.list_prefix(prefix).await
+        }
+        async fn delete(&self, key: &str) -> StorageResult<()> {
+            self.inner.delete(key).await
+        }
+        async fn storage_quota(&self) -> StorageResult<Option<ProviderStorageQuota>> {
+            self.inner.storage_quota().await
+        }
+    }
+
+    let inner = Arc::new(InMemoryObjectStore::new());
+    let probe = Arc::new(ConcurrentListProbeStore {
+        inner: inner.clone(),
+        barrier_enabled: AtomicBool::new(false),
+        list_barrier: Arc::new(Barrier::new(2)),
+    });
+
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::default();
+    let project = make_project_identity("git-50eed00000000001", "concurrent-pull-proj");
+
+    // Seed 3 distinct writer devices so `v2/writers/` has 3 `cursor.json` files + 3 `.hwal` files.
+    let mut writers = Vec::new();
+    for idx in 1..=3usize {
+        let dev = format!("writer-{idx}");
+        let node = TestNode::new(&dev, inner.clone(), VaultEncryptionConfig::Plaintext);
+        let req = IngestRequest {
+            device_id: dev.clone(),
+            harness: HarnessId::Codex,
+            conversation_id: Some(format!("conv-speed-{idx}")),
+            title: format!("Speed Session {idx}"),
+            project_identity_override: Some(project.clone()),
+            turns: vec![make_turn(
+                0,
+                TurnRole::User,
+                format!("initial turn from {dev}"),
+                &format!("2026-12-04T01:0{idx}:00Z"),
+            )],
+            ..Default::default()
+        };
+        ingest_exported_session(&req, &node.db, &node.cas, &node.clock, &dlp, &policy).unwrap();
+        node.engine
+            .push_pending(&node.db, &node.cas, "origin", &PushOptions::new(&dev))
+            .await
+            .unwrap();
+        writers.push(node);
+    }
+
+    // Reader catches up on initial cold pull (warming `verified_vault` + persisting all 3 writer watermarks).
+    let reader = TestNode::new("reader-1", probe.clone(), VaultEncryptionConfig::Plaintext);
+    probe.barrier_enabled.store(true, Ordering::SeqCst);
+    let cold_pull = reader
+        .engine
+        .pull_and_apply(
+            &reader.db,
+            &reader.cas,
+            &reader.clock,
+            "origin",
+            HydrationMode::OnDemand,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold_pull.turns_indexed, 3);
+
+    // Idle incremental pull:
+    // 1. Still proves concurrent `v2/epochs/` + `v2/writers/` listing via the 2-party Barrier.
+    // 2. Issues STRICTLY ZERO `get()` calls (no `cursor.json` GETs for any of the 3 writers!).
+    let gets_before_idle = inner.metrics().gets;
+    let idle_pull = reader
+        .engine
+        .pull_and_apply(
+            &reader.db,
+            &reader.cas,
+            &reader.clock,
+            "origin",
+            HydrationMode::OnDemand,
+        )
+        .await
+        .unwrap();
+    assert_eq!(idle_pull.events_pulled, 0);
+    assert_eq!(
+        inner.metrics().gets,
+        gets_before_idle,
+        "idle incremental pull MUST issue 0 remote GETs (skipping all cursor.json reads)"
+    );
+
+    // Active incremental pull: writer-1 pushes 1 new WAL segment -> reader pulls ONLY that new
+    // WAL (+ its packfile), without reading `cursor.json` for writers 1, 2, or 3.
+    let new_req = IngestRequest {
+        device_id: "writer-1".to_string(),
+        harness: HarnessId::Codex,
+        conversation_id: Some("conv-speed-new".to_string()),
+        title: "Incremental Speed Session".to_string(),
+        project_identity_override: Some(project),
+        turns: vec![make_turn(
+            0,
+            TurnRole::User,
+            "new incremental turn from writer-1",
+            "2026-12-04T02:00:00Z",
+        )],
+        ..Default::default()
+    };
+    ingest_exported_session(
+        &new_req,
+        &writers[0].db,
+        &writers[0].cas,
+        &writers[0].clock,
+        &dlp,
+        &policy,
+    )
+    .unwrap();
+    writers[0]
+        .engine
+        .push_pending(
+            &writers[0].db,
+            &writers[0].cas,
+            "origin",
+            &PushOptions::new("writer-1"),
+        )
+        .await
+        .unwrap();
+
+    let gets_before_active = inner.metrics().gets;
+    let active_pull = reader
+        .engine
+        .pull_and_apply(
+            &reader.db,
+            &reader.cas,
+            &reader.clock,
+            "origin",
+            HydrationMode::OnDemand,
+        )
+        .await
+        .unwrap();
+    assert_eq!(active_pull.turns_indexed, 1);
+    // Exactly 2 GETs: 1 new `.hwal` + 1 new `Text` `.hpak` (0 `cursor.json` GETs!).
+    assert_eq!(
+        inner.metrics().gets - gets_before_active,
+        2,
+        "active incremental pull should only GET the new WAL and its text packfile, not cursor.json"
+    );
+}
