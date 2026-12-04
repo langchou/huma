@@ -2,6 +2,26 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.3] - 2026-12-04
+
+<!-- lang:en -->
+### Sync Reliability & Lossless Self-Healing
+
+- **Scoped `rclone lsjson --fast-list` Prefix Listing (30× Faster Pulls, Zero 90s Timeouts)**: Fixed `RcloneObjectStore::list_prefix` to target the exact requested remote subdirectory (such as `v2/writers`, `v2/epochs`, or `v2/packfiles`) instead of recursively scanning the entire remote root, enabled `--fast-list`, reconstructed root-relative object keys cleanly, handled missing directories (`exit 3`) as empty lists, and raised the prefix-listing timeout to `180s` (`RCLONE_LIST_TIMEOUT`) — cutting Google Drive sync-pull directory listings from `>90s` timeouts down to ~3 seconds.
+- **TOCTOU-Safe Local Storage Coalescing & Maintenance Locking**: Eliminated a concurrency race where `coalesce_local_storage` could delete a brand-new `.hpack` or `.hchk` file written by an overlapping background ingest. Added a post-commit SQLite re-check of all live `turns`, `snapshots`, `snapshot_artifacts`, and `outbox_events` references before pruning CAS files, protected any file written after coalescing began or newer than a `120s` grace window (`DEFAULT_MIN_ORPHAN_AGE_SECS`), and serialized `V2Engine` CAS writers against local maintenance via `maintenance_lock` (`RwLock`).
+- **Lossless Missing-Pack Auto-Repair**: Added `repair_missing_local_packs` in `huma-core` and wired it into both desktop startup auto-heal (`[auto-heal v2.1.3]`) and `ModeASyncEngine::push_pending`. If a pending outbox event ever references a missing local `.hpack` (e.g., affected by the `v2.1.1` startup race), Huma automatically reconstructs the valid `HPACK1` pack and any disaggregated `TurnBlob` chunks losslessly from SQLite `turns` + `snapshots` (or cleanly prunes unrecoverable zero-turn dangling rows), unblocking sync immediately with zero lost turns.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 同步稳定性修复与无损自愈
+
+- **精准子目录 `rclone lsjson --fast-list`（拉取提速约 30 倍，彻底告别 90s 超时）**：修复 `RcloneObjectStore::list_prefix` 之前忽略目录前缀、误从远端根目录全量递归且未启用 `--fast-list` 的问题；改为直接定位最窄目标子目录（如 `v2/writers`、`v2/epochs`、`v2/packfiles`）并开启 `--fast-list`、还原完整对象路径、将尚未创建的目录（退出码 `3`）安全视为空列表，同时将列表查询超时放宽至 `180s`（`RCLONE_LIST_TIMEOUT`），Google Drive 同步拉取耗时从 `>90s` 超时降至 ~3 秒。
+- **消除本地空间整理并发误删竞态（TOCTOU）**：修复 `coalesce_local_storage` 在与后台监听写入重叠时可能误删刚落盘的 `.hpack` / `.hchk` 文件的并发缺陷——删除孤儿文件前强制执行 SQLite 二次全量引用复核，为所有新近写入文件增加 `120s` 保护窗口（`DEFAULT_MIN_ORPHAN_AGE_SECS`）与启动时间戳兜底，并在 `V2Engine` 引入读写互斥锁（`maintenance_lock`）隔离实时写入与本地整理。
+- **缺失对话包无损自动自愈**：新增 `repair_missing_local_packs` 并接入桌面端启动自检（`[auto-heal v2.1.3]`）与 `ModeASyncEngine::push_pending` 推送前置流程。若待同步队列中存在本地缺失的 `.hpack`（例如受 `v2.1.1` 启动并发影响导致的 `object not found` 报错），将自动从 SQLite 完整对话与快照中无损重建 `.hpack` 及大代码块分块（或安全清理无对话的悬空记录），零数据丢失自动解卡恢复同步。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.2] - 2026-12-04
 
 <!-- lang:en -->
