@@ -153,7 +153,7 @@ pub fn coalesce_local_storage_at(
     let coalesce_started_wall = SystemTime::now();
 
     // 1. Read snapshot DAG, head pointers, turn pack references, and outbox rows.
-    let (snaps, head_snapshots, turn_pack_hashes, outbox_rows) = db.with_raw_connection(|conn| {
+    let (snaps, head_snapshots, turn_pack_hashes, outbox_rows) = db.with_read_connection(|conn| {
         let mut head_snaps = HashSet::new();
         {
             let mut stmt = conn.prepare(
@@ -649,7 +649,7 @@ pub fn coalesce_local_storage_at(
         // values from turns, surviving snapshots, and surviving outbox_events (both pack_hash
         // column and HeadAdvance payload) plus ALL chunk_hash values from surviving
         // snapshot_artifacts and outbox_events so concurrently written objects are NEVER pruned.
-        let (live_packs, live_chunks) = db.with_raw_connection(|conn| {
+        let (live_packs, live_chunks) = db.with_read_connection(|conn| {
             let mut packs: HashSet<String> = HashSet::new();
             let mut chunks: HashSet<String> = HashSet::new();
 
@@ -803,6 +803,15 @@ pub fn coalesce_local_storage_at(
                 Ok(())
             })?;
         }
+    }
+
+    // Best-effort non-blocking passive WAL checkpoint so deleted rows' WAL pages are reclaimed
+    // cleanly without blocking concurrent WAL readers.
+    if !opts.dry_run {
+        let _ = db.with_raw_connection(|conn| {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            Ok(())
+        });
     }
 
     Ok(LocalCoalesceReport {

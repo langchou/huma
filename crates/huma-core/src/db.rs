@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -31,8 +32,11 @@ pub const INITIAL_SCHEMA_VERSION: u32 = 1;
 /// Migration version adding `HPAK1` packfile location columns on `remote_objects` (`0002_packfile_locations.sql`).
 pub const PACKFILE_LOCATIONS_SCHEMA_VERSION: u32 = 2;
 
+/// Migration version adding `turns.content_bytes` and performance covering/lookup indexes (`0003_perf_indexes.sql`).
+pub const PERF_INDEXES_SCHEMA_VERSION: u32 = 3;
+
 /// Latest active v2 SQLite schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = PACKFILE_LOCATIONS_SCHEMA_VERSION;
+pub const CURRENT_SCHEMA_VERSION: u32 = PERF_INDEXES_SCHEMA_VERSION;
 
 /// Embedded initial v2 SQLite DDL (`PHASE1_SPEC.md` §3.2).
 pub const MIGRATION_0001_INITIAL_V2: &str = include_str!("migrations/0001_initial_v2.sql");
@@ -40,6 +44,14 @@ pub const MIGRATION_0001_INITIAL_V2: &str = include_str!("migrations/0001_initia
 /// Embedded Plan C packfile-location migration DDL (`0002_packfile_locations.sql`).
 pub const MIGRATION_0002_PACKFILE_LOCATIONS: &str =
     include_str!("migrations/0002_packfile_locations.sql");
+
+/// Embedded performance covering-indexes & `turns.content_bytes` migration DDL (`0003_perf_indexes.sql`).
+pub const MIGRATION_0003_PERF_INDEXES: &str = include_str!("migrations/0003_perf_indexes.sql");
+
+/// Maximum UTF-8 byte length indexed into `fts_turns` for bulky raw tool/system turns
+/// (`ToolResult`, `ToolCall`, `SystemEvent`). Keeps `turns.content_text` 100% lossless while
+/// preventing multi-hundred-KiB base64/log dumps from inflating FTS5 trigram tables.
+pub const FTS_TOOL_TURN_MAX_BYTES: usize = 16 * 1024;
 
 // ---------------------------------------------------------------------------
 // Query, Filter & Auxiliary Record DTOs
@@ -257,10 +269,15 @@ pub struct SearchResults {
 #[derive(Debug)]
 pub struct V2Database {
     conn: Mutex<Connection>,
+    read_conn: Option<Mutex<Connection>>,
+    write_generation: AtomicU64,
 }
 
 impl V2Database {
     /// Opens or creates `path`, configures WAL PRAGMAs (§3.1), and runs pending migrations.
+    ///
+    /// After migrations complete, opens a dedicated read-only WAL connection (`read_conn`) so
+    /// concurrent reads never block behind active write transactions on the writer mutex.
     pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -270,11 +287,23 @@ impl V2Database {
         }
         let conn = Connection::open(path)?;
         apply_rw_pragmas(&conn)?;
-        let db = Self {
+        let mut db = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
+            write_generation: AtomicU64::new(0),
         };
         db.run_migrations()?;
         db.init_temp_fts_vocab()?;
+
+        let ro_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        apply_ro_pragmas(&ro_conn)?;
+        init_temp_fts_vocab_on(&ro_conn)?;
+        ro_conn.execute_batch("PRAGMA query_only = ON;")?;
+        db.read_conn = Some(Mutex::new(ro_conn));
+
         Ok(db)
     }
 
@@ -284,6 +313,8 @@ impl V2Database {
         apply_rw_pragmas(&conn)?;
         let db = Self {
             conn: Mutex::new(conn),
+            read_conn: None,
+            write_generation: AtomicU64::new(0),
         };
         db.run_migrations()?;
         db.init_temp_fts_vocab()?;
@@ -297,26 +328,35 @@ impl V2Database {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         apply_ro_pragmas(&conn)?;
-        let db = Self {
+        let _ = init_temp_fts_vocab_on(&conn);
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        Ok(Self {
             conn: Mutex::new(conn),
-        };
-        let _ = db.init_temp_fts_vocab();
-        Ok(db)
+            read_conn: None,
+            write_generation: AtomicU64::new(0),
+        })
     }
 
     fn init_temp_fts_vocab(&self) -> CoreResult<()> {
         let conn = self.lock_conn();
-        conn.execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.fts_sessions_vocab
-                 USING fts5vocab(main, fts_sessions, row);
-             CREATE VIRTUAL TABLE IF NOT EXISTS temp.fts_turns_vocab
-                 USING fts5vocab(main, fts_turns, row);",
-        )?;
-        Ok(())
+        init_temp_fts_vocab_on(&conn)
     }
 
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().expect("V2Database mutex poisoned")
+    }
+
+    fn lock_read_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.read_conn {
+            Some(ro) => ro.lock().expect("V2Database read mutex poisoned"),
+            None => self.lock_conn(),
+        }
+    }
+
+    /// Monotonically increasing counter incremented immediately after every committed write
+    /// transaction executed via [`V2Database::with_immediate_tx`].
+    pub fn write_generation(&self) -> u64 {
+        self.write_generation.load(Ordering::Acquire)
     }
 
     /// Executes `f` inside a single atomic SQLite `IMMEDIATE` transaction.
@@ -332,7 +372,18 @@ impl V2Database {
             f(&db_tx)?
         };
         tx.commit()?;
+        self.write_generation.fetch_add(1, Ordering::Release);
         Ok(result)
+    }
+
+    /// Executes a read-only query closure against the dedicated WAL reader connection when
+    /// available (falling back to the primary connection for in-memory or read-only handles).
+    pub fn with_read_connection<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let conn = self.lock_read_conn();
+        f(&conn)
     }
 
     /// Executes a read or custom query closure with direct access to `&Connection`.
@@ -401,6 +452,50 @@ impl V2Database {
             tx.commit()?;
         }
 
+        if current < PERF_INDEXES_SCHEMA_VERSION {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing_cols = table_columns(&tx, "turns")?;
+            if !existing_cols.contains("content_bytes") {
+                tx.execute(
+                    "ALTER TABLE turns ADD COLUMN content_bytes INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            tx.execute(
+                "UPDATE turns
+                 SET content_bytes = COALESCE(
+                     LENGTH(CAST(content_text AS BLOB)),
+                     LENGTH(CAST(content_preview AS BLOB)),
+                     0
+                 )
+                 WHERE content_bytes = 0",
+                [],
+            )?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_turns_created_session_bytes
+                     ON turns(created_at, session_id, content_bytes);
+                 CREATE INDEX IF NOT EXISTS idx_turns_pack_hash
+                     ON turns(pack_hash)
+                     WHERE pack_hash IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_snapshots_pack_hash
+                     ON snapshots(pack_hash)
+                     WHERE pack_hash IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_outbox_event_type_hlc
+                     ON outbox_events(event_type, hlc ASC);
+                 CREATE INDEX IF NOT EXISTS idx_sessions_origin_harness
+                     ON sessions(origin_harness, session_id);
+                 CREATE INDEX IF NOT EXISTS idx_turns_session_synthesize
+                     ON turns(session_id, hlc ASC, seq_hint ASC)
+                     WHERE turn_type = 'synthesize';",
+            )?;
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
+                params![PERF_INDEXES_SCHEMA_VERSION, now],
+            )?;
+            tx.commit()?;
+        }
+
         let version: u32 = conn.query_row(
             "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
             [],
@@ -410,8 +505,7 @@ impl V2Database {
     }
 
     pub fn schema_version(&self) -> CoreResult<u32> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).schema_version()
+        self.with_read_connection(|conn| DbTx::new(conn).schema_version())
     }
 
     // -- Projects --
@@ -421,13 +515,11 @@ impl V2Database {
     }
 
     pub fn get_project(&self, project_id: &ProjectId) -> CoreResult<Option<Project>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_project(project_id)
+        self.with_read_connection(|conn| DbTx::new(conn).get_project(project_id))
     }
 
     pub fn list_projects(&self, org_id: Option<&OrgId>) -> CoreResult<Vec<Project>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_projects(org_id)
+        self.with_read_connection(|conn| DbTx::new(conn).list_projects(org_id))
     }
 
     // -- Sessions --
@@ -437,8 +529,7 @@ impl V2Database {
     }
 
     pub fn get_session(&self, session_id: SessionId) -> CoreResult<Option<Session>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_session(session_id)
+        self.with_read_connection(|conn| DbTx::new(conn).get_session(session_id))
     }
 
     pub fn find_session_by_origin(
@@ -447,18 +538,25 @@ impl V2Database {
         origin_harness: HarnessId,
         origin_conversation_id: &str,
     ) -> CoreResult<Option<Session>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).find_session_by_origin(project_id, origin_harness, origin_conversation_id)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).find_session_by_origin(
+                project_id,
+                origin_harness,
+                origin_conversation_id,
+            )
+        })
     }
 
     pub fn list_sessions(&self, filter: &SessionListFilter) -> CoreResult<Vec<SessionListItem>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_sessions(filter)
+        self.with_read_connection(|conn| DbTx::new(conn).list_sessions(filter))
     }
 
     pub fn count_sessions(&self, project_id: Option<&ProjectId>) -> CoreResult<u64> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).count_sessions(project_id)
+        self.with_read_connection(|conn| DbTx::new(conn).count_sessions(project_id))
+    }
+
+    pub fn count_sessions_by_project(&self) -> CoreResult<HashMap<String, u64>> {
+        self.with_read_connection(|conn| DbTx::new(conn).count_sessions_by_project())
     }
 
     // -- Session Heads & Causal DAG --
@@ -472,13 +570,15 @@ impl V2Database {
         session_id: SessionId,
         head_id: &HeadId,
     ) -> CoreResult<Option<SessionHead>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_head(session_id, head_id)
+        self.with_read_connection(|conn| DbTx::new(conn).get_head(session_id, head_id))
     }
 
     pub fn list_heads(&self, session_id: SessionId) -> CoreResult<Vec<SessionHead>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_heads(session_id)
+        self.with_read_connection(|conn| DbTx::new(conn).list_heads(session_id))
+    }
+
+    pub fn list_all_heads_grouped(&self) -> CoreResult<HashMap<SessionId, Vec<SessionHead>>> {
+        self.with_read_connection(|conn| DbTx::new(conn).list_all_heads_grouped())
     }
 
     pub fn find_heads_by_project_and_conversation(
@@ -487,12 +587,13 @@ impl V2Database {
         harness: HarnessId,
         source_conversation_id: &str,
     ) -> CoreResult<Vec<SessionHead>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).find_heads_by_project_and_conversation(
-            project_id,
-            harness,
-            source_conversation_id,
-        )
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).find_heads_by_project_and_conversation(
+                project_id,
+                harness,
+                source_conversation_id,
+            )
+        })
     }
 
     pub fn get_head_turn_chain(
@@ -500,16 +601,14 @@ impl V2Database {
         session_id: SessionId,
         head_id: &HeadId,
     ) -> CoreResult<Vec<TurnObject>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_head_turn_chain(session_id, head_id)
+        self.with_read_connection(|conn| DbTx::new(conn).get_head_turn_chain(session_id, head_id))
     }
 
     pub fn get_turn_ancestry_from_tip(
         &self,
         tip_turn_hash: &ContentHash,
     ) -> CoreResult<Vec<TurnObject>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_turn_ancestry_from_tip(tip_turn_hash)
+        self.with_read_connection(|conn| DbTx::new(conn).get_turn_ancestry_from_tip(tip_turn_hash))
     }
 
     pub fn get_head_ancestor_step_set(
@@ -517,8 +616,9 @@ impl V2Database {
         session_id: SessionId,
         head_id: &HeadId,
     ) -> CoreResult<HeadAncestorSet> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_head_ancestor_step_set(session_id, head_id)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).get_head_ancestor_step_set(session_id, head_id)
+        })
     }
 
     // -- Local Head Bindings --
@@ -528,8 +628,15 @@ impl V2Database {
         harness: HarnessId,
         source_conversation_id: &str,
     ) -> CoreResult<Option<LocalHeadBinding>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).find_binding(harness, source_conversation_id)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).find_binding(harness, source_conversation_id)
+        })
+    }
+
+    pub fn list_all_bindings_map(
+        &self,
+    ) -> CoreResult<HashMap<(HarnessId, String), LocalHeadBinding>> {
+        self.with_read_connection(|conn| DbTx::new(conn).list_all_bindings_map())
     }
 
     pub fn upsert_binding(&self, binding: &LocalHeadBinding) -> CoreResult<()> {
@@ -548,8 +655,7 @@ impl V2Database {
         &self,
         session_id: SessionId,
     ) -> CoreResult<Vec<LocalHeadBinding>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_bindings_for_session(session_id)
+        self.with_read_connection(|conn| DbTx::new(conn).list_bindings_for_session(session_id))
     }
 
     // -- Turns & Turn Parents --
@@ -559,13 +665,20 @@ impl V2Database {
     }
 
     pub fn get_turn(&self, turn_hash: &ContentHash) -> CoreResult<Option<TurnObject>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_turn(turn_hash)
+        self.with_read_connection(|conn| DbTx::new(conn).get_turn(turn_hash))
     }
 
     pub fn list_turns_for_session(&self, session_id: SessionId) -> CoreResult<Vec<TurnObject>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_turns_for_session(session_id)
+        self.with_read_connection(|conn| DbTx::new(conn).list_turns_for_session(session_id))
+    }
+
+    pub fn list_synthesize_turns_for_session(
+        &self,
+        session_id: SessionId,
+    ) -> CoreResult<Vec<TurnObject>> {
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_synthesize_turns_for_session(session_id)
+        })
     }
 
     // -- Snapshots & Snapshot Artifacts --
@@ -575,8 +688,7 @@ impl V2Database {
     }
 
     pub fn get_snapshot(&self, snapshot_hash: &ContentHash) -> CoreResult<Option<SnapshotObject>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_snapshot(snapshot_hash)
+        self.with_read_connection(|conn| DbTx::new(conn).get_snapshot(snapshot_hash))
     }
 
     pub fn list_snapshots_for_head(
@@ -585,8 +697,9 @@ impl V2Database {
         head_id: &HeadId,
         limit: usize,
     ) -> CoreResult<Vec<SnapshotObject>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_snapshots_for_head(session_id, head_id, limit)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_snapshots_for_head(session_id, head_id, limit)
+        })
     }
 
     // -- Local Chunks & Remote Objects --
@@ -596,8 +709,7 @@ impl V2Database {
     }
 
     pub fn get_local_chunk(&self, chunk_hash: &ContentHash) -> CoreResult<Option<LocalChunkRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_local_chunk(chunk_hash)
+        self.with_read_connection(|conn| DbTx::new(conn).get_local_chunk(chunk_hash))
     }
 
     pub fn upsert_remote_object(&self, obj: &RemoteObjectRecord) -> CoreResult<()> {
@@ -610,8 +722,9 @@ impl V2Database {
         object_kind: &str,
         object_hash: &str,
     ) -> CoreResult<bool> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).has_remote_object(remote_name, object_kind, object_hash)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).has_remote_object(remote_name, object_kind, object_hash)
+        })
     }
 
     pub fn get_remote_object(
@@ -620,16 +733,16 @@ impl V2Database {
         object_kind: &str,
         object_hash: &str,
     ) -> CoreResult<Option<RemoteObjectRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_remote_object(remote_name, object_kind, object_hash)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).get_remote_object(remote_name, object_kind, object_hash)
+        })
     }
 
     pub fn list_remote_packfiles(
         &self,
         remote_name: &str,
     ) -> CoreResult<Vec<RemotePackfileSummary>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_remote_packfiles(remote_name)
+        self.with_read_connection(|conn| DbTx::new(conn).list_remote_packfiles(remote_name))
     }
 
     pub fn list_remote_objects_in_packfile(
@@ -637,8 +750,9 @@ impl V2Database {
         remote_name: &str,
         packfile_key: &str,
     ) -> CoreResult<Vec<RemoteObjectRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_remote_objects_in_packfile(remote_name, packfile_key)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_remote_objects_in_packfile(remote_name, packfile_key)
+        })
     }
 
     // -- Session Tags (OR-Set) --
@@ -657,8 +771,11 @@ impl V2Database {
     }
 
     pub fn list_active_session_tags(&self, session_id: SessionId) -> CoreResult<Vec<String>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_active_session_tags(session_id)
+        self.with_read_connection(|conn| DbTx::new(conn).list_active_session_tags(session_id))
+    }
+
+    pub fn list_all_active_tags_grouped(&self) -> CoreResult<HashMap<SessionId, Vec<String>>> {
+        self.with_read_connection(|conn| DbTx::new(conn).list_all_active_tags_grouped())
     }
 
     // -- Sync Cursors --
@@ -673,13 +790,13 @@ impl V2Database {
         scope_type: &str,
         scope_key: &str,
     ) -> CoreResult<Option<SyncCursorRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_sync_cursor(remote_name, scope_type, scope_key)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).get_sync_cursor(remote_name, scope_type, scope_key)
+        })
     }
 
     pub fn list_sync_cursors(&self, remote_name: &str) -> CoreResult<Vec<SyncCursorRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_sync_cursors(remote_name)
+        self.with_read_connection(|conn| DbTx::new(conn).list_sync_cursors(remote_name))
     }
 
     // -- Outbox Events --
@@ -694,20 +811,19 @@ impl V2Database {
         include_local_only: bool,
         limit: usize,
     ) -> CoreResult<Vec<OutboxEventRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_pending_outbox_events(remote_name, include_local_only, limit)
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_pending_outbox_events(remote_name, include_local_only, limit)
+        })
     }
 
     /// Fast, lightweight aggregate count returning `(pending_events_count, pending_distinct_sessions_count)`
     /// for `remote_name` (excluding local-only `pack_ready` rows), without deserializing JSON payloads.
     pub fn count_pending_outbox(&self, remote_name: &str) -> CoreResult<(u64, u64)> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).count_pending_outbox(remote_name)
+        self.with_read_connection(|conn| DbTx::new(conn).count_pending_outbox(remote_name))
     }
 
     pub fn list_all_outbox_events(&self, limit: usize) -> CoreResult<Vec<OutboxEventRecord>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_all_outbox_events(limit)
+        self.with_read_connection(|conn| DbTx::new(conn).list_all_outbox_events(limit))
     }
 
     pub fn mark_outbox_events_uploaded(
@@ -728,8 +844,11 @@ impl V2Database {
     }
 
     pub fn list_dlp_audit_events(&self, session_id: SessionId) -> CoreResult<Vec<DlpAuditEvent>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_dlp_audit_events(session_id)
+        self.with_read_connection(|conn| DbTx::new(conn).list_dlp_audit_events(session_id))
+    }
+
+    pub fn sum_dlp_redactions_by_session(&self) -> CoreResult<HashMap<SessionId, u64>> {
+        self.with_read_connection(|conn| DbTx::new(conn).sum_dlp_redactions_by_session())
     }
 
     // -- Vault Keys --
@@ -739,13 +858,11 @@ impl V2Database {
     }
 
     pub fn get_vault_key(&self, key_id: &str) -> CoreResult<Option<VaultKeyMeta>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).get_vault_key(key_id)
+        self.with_read_connection(|conn| DbTx::new(conn).get_vault_key(key_id))
     }
 
     pub fn list_vault_keys(&self) -> CoreResult<Vec<VaultKeyMeta>> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).list_vault_keys()
+        self.with_read_connection(|conn| DbTx::new(conn).list_vault_keys())
     }
 
     // -- Full-Text Search (FTS5 Trigram + LIKE fallback) --
@@ -755,8 +872,7 @@ impl V2Database {
         query: &str,
         limit: usize,
     ) -> CoreResult<SearchResults> {
-        let conn = self.lock_conn();
-        DbTx::new(&conn).search_sessions_and_turns(query, limit)
+        self.with_read_connection(|conn| DbTx::new(conn).search_sessions_and_turns(query, limit))
     }
 }
 
@@ -1247,6 +1363,21 @@ impl<'a> DbTx<'a> {
         Ok(count.max(0) as u64)
     }
 
+    pub fn count_sessions_by_project(&self) -> CoreResult<HashMap<String, u64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT project_id, COUNT(*) FROM sessions GROUP BY project_id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut counts = HashMap::new();
+        for row in rows {
+            let (project_id, count) = row?;
+            counts.insert(project_id, count.max(0) as u64);
+        }
+        Ok(counts)
+    }
+
     // -----------------------------------------------------------------------
     // 3. Session Heads & Causal DAG Ancestry
     // -----------------------------------------------------------------------
@@ -1383,6 +1514,25 @@ impl<'a> DbTx<'a> {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn list_all_heads_grouped(&self) -> CoreResult<HashMap<SessionId, Vec<SessionHead>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, head_id, owner_device_id, owner_actor_id, harness,
+                    source_conversation_id, head_snapshot_hash, tip_turn_hash,
+                    forked_from_head_id, forked_from_turn_hash, fork_reason, status,
+                    turn_count, artifact_count, has_native_mirror, native_mirror_hydrated,
+                    native_mirror_redacted, last_turn_at, updated_hlc
+             FROM session_heads
+             ORDER BY updated_hlc DESC, head_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_head)?;
+        let mut grouped: HashMap<SessionId, Vec<SessionHead>> = HashMap::new();
+        for row in rows {
+            let head = row?;
+            grouped.entry(head.session_id).or_default().push(head);
+        }
+        Ok(grouped)
     }
 
     /// Finds heads matching `(project_id, harness, source_conversation_id)` ordered by `updated_hlc DESC`.
@@ -1709,6 +1859,26 @@ impl<'a> DbTx<'a> {
         Ok(out)
     }
 
+    pub fn list_all_bindings_map(
+        &self,
+    ) -> CoreResult<HashMap<(HarnessId, String), LocalHeadBinding>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT harness, source_conversation_id, session_id, head_id,
+                    bound_project_id, last_ingested_mtime_ms, last_ingested_turn_cnt, bound_at
+             FROM local_head_bindings",
+        )?;
+        let rows = stmt.query_map([], row_to_binding)?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let binding = r?;
+            map.insert(
+                (binding.harness, binding.source_conversation_id.clone()),
+                binding,
+            );
+        }
+        Ok(map)
+    }
+
     // -----------------------------------------------------------------------
     // 5. Turns & Turn Parents (+ FTS5 indexing)
     // -----------------------------------------------------------------------
@@ -1717,6 +1887,7 @@ impl<'a> DbTx<'a> {
     /// Returns `Ok(true)` if the turn was newly inserted, `Ok(false)` if `turn_hash` already existed.
     pub fn insert_turn(&self, turn: &TurnObject) -> CoreResult<bool> {
         let preview = turn.content_preview();
+        let content_bytes = turn.content.len() as i64;
         let (commit_sha, branch, pr_url) = match &turn.code_provenance {
             Some(p) => (p.commit_sha.as_deref(), p.branch.as_deref(), p.pr_url.as_deref()),
             None => (None, None, None),
@@ -1736,9 +1907,9 @@ impl<'a> DbTx<'a> {
                 source_harness, source_device, model, status,
                 code_commit_sha, code_branch, pr_url,
                 input_tokens, output_tokens, cache_read_tokens,
-                content_preview, content_text, pack_hash, dlp_redactions, created_at, hlc
+                content_preview, content_text, content_bytes, pack_hash, dlp_redactions, created_at, hlc
              ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
              )",
             params![
                 turn.turn_hash.as_str(),
@@ -1759,6 +1930,7 @@ impl<'a> DbTx<'a> {
                 cache_tok,
                 preview,
                 turn.content,
+                content_bytes,
                 turn.pack_hash.as_ref().map(|h| h.as_str()),
                 turn.dlp_redactions as i64,
                 turn.created_at,
@@ -1768,7 +1940,7 @@ impl<'a> DbTx<'a> {
 
         if inserted > 0 {
             let rowid = self.conn.last_insert_rowid();
-            let fts_content = format!("{}  ", turn.content);
+            let fts_content = format_fts_turn_content(turn.turn_type, &turn.content);
             self.conn.execute(
                 "INSERT INTO fts_turns(rowid, turn_hash, session_id, content_text)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -1802,10 +1974,10 @@ impl<'a> DbTx<'a> {
                 if let Some((rowid, Some(existing_text))) = existing_meta {
                     if existing_text.contains(crate::disagg::TURN_BLOB_TOKEN_PREFIX) {
                         self.conn.execute(
-                            "UPDATE turns SET content_preview = ?2, content_text = ?3 WHERE turn_hash = ?1",
-                            params![turn.turn_hash.as_str(), preview, turn.content],
+                            "UPDATE turns SET content_preview = ?2, content_text = ?3, content_bytes = ?4 WHERE turn_hash = ?1",
+                            params![turn.turn_hash.as_str(), preview, turn.content, content_bytes],
                         )?;
-                        let fts_content = format!("{}  ", turn.content);
+                        let fts_content = format_fts_turn_content(turn.turn_type, &turn.content);
                         self.conn.execute(
                             "DELETE FROM fts_turns WHERE rowid = ?1",
                             params![rowid],
@@ -1902,6 +2074,30 @@ impl<'a> DbTx<'a> {
                     content_preview, content_text, pack_hash, dlp_redactions, created_at, hlc
              FROM turns
              WHERE session_id = ?1
+             ORDER BY hlc ASC, seq_hint ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id.to_string()], row_to_turn_without_parents)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut turn = row?;
+            turn.parent_turn_ids = self.get_turn_parents(&turn.turn_hash)?;
+            out.push(turn);
+        }
+        Ok(out)
+    }
+
+    pub fn list_synthesize_turns_for_session(
+        &self,
+        session_id: SessionId,
+    ) -> CoreResult<Vec<TurnObject>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT turn_hash, session_id, seq_hint, step_index, role, turn_type,
+                    source_harness, source_device, model, status,
+                    code_commit_sha, code_branch, pr_url,
+                    input_tokens, output_tokens, cache_read_tokens,
+                    content_preview, content_text, pack_hash, dlp_redactions, created_at, hlc
+             FROM turns
+             WHERE session_id = ?1 AND turn_type = 'synthesize'
              ORDER BY hlc ASC, seq_hint ASC",
         )?;
         let rows = stmt.query_map(params![session_id.to_string()], row_to_turn_without_parents)?;
@@ -2276,6 +2472,31 @@ impl<'a> DbTx<'a> {
         Ok(out)
     }
 
+    /// Bulk-reads active tags across all sessions (`deleted_hlc IS NULL OR added_hlc >= deleted_hlc`),
+    /// grouped by `session_id`, sorted ascending and deduplicated.
+    pub fn list_all_active_tags_grouped(&self) -> CoreResult<HashMap<SessionId, Vec<String>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, tag
+             FROM session_tags
+             WHERE deleted_hlc IS NULL OR added_hlc >= deleted_hlc
+             ORDER BY session_id ASC, tag ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let sid_str: String = row.get(0)?;
+            let tag: String = row.get(1)?;
+            Ok((parse_col_session_id(&sid_str, 0)?, tag))
+        })?;
+        let mut grouped: HashMap<SessionId, Vec<String>> = HashMap::new();
+        for row in rows {
+            let (session_id, tag) = row?;
+            let tags = grouped.entry(session_id).or_default();
+            if tags.last().map(String::as_str) != Some(tag.as_str()) {
+                tags.push(tag);
+            }
+        }
+        Ok(grouped)
+    }
+
     // -----------------------------------------------------------------------
     // 9. Sync Cursors
     // -----------------------------------------------------------------------
@@ -2520,6 +2741,25 @@ impl<'a> DbTx<'a> {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn sum_dlp_redactions_by_session(&self) -> CoreResult<HashMap<SessionId, u64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, COALESCE(SUM(MAX(match_count, 1)), 0)
+             FROM dlp_audit_events
+             GROUP BY session_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let sid_str: String = row.get(0)?;
+            let total: i64 = row.get(1)?;
+            Ok((parse_col_session_id(&sid_str, 0)?, total.max(0) as u64))
+        })?;
+        let mut sums = HashMap::new();
+        for row in rows {
+            let (session_id, total) = row?;
+            sums.insert(session_id, total);
+        }
+        Ok(sums)
     }
 
     pub fn upsert_vault_key(&self, key: &VaultKeyMeta) -> CoreResult<()> {
@@ -2988,6 +3228,44 @@ fn row_to_remote_object(row: &Row<'_>) -> rusqlite::Result<RemoteObjectRecord> {
     })
 }
 
+/// Returns the largest valid UTF-8 character boundary `<= max_bytes` in `s` (MSRV 1.82-safe).
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Formats turn text for `fts_turns` indexing while leaving `turns.content_text` 100% lossless.
+///
+/// `Message`, `Checkpoint`, and `Synthesize` turns are indexed in full; bulky raw
+/// `ToolResult`, `ToolCall`, and `SystemEvent` dumps are capped at [`FTS_TOOL_TURN_MAX_BYTES`]
+/// on a valid UTF-8 boundary. Trailing spaces ensure short end-of-string trigrams exist.
+fn format_fts_turn_content(turn_type: TurnType, content: &str) -> String {
+    let slice = match turn_type {
+        TurnType::Message | TurnType::Checkpoint | TurnType::Synthesize => content,
+        TurnType::ToolResult | TurnType::ToolCall | TurnType::SystemEvent => {
+            let end = floor_char_boundary(content, FTS_TOOL_TURN_MAX_BYTES);
+            &content[..end]
+        }
+    };
+    format!("{slice}  ")
+}
+
+fn init_temp_fts_vocab_on(conn: &Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.fts_sessions_vocab
+             USING fts5vocab(main, fts_sessions, row);
+         CREATE VIRTUAL TABLE IF NOT EXISTS temp.fts_turns_vocab
+             USING fts5vocab(main, fts_turns, row);",
+    )?;
+    Ok(())
+}
+
 fn apply_rw_pragmas(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -2995,7 +3273,9 @@ fn apply_rw_pragmas(conn: &Connection) -> CoreResult<()> {
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -32000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA wal_autocheckpoint = 1000;",
     )?;
     Ok(())
 }
@@ -3005,7 +3285,8 @@ fn apply_ro_pragmas(conn: &Connection) -> CoreResult<()> {
         "PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -32000;",
+         PRAGMA cache_size = -65536;
+         PRAGMA mmap_size = 268435456;",
     )?;
     Ok(())
 }
@@ -3765,5 +4046,677 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    fn sample_session(
+        clock: &HlcClock,
+        project_id: &ProjectId,
+        title: &str,
+        harness: HarnessId,
+    ) -> Session {
+        let shlc = clock.tick();
+        Session {
+            session_id: SessionId::new_random_v7(),
+            org_id: OrgId::local(),
+            project_id: project_id.clone(),
+            display_slug: title.to_lowercase().replace(' ', "-"),
+            title: title.to_string(),
+            title_hlc: shlc,
+            origin_harness: harness,
+            origin_conversation_id: None,
+            origin_device_id: "pc-1".to_string(),
+            visibility: SessionVisibility::Private,
+            visibility_hlc: shlc,
+            archived: false,
+            archived_hlc: shlc,
+            created_at: "2026-12-04T10:00:00Z".to_string(),
+            updated_hlc: shlc,
+        }
+    }
+
+    fn make_turn(
+        clock: &HlcClock,
+        session_id: SessionId,
+        seq_hint: u64,
+        turn_type: TurnType,
+        content: String,
+        parents: Vec<ContentHash>,
+    ) -> TurnObject {
+        let mut turn = TurnObject {
+            turn_hash: ContentHash::from_bytes([0u8; 32]),
+            session_id,
+            parent_turn_ids: parents,
+            seq_hint,
+            step_index: Some(seq_hint),
+            role: match turn_type {
+                TurnType::ToolResult => TurnRole::Tool,
+                TurnType::SystemEvent => TurnRole::System,
+                _ => TurnRole::Assistant,
+            },
+            turn_type,
+            source_harness: HarnessId::ClaudeCode,
+            source_device: "pc-1".to_string(),
+            model: None,
+            status: TurnStatus::Completed,
+            code_provenance: None,
+            usage: None,
+            content,
+            thinking: None,
+            tool_calls: vec![],
+            pack_hash: None,
+            dlp_redactions: 0,
+            created_at: format!("2026-12-04T10:00:{:02}Z", seq_hint % 60),
+            hlc: clock.tick(),
+            metadata: None,
+        };
+        turn.turn_hash = hash_turn(&turn.hash_input()).unwrap();
+        turn
+    }
+
+    #[test]
+    fn migration_0003_adds_content_bytes_backfill_and_perf_indexes_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_v2.db");
+
+        let sid = SessionId::new_random_v7();
+        let utf8_text = "你好世界 hello 🚀"; // multi-byte UTF-8: byte len > char count
+        assert!(utf8_text.len() > utf8_text.chars().count());
+        let preview_only = "fallback preview 预览";
+
+        // Seed a realistic schema_version = 2 DB (pre-0003, no turns.content_bytes column).
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(MIGRATION_0001_INITIAL_V2).unwrap();
+            raw.execute_batch(MIGRATION_0002_PACKFILE_LOCATIONS).unwrap();
+            raw.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (1, '2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (2, '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            let hlc = HlcClock::for_device("pc-1").tick().encode();
+            raw.execute(
+                "INSERT INTO projects(project_id, org_id, name, name_hlc, kind, harnesses_json, created_at, updated_hlc)
+                 VALUES ('git-0011223344556677', 'local', 'demo', ?1, 'git', '[]', '2026-12-01T00:00:00Z', ?1)",
+                params![hlc],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sessions(session_id, org_id, project_id, display_slug, title, title_hlc,
+                    origin_harness, origin_device_id, visibility, visibility_hlc, archived, archived_hlc, created_at, updated_hlc)
+                 VALUES (?1, 'local', 'git-0011223344556677', 'demo', 'Demo', ?2,
+                    'claude-code', 'pc-1', 'private', ?2, 0, ?2, '2026-12-01T00:00:00Z', ?2)",
+                params![sid.to_string(), hlc],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO turns(turn_hash, session_id, seq_hint, role, turn_type, source_harness, source_device,
+                    status, content_preview, content_text, dlp_redactions, created_at, hlc)
+                 VALUES (?1, ?2, 1, 'user', 'message', 'claude-code', 'pc-1', 'completed', 'short', ?3, 0, '2026-12-04T01:00:00Z', ?4)",
+                params![format!("{:064x}", 1), sid.to_string(), utf8_text, hlc],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO turns(turn_hash, session_id, seq_hint, role, turn_type, source_harness, source_device,
+                    status, content_preview, content_text, dlp_redactions, created_at, hlc)
+                 VALUES (?1, ?2, 2, 'assistant', 'message', 'claude-code', 'pc-1', 'completed', ?3, NULL, 0, '2026-12-04T02:00:00Z', ?4)",
+                params![format!("{:064x}", 2), sid.to_string(), preview_only, hlc],
+            )
+            .unwrap();
+        }
+
+        let db = V2Database::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), PERF_INDEXES_SCHEMA_VERSION);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        // Idempotent re-run succeeds cleanly
+        assert_eq!(db.run_migrations().unwrap(), PERF_INDEXES_SCHEMA_VERSION);
+
+        db.with_read_connection(|conn| {
+            // Backfilled byte lengths match UTF-8 byte lengths (not char count)
+            let b1: i64 = conn.query_row(
+                "SELECT content_bytes FROM turns WHERE turn_hash = ?1",
+                params![format!("{:064x}", 1)],
+                |r| r.get(0),
+            )?;
+            assert_eq!(b1, utf8_text.len() as i64);
+
+            let b2: i64 = conn.query_row(
+                "SELECT content_bytes FROM turns WHERE turn_hash = ?1",
+                params![format!("{:064x}", 2)],
+                |r| r.get(0),
+            )?;
+            assert_eq!(b2, preview_only.len() as i64);
+
+            // All performance indexes exist
+            for idx_name in [
+                "idx_turns_created_session_bytes",
+                "idx_turns_pack_hash",
+                "idx_snapshots_pack_hash",
+                "idx_outbox_event_type_hlc",
+                "idx_sessions_origin_harness",
+                "idx_turns_session_synthesize",
+            ] {
+                let found: Option<String> = conn
+                    .query_row(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND name=?1",
+                        params![idx_name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                assert!(found.is_some(), "missing index {idx_name}");
+            }
+
+            // Heatmap range query uses the covering index without touching the turns table
+            let heatmap_plan: String = conn.query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT created_at, session_id, content_bytes
+                 FROM turns
+                 WHERE created_at >= '2026-12-01T00:00:00Z'",
+                [],
+                |r| r.get(3),
+            )?;
+            assert!(
+                heatmap_plan.contains("COVERING INDEX idx_turns_created_session_bytes"),
+                "unexpected heatmap query plan: {heatmap_plan}"
+            );
+
+            // Synthesize query uses the partial synthesize index
+            let synth_plan: String = conn.query_row(
+                "EXPLAIN QUERY PLAN
+                 SELECT turn_hash FROM turns
+                 WHERE session_id = ?1 AND turn_type = 'synthesize'
+                 ORDER BY hlc ASC, seq_hint ASC",
+                params![sid.to_string()],
+                |r| r.get(3),
+            )?;
+            assert!(
+                synth_plan.contains("idx_turns_session_synthesize"),
+                "unexpected synthesize query plan: {synth_plan}"
+            );
+
+            // Dedicated reader connection enforces query_only = ON and 64 MiB cache
+            let query_only: i64 = conn.query_row("PRAGMA query_only", [], |r| r.get(0))?;
+            assert_eq!(query_only, 1);
+            let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+            assert_eq!(cache_size, -65536);
+
+            // Attempting to write on the read connection MUST fail
+            assert!(conn.execute("DELETE FROM turns", []).is_err());
+
+            Ok(())
+        })
+        .unwrap();
+
+        // Writer connection pragmas
+        db.with_raw_connection(|conn| {
+            let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+            assert_eq!(cache_size, -65536);
+            let wal_auto: i64 = conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?;
+            assert_eq!(wal_auto, 1000);
+            Ok(())
+        })
+        .unwrap();
+
+        // Embedded SQL reference constant is non-empty and references every index
+        assert!(MIGRATION_0003_PERF_INDEXES.contains("idx_turns_created_session_bytes"));
+        assert!(MIGRATION_0003_PERF_INDEXES.contains("idx_sessions_origin_harness"));
+    }
+
+    #[test]
+    fn insert_turn_populates_content_bytes_rehydrates_and_caps_fts5_for_tool_turns() {
+        let db = V2Database::open_in_memory().unwrap();
+        let clock = HlcClock::for_device("pc-1");
+        let proj = sample_project(
+            &clock,
+            "git-aabbccddeeff0011",
+            "turbo",
+            vec![HarnessId::ClaudeCode],
+        );
+        db.upsert_project(&proj).unwrap();
+        let sess = sample_session(&clock, &proj.project_id, "FTS Cap Test", HarnessId::ClaudeCode);
+        db.upsert_session(&sess).unwrap();
+
+        // 1. Giant ToolResult (> 24 KiB) with multi-byte UTF-8 characters crossing the 16 KiB boundary.
+        let mut tool_content = String::from("TOOL_HEAD_NEEDLE_ALPHA ");
+        while tool_content.len() < FTS_TOOL_TURN_MAX_BYTES - 1 {
+            tool_content.push('汉'); // 3-byte UTF-8 char straddling 16 KiB boundary
+        }
+        tool_content.push_str(&"x".repeat(8 * 1024));
+        tool_content.push_str(" TOOL_TAIL_NEEDLE_OMEGA");
+        assert!(tool_content.len() > 24 * 1024);
+
+        let tool_turn = make_turn(
+            &clock,
+            sess.session_id,
+            1,
+            TurnType::ToolResult,
+            tool_content.clone(),
+            vec![],
+        );
+        assert!(db.insert_turn(&tool_turn).unwrap());
+
+        // turns.content_text is 100% lossless and turns.content_bytes stores exact full UTF-8 byte length
+        let fetched_tool = db.get_turn(&tool_turn.turn_hash).unwrap().unwrap();
+        assert_eq!(fetched_tool.content, tool_content);
+        let stored_bytes: i64 = db
+            .with_read_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT content_bytes FROM turns WHERE turn_hash = ?1",
+                    params![tool_turn.turn_hash.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(stored_bytes, tool_content.len() as i64);
+
+        // fts_turns indexes the head (<= 16 KiB) but omits the tail beyond 16 KiB
+        let fts_len: i64 = db
+            .with_read_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT LENGTH(CAST(content_text AS BLOB)) FROM fts_turns WHERE turn_hash = ?1",
+                    params![tool_turn.turn_hash.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(fts_len as usize <= FTS_TOOL_TURN_MAX_BYTES + 2);
+        assert_eq!(
+            db.search_sessions_and_turns("TOOL_HEAD_NEEDLE_ALPHA", 10)
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
+        assert!(db
+            .search_sessions_and_turns("TOOL_TAIL_NEEDLE_OMEGA", 10)
+            .unwrap()
+            .turns
+            .is_empty());
+
+        // 2. Giant Message (> 24 KiB) is indexed 100% full-length in fts_turns!
+        let mut msg_content = String::from("MSG_HEAD_NEEDLE ");
+        msg_content.push_str(&"a".repeat(24 * 1024));
+        msg_content.push_str(" MSG_TAIL_NEEDLE_FULL");
+        let msg_turn = make_turn(
+            &clock,
+            sess.session_id,
+            2,
+            TurnType::Message,
+            msg_content.clone(),
+            vec![tool_turn.turn_hash.clone()],
+        );
+        assert!(db.insert_turn(&msg_turn).unwrap());
+        assert_eq!(
+            db.search_sessions_and_turns("MSG_TAIL_NEEDLE_FULL", 10)
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
+
+        // 3. Rehydrating a disaggregated <<HUMA_BLOB:...>> turn updates BOTH content_bytes and capped fts_turns!
+        let mut dehydrated_turn = make_turn(
+            &clock,
+            sess.session_id,
+            3,
+            TurnType::ToolCall,
+            format!(
+                "call prefix {}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef{}",
+                crate::disagg::TURN_BLOB_TOKEN_PREFIX,
+                crate::disagg::TURN_BLOB_TOKEN_SUFFIX
+            ),
+            vec![msg_turn.turn_hash.clone()],
+        );
+        assert!(db.insert_turn(&dehydrated_turn).unwrap());
+        let old_bytes: i64 = db
+            .with_read_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT content_bytes FROM turns WHERE turn_hash = ?1",
+                    params![dehydrated_turn.turn_hash.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(old_bytes, dehydrated_turn.content.len() as i64);
+
+        let rehydrated_content = format!(
+            "REHYDRATED_HEAD_TOKEN {} REHYDRATED_TAIL_TOKEN",
+            "z".repeat(20 * 1024)
+        );
+        dehydrated_turn.content = rehydrated_content.clone();
+        // Same turn_hash triggers rehydration branch (returns Ok(false))
+        assert!(!db.insert_turn(&dehydrated_turn).unwrap());
+
+        let new_bytes: i64 = db
+            .with_read_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT content_bytes FROM turns WHERE turn_hash = ?1",
+                    params![dehydrated_turn.turn_hash.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(new_bytes, rehydrated_content.len() as i64);
+        assert_eq!(
+            db.get_turn(&dehydrated_turn.turn_hash)
+                .unwrap()
+                .unwrap()
+                .content,
+            rehydrated_content
+        );
+        assert_eq!(
+            db.search_sessions_and_turns("REHYDRATED_HEAD_TOKEN", 10)
+                .unwrap()
+                .turns
+                .len(),
+            1
+        );
+        assert!(db
+            .search_sessions_and_turns("REHYDRATED_TAIL_TOKEN", 10)
+            .unwrap()
+            .turns
+            .is_empty());
+    }
+
+    #[test]
+    fn concurrent_wal_reads_never_block_behind_active_write_tx_and_track_write_generation() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("concurrent_wal.db");
+        let db = Arc::new(V2Database::open(&db_path).unwrap());
+        let clock = HlcClock::for_device("pc-wal");
+
+        assert_eq!(db.write_generation(), 0);
+
+        let proj = sample_project(
+            &clock,
+            "git-1122334455667788",
+            "wal-test",
+            vec![HarnessId::Codex],
+        );
+        db.upsert_project(&proj).unwrap();
+        assert_eq!(db.write_generation(), 1);
+
+        let s1 = sample_session(&clock, &proj.project_id, "支付系统初始化", HarnessId::Codex);
+        db.upsert_session(&s1).unwrap();
+        assert_eq!(db.write_generation(), 2);
+
+        // Rolled-back transaction must NOT increment write_generation
+        let rollback_res: CoreResult<()> = db.with_immediate_tx(|_| {
+            Err(CoreError::Database("intentional rollback".to_string()))
+        });
+        assert!(rollback_res.is_err());
+        assert_eq!(db.write_generation(), 2);
+
+        let s2 = sample_session(&clock, &proj.project_id, "Concurrent Writer Session", HarnessId::Codex);
+        let (in_tx_tx, in_tx_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+
+        let db_writer = Arc::clone(&db);
+        let s2_clone = s2.clone();
+        let writer_handle = std::thread::spawn(move || {
+            db_writer
+                .with_immediate_tx(|tx| {
+                    tx.upsert_session(&s2_clone)?;
+                    in_tx_tx.send(()).unwrap();
+                    // Hold the SQLite IMMEDIATE write lock + writer Mutex until reader finishes!
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("reader should finish without blocking on active write tx");
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        // Wait until writer definitely holds the active IMMEDIATE write transaction
+        in_tx_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While writer holds the write lock, ALL read queries must complete immediately via read_conn!
+        let sessions = db.list_sessions(&SessionListFilter::default()).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session.session_id, s1.session_id);
+        assert_eq!(db.write_generation(), 2);
+
+        // Short 2-char CJK search works on read_conn's temp fts_*_vocab tables without blocking
+        let short_hits = db.search_sessions_and_turns("支付", 10).unwrap();
+        assert!(!short_hits.used_fts5);
+        assert_eq!(short_hits.sessions.len(), 1);
+
+        // Release writer so it commits
+        release_tx.send(()).unwrap();
+        writer_handle.join().unwrap();
+
+        assert_eq!(db.write_generation(), 3);
+        let after_commit = db.list_sessions(&SessionListFilter::default()).unwrap();
+        assert_eq!(after_commit.len(), 2);
+        let fts_hits = db
+            .search_sessions_and_turns("Concurrent Writer", 10)
+            .unwrap();
+        assert!(fts_hits.used_fts5);
+        assert_eq!(fts_hits.sessions.len(), 1);
+        assert_eq!(fts_hits.sessions[0].session_id, s2.session_id);
+    }
+
+    #[test]
+    fn bulk_read_queries_match_per_entity_queries_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = V2Database::open(tmp.path().join("bulk.db")).unwrap();
+        let clock = HlcClock::for_device("pc-bulk");
+
+        let p1 = sample_project(&clock, "git-1000000000000001", "alpha", vec![HarnessId::Codex]);
+        let p2 = sample_project(&clock, "git-2000000000000002", "beta", vec![HarnessId::ClaudeCode]);
+        let p3 = sample_project(&clock, "git-3000000000000003", "empty", vec![HarnessId::Cursor]);
+        db.upsert_project(&p1).unwrap();
+        db.upsert_project(&p2).unwrap();
+        db.upsert_project(&p3).unwrap();
+
+        let s1 = sample_session(&clock, &p1.project_id, "S1", HarnessId::Codex);
+        let s2 = sample_session(&clock, &p1.project_id, "S2", HarnessId::Codex);
+        let s3 = sample_session(&clock, &p2.project_id, "S3", HarnessId::ClaudeCode);
+        db.upsert_session(&s1).unwrap();
+        db.upsert_session(&s2).unwrap();
+        db.upsert_session(&s3).unwrap();
+
+        // 1. count_sessions_by_project
+        let counts = db.count_sessions_by_project().unwrap();
+        assert_eq!(counts.get(p1.project_id.as_str()).copied(), Some(2));
+        assert_eq!(counts.get(p2.project_id.as_str()).copied(), Some(1));
+        assert!(!counts.contains_key(p3.project_id.as_str()));
+
+        // 2. list_all_heads_grouped
+        let make_head = |sid: SessionId, name: &str, harness: HarnessId| SessionHead {
+            session_id: sid,
+            head_id: HeadId::parse(format!("pc-bulk:{}:{name}", harness.as_str())).unwrap(),
+            owner_device_id: "pc-bulk".to_string(),
+            owner_actor_id: None,
+            harness,
+            source_conversation_id: Some(format!("conv-{name}")),
+            head_snapshot_hash: None,
+            tip_turn_hash: None,
+            forked_from: None,
+            status: HeadStatus::Active,
+            turn_count: 1,
+            artifact_count: 0,
+            has_native_mirror: false,
+            native_mirror_hydrated: false,
+            native_mirror_redacted: false,
+            last_turn_at: Some("2026-12-04T10:00:00Z".to_string()),
+            updated_hlc: clock.tick(),
+        };
+        let h1_old = make_head(s1.session_id, "main", HarnessId::Codex);
+        let h1_new = make_head(s1.session_id, "fork1", HarnessId::ClaudeCode);
+        let h3 = make_head(s3.session_id, "main", HarnessId::ClaudeCode);
+        db.upsert_head(&h1_old).unwrap();
+        db.upsert_head(&h1_new).unwrap();
+        db.upsert_head(&h3).unwrap();
+
+        let grouped_heads = db.list_all_heads_grouped().unwrap();
+        assert_eq!(
+            grouped_heads.get(&s1.session_id).unwrap(),
+            &db.list_heads(s1.session_id).unwrap()
+        );
+        assert_eq!(grouped_heads[&s1.session_id][0].head_id, h1_new.head_id);
+        assert_eq!(grouped_heads[&s1.session_id][1].head_id, h1_old.head_id);
+        assert_eq!(
+            grouped_heads.get(&s3.session_id).unwrap(),
+            &db.list_heads(s3.session_id).unwrap()
+        );
+        assert!(!grouped_heads.contains_key(&s2.session_id));
+
+        // 3. list_all_active_tags_grouped (respecting Add-Wins OR-Set)
+        let t1 = clock.tick();
+        let t2 = clock.tick();
+        let t3 = clock.tick();
+        db.add_session_tag(s1.session_id, "zeta", t1).unwrap();
+        db.add_session_tag(s1.session_id, "alpha", t1).unwrap();
+        db.add_session_tag(s1.session_id, "removed", t1).unwrap();
+        db.remove_session_tag(s1.session_id, "removed", t2).unwrap();
+        db.add_session_tag(s1.session_id, "revived", t1).unwrap();
+        db.remove_session_tag(s1.session_id, "revived", t2).unwrap();
+        db.add_session_tag(s1.session_id, "revived", t3).unwrap();
+        // Exact HLC tie -> Add-Wins
+        db.add_session_tag(s3.session_id, "tie", t2).unwrap();
+        db.remove_session_tag(s3.session_id, "tie", t2).unwrap();
+        // Fully removed session should not appear
+        db.add_session_tag(s2.session_id, "gone", t1).unwrap();
+        db.remove_session_tag(s2.session_id, "gone", t2).unwrap();
+
+        let grouped_tags = db.list_all_active_tags_grouped().unwrap();
+        assert_eq!(
+            grouped_tags.get(&s1.session_id).unwrap(),
+            &vec!["alpha".to_string(), "revived".to_string(), "zeta".to_string()]
+        );
+        assert_eq!(
+            grouped_tags.get(&s1.session_id).unwrap(),
+            &db.list_active_session_tags(s1.session_id).unwrap()
+        );
+        assert_eq!(
+            grouped_tags.get(&s3.session_id).unwrap(),
+            &vec!["tie".to_string()]
+        );
+        assert!(!grouped_tags.contains_key(&s2.session_id));
+
+        // 4. sum_dlp_redactions_by_session (including match_count = 0 -> MAX(0, 1) = 1)
+        let make_dlp = |sid: SessionId, head_id: &HeadId, match_count: u32| DlpAuditEvent {
+            id: None,
+            session_id: sid,
+            head_id: head_id.clone(),
+            target_kind: DlpTargetKind::Turn,
+            target_ref: "turn-ref".to_string(),
+            rule_id: "aws_key".to_string(),
+            action_taken: DlpActionTaken::Redacted,
+            match_count,
+            created_at: "2026-12-04T10:00:00Z".to_string(),
+        };
+        db.insert_dlp_audit_event(&make_dlp(s1.session_id, &h1_old.head_id, 3))
+            .unwrap();
+        db.insert_dlp_audit_event(&make_dlp(s1.session_id, &h1_new.head_id, 0))
+            .unwrap();
+        db.insert_dlp_audit_event(&make_dlp(s3.session_id, &h3.head_id, 5))
+            .unwrap();
+
+        let dlp_sums = db.sum_dlp_redactions_by_session().unwrap();
+        assert_eq!(dlp_sums.get(&s1.session_id).copied(), Some(4)); // 3 + MAX(0, 1)
+        assert_eq!(dlp_sums.get(&s3.session_id).copied(), Some(5));
+        assert!(!dlp_sums.contains_key(&s2.session_id));
+
+        // 5. list_all_bindings_map
+        let b1 = LocalHeadBinding {
+            harness: HarnessId::Codex,
+            source_conversation_id: "conv-main".to_string(),
+            session_id: s1.session_id,
+            head_id: h1_old.head_id.clone(),
+            bound_project_id: p1.project_id.clone(),
+            last_ingested_mtime_ms: Some(1_700_000_000_000),
+            last_ingested_turn_cnt: 4,
+            bound_at: "2026-12-04T10:00:00Z".to_string(),
+        };
+        let b3 = LocalHeadBinding {
+            harness: HarnessId::ClaudeCode,
+            source_conversation_id: "conv-s3".to_string(),
+            session_id: s3.session_id,
+            head_id: h3.head_id.clone(),
+            bound_project_id: p2.project_id.clone(),
+            last_ingested_mtime_ms: None,
+            last_ingested_turn_cnt: 1,
+            bound_at: "2026-12-04T10:01:00Z".to_string(),
+        };
+        db.upsert_binding(&b1).unwrap();
+        db.upsert_binding(&b3).unwrap();
+
+        let bindings_map = db.list_all_bindings_map().unwrap();
+        assert_eq!(bindings_map.len(), 2);
+        assert_eq!(
+            bindings_map.get(&(HarnessId::Codex, "conv-main".to_string())),
+            Some(&b1)
+        );
+        assert_eq!(
+            bindings_map.get(&(HarnessId::ClaudeCode, "conv-s3".to_string())),
+            Some(&b3)
+        );
+
+        // 6. list_synthesize_turns_for_session
+        let t_msg1 = make_turn(
+            &clock,
+            s1.session_id,
+            1,
+            TurnType::Message,
+            "Branch A work".to_string(),
+            vec![],
+        );
+        let t_msg2 = make_turn(
+            &clock,
+            s1.session_id,
+            2,
+            TurnType::Message,
+            "Branch B work".to_string(),
+            vec![],
+        );
+        let t_tool = make_turn(
+            &clock,
+            s1.session_id,
+            3,
+            TurnType::ToolResult,
+            "Tool log".to_string(),
+            vec![t_msg2.turn_hash.clone()],
+        );
+        let t_synth = make_turn(
+            &clock,
+            s1.session_id,
+            4,
+            TurnType::Synthesize,
+            "Synthesized A + B".to_string(),
+            vec![t_msg1.turn_hash.clone(), t_msg2.turn_hash.clone()],
+        );
+        let t_other_synth = make_turn(
+            &clock,
+            s3.session_id,
+            1,
+            TurnType::Synthesize,
+            "Other session synth".to_string(),
+            vec![],
+        );
+        for t in [&t_msg1, &t_msg2, &t_tool, &t_synth, &t_other_synth] {
+            db.insert_turn(t).unwrap();
+        }
+
+        let synth_turns = db.list_synthesize_turns_for_session(s1.session_id).unwrap();
+        assert_eq!(synth_turns.len(), 1);
+        assert_eq!(synth_turns[0].turn_hash, t_synth.turn_hash);
+        assert_eq!(synth_turns[0].turn_type, TurnType::Synthesize);
+        assert_eq!(
+            synth_turns[0].parent_turn_ids,
+            vec![t_msg1.turn_hash.clone(), t_msg2.turn_hash.clone()]
+        );
+        assert!(db
+            .list_synthesize_turns_for_session(s2.session_id)
+            .unwrap()
+            .is_empty());
     }
 }
