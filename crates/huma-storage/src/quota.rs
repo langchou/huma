@@ -1,7 +1,8 @@
 //! Real provider storage quota policies, Google Drive tier resolution (15 GiB free vs
 //! 2 TB / 30 TB paid vs unlimited Google Workspace), and human-readable byte formatting.
 
-use crate::ProviderStorageQuota;
+use crate::mode_a::layout::{CHUNKS_PREFIX, PACKFILES_PREFIX, PACKS_PREFIX};
+use crate::{ObjectMeta, ProviderStorageQuota};
 use serde::{Deserialize, Serialize};
 
 /// Cloudflare R2 free-tier monthly storage allowance (10 GB SI).
@@ -114,6 +115,110 @@ pub struct QuotaEvaluation {
     pub unlimited: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_quota: Option<ProviderStorageQuota>,
+}
+
+/// Per-category byte and object-count breakdown computed from remote `v2/` object listings,
+/// including Plan C `v2/packfiles/*.hpak` containers alongside legacy loose `.hpack`/`.hchk`
+/// objects, `.hwal` segments, `.hepoch` baselines, and manifests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStorageBreakdown {
+    pub total_used_bytes: u64,
+    pub packs_bytes: u64,
+    pub pack_count: u64,
+    pub chunks_bytes: u64,
+    pub chunk_count: u64,
+    pub packfiles_bytes: u64,
+    pub packfile_count: u64,
+    pub wals_bytes: u64,
+    pub wal_count: u64,
+    pub epochs_bytes: u64,
+    pub epoch_count: u64,
+    pub manifest_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_object_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_object_at: Option<String>,
+}
+
+/// Combined remote storage breakdown and quota evaluation report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaReport {
+    pub total_used_bytes: u64,
+    pub packfiles_bytes: u64,
+    pub packfile_count: u64,
+    pub breakdown: RemoteStorageBreakdown,
+    pub evaluation: QuotaEvaluation,
+}
+
+/// Classifies all objects under `v2/` into a [`RemoteStorageBreakdown`], counting
+/// `v2/packfiles/` objects into `packfiles_bytes` & `packfile_count` and folding them into
+/// `total_used_bytes`.
+pub fn summarize_remote_storage(objects: &[ObjectMeta]) -> RemoteStorageBreakdown {
+    let mut b = RemoteStorageBreakdown::default();
+    for obj in objects {
+        if let Some(ref lm) = obj.last_modified {
+            if b.newest_object_at
+                .as_deref()
+                .is_none_or(|cur| lm.as_str() > cur)
+            {
+                b.newest_object_at = Some(lm.clone());
+            }
+            if b.oldest_object_at
+                .as_deref()
+                .is_none_or(|cur| lm.as_str() < cur)
+            {
+                b.oldest_object_at = Some(lm.clone());
+            }
+        }
+        if obj.key.starts_with(PACKFILES_PREFIX)
+            || obj.key.contains("/packfiles/")
+            || obj.key.ends_with(".hpak")
+        {
+            b.packfiles_bytes = b.packfiles_bytes.saturating_add(obj.size_bytes);
+            b.packfile_count += 1;
+        } else if obj.key.starts_with(PACKS_PREFIX) || obj.key.contains("/objects/packs/") {
+            b.packs_bytes = b.packs_bytes.saturating_add(obj.size_bytes);
+            b.pack_count += 1;
+        } else if obj.key.starts_with(CHUNKS_PREFIX) || obj.key.contains("/objects/chunks/") {
+            b.chunks_bytes = b.chunks_bytes.saturating_add(obj.size_bytes);
+            b.chunk_count += 1;
+        } else if obj.key.ends_with(".hwal") {
+            b.wals_bytes = b.wals_bytes.saturating_add(obj.size_bytes);
+            b.wal_count += 1;
+        } else if obj.key.ends_with(".hepoch") {
+            b.epochs_bytes = b.epochs_bytes.saturating_add(obj.size_bytes);
+            b.epoch_count += 1;
+        } else {
+            b.manifest_bytes = b.manifest_bytes.saturating_add(obj.size_bytes);
+        }
+    }
+    b.total_used_bytes = b
+        .packs_bytes
+        .saturating_add(b.chunks_bytes)
+        .saturating_add(b.packfiles_bytes)
+        .saturating_add(b.wals_bytes)
+        .saturating_add(b.epochs_bytes)
+        .saturating_add(b.manifest_bytes);
+    b
+}
+
+/// Summarizes remote object storage and evaluates it against `policy` and optional `provider_quota`.
+pub fn build_quota_report(
+    objects: &[ObjectMeta],
+    policy: &RemoteQuotaPolicy,
+    provider_quota: Option<&ProviderStorageQuota>,
+) -> QuotaReport {
+    let breakdown = summarize_remote_storage(objects);
+    let evaluation = evaluate_quota(breakdown.total_used_bytes, policy, provider_quota);
+    QuotaReport {
+        total_used_bytes: breakdown.total_used_bytes,
+        packfiles_bytes: breakdown.packfiles_bytes,
+        packfile_count: breakdown.packfile_count,
+        breakdown,
+        evaluation,
+    }
 }
 
 /// Returns `true` when a live Google Drive quota probe indicates a paid plan (> 15 GiB, e.g.
@@ -340,5 +445,83 @@ mod tests {
         assert_eq!(format_bytes_human(30_000_000_000_000), "30.00 TB");
         assert_eq!(format_bytes_human(32_985_348_833_280), "32.99 TB");
         assert_eq!(format_bytes_human(1_250_000_000_000_000), "1.25 PB");
+    }
+
+    #[test]
+    fn summarizes_packfiles_and_legacy_objects_into_quota_report() {
+        let objects = vec![
+            ObjectMeta {
+                key: "v2/vault.json".to_string(),
+                size_bytes: 256,
+                etag: None,
+                last_modified: Some("2026-12-01T00:00:00Z".to_string()),
+            },
+            ObjectMeta {
+                key: "v2/objects/packs/ab/ab12.hpack".to_string(),
+                size_bytes: 2_000,
+                etag: None,
+                last_modified: Some("2026-12-02T00:00:00Z".to_string()),
+            },
+            ObjectMeta {
+                key: "v2/objects/chunks/cd/cd34.hchk".to_string(),
+                size_bytes: 8_000,
+                etag: None,
+                last_modified: Some("2026-12-02T01:00:00Z".to_string()),
+            },
+            ObjectMeta {
+                key: "v2/packfiles/mac-1/text-0001-abcdef0123456789.hpak".to_string(),
+                size_bytes: 4_500_000,
+                etag: None,
+                last_modified: Some("2026-12-03T10:00:00Z".to_string()),
+            },
+            ObjectMeta {
+                key: "v2/packfiles/mac-1/mirror-0001-1234567890abcdef.hpak".to_string(),
+                size_bytes: 12_000_000,
+                etag: None,
+                last_modified: Some("2026-12-03T10:05:00Z".to_string()),
+            },
+            ObjectMeta {
+                key: "v2/writers/mac-1/wal/0001-u.hwal".to_string(),
+                size_bytes: 1_500,
+                etag: None,
+                last_modified: Some("2026-12-03T10:06:00Z".to_string()),
+            },
+            ObjectMeta {
+                key: "v2/epochs/0000000000000001-0001-deadbeef.hepoch".to_string(),
+                size_bytes: 5_000,
+                etag: None,
+                last_modified: Some("2026-12-04T00:00:00Z".to_string()),
+            },
+        ];
+
+        let report = build_quota_report(&objects, &RemoteQuotaPolicy::r2_free(), None);
+        assert_eq!(report.packfile_count, 2);
+        assert_eq!(report.packfiles_bytes, 16_500_000);
+        assert_eq!(report.breakdown.packfile_count, 2);
+        assert_eq!(report.breakdown.packfiles_bytes, 16_500_000);
+        assert_eq!(report.breakdown.pack_count, 1);
+        assert_eq!(report.breakdown.packs_bytes, 2_000);
+        assert_eq!(report.breakdown.chunk_count, 1);
+        assert_eq!(report.breakdown.chunks_bytes, 8_000);
+        assert_eq!(report.breakdown.wal_count, 1);
+        assert_eq!(report.breakdown.wals_bytes, 1_500);
+        assert_eq!(report.breakdown.epoch_count, 1);
+        assert_eq!(report.breakdown.epochs_bytes, 5_000);
+        assert_eq!(report.breakdown.manifest_bytes, 256);
+        assert_eq!(report.total_used_bytes, 16_516_756);
+        assert_eq!(report.evaluation.used_bytes, 16_516_756);
+        assert_eq!(
+            report.breakdown.oldest_object_at.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        assert_eq!(
+            report.breakdown.newest_object_at.as_deref(),
+            Some("2026-12-04T00:00:00Z")
+        );
+
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["packfilesBytes"], 16_500_000);
+        assert_eq!(json["packfileCount"], 2);
+        assert_eq!(json["totalUsedBytes"], 16_516_756);
     }
 }

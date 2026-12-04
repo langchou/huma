@@ -1,7 +1,7 @@
 //! High-level Mode A Sync Engine bridging [`V2Database`], [`LocalCasStore`], [`ModeACatalog`],
 //! and [`HlcClock`] (`ARCHITECTURE_V2.md` §5.2, ADR-5, ADR-6).
 
-use crate::mode_a::catalog::{ModeACatalog, PulledEventWithWriter};
+use crate::mode_a::catalog::{normalize_loc_kind, ModeACatalog, PulledEventWithWriter};
 use crate::mode_a::layout;
 use crate::{PushBatch, StorageError, StorageResult, SyncCatalog, SyncCursorSet};
 use chrono::Utc;
@@ -11,21 +11,29 @@ use huma_core::db::{LocalChunkRecord, RemoteObjectRecord, SyncCursorRecord, V2Da
 use huma_core::hlc::{HlcClock, HlcDriftWarning};
 use huma_core::ids::{ContentHash, HeadId, SessionId};
 use huma_core::model::{ArtifactKind, DlpStatus, HwalEvent, HwalEventPayload, HwalSegment};
+use huma_core::packfile::{PackClass, PackObjectKind, PackObjectLoc, PackfileEntryOutput};
 use huma_core::wal::{apply_hwal_segment_with_cas, drain_outbox_to_hwal};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Default maximum unique uncached CAS objects (packs + chunks) per committed upload wave.
-pub const DEFAULT_MAX_WAVE_OBJECTS: usize = 32;
+/// Default maximum unique uncached CAS objects (packs + chunks) per committed upload wave when
+/// `HPAK1` packfile bundling is enabled (`use_packfiles == true`).
+pub const DEFAULT_MAX_WAVE_OBJECTS: usize = 512;
 
 /// Default maximum aggregate CAS wire bytes per committed upload wave (16 MiB).
 pub const DEFAULT_MAX_WAVE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Default maximum outbox events per committed upload wave.
-pub const DEFAULT_MAX_EVENTS_PER_WAVE: usize = 40;
+/// Default maximum outbox events per committed upload wave when `HPAK1` packfiles are enabled.
+pub const DEFAULT_MAX_EVENTS_PER_WAVE: usize = 512;
+
+/// Legacy (`v2.0.x`) per-wave unique object cap used when `use_packfiles == false`.
+pub const LEGACY_MAX_WAVE_OBJECTS: usize = 32;
+
+/// Legacy (`v2.0.x`) per-wave outbox event cap used when `use_packfiles == false`.
+pub const LEGACY_MAX_EVENTS_PER_WAVE: usize = 40;
 
 /// Controls whether large native binary mirror chunks (`.db` / `.pb`) are downloaded on pull
 /// (`ADR-6`).
@@ -69,12 +77,16 @@ pub struct PushOptions {
     /// Maximum total outbox events to push in one [`ModeASyncEngine::push_pending`] call.
     /// `0` (default) drains all pending outbox events across durable committed waves.
     pub batch_limit: usize,
-    /// Soft cap on unique uncached CAS objects (packs + chunks) per committed wave (default: 32).
+    /// Soft cap on unique uncached CAS objects (packs + chunks) per committed wave.
     pub max_wave_objects: usize,
     /// Soft cap on aggregate CAS wire bytes per committed wave (default: 16 MiB).
     pub max_wave_bytes: u64,
-    /// Maximum outbox events per committed wave (default: 40).
+    /// Maximum outbox events per committed wave.
     pub max_events_per_wave: usize,
+    /// When `true` (default, Plan C), bundles each wave's uncached `.hpack` + `TurnBlob` objects
+    /// into 1 solid `Text` `.hpak` and heavy mirror chunks into 1 Range-addressable `Mirror` `.hpak`.
+    /// Set to `false` to emit legacy `v2.0.x` loose `v2/objects/` files.
+    pub use_packfiles: bool,
     /// Optional callback receiving live wave-by-wave [`PushProgress`] updates.
     pub on_progress: Option<PushProgressCallback>,
 }
@@ -87,6 +99,7 @@ impl fmt::Debug for PushOptions {
             .field("max_wave_objects", &self.max_wave_objects)
             .field("max_wave_bytes", &self.max_wave_bytes)
             .field("max_events_per_wave", &self.max_events_per_wave)
+            .field("use_packfiles", &self.use_packfiles)
             .field("on_progress", &self.on_progress.as_ref().map(|_| "<callback>"))
             .finish()
     }
@@ -100,8 +113,29 @@ impl PushOptions {
             max_wave_objects: DEFAULT_MAX_WAVE_OBJECTS,
             max_wave_bytes: DEFAULT_MAX_WAVE_BYTES,
             max_events_per_wave: DEFAULT_MAX_EVENTS_PER_WAVE,
+            use_packfiles: true,
             on_progress: None,
         }
+    }
+
+    pub fn with_use_packfiles(mut self, use_packfiles: bool) -> Self {
+        if !use_packfiles && self.use_packfiles {
+            if self.max_wave_objects == DEFAULT_MAX_WAVE_OBJECTS {
+                self.max_wave_objects = LEGACY_MAX_WAVE_OBJECTS;
+            }
+            if self.max_events_per_wave == DEFAULT_MAX_EVENTS_PER_WAVE {
+                self.max_events_per_wave = LEGACY_MAX_EVENTS_PER_WAVE;
+            }
+        } else if use_packfiles && !self.use_packfiles {
+            if self.max_wave_objects == LEGACY_MAX_WAVE_OBJECTS {
+                self.max_wave_objects = DEFAULT_MAX_WAVE_OBJECTS;
+            }
+            if self.max_events_per_wave == LEGACY_MAX_EVENTS_PER_WAVE {
+                self.max_events_per_wave = DEFAULT_MAX_EVENTS_PER_WAVE;
+            }
+        }
+        self.use_packfiles = use_packfiles;
+        self
     }
 
     pub fn with_batch_limit(mut self, batch_limit: usize) -> Self {
@@ -246,6 +280,7 @@ impl ModeASyncEngine {
             if let HwalEventPayload::HeadAdvance {
                 pack_hash,
                 required_chunks,
+                turn_blob_chunks,
                 ..
             } = &ev.payload
             {
@@ -273,7 +308,7 @@ impl ModeASyncEngine {
                         ev_bytes = ev_bytes.saturating_add(wire_len);
                     }
                 }
-                for ch in required_chunks {
+                for ch in required_chunks.iter().chain(turn_blob_chunks.iter()) {
                     if seen_chunks.insert(ch.clone()) {
                         if db.has_remote_object(remote_name, "chunk", ch.as_str())? {
                             chunks_skipped_cached += 1;
@@ -411,12 +446,15 @@ impl ModeASyncEngine {
 
             let detailed_ack = self
                 .catalog
-                .push_events_detailed(PushBatch {
-                    writer_device_id: opts.writer_device_id.clone(),
-                    events: wave.events,
-                    packs: packs_to_upload,
-                    chunks: chunks_to_upload,
-                })
+                .push_events_detailed_with_packfiles(
+                    PushBatch {
+                        writer_device_id: opts.writer_device_id.clone(),
+                        events: wave.events,
+                        packs: packs_to_upload,
+                        chunks: chunks_to_upload,
+                    },
+                    opts.use_packfiles,
+                )
                 .await?;
 
             emit_progress(PushProgress {
@@ -436,34 +474,51 @@ impl ModeASyncEngine {
             let now_iso = Utc::now().to_rfc3339();
             let wal_cursor = (!detailed_ack.ack.cursor_value.is_empty())
                 .then(|| detailed_ack.ack.cursor_value.clone());
+            let mut recorded_pack_locs: HashSet<(String, String)> =
+                HashSet::with_capacity(detailed_ack.uploaded_locations.len());
 
             db.with_immediate_tx(|tx| {
+                for loc in &detailed_ack.uploaded_locations {
+                    let norm_kind = normalize_loc_kind(&loc.object_kind).to_string();
+                    let mut normalized_loc = loc.clone();
+                    normalized_loc.object_kind = norm_kind.clone();
+                    recorded_pack_locs.insert((norm_kind, loc.object_hash.clone()));
+                    tx.upsert_remote_object(&RemoteObjectRecord::from_pack_loc(
+                        remote_name,
+                        &normalized_loc,
+                        &now_iso,
+                    ))?;
+                }
                 for (hash, wire_len) in &uploaded_pack_meta {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: remote_name.to_string(),
-                        object_kind: "pack".to_string(),
-                        object_hash: hash.clone(),
-                        wire_bytes: *wire_len,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    if !recorded_pack_locs.contains(&("pack".to_string(), hash.clone())) {
+                        tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                            remote_name,
+                            "pack",
+                            hash.clone(),
+                            *wire_len,
+                            now_iso.clone(),
+                        ))?;
+                    }
                 }
                 for (hash, wire_len) in &uploaded_chunk_meta {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: remote_name.to_string(),
-                        object_kind: "chunk".to_string(),
-                        object_hash: hash.clone(),
-                        wire_bytes: *wire_len,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    if !recorded_pack_locs.contains(&("chunk".to_string(), hash.clone())) {
+                        tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                            remote_name,
+                            "chunk",
+                            hash.clone(),
+                            *wire_len,
+                            now_iso.clone(),
+                        ))?;
+                    }
                 }
                 if let Some(ref wal_name) = wal_cursor {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: remote_name.to_string(),
-                        object_kind: "wal".to_string(),
-                        object_hash: wal_name.clone(),
-                        wire_bytes: 0,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                        remote_name,
+                        "wal",
+                        wal_name.clone(),
+                        0,
+                        now_iso.clone(),
+                    ))?;
 
                     // Advance our own writer cursor so we don't re-pull our own WAL on next pull.
                     let prev =
@@ -542,61 +597,286 @@ impl ModeASyncEngine {
             ..PullReport::default()
         };
 
-        // 1. Collect all referenced packs and chunks from pulled HeadAdvance events
+        // 0. Index all discovered `PackObjectLoc`s (both `Text` AND unhydrated `Mirror`)
+        let mut pulled_loc_map: HashMap<(String, String), PackObjectLoc> =
+            HashMap::with_capacity(pulled.object_locations.len());
+        let mut normalized_pulled_locs: Vec<PackObjectLoc> =
+            Vec::with_capacity(pulled.object_locations.len());
+        for mut loc in pulled.object_locations {
+            let norm_kind = normalize_loc_kind(&loc.object_kind).to_string();
+            loc.object_kind = norm_kind.clone();
+            pulled_loc_map.insert((norm_kind, loc.object_hash.clone()), loc.clone());
+            normalized_pulled_locs.push(loc);
+        }
+
+        // 1. Collect all referenced packs, disaggregated TurnBlob chunks, and mirror chunks
         let mut all_packs: BTreeSet<ContentHash> = BTreeSet::new();
+        let mut all_turn_blob_chunks: BTreeSet<ContentHash> = BTreeSet::new();
         let mut all_chunks: BTreeSet<ContentHash> = BTreeSet::new();
         for item in &pulled.events {
             if let HwalEventPayload::HeadAdvance {
                 pack_hash,
                 required_chunks,
+                turn_blob_chunks,
                 ..
             } = &item.event.payload
             {
                 all_packs.insert(pack_hash.clone());
+                all_turn_blob_chunks.extend(turn_blob_chunks.iter().cloned());
                 all_chunks.extend(required_chunks.iter().cloned());
+                all_chunks.extend(turn_blob_chunks.iter().cloned());
             }
         }
 
-        // 2. Always fetch missing text Turn `.hpack`s concurrently (enables instant FTS5 search!)
+        let now_iso = Utc::now().to_rfc3339();
+        let mut downloaded_pack_records: Vec<(String, u64)> = Vec::new();
+        let mut downloaded_chunk_records: Vec<(ContentHash, u64, u64)> = Vec::new();
+        let mut fetched_text_packfiles: HashSet<String> = HashSet::new();
+
+        // 2. Always fetch missing `.hpack` packs AND disaggregated `turn_blob_chunks` so
+        //    `apply_hwal_segment_with_cas` immediately rehydrates `<<HUMA_BLOB:...>>` and indexes
+        //    full FTS5 text on new devices (zero Mirror `.hpak` reads in OnDemand mode!).
         let missing_packs: Vec<String> = all_packs
             .iter()
             .filter(|h| !cas.has_pack(h.as_str()))
             .map(ToString::to_string)
             .collect();
+        let missing_turn_blobs: Vec<String> = all_turn_blob_chunks
+            .iter()
+            .filter(|h| !cas.has_chunk(h.as_str()))
+            .map(ToString::to_string)
+            .collect();
 
-        let fetched_packs: Vec<(String, Vec<u8>)> = stream::iter(missing_packs)
-            .map(|pack_hash| async move {
-                let wire = self.catalog.fetch_pack(&pack_hash).await?;
-                Ok::<(String, Vec<u8>), StorageError>((pack_hash, wire))
-            })
-            .buffer_unordered(self.catalog.concurrency())
-            .try_collect()
-            .await?;
+        let mut text_packfiles_needed: BTreeSet<String> = BTreeSet::new();
+        let mut loose_packs: Vec<String> = Vec::new();
+        let mut loose_turn_blobs: Vec<String> = Vec::new();
+        let mut mirror_turn_blobs: Vec<PackObjectLoc> = Vec::new();
 
-        let now_iso = Utc::now().to_rfc3339();
-        let mut downloaded_pack_records: Vec<(String, u64)> = Vec::with_capacity(fetched_packs.len());
-        for (pack_hash, wire) in fetched_packs {
-            let receipt = cas.put_pack_wire(&pack_hash, &wire)?;
-            downloaded_pack_records.push((pack_hash, receipt.wire_bytes));
-            report.packs_downloaded += 1;
+        for pack_hash in &missing_packs {
+            match resolve_pack_loc(db, remote_name, &pulled_loc_map, "pack", pack_hash)? {
+                Some(loc) if loc.pack_class == PackClass::Text => {
+                    text_packfiles_needed.insert(loc.packfile_key);
+                }
+                _ => loose_packs.push(pack_hash.clone()),
+            }
+        }
+        for chunk_hash in &missing_turn_blobs {
+            match resolve_pack_loc(db, remote_name, &pulled_loc_map, "chunk", chunk_hash)? {
+                Some(loc) if loc.pack_class == PackClass::Text => {
+                    text_packfiles_needed.insert(loc.packfile_key);
+                }
+                Some(loc) if loc.pack_class == PackClass::Mirror => {
+                    mirror_turn_blobs.push(loc);
+                }
+                _ => loose_turn_blobs.push(chunk_hash.clone()),
+            }
         }
 
-        // 3. In Eager mode, immediately download all missing chunks; in OnDemand mode (default,
-        // ADR-6), download ZERO mirror chunks so `local_chunks.cached_locally = 0` and
-        // `session_heads.native_mirror_hydrated = 0`!
-        let mut downloaded_chunk_records: Vec<(ContentHash, u64, u64)> = Vec::new();
+        if !text_packfiles_needed.is_empty() {
+            let keys: Vec<String> = text_packfiles_needed.into_iter().collect();
+            let unpacked_batches: Vec<(String, Vec<PackfileEntryOutput>)> = stream::iter(keys)
+                .map(|pf_key| async move {
+                    let entries = self.catalog.fetch_text_packfile(&pf_key).await?;
+                    Ok::<(String, Vec<PackfileEntryOutput>), StorageError>((pf_key, entries))
+                })
+                .buffer_unordered(self.catalog.concurrency())
+                .try_collect()
+                .await?;
+
+            for (pf_key, entries) in unpacked_batches {
+                fetched_text_packfiles.insert(pf_key);
+                for entry in entries {
+                    match entry.kind {
+                        PackObjectKind::Pack => {
+                            if !cas.has_pack(&entry.hash) {
+                                let receipt = cas.put_pack_wire(&entry.hash, &entry.bytes)?;
+                                downloaded_pack_records.push((entry.hash, receipt.wire_bytes));
+                                report.packs_downloaded += 1;
+                            }
+                        }
+                        PackObjectKind::TurnBlob | PackObjectKind::Chunk => {
+                            if !cas.has_chunk(&entry.hash) {
+                                let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                                downloaded_chunk_records.push((
+                                    rec.chunk_hash,
+                                    rec.raw_bytes,
+                                    rec.wire_bytes,
+                                ));
+                                report.chunks_downloaded += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Legacy loose fallback for any `.hpack` or `TurnBlob` not delivered via `Text` `.hpak`
+        for pack_hash in &missing_packs {
+            if !cas.has_pack(pack_hash) && !loose_packs.contains(pack_hash) {
+                loose_packs.push(pack_hash.clone());
+            }
+        }
+        for chunk_hash in &missing_turn_blobs {
+            if !cas.has_chunk(chunk_hash)
+                && !loose_turn_blobs.contains(chunk_hash)
+                && !mirror_turn_blobs.iter().any(|l| &l.object_hash == chunk_hash)
+            {
+                loose_turn_blobs.push(chunk_hash.clone());
+            }
+        }
+
+        if !loose_packs.is_empty() {
+            let fetched_packs: Vec<(String, Vec<u8>)> = stream::iter(loose_packs)
+                .map(|pack_hash| async move {
+                    let wire = self.catalog.fetch_pack(&pack_hash).await?;
+                    Ok::<(String, Vec<u8>), StorageError>((pack_hash, wire))
+                })
+                .buffer_unordered(self.catalog.concurrency())
+                .try_collect()
+                .await?;
+
+            for (pack_hash, wire) in fetched_packs {
+                let receipt = cas.put_pack_wire(&pack_hash, &wire)?;
+                downloaded_pack_records.push((pack_hash, receipt.wire_bytes));
+                report.packs_downloaded += 1;
+            }
+        }
+
+        if !loose_turn_blobs.is_empty() {
+            let fetched = self.catalog.fetch_chunks(&loose_turn_blobs).await?;
+            for (chunk_hash, wire) in fetched {
+                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                downloaded_chunk_records.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                report.chunks_downloaded += 1;
+            }
+        }
+
+        if !mirror_turn_blobs.is_empty() {
+            let fetched: Vec<(String, Vec<u8>)> = stream::iter(mirror_turn_blobs)
+                .map(|loc| async move {
+                    let wire = self
+                        .catalog
+                        .fetch_mirror_chunk_range(
+                            &loc.packfile_key,
+                            loc.offset,
+                            loc.length,
+                            &loc.object_hash,
+                        )
+                        .await?;
+                    Ok::<(String, Vec<u8>), StorageError>((loc.object_hash, wire))
+                })
+                .buffer_unordered(self.catalog.concurrency())
+                .try_collect()
+                .await?;
+            for (chunk_hash, wire) in fetched {
+                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                downloaded_chunk_records.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                report.chunks_downloaded += 1;
+            }
+        }
+
+        // 3. In Eager mode, immediately download all remaining missing chunks (grouped by Mirror
+        //    `.hpak` or falling back to legacy loose chunks). In OnDemand mode (default, ADR-6),
+        //    perform ZERO downloads of Mirror `.hpak` files!
         if hydration_mode == HydrationMode::Eager {
             let missing_chunks: Vec<String> = all_chunks
                 .iter()
                 .filter(|h| !cas.has_chunk(h.as_str()))
                 .map(ToString::to_string)
                 .collect();
+
             if !missing_chunks.is_empty() {
-                let fetched_chunks = self.catalog.fetch_chunks(&missing_chunks).await?;
-                for (chunk_hash, wire) in fetched_chunks {
-                    let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
-                    downloaded_chunk_records.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
-                    report.chunks_downloaded += 1;
+                let mut eager_text_packfiles: BTreeSet<String> = BTreeSet::new();
+                let mut eager_mirror_groups: BTreeMap<String, Vec<PackObjectLoc>> = BTreeMap::new();
+                let mut eager_loose_chunks: Vec<String> = Vec::new();
+
+                for chunk_hash in &missing_chunks {
+                    match resolve_pack_loc(db, remote_name, &pulled_loc_map, "chunk", chunk_hash)? {
+                        Some(loc) if loc.pack_class == PackClass::Text => {
+                            if !fetched_text_packfiles.contains(&loc.packfile_key) {
+                                eager_text_packfiles.insert(loc.packfile_key);
+                            }
+                        }
+                        Some(loc) => {
+                            eager_mirror_groups
+                                .entry(loc.packfile_key.clone())
+                                .or_default()
+                                .push(loc);
+                        }
+                        None => eager_loose_chunks.push(chunk_hash.clone()),
+                    }
+                }
+
+                if !eager_text_packfiles.is_empty() {
+                    let keys: Vec<String> = eager_text_packfiles.into_iter().collect();
+                    let unpacked: Vec<Vec<PackfileEntryOutput>> = stream::iter(keys)
+                        .map(|pf_key| async move { self.catalog.fetch_text_packfile(&pf_key).await })
+                        .buffer_unordered(self.catalog.concurrency())
+                        .try_collect()
+                        .await?;
+                    for entries in unpacked {
+                        for entry in entries {
+                            if matches!(
+                                entry.kind,
+                                PackObjectKind::Chunk | PackObjectKind::TurnBlob
+                            ) && !cas.has_chunk(&entry.hash)
+                            {
+                                let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                                downloaded_chunk_records.push((
+                                    rec.chunk_hash,
+                                    rec.raw_bytes,
+                                    rec.wire_bytes,
+                                ));
+                                report.chunks_downloaded += 1;
+                            }
+                        }
+                    }
+                }
+
+                if !eager_mirror_groups.is_empty() {
+                    let mirror_batches: Vec<Vec<(String, Vec<u8>)>> =
+                        stream::iter(eager_mirror_groups)
+                            .map(|(pf_key, locs)| async move {
+                                self.catalog
+                                    .fetch_mirror_packfile_chunks(&pf_key, &locs)
+                                    .await
+                            })
+                            .buffer_unordered(self.catalog.concurrency())
+                            .try_collect()
+                            .await?;
+
+                    for batch in mirror_batches {
+                        for (chunk_hash, wire) in batch {
+                            if !cas.has_chunk(&chunk_hash) {
+                                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                                downloaded_chunk_records.push((
+                                    rec.chunk_hash,
+                                    rec.raw_bytes,
+                                    rec.wire_bytes,
+                                ));
+                                report.chunks_downloaded += 1;
+                            }
+                        }
+                    }
+                }
+
+                for chunk_hash in &missing_chunks {
+                    if !cas.has_chunk(chunk_hash) && !eager_loose_chunks.contains(chunk_hash) {
+                        eager_loose_chunks.push(chunk_hash.clone());
+                    }
+                }
+
+                if !eager_loose_chunks.is_empty() {
+                    let fetched_chunks = self.catalog.fetch_chunks(&eager_loose_chunks).await?;
+                    for (chunk_hash, wire) in fetched_chunks {
+                        let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                        downloaded_chunk_records.push((
+                            rec.chunk_hash,
+                            rec.raw_bytes,
+                            rec.wire_bytes,
+                        ));
+                        report.chunks_downloaded += 1;
+                    }
                 }
             }
         }
@@ -614,8 +894,19 @@ impl ModeASyncEngine {
             }
         }
 
-        // 5. Persist Eager chunk metadata, remote_objects cache, and updated sync_cursors atomically
+        // 5. Persist downloaded chunk metadata, ALL discovered PackObjectLocs (both Text AND
+        //    unhydrated Mirror!), remote_objects cache, and updated sync_cursors atomically.
         db.with_immediate_tx(|tx| {
+            // Persist discovered packfile locators first so even unhydrated Mirror chunks have
+            // exact `(packfile_key, offset, length, pack_class)` ready for Range hydration.
+            for loc in &normalized_pulled_locs {
+                tx.upsert_remote_object(&RemoteObjectRecord::from_pack_loc(
+                    remote_name,
+                    loc,
+                    &now_iso,
+                ))?;
+            }
+
             for (chunk_hash, raw_bytes, wire_bytes) in &downloaded_chunk_records {
                 tx.upsert_local_chunk(&LocalChunkRecord {
                     chunk_hash: chunk_hash.clone(),
@@ -625,45 +916,45 @@ impl ModeASyncEngine {
                     last_accessed_at: now_iso.clone(),
                     created_at: now_iso.clone(),
                 })?;
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: remote_name.to_string(),
-                    object_kind: "chunk".to_string(),
-                    object_hash: chunk_hash.to_string(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    remote_name,
+                    "chunk",
+                    chunk_hash.to_string(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
 
             // Record ALL known remote packs & chunks so we never re-upload objects fetched/seen from remote
             for (pack_hash, wire_bytes) in &downloaded_pack_records {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: remote_name.to_string(),
-                    object_kind: "pack".to_string(),
-                    object_hash: pack_hash.clone(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    remote_name,
+                    "pack",
+                    pack_hash.clone(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
             for pack_hash in &all_packs {
                 if !tx.has_remote_object(remote_name, "pack", pack_hash.as_str())? {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: remote_name.to_string(),
-                        object_kind: "pack".to_string(),
-                        object_hash: pack_hash.to_string(),
-                        wire_bytes: 0,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                        remote_name,
+                        "pack",
+                        pack_hash.to_string(),
+                        0,
+                        now_iso.clone(),
+                    ))?;
                 }
             }
             for chunk_hash in &all_chunks {
                 if !tx.has_remote_object(remote_name, "chunk", chunk_hash.as_str())? {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: remote_name.to_string(),
-                        object_kind: "chunk".to_string(),
-                        object_hash: chunk_hash.to_string(),
-                        wire_bytes: 0,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                        remote_name,
+                        "chunk",
+                        chunk_hash.to_string(),
+                        0,
+                        now_iso.clone(),
+                    ))?;
                 }
             }
 
@@ -701,9 +992,24 @@ impl ModeASyncEngine {
         Ok(report)
     }
 
+    /// Convenience alias for [`ModeASyncEngine::hydrate_head_on_demand`].
+    pub async fn hydrate_head(
+        &self,
+        db: &V2Database,
+        cas: &LocalCasStore,
+        remote_name: &str,
+        session_id: SessionId,
+        head_id: &HeadId,
+    ) -> StorageResult<HydrateHeadReport> {
+        self.hydrate_head_on_demand(db, cas, remote_name, session_id, head_id)
+            .await
+    }
+
     /// Lazily fetches ONLY the missing chunks required by `(session_id, head_id)`'s latest
-    /// snapshot, verifies SHA-256 integrity, persists them to `LocalCasStore`, and marks
-    /// `local_chunks.cached_locally = 1` and `session_heads.native_mirror_hydrated = 1`.
+    /// snapshot — using zero-read-amplification `ObjectStore::get_range` for `Mirror` packfiles,
+    /// single-GET cached unpack for `Text` packfiles, and seamless legacy fallback for loose
+    /// `v2/objects/chunks/` blobs — verifies SHA-256 integrity, persists them to `LocalCasStore`,
+    /// and marks `local_chunks.cached_locally = 1` and `session_heads.native_mirror_hydrated = 1`.
     pub async fn hydrate_head_on_demand(
         &self,
         db: &V2Database,
@@ -748,24 +1054,110 @@ impl ModeASyncEngine {
             }
         }
 
-        let mut missing = Vec::new();
+        let mut missing: Vec<ContentHash> = Vec::new();
         let mut chunks_already_local = 0usize;
         for ch in &all_chunk_hashes {
             if cas.has_chunk(ch.as_str()) {
                 chunks_already_local += 1;
             } else {
-                missing.push(ch.to_string());
+                missing.push(ch.clone());
             }
         }
 
         let mut bytes_fetched = 0u64;
         let mut persisted_chunks: Vec<(ContentHash, u64, u64)> = Vec::new();
         if !missing.is_empty() {
-            let fetched = self.catalog.fetch_chunks(&missing).await?;
-            for (chunk_hash_str, wire_bytes) in fetched {
-                let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
-                bytes_fetched += rec.wire_bytes;
-                persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+            let mut text_packfile_targets: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+            let mut mirror_range_targets: Vec<(String, u64, u32, String)> = Vec::new();
+            let mut loose_targets: Vec<String> = Vec::new();
+
+            for ch in &missing {
+                let hash_str = ch.to_string();
+                let loc = db.get_remote_object(remote_name, "chunk", &hash_str)?;
+                if let Some(rec) = loc {
+                    if let (Some(key), Some(off), Some(len)) =
+                        (rec.packfile_key, rec.pack_offset, rec.pack_length)
+                    {
+                        if rec.pack_class == Some(PackClass::Text) {
+                            text_packfile_targets
+                                .entry(key)
+                                .or_default()
+                                .insert(hash_str);
+                        } else {
+                            mirror_range_targets.push((key, off, len, hash_str));
+                        }
+                        continue;
+                    }
+                }
+                loose_targets.push(hash_str);
+            }
+
+            // 1. Fetch each distinct `Text` `.hpak` ONCE per call (cached in memory for all
+            //    requested chunks inside that packfile).
+            if !text_packfile_targets.is_empty() {
+                let pf_keys: Vec<String> = text_packfile_targets.keys().cloned().collect();
+                let unpacked: Vec<(String, Vec<PackfileEntryOutput>)> = stream::iter(pf_keys)
+                    .map(|pf_key| async move {
+                        let entries = self.catalog.fetch_text_packfile(&pf_key).await?;
+                        Ok::<(String, Vec<PackfileEntryOutput>), StorageError>((pf_key, entries))
+                    })
+                    .buffer_unordered(self.catalog.concurrency())
+                    .try_collect()
+                    .await?;
+
+                for (pf_key, entries) in unpacked {
+                    let wanted = text_packfile_targets
+                        .get(&pf_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    for entry in entries {
+                        if matches!(entry.kind, PackObjectKind::Chunk | PackObjectKind::TurnBlob)
+                            && wanted.contains(&entry.hash)
+                            && !cas.has_chunk(&entry.hash)
+                        {
+                            let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                            bytes_fetched += rec.wire_bytes;
+                            persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                        }
+                    }
+                }
+            }
+
+            // 2. Fetch `Mirror` packfile chunks via true `ObjectStore::get_range` (ZERO full-pack download!).
+            if !mirror_range_targets.is_empty() {
+                let fetched_ranges: Vec<(String, Vec<u8>)> = stream::iter(mirror_range_targets)
+                    .map(|(pf_key, off, len, hash_str)| async move {
+                        let wire = self
+                            .catalog
+                            .fetch_mirror_chunk_range(&pf_key, off, len, &hash_str)
+                            .await?;
+                        Ok::<(String, Vec<u8>), StorageError>((hash_str, wire))
+                    })
+                    .buffer_unordered(self.catalog.concurrency())
+                    .try_collect()
+                    .await?;
+
+                for (chunk_hash_str, wire_bytes) in fetched_ranges {
+                    let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
+                    bytes_fetched += rec.wire_bytes;
+                    persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                }
+            }
+
+            // 3. Seamless fallback for legacy loose `v2/objects/chunks/` blobs
+            for ch in &missing {
+                let hs = ch.to_string();
+                if !cas.has_chunk(&hs) && !loose_targets.contains(&hs) {
+                    loose_targets.push(hs);
+                }
+            }
+            if !loose_targets.is_empty() {
+                let fetched = self.catalog.fetch_chunks(&loose_targets).await?;
+                for (chunk_hash_str, wire_bytes) in fetched {
+                    let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
+                    bytes_fetched += rec.wire_bytes;
+                    persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                }
             }
         }
 
@@ -797,13 +1189,13 @@ impl ModeASyncEngine {
                     last_accessed_at: now_iso.clone(),
                     created_at: now_iso.clone(),
                 })?;
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: remote_name.to_string(),
-                    object_kind: "chunk".to_string(),
-                    object_hash: chunk_hash.to_string(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    remote_name,
+                    "chunk",
+                    chunk_hash.to_string(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
             tx.upsert_head(&head)?;
             Ok(())
@@ -835,6 +1227,37 @@ impl ModeASyncEngine {
         let push = self.push_pending(db, cas, remote_name, push_opts).await?;
         Ok(BidirectionalSyncReport { pull, push })
     }
+}
+
+fn resolve_pack_loc(
+    db: &V2Database,
+    remote_name: &str,
+    pulled_loc_map: &HashMap<(String, String), PackObjectLoc>,
+    object_kind: &str,
+    object_hash: &str,
+) -> StorageResult<Option<PackObjectLoc>> {
+    if let Some(loc) = pulled_loc_map.get(&(object_kind.to_string(), object_hash.to_string())) {
+        return Ok(Some(loc.clone()));
+    }
+    if let Some(rec) = db.get_remote_object(remote_name, object_kind, object_hash)? {
+        if let (Some(packfile_key), Some(offset), Some(length), Some(pack_class)) = (
+            rec.packfile_key,
+            rec.pack_offset,
+            rec.pack_length,
+            rec.pack_class,
+        ) {
+            return Ok(Some(PackObjectLoc {
+                object_kind: object_kind.to_string(),
+                object_hash: object_hash.to_string(),
+                packfile_key,
+                offset,
+                length,
+                pack_class,
+                wire_bytes: rec.wire_bytes,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn load_cursor_set(db: &V2Database, remote_name: &str) -> StorageResult<SyncCursorSet> {

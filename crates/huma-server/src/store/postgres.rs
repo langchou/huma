@@ -913,6 +913,7 @@ impl CatalogStore for PostgresCatalogStore {
                     tip_turn_hash,
                     pack_hash,
                     required_chunks,
+                    turn_blob_chunks: _,
                     forked_from,
                 } => {
                     let sid_str = session_id.to_string();
@@ -2086,6 +2087,7 @@ mod tests {
                         tip_turn_hash: Some(ContentHash::from_bytes(sha256_bytes(b"pg-turn"))),
                         pack_hash: ContentHash::from_bytes(sha256_bytes(b"pg-pack")),
                         required_chunks: vec![ContentHash::from_bytes(sha256_bytes(b"pg-chk"))],
+                        turn_blob_chunks: Vec::new(),
                         forked_from: None,
                     },
                 }],

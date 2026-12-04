@@ -141,6 +141,7 @@ fn make_head_advance_event(
             tip_turn_hash: Some(turn),
             pack_hash: pack,
             required_chunks: vec![chunk],
+            turn_blob_chunks: Vec::new(),
             forked_from: None,
         },
     }

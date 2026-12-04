@@ -402,6 +402,15 @@ impl ObjectStore for FaultyWaveStore {
         self.inner.get(key).await
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        self.inner.get_range(key, offset, length).await
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {
         self.inner.put(key, bytes, opts).await
     }
@@ -629,8 +638,18 @@ async fn mode_a_wave_checkpointing_resumes_after_wave2_failure_with_zero_redunda
         "Waves 2 & 3 outbox events must remain pending"
     );
 
-    let wave1_pack_key = layout::pack_key(wave1_pack);
-    let wave1_chunk_key = layout::chunk_key(wave1_chunk);
+    let wave1_pack_key = db1
+        .get_remote_object("origin", "pack", wave1_pack.as_str())
+        .unwrap()
+        .unwrap()
+        .packfile_key
+        .unwrap_or_else(|| layout::pack_key(wave1_pack));
+    let wave1_chunk_key = db1
+        .get_remote_object("origin", "chunk", wave1_chunk.as_str())
+        .unwrap()
+        .unwrap()
+        .packfile_key
+        .unwrap_or_else(|| layout::chunk_key(wave1_chunk));
     assert_eq!(inner.put_count_for_key(&wave1_pack_key), 1);
     assert_eq!(inner.put_count_for_key(&wave1_chunk_key), 1);
 

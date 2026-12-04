@@ -6,8 +6,8 @@
 //! - Live `storage_quota()` via `GET /drive/v3/about?fields=storageQuota(...)` (15 GiB, 30 TB, unlimited Workspace)
 
 use crate::stores::{
-    build_http_client, compute_retry_delay, is_transient_status, normalize_object_key,
-    normalize_prefix, sanitize_error_snippet,
+    build_http_client, compute_retry_delay, format_http_range_header, is_transient_status,
+    normalize_object_key, normalize_prefix, sanitize_error_snippet, slice_range_bytes,
 };
 use crate::url::GdriveSpace;
 use crate::{
@@ -1221,6 +1221,80 @@ impl ObjectStore for GoogleDriveObjectStore {
             content_type,
             last_modified: target.modified_time,
         }))
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let (dir_segments, file_name) = split_object_key(key)?;
+        let Some(parent_id) = self.resolve_folder_path(&dir_segments, false).await? else {
+            return Ok(None);
+        };
+        let files = self
+            .find_files_in_folder(&parent_id, &file_name, false)
+            .await?;
+        let Some(target) = files.into_iter().next() else {
+            return Ok(None);
+        };
+
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        let range_val = format_http_range_header(offset, length)?;
+        let url = format!("{}/files/{}?alt=media", self.api_base_url, target.id);
+        let res = self
+            .drive_send(|client, token| {
+                client
+                    .get(&url)
+                    .bearer_auth(token)
+                    .header(reqwest::header::RANGE, &range_val)
+            })
+            .await?;
+        let status = res.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let body = res.text().await.unwrap_or_default();
+            return Err(StorageError::Auth(format!(
+                "Google Drive GET range '{key}' denied (HTTP {}): {}",
+                status.as_u16(),
+                sanitize_error_snippet(&body)
+            )));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let body = res.text().await.unwrap_or_default();
+            return Err(StorageError::QuotaOrRateLimit(format!(
+                "Google Drive GET range '{key}' rate limited (HTTP 429): {}",
+                sanitize_error_snippet(&body)
+            )));
+        }
+        if status == StatusCode::PARTIAL_CONTENT {
+            let bytes = res
+                .bytes()
+                .await
+                .map_err(|e| {
+                    StorageError::Transport(format!("failed reading Drive GET range body: {e}"))
+                })?
+                .to_vec();
+            return Ok(Some(bytes));
+        }
+        if status == StatusCode::OK {
+            let full_bytes = res.bytes().await.map_err(|e| {
+                StorageError::Transport(format!("failed reading Drive GET full body: {e}"))
+            })?;
+            return Ok(Some(slice_range_bytes(&full_bytes, offset, length)?));
+        }
+        let body = res.text().await.unwrap_or_default();
+        Err(StorageError::Transport(format!(
+            "Google Drive GET range '{key}' failed (HTTP {}): {}",
+            status.as_u16(),
+            sanitize_error_snippet(&body)
+        )))
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {

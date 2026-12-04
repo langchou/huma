@@ -2,8 +2,9 @@
 //! AWS S3, Cloudflare R2 (S3 API), Aliyun OSS, and MinIO over `reqwest`.
 
 use crate::stores::{
-    build_http_client, compute_retry_delay, is_transient_status, normalize_object_key,
-    normalize_prefix, sanitize_error_snippet, unescape_xml_entities,
+    build_http_client, compute_retry_delay, format_http_range_header, is_transient_status,
+    normalize_object_key, normalize_prefix, sanitize_error_snippet, slice_range_bytes,
+    unescape_xml_entities,
 };
 use crate::{
     ObjectMeta, ObjectPayload, ObjectStore, PutOptions, PutReceipt, RemoteKind, StorageError,
@@ -675,6 +676,74 @@ impl ObjectStore for S3ObjectStore {
             content_type,
             last_modified,
         }))
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let norm = normalize_object_key(key)?;
+        if length == 0 {
+            return if self.exists(&norm).await? {
+                Ok(Some(Vec::new()))
+            } else {
+                Ok(None)
+            };
+        }
+        let full = self.full_key(&norm)?;
+        let range_val = format_http_range_header(offset, length)?;
+        let mut extra_headers = BTreeMap::new();
+        extra_headers.insert("range".to_string(), range_val);
+
+        let res = self
+            .send_signed(Method::GET, Some(&full), &[], &extra_headers, b"")
+            .await?;
+        let status = res.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let body = res.text().await.unwrap_or_default();
+            return Err(StorageError::Auth(format!(
+                "S3 GET range '{norm}' denied (HTTP {}): {}",
+                status.as_u16(),
+                sanitize_error_snippet(&body)
+            )));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let body = res.text().await.unwrap_or_default();
+            return Err(StorageError::QuotaOrRateLimit(format!(
+                "S3 GET range '{norm}' rate limited (HTTP 429): {}",
+                sanitize_error_snippet(&body)
+            )));
+        }
+        if status == StatusCode::PARTIAL_CONTENT {
+            let bytes = res
+                .bytes()
+                .await
+                .map_err(|e| {
+                    StorageError::Transport(format!("failed reading S3 GET range body: {e}"))
+                })?
+                .to_vec();
+            return Ok(Some(bytes));
+        }
+        if status == StatusCode::OK {
+            let full_bytes = res
+                .bytes()
+                .await
+                .map_err(|e| {
+                    StorageError::Transport(format!("failed reading S3 GET full body: {e}"))
+                })?;
+            return Ok(Some(slice_range_bytes(&full_bytes, offset, length)?));
+        }
+        let body = res.text().await.unwrap_or_default();
+        Err(StorageError::Transport(format!(
+            "S3 GET range '{norm}' failed (HTTP {}): {}",
+            status.as_u16(),
+            sanitize_error_snippet(&body)
+        )))
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {

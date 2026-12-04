@@ -456,18 +456,25 @@ async fn long_task_fastcdc_cloud_wire_traffic_reduction_test() {
         "expected > 500 skipped cached chunks across 20 incremental appends, got {total_chunks_skipped_cached}"
     );
 
-    // Every single chunk object on remote MUST have been uploaded exactly ONCE (0 redundant uploads!)
-    let chunk_keys: Vec<String> = store
+    // Every single packfile object on remote MUST have been uploaded exactly ONCE (0 redundant uploads!)
+    let packfile_keys: Vec<String> = store
         .all_keys()
         .into_iter()
-        .filter(|k| k.starts_with(layout::CHUNKS_PREFIX))
+        .filter(|k| k.starts_with(layout::PACKFILES_PREFIX))
         .collect();
-    assert!(!chunk_keys.is_empty());
-    for ck in &chunk_keys {
+    assert!(!packfile_keys.is_empty());
+    assert!(
+        store
+            .all_keys()
+            .into_iter()
+            .all(|k| !k.starts_with(layout::CHUNKS_PREFIX)),
+        "default Plan C packfiles mode must emit zero loose v2/objects/chunks/ files"
+    );
+    for pk in &packfile_keys {
         assert_eq!(
-            store.put_count_for_key(ck),
+            store.put_count_for_key(pk),
             1,
-            "redundant upload detected for chunk key {ck}"
+            "redundant upload detected for packfile key {pk}"
         );
     }
 
@@ -740,20 +747,47 @@ async fn humaenc2_encrypted_vault_wrong_key_and_plaintext_leak_prevention() {
         .await
         .unwrap();
 
-    // Verify EVERY .hpack, .hchk, .hwal stored on remote is HUMAENC2 ciphertext & leaks zero plaintext!
+    // Verify EVERY .hpack, .hchk, .hwal, and .hpak stored on remote is HUMAENC2 ciphertext & leaks zero plaintext!
     for key in store.all_keys() {
-        if key.ends_with(".hpack") || key.ends_with(".hchk") || key.ends_with(".hwal") {
+        if key.ends_with(".hpack")
+            || key.ends_with(".hchk")
+            || key.ends_with(".hwal")
+            || key.ends_with(".hpak")
+        {
             let payload = store.get(&key).await.unwrap().unwrap();
-            assert!(
-                has_humaenc2_magic(&payload.bytes),
-                "expected HUMAENC2 magic on encrypted object '{key}'"
-            );
+            if key.ends_with(".hpak") && key.contains("/mirror-") {
+                let idx = huma_core::packfile::decode_packfile_index(&payload.bytes).unwrap();
+                for span in idx.entries {
+                    let slice = huma_core::packfile::extract_mirror_entry_slice(
+                        &payload.bytes,
+                        span.offset,
+                        span.length,
+                    )
+                    .unwrap();
+                    assert!(
+                        has_humaenc2_magic(&slice),
+                        "expected HUMAENC2 magic on every encrypted Mirror entry in '{key}'"
+                    );
+                }
+            } else {
+                assert!(
+                    has_humaenc2_magic(&payload.bytes),
+                    "expected HUMAENC2 magic on encrypted object '{key}'"
+                );
+            }
             assert!(
                 !payload
                     .bytes
                     .windows(secret_phrase.len())
                     .any(|w| w == secret_phrase.as_bytes()),
                 "plaintext leaked in encrypted remote object '{key}'!"
+            );
+            assert!(
+                !payload
+                    .bytes
+                    .windows(b"ENCRYPTED_BINARY_MIRROR_CONTENT_XYZ".len())
+                    .any(|w| w == b"ENCRYPTED_BINARY_MIRROR_CONTENT_XYZ"),
+                "mirror plaintext leaked in encrypted remote object '{key}'!"
             );
         }
     }
@@ -932,8 +966,10 @@ async fn explicit_compact_and_seven_day_grace_period_gc_test() {
         ..Default::default()
     };
     let out1 = ingest_exported_session(&r1, &pc1.db, &pc1.cas, &pc1.clock, &dlp, &policy).unwrap();
+    let legacy_pc1 = PushOptions::new("pc-1").with_use_packfiles(false);
+    let legacy_pc2 = PushOptions::new("pc-2").with_use_packfiles(false);
     pc1.engine
-        .push_pending(&pc1.db, &pc1.cas, "origin", &PushOptions::new("pc-1"))
+        .push_pending(&pc1.db, &pc1.cas, "origin", &legacy_pc1)
         .await
         .unwrap();
 
@@ -945,7 +981,7 @@ async fn explicit_compact_and_seven_day_grace_period_gc_test() {
     ));
     ingest_exported_session(&r1, &pc1.db, &pc1.cas, &pc1.clock, &dlp, &policy).unwrap();
     pc1.engine
-        .push_pending(&pc1.db, &pc1.cas, "origin", &PushOptions::new("pc-1"))
+        .push_pending(&pc1.db, &pc1.cas, "origin", &legacy_pc1)
         .await
         .unwrap();
 
@@ -966,7 +1002,7 @@ async fn explicit_compact_and_seven_day_grace_period_gc_test() {
     };
     ingest_exported_session(&r2, &pc2.db, &pc2.cas, &pc2.clock, &dlp, &policy).unwrap();
     pc2.engine
-        .push_pending(&pc2.db, &pc2.cas, "origin", &PushOptions::new("pc-2"))
+        .push_pending(&pc2.db, &pc2.cas, "origin", &legacy_pc2)
         .await
         .unwrap();
 
@@ -1028,7 +1064,7 @@ async fn explicit_compact_and_seven_day_grace_period_gc_test() {
     ));
     ingest_exported_session(&r1, &pc1.db, &pc1.cas, &pc1.clock, &dlp, &policy).unwrap();
     pc1.engine
-        .push_pending(&pc1.db, &pc1.cas, "origin", &PushOptions::new("pc-1"))
+        .push_pending(&pc1.db, &pc1.cas, "origin", &legacy_pc1)
         .await
         .unwrap();
 
@@ -1476,6 +1512,14 @@ async fn failed_wal_put_followed_by_chunk_gc_reuploads_chunks_on_retry() {
         async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>> {
             self.inner.get(key).await
         }
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: u64,
+        ) -> StorageResult<Option<Vec<u8>>> {
+            self.inner.get_range(key, offset, length).await
+        }
         async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {
             if key.ends_with(".hwal") && self.fail_wal_put.load(Ordering::SeqCst) {
                 return Err(StorageError::Transport("injected .hwal PUT failure".to_string()));
@@ -1530,7 +1574,7 @@ async fn failed_wal_put_followed_by_chunk_gc_reuploads_chunks_on_retry() {
     };
     let out = ingest_exported_session(&req, &pc1.db, &pc1.cas, &pc1.clock, &dlp, &policy).unwrap();
 
-    // 1. First push uploads chunks/packs but FAILS on `.hwal` PUT!
+    // 1. First push uploads packfiles but FAILS on `.hwal` PUT!
     let err = pc1
         .engine
         .push_pending(&pc1.db, &pc1.cas, "origin", &PushOptions::new("pc-1"))
@@ -1538,19 +1582,19 @@ async fn failed_wal_put_followed_by_chunk_gc_reuploads_chunks_on_retry() {
         .unwrap_err();
     assert!(matches!(err, StorageError::Transport(_)));
 
-    // Verify chunks were uploaded as unreferenced orphans (0 .hwal written)
-    let orphan_chunks: Vec<String> = inner
+    // Verify packfiles were uploaded as unreferenced orphans (0 .hwal written)
+    let orphan_packfiles: Vec<String> = inner
         .all_keys()
         .into_iter()
-        .filter(|k| k.starts_with(layout::CHUNKS_PREFIX))
+        .filter(|k| k.starts_with(layout::PACKFILES_PREFIX))
         .collect();
-    assert!(!orphan_chunks.is_empty());
+    assert!(!orphan_packfiles.is_empty());
     assert!(inner.all_keys().into_iter().all(|k| !k.ends_with(".hwal")));
 
-    // 2. Simulate another device running GC after grace period -> deletes those orphan chunks!
+    // 2. Simulate another device running GC after grace period -> deletes those orphan packfiles!
     let ten_days_ago = (Utc::now() - ChronoDuration::days(10)).to_rfc3339();
-    for ck in &orphan_chunks {
-        assert!(inner.set_last_modified(ck, ten_days_ago.clone()));
+    for pk in &orphan_packfiles {
+        assert!(inner.set_last_modified(pk, ten_days_ago.clone()));
     }
     let gc_catalog = ModeACatalog::new(inner.clone());
     let gc = gc_catalog
@@ -1562,13 +1606,16 @@ async fn failed_wal_put_followed_by_chunk_gc_reuploads_chunks_on_retry() {
         })
         .await
         .unwrap();
-    assert_eq!(gc.chunks_deleted, orphan_chunks.len());
-    for ck in &orphan_chunks {
-        assert!(!inner.exists(ck).await.unwrap(), "orphan chunk {ck} should be deleted");
+    assert_eq!(gc.packfiles_deleted, orphan_packfiles.len());
+    for pk in &orphan_packfiles {
+        assert!(
+            !inner.exists(pk).await.unwrap(),
+            "orphan packfile {pk} should be deleted"
+        );
     }
 
     // 3. Re-enable WAL PUTs and retry on the SAME in-process `ModeACatalog`!
-    // Must re-upload the deleted chunks rather than skipping via stale `known_remote_keys`!
+    // Must re-upload the deleted packfiles rather than skipping via stale `known_remote_keys`!
     flaky.fail_wal_put.store(false, Ordering::SeqCst);
     let push_ok = pc1
         .engine
@@ -1576,12 +1623,16 @@ async fn failed_wal_put_followed_by_chunk_gc_reuploads_chunks_on_retry() {
         .await
         .unwrap();
     assert!(push_ok.events_pushed >= 1);
-    for ck in &orphan_chunks {
-        assert!(
-            inner.exists(ck).await.unwrap(),
-            "chunk {ck} MUST have been re-uploaded on retry after failed WAL PUT"
-        );
-    }
+    let reuploaded_packfiles: Vec<String> = inner
+        .all_keys()
+        .into_iter()
+        .filter(|k| k.starts_with(layout::PACKFILES_PREFIX))
+        .collect();
+    assert_eq!(
+        reuploaded_packfiles.len(),
+        orphan_packfiles.len(),
+        "packfiles MUST have been re-uploaded on retry after failed WAL PUT"
+    );
 
     // 4. PC 2 pulls eagerly and hydrates the artifact byte-for-byte with zero dangling refs!
     let pc2 = TestNode::new("pc-2", inner.clone(), VaultEncryptionConfig::Plaintext);
@@ -1620,6 +1671,14 @@ async fn gc_preserves_superseded_wals_with_missing_or_unparseable_last_modified(
         }
         async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>> {
             self.inner.get(key).await
+        }
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: u64,
+        ) -> StorageResult<Option<Vec<u8>>> {
+            self.inner.get_range(key, offset, length).await
         }
         async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {
             self.inner.put(key, bytes, opts).await

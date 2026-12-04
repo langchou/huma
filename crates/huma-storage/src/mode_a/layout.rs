@@ -5,6 +5,8 @@
 //! - `v2/vault.json`
 //! - `v2/objects/packs/<hash[0..2]>/<hash>.hpack`
 //! - `v2/objects/chunks/<hash[0..2]>/<hash>.hchk`
+//! - `v2/packfiles/<deviceId>/<class>-<hlc34>-<hash16>.hpak`
+//! - `v2/packfiles/l1/<class>-l1-<hlc34>-<hash16>.hpak`
 //! - `v2/writers/<deviceId>/wal/<hlc_max>-<uuid>.hwal`
 //! - `v2/writers/<deviceId>/cursor.json`
 //! - `v2/epochs/<epoch_seq:016x>-<hlc_max>-<sha8>.hepoch`
@@ -13,6 +15,7 @@ use crate::{StorageError, StorageResult};
 use huma_core::hlc::{Hlc, HLC_ENCODED_LEN};
 use huma_core::ids::ContentHash;
 use huma_core::model::{EncTier, HwalEvent, VaultKeyMeta};
+use huma_core::packfile::{PackClass, PackObjectLoc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -24,6 +27,7 @@ pub const HEPOCH_FORMAT_V1: &str = "HEPOCH1";
 pub const VAULT_MANIFEST_KEY: &str = "v2/vault.json";
 pub const PACKS_PREFIX: &str = "v2/objects/packs/";
 pub const CHUNKS_PREFIX: &str = "v2/objects/chunks/";
+pub const PACKFILES_PREFIX: &str = "v2/packfiles/";
 pub const WRITERS_PREFIX: &str = "v2/writers/";
 pub const EPOCHS_PREFIX: &str = "v2/epochs/";
 
@@ -70,6 +74,23 @@ pub struct EpochDocument {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub event_writers: BTreeMap<Uuid, String>,
     pub events: Vec<HwalEvent>,
+    /// Live `HPAK1` packfile object locators carried forward (and L0->L1 compacted) into this epoch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_locations: Vec<PackObjectLoc>,
+}
+
+/// Alias for [`EpochDocument`] matching Plan C terminology.
+pub type EpochSnapshot = EpochDocument;
+
+/// Parsed components of an `HPAK1` packfile key under `v2/packfiles/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPackfileKey {
+    pub writer_device_id: String,
+    pub filename: String,
+    pub pack_class: PackClass,
+    pub is_l1: bool,
+    pub hlc_max: Hlc,
+    pub hash16: String,
 }
 
 /// Parsed components of a writer WAL segment key `v2/writers/<deviceId>/wal/<hlc_max>-<uuid>.hwal`.
@@ -129,6 +150,86 @@ pub fn parse_chunk_key(key: &str) -> Option<ContentHash> {
     let hash_str = file.strip_suffix(".hchk")?;
     let hash = ContentHash::parse(hash_str).ok()?;
     (hash.prefix2() == prefix2).then_some(hash)
+}
+
+fn extract_hash16(hash_hex: &str) -> StorageResult<String> {
+    let trimmed = hash_hex.trim().to_ascii_lowercase();
+    if trimmed.len() < 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(StorageError::InvalidConfig(format!(
+            "invalid packfile hash_hex '{hash_hex}': expected at least 16 hex characters"
+        )));
+    }
+    Ok(trimmed[..16].to_string())
+}
+
+/// Builds an immutable writer-owned L0 `HPAK1` packfile key:
+/// `v2/packfiles/<writerDeviceId>/<class>-<hlc34>-<hash16>.hpak`.
+pub fn packfile_key(
+    writer_device_id: &str,
+    class: PackClass,
+    hlc_max: Hlc,
+    hash_hex: &str,
+) -> StorageResult<String> {
+    let dev = validate_writer_device_id(writer_device_id)?;
+    let hash16 = extract_hash16(hash_hex)?;
+    Ok(format!(
+        "{PACKFILES_PREFIX}{dev}/{}-{}-{hash16}.hpak",
+        class.as_str(),
+        hlc_max.encode()
+    ))
+}
+
+/// Builds an immutable LSM L1 compacted `HPAK1` packfile key:
+/// `v2/packfiles/l1/<class>-l1-<hlc34>-<hash16>.hpak`.
+pub fn l1_packfile_key(class: PackClass, hlc_max: Hlc, hash_hex: &str) -> StorageResult<String> {
+    let hash16 = extract_hash16(hash_hex)?;
+    Ok(format!(
+        "{PACKFILES_PREFIX}l1/{}-l1-{}-{hash16}.hpak",
+        class.as_str(),
+        hlc_max.encode()
+    ))
+}
+
+/// Parses an `HPAK1` packfile key (either writer L0 or compacted L1) under `v2/packfiles/`.
+pub fn parse_packfile_key(key: &str) -> Option<ParsedPackfileKey> {
+    let rest = key.strip_prefix(PACKFILES_PREFIX)?;
+    let (dev, filename) = rest.split_once('/')?;
+    if validate_writer_device_id(dev).is_err() || filename.contains('/') {
+        return None;
+    }
+    let stem = filename.strip_suffix(".hpak")?;
+    let (pack_class, is_l1, tail) = if let Some(t) = stem.strip_prefix("text-l1-") {
+        (PackClass::Text, true, t)
+    } else if let Some(t) = stem.strip_prefix("mirror-l1-") {
+        (PackClass::Mirror, true, t)
+    } else if let Some(t) = stem.strip_prefix("text-") {
+        (PackClass::Text, false, t)
+    } else if let Some(t) = stem.strip_prefix("mirror-") {
+        (PackClass::Mirror, false, t)
+    } else {
+        return None;
+    };
+
+    if tail.len() != HLC_ENCODED_LEN + 1 + 16 || tail.as_bytes()[HLC_ENCODED_LEN] != b'-' {
+        return None;
+    }
+    let hlc_str = &tail[..HLC_ENCODED_LEN];
+    let hash16 = &tail[HLC_ENCODED_LEN + 1..];
+    if !hash16
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let hlc_max = Hlc::from_str(hlc_str).ok()?;
+    Some(ParsedPackfileKey {
+        writer_device_id: dev.to_string(),
+        filename: filename.to_string(),
+        pack_class,
+        is_l1,
+        hlc_max,
+        hash16: hash16.to_string(),
+    })
 }
 
 pub fn writer_wal_prefix(device_id: &str) -> StorageResult<String> {
@@ -265,5 +366,24 @@ mod tests {
         assert_eq!(parsed_ep.epoch_seq, 42);
         assert_eq!(parsed_ep.hlc_max, hlc);
         assert_eq!(parsed_ep.sha8, "deadbeef");
+
+        let hash_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pf_text = packfile_key("mac-studio-4a1b", PackClass::Text, hlc, hash_hex).unwrap();
+        assert!(pf_text.starts_with("v2/packfiles/mac-studio-4a1b/text-"));
+        assert!(pf_text.ends_with(".hpak"));
+        let parsed_pf = parse_packfile_key(&pf_text).unwrap();
+        assert_eq!(parsed_pf.writer_device_id, "mac-studio-4a1b");
+        assert_eq!(parsed_pf.pack_class, PackClass::Text);
+        assert!(!parsed_pf.is_l1);
+        assert_eq!(parsed_pf.hlc_max, hlc);
+        assert_eq!(parsed_pf.hash16, "0123456789abcdef");
+
+        let pf_l1 = l1_packfile_key(PackClass::Text, hlc, hash_hex).unwrap();
+        assert!(pf_l1.starts_with("v2/packfiles/l1/text-l1-"));
+        let parsed_l1 = parse_packfile_key(&pf_l1).unwrap();
+        assert_eq!(parsed_l1.pack_class, PackClass::Text);
+        assert!(parsed_l1.is_l1);
+        assert_eq!(parsed_l1.hlc_max, hlc);
+        assert_eq!(parsed_l1.hash16, "0123456789abcdef");
     }
 }

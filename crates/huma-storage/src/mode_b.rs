@@ -2452,22 +2452,22 @@ impl ModeBSyncEngine {
 
         db.with_immediate_tx(|tx| {
             for (kind, hash, wire_bytes, _) in &upload_res.uploaded {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: self.remote_name.clone(),
-                    object_kind: kind.as_str().to_string(),
-                    object_hash: hash.to_string(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    self.remote_name.clone(),
+                    kind.as_str(),
+                    hash.to_string(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
             for (kind, hash, wire_bytes, _) in &upload_res.server_deduped {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: self.remote_name.clone(),
-                    object_kind: kind.as_str().to_string(),
-                    object_hash: hash.to_string(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    self.remote_name.clone(),
+                    kind.as_str(),
+                    hash.to_string(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
 
             // Advance `server_project` cursor ONLY when our commit is contiguous (`prev + 1 == seq`)
@@ -2661,45 +2661,45 @@ impl ModeBSyncEngine {
                     last_accessed_at: now_iso.clone(),
                     created_at: now_iso.clone(),
                 })?;
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: self.remote_name.clone(),
-                    object_kind: "chunk".to_string(),
-                    object_hash: chunk_hash.to_string(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    self.remote_name.clone(),
+                    "chunk",
+                    chunk_hash.to_string(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
 
             for (pack_hash, wire_bytes) in &downloaded_pack_records {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: self.remote_name.clone(),
-                    object_kind: "pack".to_string(),
-                    object_hash: pack_hash.clone(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    self.remote_name.clone(),
+                    "pack",
+                    pack_hash.clone(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
 
             for pack_hash in &all_packs {
                 if !tx.has_remote_object(&self.remote_name, "pack", pack_hash.as_str())? {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: self.remote_name.clone(),
-                        object_kind: "pack".to_string(),
-                        object_hash: pack_hash.to_string(),
-                        wire_bytes: 0,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                        self.remote_name.clone(),
+                        "pack",
+                        pack_hash.to_string(),
+                        0,
+                        now_iso.clone(),
+                    ))?;
                 }
             }
             for chunk_hash in &all_chunks {
                 if !tx.has_remote_object(&self.remote_name, "chunk", chunk_hash.as_str())? {
-                    tx.upsert_remote_object(&RemoteObjectRecord {
-                        remote_name: self.remote_name.clone(),
-                        object_kind: "chunk".to_string(),
-                        object_hash: chunk_hash.to_string(),
-                        wire_bytes: 0,
-                        synced_at: now_iso.clone(),
-                    })?;
+                    tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                        self.remote_name.clone(),
+                        "chunk",
+                        chunk_hash.to_string(),
+                        0,
+                        now_iso.clone(),
+                    ))?;
                 }
             }
 
@@ -2821,13 +2821,13 @@ impl ModeBSyncEngine {
                     last_accessed_at: now_iso.clone(),
                     created_at: now_iso.clone(),
                 })?;
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: self.remote_name.clone(),
-                    object_kind: "chunk".to_string(),
-                    object_hash: chunk_hash.to_string(),
-                    wire_bytes: *wire_bytes,
-                    synced_at: now_iso.clone(),
-                })?;
+                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                    self.remote_name.clone(),
+                    "chunk",
+                    chunk_hash.to_string(),
+                    *wire_bytes,
+                    now_iso.clone(),
+                ))?;
             }
             tx.upsert_head(&head)?;
             Ok(())

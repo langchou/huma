@@ -112,6 +112,50 @@ pub(crate) fn build_http_client() -> StorageResult<reqwest::Client> {
         .map_err(|e| StorageError::Transport(format!("failed to build HTTP client: {e}")))
 }
 
+/// Safely slices `[offset .. offset + length)` from `bytes`, clamping the upper bound to
+/// `bytes.len()` when `offset < bytes.len()` (matching HTTP `206 Partial Content` semantics).
+pub(crate) fn slice_range_bytes(
+    bytes: &[u8],
+    offset: u64,
+    length: u64,
+) -> StorageResult<Vec<u8>> {
+    let total = bytes.len() as u64;
+    if length == 0 {
+        if offset > total {
+            return Err(StorageError::Transport(format!(
+                "requested byte range offset {offset} exceeds object size {total}"
+            )));
+        }
+        return Ok(Vec::new());
+    }
+    if offset >= total {
+        return Err(StorageError::Transport(format!(
+            "requested byte range [{offset}..+{length}) out of bounds for object size {total}"
+        )));
+    }
+    let start = usize::try_from(offset).map_err(|_| {
+        StorageError::Transport(format!("range offset {offset} exceeds platform usize"))
+    })?;
+    let end_u64 = offset.saturating_add(length).min(total);
+    let end = usize::try_from(end_u64).map_err(|_| {
+        StorageError::Transport(format!("range end {end_u64} exceeds platform usize"))
+    })?;
+    Ok(bytes[start..end].to_vec())
+}
+
+/// Formats an inclusive HTTP `Range: bytes={offset}-{end}` header value for `length > 0`.
+pub(crate) fn format_http_range_header(offset: u64, length: u64) -> StorageResult<String> {
+    if length == 0 {
+        return Err(StorageError::InvalidConfig(
+            "HTTP Range header requires length > 0".to_string(),
+        ));
+    }
+    let end = offset.checked_add(length - 1).ok_or_else(|| {
+        StorageError::Transport("byte range offset + length overflow".to_string())
+    })?;
+    Ok(format!("bytes={offset}-{end}"))
+}
+
 /// Returns `true` for HTTP statuses eligible for transient exponential-backoff retry.
 pub(crate) fn is_transient_status(status: StatusCode) -> bool {
     matches!(

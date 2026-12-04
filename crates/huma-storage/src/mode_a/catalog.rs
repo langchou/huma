@@ -12,7 +12,7 @@
 use crate::mode_a::codec::VaultEncryptionConfig;
 use crate::mode_a::layout::{
     self, EpochDocument, ParsedEpochKey, ParsedWalKey, VaultManifest, WriterCursor, CHUNKS_PREFIX,
-    EPOCHS_PREFIX, HEPOCH_FORMAT_V1, VAULT_MANIFEST_KEY, WRITERS_PREFIX,
+    EPOCHS_PREFIX, HEPOCH_FORMAT_V1, PACKFILES_PREFIX, VAULT_MANIFEST_KEY, WRITERS_PREFIX,
 };
 use crate::{
     CompactOptions, CompactReport, GcOptions, GcReport, ObjectMeta, ObjectStore, PullBatch,
@@ -27,6 +27,11 @@ use huma_core::hash::{hash_chunk, sha256_hex};
 use huma_core::hlc::Hlc;
 use huma_core::ids::{ContentHash, HarnessId, ProjectId, SessionId};
 use huma_core::model::{HwalEvent, HwalEventPayload, HwalSegment, ProjectKind, TagOp};
+use huma_core::packfile::{
+    decode_text_packfile, encode_mirror_packfile, encode_text_packfile, extract_mirror_entry_slice,
+    PackClass, PackObjectKind, PackObjectLoc, PackfileEntryInput, PackfileEntryOutput,
+    HPAK1_DEFAULT_ZSTD_LEVEL,
+};
 use huma_core::wal::{deserialize_hwal_segment, serialize_hwal_segment};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -35,6 +40,12 @@ use uuid::Uuid;
 
 const DEFAULT_CONCURRENCY: usize = 8;
 const DEFAULT_WAL_ZSTD_LEVEL: i32 = 3;
+/// Small L0 `Text` `.hpak` threshold (`< 2 MiB`) eligible for LSM L0 → L1 consolidation on compact.
+const L0_TEXT_COMPACT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Minimum number of small L0 `Text` `.hpak` files required before triggering L0 → L1 merge.
+const MIN_L0_PACKFILES_FOR_CONSOLIDATION: usize = 2;
+/// Target uncompressed bundle payload size (`6 MiB`, yielding ~4–8 MiB L1 `Text` packfiles).
+const L1_TEXT_TARGET_RAW_BYTES: usize = 6 * 1024 * 1024;
 
 /// Tuning options for [`ModeACatalog`].
 #[derive(Debug, Clone)]
@@ -59,20 +70,23 @@ pub struct PulledEventWithWriter {
     pub event: HwalEvent,
 }
 
-/// Detailed pull result preserving per-event `writer_device_id` attribution for
-/// [`crate::mode_a::ModeASyncEngine`].
+/// Detailed pull result preserving per-event `writer_device_id` attribution and `HPAK1`
+/// packfile object locators for [`crate::mode_a::ModeASyncEngine`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DetailedPullBatch {
     pub events: Vec<PulledEventWithWriter>,
+    pub object_locations: Vec<PackObjectLoc>,
     pub updated_cursors: SyncCursorSet,
     pub has_more: bool,
 }
 
-/// Detailed push result including exact cloud wire bytes written during `push_events`.
+/// Detailed push result including exact cloud wire bytes written and any `HPAK1` packfile
+/// object locators committed during `push_events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailedPushAck {
     pub ack: PushAck,
     pub wire_bytes_uploaded: u64,
+    pub uploaded_locations: Vec<PackObjectLoc>,
 }
 
 /// Mode A Zero-Server Per-Writer WAL [`SyncCatalog`] backed by any [`ObjectStore`].
@@ -206,11 +220,270 @@ impl ModeACatalog {
         Ok(Some(cursor))
     }
 
-    /// Pushes a batch strictly append-only and returns both [`PushAck`] and total cloud wire bytes.
+    /// Pushes a batch strictly append-only using `HPAK1` packfiles by default and returns
+    /// [`PushAck`], total cloud wire bytes, and committed [`PackObjectLoc`] entries.
     pub async fn push_events_detailed(&self, batch: PushBatch) -> StorageResult<DetailedPushAck> {
+        self.push_events_detailed_with_packfiles(batch, true).await
+    }
+
+    /// Pushes a batch strictly append-only, bundling uncached objects into `HPAK1` `Text` +
+    /// `Mirror` packfiles when `use_packfiles == true` (and `!batch.events.is_empty()`), or
+    /// uploading legacy loose `v2/objects/` files when `use_packfiles == false`.
+    pub async fn push_events_detailed_with_packfiles(
+        &self,
+        batch: PushBatch,
+        use_packfiles: bool,
+    ) -> StorageResult<DetailedPushAck> {
         let writer_id = layout::validate_writer_device_id(&batch.writer_device_id)?.to_string();
         self.ensure_vault_manifest(true).await?;
 
+        if !use_packfiles || batch.events.is_empty() {
+            return self.push_events_loose(writer_id, batch).await;
+        }
+
+        let mut events = batch.events;
+        events.sort_by(|a, b| a.hlc.cmp(&b.hlc).then_with(|| a.event_id.cmp(&b.event_id)));
+        let accepted_event_ids: Vec<Uuid> = events.iter().map(|e| e.event_id).collect();
+        let hlc_max = events
+            .iter()
+            .map(|e| e.hlc)
+            .max()
+            .unwrap_or_else(|| Hlc::zero([0u8; 8]));
+
+        // Identify disaggregated TurnBlob chunk hashes so they are co-bundled into the solid
+        // `Text` `.hpak` (downloaded immediately for FTS5 search) while heavy NativeMirror chunks
+        // go into the Range-addressable `Mirror` `.hpak`.
+        let mut turn_blob_hashes: HashSet<ContentHash> = HashSet::new();
+        for ev in &events {
+            if let HwalEventPayload::HeadAdvance {
+                turn_blob_chunks, ..
+            } = &ev.payload
+            {
+                turn_blob_hashes.extend(turn_blob_chunks.iter().cloned());
+            }
+        }
+
+        let mut deduped_objects = 0usize;
+        let mut batch_seen: HashSet<String> = HashSet::new();
+        let mut logical_keys_to_mark: Vec<String> = Vec::new();
+        let mut text_entries: Vec<PackfileEntryInput> = Vec::new();
+        let mut mirror_raw_chunks: Vec<(ContentHash, Vec<u8>)> = Vec::new();
+
+        {
+            let known = self.known_remote_keys.read().await;
+            for (pack_hash, wire_bytes) in batch.packs {
+                let logical_key = layout::pack_key(&pack_hash);
+                if known.contains(&logical_key) || !batch_seen.insert(logical_key.clone()) {
+                    deduped_objects += 1;
+                    continue;
+                }
+                let raw_bytes = wire_bytes.len() as u64;
+                logical_keys_to_mark.push(logical_key);
+                text_entries.push(PackfileEntryInput {
+                    kind: PackObjectKind::Pack,
+                    hash: pack_hash.to_string(),
+                    bytes: wire_bytes,
+                    raw_bytes,
+                });
+            }
+            for (chunk_hash, wire_bytes) in batch.chunks {
+                let logical_key = layout::chunk_key(&chunk_hash);
+                if known.contains(&logical_key) || !batch_seen.insert(logical_key.clone()) {
+                    deduped_objects += 1;
+                    continue;
+                }
+                logical_keys_to_mark.push(logical_key);
+                if turn_blob_hashes.contains(&chunk_hash) {
+                    let raw_bytes = wire_bytes.len() as u64;
+                    text_entries.push(PackfileEntryInput {
+                        kind: PackObjectKind::TurnBlob,
+                        hash: chunk_hash.to_string(),
+                        bytes: wire_bytes,
+                        raw_bytes,
+                    });
+                } else {
+                    mirror_raw_chunks.push((chunk_hash, wire_bytes));
+                }
+            }
+        }
+
+        let effective_concurrency = self.effective_upload_concurrency();
+        let mut packfile_put_items: Vec<(String, Vec<u8>, PutOptions)> = Vec::new();
+        let mut object_locations: Vec<PackObjectLoc> = Vec::new();
+
+        // 1. Solid Zstd `Text` `.hpak`: `.hpack` packs + disaggregated `TurnBlob` chunks -> 1 PUT!
+        if !text_entries.is_empty() {
+            text_entries.sort_by(|a, b| {
+                a.kind
+                    .as_str()
+                    .cmp(b.kind.as_str())
+                    .then_with(|| a.hash.cmp(&b.hash))
+            });
+            let encoded_text = encode_text_packfile(&text_entries, HPAK1_DEFAULT_ZSTD_LEVEL)?;
+            let encrypted_text = self.encryption.encode_cas_object(&encoded_text.bytes).await?;
+            let text_len = u32::try_from(encrypted_text.len()).map_err(|_| {
+                StorageError::Serialization(format!(
+                    "encoded Text packfile size {} exceeds u32::MAX",
+                    encrypted_text.len()
+                ))
+            })?;
+            let text_hash = sha256_hex(&encrypted_text);
+            let text_key =
+                layout::packfile_key(&writer_id, PackClass::Text, hlc_max, &text_hash)?;
+
+            for entry in &text_entries {
+                object_locations.push(PackObjectLoc {
+                    object_kind: pack_object_kind_to_db_kind(entry.kind).to_string(),
+                    object_hash: entry.hash.clone(),
+                    packfile_key: text_key.clone(),
+                    offset: 0,
+                    length: text_len,
+                    pack_class: PackClass::Text,
+                    wire_bytes: entry.raw_bytes,
+                });
+            }
+
+            packfile_put_items.push((
+                text_key,
+                encrypted_text,
+                PutOptions {
+                    content_type: Some("application/octet-stream".to_string()),
+                    if_none_match: false,
+                    if_match: None,
+                    metadata: BTreeMap::new(),
+                },
+            ));
+        }
+
+        // 2. Range-addressable `Mirror` `.hpak`: individually encrypted `.hchk` chunks -> 1 PUT!
+        if !mirror_raw_chunks.is_empty() {
+            mirror_raw_chunks.sort_by(|a, b| a.0.cmp(&b.0));
+            let encrypted_mirror_entries: Vec<PackfileEntryInput> = stream::iter(mirror_raw_chunks)
+                .map(|(chunk_hash, chunk_wire)| async move {
+                    let raw_len = chunk_wire.len() as u64;
+                    let enc = self.encryption.encode_cas_object(&chunk_wire).await?;
+                    Ok::<PackfileEntryInput, StorageError>(PackfileEntryInput {
+                        kind: PackObjectKind::Chunk,
+                        hash: chunk_hash.to_string(),
+                        bytes: enc,
+                        raw_bytes: raw_len,
+                    })
+                })
+                .buffered(effective_concurrency)
+                .try_collect()
+                .await?;
+
+            let encoded_mirror = encode_mirror_packfile(&encrypted_mirror_entries)?;
+            let mirror_hash = sha256_hex(&encoded_mirror.bytes);
+            let mirror_key =
+                layout::packfile_key(&writer_id, PackClass::Mirror, hlc_max, &mirror_hash)?;
+
+            for span in &encoded_mirror.spans {
+                object_locations.push(PackObjectLoc {
+                    object_kind: "chunk".to_string(),
+                    object_hash: span.hash.clone(),
+                    packfile_key: mirror_key.clone(),
+                    offset: span.offset,
+                    length: span.length,
+                    pack_class: PackClass::Mirror,
+                    wire_bytes: u64::from(span.length),
+                });
+            }
+
+            packfile_put_items.push((
+                mirror_key,
+                encoded_mirror.bytes,
+                PutOptions {
+                    content_type: Some("application/octet-stream".to_string()),
+                    if_none_match: false,
+                    if_match: None,
+                    metadata: BTreeMap::new(),
+                },
+            ));
+        }
+
+        let uploaded_receipts = if packfile_put_items.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .put_many(packfile_put_items, effective_concurrency)
+                .await?
+        };
+        let mut wire_bytes_uploaded: u64 = uploaded_receipts.iter().map(|r| r.bytes_written).sum();
+
+        let segment = HwalSegment::new(&writer_id, events)?
+            .with_object_locations(object_locations.clone());
+        let raw_wal_json = serialize_hwal_segment(&segment)?;
+        let encoded_wal = self
+            .encryption
+            .encode_document(&raw_wal_json, self.options.wal_zstd_level)
+            .await?;
+
+        let seg_uuid = Uuid::now_v7();
+        let wal_filename = layout::wal_segment_filename(segment.hlc_max, seg_uuid);
+        let wal_key = layout::wal_segment_key(&writer_id, &wal_filename)?;
+
+        let wal_receipt = self
+            .store
+            .put(
+                &wal_key,
+                encoded_wal,
+                PutOptions {
+                    content_type: Some("application/octet-stream".to_string()),
+                    if_none_match: false,
+                    if_match: None,
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await?;
+        wire_bytes_uploaded += wal_receipt.bytes_written;
+
+        // Only record uploaded logical objects as known-live AFTER `.hwal` commits durably.
+        if !logical_keys_to_mark.is_empty() {
+            let mut known = self.known_remote_keys.write().await;
+            known.extend(logical_keys_to_mark);
+        }
+
+        let cursor_doc = WriterCursor {
+            writer_device_id: writer_id.clone(),
+            latest_wal: wal_filename.clone(),
+            latest_hlc: segment.hlc_max,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let cursor_bytes = serde_json::to_vec(&cursor_doc)?;
+        let cursor_key = layout::writer_cursor_key(&writer_id)?;
+        let cur_receipt = self
+            .store
+            .put(
+                &cursor_key,
+                cursor_bytes,
+                PutOptions {
+                    content_type: Some("application/json".to_string()),
+                    if_none_match: false,
+                    if_match: None,
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await?;
+        wire_bytes_uploaded += cur_receipt.bytes_written;
+
+        Ok(DetailedPushAck {
+            ack: PushAck {
+                accepted_event_ids,
+                cursor_value: wal_filename,
+                server_seq: None,
+                deduped_objects,
+            },
+            wire_bytes_uploaded,
+            uploaded_locations: object_locations,
+        })
+    }
+
+    async fn push_events_loose(
+        &self,
+        writer_id: String,
+        batch: PushBatch,
+    ) -> StorageResult<DetailedPushAck> {
         let mut deduped_objects = 0usize;
         let mut upload_tasks: Vec<(String, Vec<u8>)> = Vec::new();
         let mut batch_seen: HashSet<String> = HashSet::new();
@@ -278,6 +551,7 @@ impl ModeACatalog {
                     deduped_objects,
                 },
                 wire_bytes_uploaded,
+                uploaded_locations: Vec::new(),
             });
         }
 
@@ -312,9 +586,7 @@ impl ModeACatalog {
         wire_bytes_uploaded += wal_receipt.bytes_written;
 
         // Only record uploaded chunks/packs as known-live on the remote AFTER the `.hwal`
-        // segment referencing them is durably stored. If `.hwal` PUT fails, those objects
-        // remain unreferenced orphans eligible for remote GC, so a later retry must re-upload
-        // them instead of committing dangling chunk/pack references.
+        // segment referencing them is durably stored.
         if !uploaded_receipts.is_empty() {
             let mut known = self.known_remote_keys.write().await;
             for receipt in uploaded_receipts {
@@ -354,7 +626,146 @@ impl ModeACatalog {
                 deduped_objects,
             },
             wire_bytes_uploaded,
+            uploaded_locations: Vec::new(),
         })
+    }
+
+    /// Downloads, decrypts, unpacks, and cryptographically verifies every `.hpack` & `TurnBlob`
+    /// entry inside a solid Zstd [`PackClass::Text`] `HPAK1` packfile in 1 GET.
+    pub async fn fetch_text_packfile(
+        &self,
+        packfile_key: &str,
+    ) -> StorageResult<Vec<PackfileEntryOutput>> {
+        self.ensure_vault_manifest(false).await?;
+        let Some(payload) = self.store.get(packfile_key).await? else {
+            return Err(StorageError::NotFound {
+                key: packfile_key.to_string(),
+            });
+        };
+        let plain_hpak = self.encryption.decode_cas_object(&payload.bytes).await?;
+        let entries = decode_text_packfile(&plain_hpak)?;
+
+        let mut verified_keys = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let expected = ContentHash::parse(&entry.hash)?;
+            match entry.kind {
+                PackObjectKind::Pack => {
+                    let _ = decode_hpack1(&entry.bytes, Some(&expected))?;
+                    verified_keys.push(layout::pack_key(&expected));
+                }
+                PackObjectKind::TurnBlob | PackObjectKind::Chunk => {
+                    let raw = decode_hchk1(&entry.bytes)?;
+                    let actual = hash_chunk(&raw);
+                    if actual != expected {
+                        return Err(StorageError::Core(CoreError::CasCorrupt {
+                            expected: expected.to_string(),
+                            actual: actual.to_string(),
+                        }));
+                    }
+                    verified_keys.push(layout::chunk_key(&expected));
+                }
+            }
+        }
+
+        if !verified_keys.is_empty() {
+            let mut known = self.known_remote_keys.write().await;
+            known.extend(verified_keys);
+        }
+        Ok(entries)
+    }
+
+    /// Fetches a single `.hchk` chunk from a [`PackClass::Mirror`] `HPAK1` packfile using a
+    /// zero-read-amplification [`ObjectStore::get_range`] call, decrypts only that chunk, and
+    /// verifies its SHA-256 content hash.
+    pub async fn fetch_mirror_chunk_range(
+        &self,
+        packfile_key: &str,
+        offset: u64,
+        length: u32,
+        expected_hash: &str,
+    ) -> StorageResult<Vec<u8>> {
+        self.ensure_vault_manifest(false).await?;
+        let expected = ContentHash::parse(expected_hash)?;
+        let Some(enc_slice) = self
+            .store
+            .get_range(packfile_key, offset, u64::from(length))
+            .await?
+        else {
+            return Err(StorageError::NotFound {
+                key: packfile_key.to_string(),
+            });
+        };
+        let plain_wire = self.encryption.decode_cas_object(&enc_slice).await?;
+        let raw = decode_hchk1(&plain_wire)?;
+        let actual = hash_chunk(&raw);
+        if actual != expected {
+            return Err(StorageError::Core(CoreError::CasCorrupt {
+                expected: expected.to_string(),
+                actual: actual.to_string(),
+            }));
+        }
+        self.known_remote_keys
+            .write()
+            .await
+            .insert(layout::chunk_key(&expected));
+        Ok(plain_wire)
+    }
+
+    /// Fetches one or more chunks belonging to the same [`PackClass::Mirror`] `HPAK1` packfile
+    /// (used in [`crate::HydrationMode::Eager`] to fetch a full mirror packfile in 1 GET when
+    /// multiple chunks are needed, or 1 exact Range GET when only a single chunk is needed).
+    pub async fn fetch_mirror_packfile_chunks(
+        &self,
+        packfile_key: &str,
+        locs: &[PackObjectLoc],
+    ) -> StorageResult<Vec<(String, Vec<u8>)>> {
+        if locs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if locs.len() == 1 {
+            let loc = &locs[0];
+            let wire = self
+                .fetch_mirror_chunk_range(
+                    packfile_key,
+                    loc.offset,
+                    loc.length,
+                    &loc.object_hash,
+                )
+                .await?;
+            return Ok(vec![(loc.object_hash.clone(), wire)]);
+        }
+
+        self.ensure_vault_manifest(false).await?;
+        let Some(payload) = self.store.get(packfile_key).await? else {
+            return Err(StorageError::NotFound {
+                key: packfile_key.to_string(),
+            });
+        };
+
+        let mut out = Vec::with_capacity(locs.len());
+        let mut verified_keys = Vec::with_capacity(locs.len());
+        for loc in locs {
+            let expected = ContentHash::parse(&loc.object_hash)?;
+            let enc_slice =
+                extract_mirror_entry_slice(&payload.bytes, loc.offset, loc.length)?;
+            let plain_wire = self.encryption.decode_cas_object(&enc_slice).await?;
+            let raw = decode_hchk1(&plain_wire)?;
+            let actual = hash_chunk(&raw);
+            if actual != expected {
+                return Err(StorageError::Core(CoreError::CasCorrupt {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                }));
+            }
+            verified_keys.push(layout::chunk_key(&expected));
+            out.push((loc.object_hash.clone(), plain_wire));
+        }
+
+        if !verified_keys.is_empty() {
+            let mut known = self.known_remote_keys.write().await;
+            known.extend(verified_keys);
+        }
+        Ok(out)
     }
 
     async fn load_latest_valid_epoch(&self) -> StorageResult<Option<(ParsedEpochKey, EpochDocument)>> {
@@ -427,6 +838,7 @@ impl ModeACatalog {
         let mut updated_cursors = cursor.clone();
         let mut collected: Vec<PulledEventWithWriter> = Vec::new();
         let mut seen_event_ids: HashSet<Uuid> = HashSet::new();
+        let mut loc_map: BTreeMap<(String, String), PackObjectLoc> = BTreeMap::new();
 
         // 1. Always list `v2/epochs/` metadata; whenever the highest valid `.hepoch` filename
         //    differs from `cursor.epoch_cursor`, fetch and idempotently include its events and
@@ -445,6 +857,11 @@ impl ModeACatalog {
                 if wm > *entry {
                     *entry = wm;
                 }
+            }
+            for mut loc in epoch_doc.object_locations {
+                let kind = normalize_loc_kind(&loc.object_kind).to_string();
+                loc.object_kind = kind.clone();
+                loc_map.insert((kind, loc.object_hash.clone()), loc);
             }
             for ev in epoch_doc.events {
                 if seen_event_ids.insert(ev.event_id) {
@@ -534,7 +951,7 @@ impl ModeACatalog {
         }
 
         // Fetch and decode new WAL segments concurrently
-        let fetched_wals: Vec<(String, String, HwalSegment)> = stream::iter(wals_to_fetch)
+        let mut fetched_wals: Vec<(String, String, HwalSegment)> = stream::iter(wals_to_fetch)
             .map(|(writer_id, filename, key)| async move {
                 let seg = self.fetch_and_decode_wal(&key).await?;
                 Ok::<(String, String, HwalSegment), StorageError>((writer_id, filename, seg))
@@ -543,6 +960,14 @@ impl ModeACatalog {
             .try_collect()
             .await?;
 
+        // Deterministic HLC ordering so newer WAL `object_locations` win cleanly over older ones.
+        fetched_wals.sort_by(|a, b| {
+            a.2.hlc_max
+                .cmp(&b.2.hlc_max)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
         for (writer_id, filename, seg) in fetched_wals {
             let entry = updated_cursors
                 .writer_cursors
@@ -550,6 +975,11 @@ impl ModeACatalog {
                 .or_insert_with(|| filename.clone());
             if filename > *entry {
                 *entry = filename;
+            }
+            for mut loc in seg.object_locations {
+                let kind = normalize_loc_kind(&loc.object_kind).to_string();
+                loc.object_kind = kind.clone();
+                loc_map.insert((kind, loc.object_hash.clone()), loc);
             }
             let seg_writer = seg.writer_device_id;
             for ev in seg.events {
@@ -571,6 +1001,7 @@ impl ModeACatalog {
 
         Ok(DetailedPullBatch {
             events: collected,
+            object_locations: loc_map.into_values().collect(),
             updated_cursors,
             has_more: false,
         })
@@ -594,7 +1025,8 @@ impl ModeACatalog {
 
         let writer_objects = self.store.list_prefix(WRITERS_PREFIX).await?;
         let mut wals_to_delete: Vec<(String, u64)> = Vec::new();
-        let mut surviving_wal_keys: Vec<String> = Vec::new();
+        // (wal_key, is_superseded_by_latest_epoch)
+        let mut surviving_wal_keys: Vec<(String, bool)> = Vec::new();
         let mut skipped_within_grace = 0usize;
 
         for meta in &writer_objects {
@@ -617,31 +1049,56 @@ impl ModeACatalog {
                 skipped_within_grace += 1;
             }
 
-            surviving_wal_keys.push(meta.key.clone());
+            surviving_wal_keys.push((meta.key.clone(), is_superseded));
         }
 
         let mut chunks_to_delete: Vec<(String, u64)> = Vec::new();
+        let mut packfiles_to_delete: Vec<(String, u64)> = Vec::new();
         if opts.prune_orphan_chunks {
             let mut live_chunks: HashSet<ContentHash> = HashSet::new();
+            let mut live_packfiles: HashSet<String> = HashSet::new();
 
             if let Some((_, ref epoch_doc)) = latest_epoch {
                 for ev in &epoch_doc.events {
-                    if let HwalEventPayload::HeadAdvance { required_chunks, .. } = &ev.payload {
+                    if let HwalEventPayload::HeadAdvance {
+                        required_chunks,
+                        turn_blob_chunks,
+                        ..
+                    } = &ev.payload
+                    {
                         live_chunks.extend(required_chunks.iter().cloned());
+                        live_chunks.extend(turn_blob_chunks.iter().cloned());
                     }
+                }
+                for loc in &epoch_doc.object_locations {
+                    live_packfiles.insert(loc.packfile_key.clone());
                 }
             }
 
-            let surviving_segments: Vec<HwalSegment> = stream::iter(surviving_wal_keys)
-                .map(|key| async move { self.fetch_and_decode_wal(&key).await })
+            let surviving_segments: Vec<(bool, HwalSegment)> = stream::iter(surviving_wal_keys)
+                .map(|(key, is_superseded)| async move {
+                    let seg = self.fetch_and_decode_wal(&key).await?;
+                    Ok::<(bool, HwalSegment), StorageError>((is_superseded, seg))
+                })
                 .buffer_unordered(self.options.concurrency)
                 .try_collect()
                 .await?;
 
-            for seg in surviving_segments {
+            for (is_superseded, seg) in surviving_segments {
+                if !is_superseded {
+                    for loc in &seg.object_locations {
+                        live_packfiles.insert(loc.packfile_key.clone());
+                    }
+                }
                 for ev in seg.events {
-                    if let HwalEventPayload::HeadAdvance { required_chunks, .. } = ev.payload {
+                    if let HwalEventPayload::HeadAdvance {
+                        required_chunks,
+                        turn_blob_chunks,
+                        ..
+                    } = ev.payload
+                    {
                         live_chunks.extend(required_chunks);
+                        live_chunks.extend(turn_blob_chunks);
                     }
                 }
             }
@@ -662,13 +1119,34 @@ impl ModeACatalog {
                     skipped_within_grace += 1;
                 }
             }
+
+            // Plan C Packfile GC: delete unreferenced `.hpak` files past `grace_period_days`
+            // (preserving any live L1/Mirror/uncompacted L0 packfile and any within grace or
+            // missing `last_modified`).
+            let packfile_objects = self.store.list_prefix(PACKFILES_PREFIX).await?;
+            for meta in packfile_objects {
+                if !meta.key.ends_with(".hpak") {
+                    continue;
+                }
+                if live_packfiles.contains(&meta.key) {
+                    continue;
+                }
+                let obj_time = parse_object_timestamp(&meta);
+                if obj_time.is_some_and(|ts| ts <= cutoff) {
+                    packfiles_to_delete.push((meta.key, meta.size_bytes));
+                } else {
+                    skipped_within_grace += 1;
+                }
+            }
         }
 
         let wals_deleted = wals_to_delete.len();
         let chunks_deleted = chunks_to_delete.len();
+        let packfiles_deleted = packfiles_to_delete.len();
         let bytes_reclaimed: u64 = wals_to_delete
             .iter()
             .chain(chunks_to_delete.iter())
+            .chain(packfiles_to_delete.iter())
             .map(|(_, sz)| *sz)
             .sum();
 
@@ -676,6 +1154,7 @@ impl ModeACatalog {
             let all_deletes: Vec<String> = wals_to_delete
                 .into_iter()
                 .chain(chunks_to_delete)
+                .chain(packfiles_to_delete)
                 .map(|(k, _)| k)
                 .collect();
 
@@ -695,6 +1174,7 @@ impl ModeACatalog {
             dry_run: opts.dry_run,
             wals_deleted,
             chunks_deleted,
+            packfiles_deleted,
             bytes_reclaimed,
             skipped_within_grace,
         })
@@ -806,11 +1286,19 @@ impl SyncCatalog for ModeACatalog {
                 wal_segments_compacted: 0,
                 events_compacted: 0,
                 bytes_written: 0,
+                packfiles_compacted: 0,
+                l1_packfiles_created: 0,
             });
         }
 
         let mut raw_events: Vec<PulledEventWithWriter> = Vec::new();
+        let mut live_loc_map: BTreeMap<(String, String), PackObjectLoc> = BTreeMap::new();
         if let Some((_, prev_doc)) = prev_epoch {
+            for mut loc in prev_doc.object_locations {
+                let kind = normalize_loc_kind(&loc.object_kind).to_string();
+                loc.object_kind = kind.clone();
+                live_loc_map.insert((kind, loc.object_hash.clone()), loc);
+            }
             for ev in prev_doc.events {
                 let writer = prev_doc
                     .event_writers
@@ -824,7 +1312,7 @@ impl SyncCatalog for ModeACatalog {
             }
         }
 
-        let fetched_wals: Vec<(ParsedWalKey, HwalSegment)> = stream::iter(uncompacted_wals)
+        let mut fetched_wals: Vec<(ParsedWalKey, HwalSegment)> = stream::iter(uncompacted_wals)
             .map(|parsed| async move {
                 let key = layout::wal_segment_key(&parsed.writer_device_id, &parsed.filename)?;
                 let seg = self.fetch_and_decode_wal(&key).await?;
@@ -834,12 +1322,24 @@ impl SyncCatalog for ModeACatalog {
             .try_collect()
             .await?;
 
+        fetched_wals.sort_by(|a, b| {
+            a.1.hlc_max
+                .cmp(&b.1.hlc_max)
+                .then_with(|| a.0.writer_device_id.cmp(&b.0.writer_device_id))
+                .then_with(|| a.0.filename.cmp(&b.0.filename))
+        });
+
         for (parsed, seg) in fetched_wals {
             let entry = watermarks
                 .entry(parsed.writer_device_id.clone())
                 .or_insert_with(|| parsed.filename.clone());
             if parsed.filename > *entry {
                 *entry = parsed.filename;
+            }
+            for mut loc in seg.object_locations {
+                let kind = normalize_loc_kind(&loc.object_kind).to_string();
+                loc.object_kind = kind.clone();
+                live_loc_map.insert((kind, loc.object_hash.clone()), loc);
             }
             let writer = seg.writer_device_id;
             for ev in seg.events {
@@ -858,6 +1358,8 @@ impl SyncCatalog for ModeACatalog {
                 wal_segments_compacted: 0,
                 events_compacted: 0,
                 bytes_written: 0,
+                packfiles_compacted: 0,
+                l1_packfiles_created: 0,
             });
         }
 
@@ -869,9 +1371,173 @@ impl SyncCatalog for ModeACatalog {
 
         let mut event_writers = BTreeMap::new();
         let mut events = Vec::with_capacity(compacted.len());
+        let mut referenced_objects: HashSet<(String, String)> = HashSet::new();
         for item in compacted {
+            if let HwalEventPayload::HeadAdvance {
+                pack_hash,
+                required_chunks,
+                turn_blob_chunks,
+                ..
+            } = &item.event.payload
+            {
+                referenced_objects.insert(("pack".to_string(), pack_hash.to_string()));
+                for ch in required_chunks.iter().chain(turn_blob_chunks.iter()) {
+                    referenced_objects.insert(("chunk".to_string(), ch.to_string()));
+                }
+            }
             event_writers.insert(item.event.event_id, item.writer_device_id);
             events.push(item.event);
+        }
+
+        // Retain only packfile locations referenced by compacted live events.
+        live_loc_map.retain(|k, _| referenced_objects.contains(k));
+
+        // LSM L0 -> L1 Text Packfile Consolidation:
+        // Merge >= 2 small L0 Text `.hpak` files (< 2 MiB) into consolidated 4-8 MiB L1 Text
+        // `.hpak` file(s) (`v2/packfiles/l1/text-l1-...`) and rewrite live `object_locations`.
+        let mut packfiles_compacted = 0usize;
+        let mut l1_packfiles_created = 0usize;
+        let mut l1_bytes_written = 0u64;
+
+        let mut text_packfile_keys: BTreeMap<String, u64> = BTreeMap::new();
+        for loc in live_loc_map.values() {
+            if loc.pack_class == PackClass::Text {
+                text_packfile_keys
+                    .entry(loc.packfile_key.clone())
+                    .or_insert_with(|| u64::from(loc.length));
+            }
+        }
+
+        if text_packfile_keys.len() >= MIN_L0_PACKFILES_FOR_CONSOLIDATION {
+            let remote_packfiles = self.store.list_prefix(PACKFILES_PREFIX).await?;
+            let remote_sizes: HashMap<String, u64> = remote_packfiles
+                .into_iter()
+                .map(|m| (m.key, m.size_bytes))
+                .collect();
+
+            let small_l0_keys: Vec<String> = text_packfile_keys
+                .into_iter()
+                .filter_map(|(pf_key, fallback_len)| {
+                    let is_l1 = layout::parse_packfile_key(&pf_key).is_some_and(|p| p.is_l1);
+                    if is_l1 {
+                        return None;
+                    }
+                    let size = remote_sizes.get(&pf_key).copied().unwrap_or(fallback_len);
+                    (size < L0_TEXT_COMPACT_MAX_BYTES).then_some(pf_key)
+                })
+                .collect();
+
+            if small_l0_keys.len() >= MIN_L0_PACKFILES_FOR_CONSOLIDATION {
+                let small_l0_set: HashSet<String> = small_l0_keys.iter().cloned().collect();
+                let downloaded: Vec<(String, Vec<PackfileEntryOutput>)> =
+                    stream::iter(small_l0_keys.clone())
+                        .map(|pf_key| async move {
+                            let entries = self.fetch_text_packfile(&pf_key).await?;
+                            Ok::<(String, Vec<PackfileEntryOutput>), StorageError>((
+                                pf_key, entries,
+                            ))
+                        })
+                        .buffered(self.options.concurrency)
+                        .try_collect()
+                        .await?;
+
+                // Deduplicate live unique entries across all merged L0 Text packfiles.
+                let mut merged_unique: BTreeMap<(String, String), PackfileEntryInput> =
+                    BTreeMap::new();
+                for (_pf_key, entries) in downloaded {
+                    for entry in entries {
+                        let db_kind = pack_object_kind_to_db_kind(entry.kind).to_string();
+                        let lookup = (db_kind.clone(), entry.hash.clone());
+                        if !live_loc_map
+                            .get(&lookup)
+                            .is_some_and(|loc| small_l0_set.contains(&loc.packfile_key))
+                        {
+                            continue;
+                        }
+                        merged_unique.entry(lookup).or_insert(PackfileEntryInput {
+                            kind: entry.kind,
+                            hash: entry.hash,
+                            bytes: entry.bytes,
+                            raw_bytes: entry.raw_bytes,
+                        });
+                    }
+                }
+
+                if !merged_unique.is_empty() {
+                    let mut l1_batches: Vec<Vec<PackfileEntryInput>> = Vec::new();
+                    let mut cur_batch: Vec<PackfileEntryInput> = Vec::new();
+                    let mut cur_bytes = 0usize;
+
+                    for entry in merged_unique.into_values() {
+                        let entry_len = entry.bytes.len();
+                        if !cur_batch.is_empty()
+                            && cur_bytes.saturating_add(entry_len) > L1_TEXT_TARGET_RAW_BYTES
+                        {
+                            l1_batches.push(std::mem::take(&mut cur_batch));
+                            cur_bytes = 0;
+                        }
+                        cur_bytes = cur_bytes.saturating_add(entry_len);
+                        cur_batch.push(entry);
+                    }
+                    if !cur_batch.is_empty() {
+                        l1_batches.push(cur_batch);
+                    }
+
+                    let mut l1_uploads: Vec<(String, Vec<u8>, PutOptions)> = Vec::new();
+                    for batch_entries in l1_batches {
+                        let encoded_l1 = encode_text_packfile(&batch_entries, opts.zstd_level)?;
+                        let encrypted_l1 =
+                            self.encryption.encode_cas_object(&encoded_l1.bytes).await?;
+                        let l1_len = u32::try_from(encrypted_l1.len()).map_err(|_| {
+                            StorageError::Serialization(format!(
+                                "consolidated L1 Text packfile size {} exceeds u32::MAX",
+                                encrypted_l1.len()
+                            ))
+                        })?;
+                        let l1_hash = sha256_hex(&encrypted_l1);
+                        let l1_key =
+                            layout::l1_packfile_key(PackClass::Text, hlc_max, &l1_hash)?;
+
+                        for entry in &batch_entries {
+                            let db_kind = pack_object_kind_to_db_kind(entry.kind).to_string();
+                            live_loc_map.insert(
+                                (db_kind.clone(), entry.hash.clone()),
+                                PackObjectLoc {
+                                    object_kind: db_kind,
+                                    object_hash: entry.hash.clone(),
+                                    packfile_key: l1_key.clone(),
+                                    offset: 0,
+                                    length: l1_len,
+                                    pack_class: PackClass::Text,
+                                    wire_bytes: entry.raw_bytes,
+                                },
+                            );
+                        }
+
+                        l1_bytes_written =
+                            l1_bytes_written.saturating_add(encrypted_l1.len() as u64);
+                        l1_packfiles_created += 1;
+                        if !opts.dry_run {
+                            l1_uploads.push((
+                                l1_key,
+                                encrypted_l1,
+                                PutOptions {
+                                    content_type: Some("application/octet-stream".to_string()),
+                                    if_none_match: false,
+                                    if_match: None,
+                                    metadata: BTreeMap::new(),
+                                },
+                            ));
+                        }
+                    }
+
+                    if !opts.dry_run && !l1_uploads.is_empty() {
+                        let concurrency = self.effective_upload_concurrency();
+                        self.store.put_many(l1_uploads, concurrency).await?;
+                    }
+                    packfiles_compacted = small_l0_keys.len();
+                }
+            }
         }
 
         let next_seq = prev_seq.saturating_add(1);
@@ -883,6 +1549,7 @@ impl SyncCatalog for ModeACatalog {
             writer_watermarks: watermarks,
             event_writers,
             events,
+            object_locations: live_loc_map.into_values().collect(),
         };
 
         let raw_json = serde_json::to_vec(&epoch_doc)?;
@@ -893,11 +1560,11 @@ impl SyncCatalog for ModeACatalog {
         let sha8 = sha256_hex(&encoded)[..8].to_string();
         let filename = layout::epoch_filename(next_seq, hlc_max, &sha8);
         let key = layout::epoch_key(&filename);
-        let bytes_written = encoded.len() as u64;
+        let bytes_written = (encoded.len() as u64).saturating_add(l1_bytes_written);
         let events_compacted = epoch_doc.events.len();
 
         if !opts.dry_run {
-            // Strictly append-only immutable epoch write; NEVER delete WAL segments here (ADR-7).
+            // Strictly append-only immutable epoch write; NEVER delete WALs or L0 packfiles here (ADR-7).
             self.store
                 .put(
                     &key,
@@ -918,11 +1585,27 @@ impl SyncCatalog for ModeACatalog {
             wal_segments_compacted,
             events_compacted,
             bytes_written,
+            packfiles_compacted,
+            l1_packfiles_created,
         })
     }
 
     async fn gc_explicit(&self, opts: GcOptions) -> StorageResult<GcReport> {
         self.gc_explicit_at(opts, Utc::now()).await
+    }
+}
+
+fn pack_object_kind_to_db_kind(kind: PackObjectKind) -> &'static str {
+    match kind {
+        PackObjectKind::Pack => "pack",
+        PackObjectKind::Chunk | PackObjectKind::TurnBlob => "chunk",
+    }
+}
+
+pub(crate) fn normalize_loc_kind(kind: &str) -> &str {
+    match kind {
+        "turn_blob" => "chunk",
+        other => other,
     }
 }
 

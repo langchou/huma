@@ -19,8 +19,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use mode_a::{
-    BidirectionalSyncReport, EpochDocument, HydrateHeadReport, HydrationMode, ModeACatalog,
-    ModeACatalogOptions, ModeASyncEngine, PullReport, PushOptions, PushProgress,
+    BidirectionalSyncReport, EpochDocument, EpochSnapshot, HydrateHeadReport, HydrationMode,
+    ModeACatalog, ModeACatalogOptions, ModeASyncEngine, PullReport, PushOptions, PushProgress,
     PushProgressCallback, PushReport, VaultEncryptionConfig, VaultManifest, WriterCursor,
 };
 pub use mode_b::{
@@ -34,8 +34,9 @@ pub use mode_b::{
     ObjectCodec, PresignOp, UnwrappedProjectDek,
 };
 pub use quota::{
-    evaluate_quota, format_bytes_human, is_gdrive_paid_or_unlimited, resolve_gdrive_quota_policy,
-    QuotaEvaluation, QuotaExceedAction, RemoteQuotaPolicy, RemoteQuotaPreset,
+    build_quota_report, evaluate_quota, format_bytes_human, is_gdrive_paid_or_unlimited,
+    resolve_gdrive_quota_policy, summarize_remote_storage, QuotaEvaluation, QuotaExceedAction,
+    QuotaReport, RemoteQuotaPolicy, RemoteQuotaPreset, RemoteStorageBreakdown,
     CLOUDFLARE_R2_FREE_CLASS_A_OPS, CLOUDFLARE_R2_FREE_CLASS_B_OPS,
     CLOUDFLARE_R2_FREE_STORAGE_BYTES, CLOUDFLARE_R2_SAFE_CAP_BYTES,
     GOOGLE_DRIVE_FREE_STORAGE_BYTES, GOOGLE_DRIVE_FREE_STORAGE_GIB,
@@ -267,6 +268,28 @@ pub trait ObjectStore: Send + Sync {
 
     async fn verify(&self) -> StorageResult<VerifyReport>;
     async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>>;
+
+    /// Reads an exact byte slice `[offset .. offset + length)` of an object without downloading
+    /// the entire payload whenever the backend supports native byte-range reads.
+    ///
+    /// Returns `Ok(None)` if `key` does not exist. Default implementation falls back to
+    /// [`ObjectStore::get`] and slices in memory.
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let Some(payload) = self.get(key).await? else {
+            return Ok(None);
+        };
+        Ok(Some(stores::slice_range_bytes(
+            &payload.bytes,
+            offset,
+            length,
+        )?))
+    }
+
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt>;
 
     /// Uploads a batch of immutable objects with bounded concurrency.
@@ -375,6 +398,12 @@ pub struct CompactReport {
     pub wal_segments_compacted: usize,
     pub events_compacted: usize,
     pub bytes_written: u64,
+    /// Number of small L0 `Text` `.hpak` packfiles consolidated into L1 packfiles during compaction.
+    #[serde(default)]
+    pub packfiles_compacted: usize,
+    /// Number of consolidated L1 `Text` `.hpak` packfiles written (or planned in `dry_run`).
+    #[serde(default)]
+    pub l1_packfiles_created: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -404,6 +433,9 @@ pub struct GcReport {
     pub dry_run: bool,
     pub wals_deleted: usize,
     pub chunks_deleted: usize,
+    /// Number of unreferenced/superseded `.hpak` packfiles deleted past the grace window.
+    #[serde(default)]
+    pub packfiles_deleted: usize,
     pub bytes_reclaimed: u64,
     pub skipped_within_grace: usize,
 }

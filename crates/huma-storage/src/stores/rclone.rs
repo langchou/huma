@@ -2,7 +2,9 @@
 //! (`cat`, `rcat`, `copy`, `lsjson`, `deletefile`, `about --json`), gracefully returning
 //! [`StorageError::InvalidConfig`] when the `rclone` binary is unavailable.
 
-use crate::stores::{normalize_object_key, normalize_prefix, sanitize_error_snippet};
+use crate::stores::{
+    normalize_object_key, normalize_prefix, sanitize_error_snippet, slice_range_bytes,
+};
 use crate::{
     ObjectMeta, ObjectPayload, ObjectStore, ProviderStorageQuota, PutOptions, PutReceipt,
     RemoteKind, StorageError, StorageResult, VerifyReport,
@@ -487,6 +489,60 @@ impl ObjectStore for RcloneObjectStore {
             &format!("rclone cat '{target}' failed"),
             &stderr,
         ))
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let norm = normalize_object_key(key)?;
+        if length == 0 {
+            return if self.exists(&norm).await? {
+                Ok(Some(Vec::new()))
+            } else {
+                Ok(None)
+            };
+        }
+        let target = self.target(&norm);
+        let offset_str = offset.to_string();
+        let count_str = length.to_string();
+        let out = self
+            .run_args(&[
+                "cat",
+                "--offset",
+                &offset_str,
+                "--count",
+                &count_str,
+                "--log-level",
+                "ERROR",
+                "--",
+                &target,
+            ])
+            .await?;
+        if out.status.success() {
+            return Ok(Some(out.stdout));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if is_rclone_not_found(out.status.code(), &stderr) {
+            return Ok(None);
+        }
+        let classified = classify_rclone_error(
+            &format!("rclone cat --offset {offset} --count {length} '{target}' failed"),
+            &stderr,
+        );
+        if matches!(
+            classified,
+            StorageError::Auth(_) | StorageError::QuotaOrRateLimit(_)
+        ) {
+            return Err(classified);
+        }
+        // Gracefully fall back to full `get` + in-memory slice if backend/rclone rejected range flags.
+        match self.get(&norm).await? {
+            Some(payload) => Ok(Some(slice_range_bytes(&payload.bytes, offset, length)?)),
+            None => Ok(None),
+        }
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {

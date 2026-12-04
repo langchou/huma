@@ -9,10 +9,11 @@ use crate::{
 use chrono::{DateTime, Utc};
 use huma_core::hash::sha256_hex;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 static LOCAL_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 const TMP_PREFIX: &str = ".huma-tmp-";
@@ -203,6 +204,40 @@ impl ObjectStore for LocalObjectStore {
         })
         .await
         .map_err(|e| StorageError::Other(format!("local get task panicked: {e}")))?
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let norm = normalize_object_key(key)?;
+        let path = self.object_path(&norm);
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(StorageError::Io(err)),
+        };
+        let file_len = file.metadata().await?.len();
+        if length == 0 {
+            if offset > file_len {
+                return Err(StorageError::Transport(format!(
+                    "local get_range '{norm}' offset {offset} exceeds file size {file_len}"
+                )));
+            }
+            return Ok(Some(Vec::new()));
+        }
+        if offset >= file_len {
+            return Err(StorageError::Transport(format!(
+                "local get_range '{norm}' [{offset}..+{length}) out of bounds for size {file_len}"
+            )));
+        }
+        file.seek(SeekFrom::Start(offset)).await?;
+        let to_read = length.min(file_len - offset);
+        let mut buf = Vec::with_capacity(to_read.min(16 * 1024 * 1024) as usize);
+        file.take(length).read_to_end(&mut buf).await?;
+        Ok(Some(buf))
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {

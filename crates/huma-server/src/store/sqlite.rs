@@ -1312,6 +1312,7 @@ fn exec_commit_push(
                 tip_turn_hash,
                 pack_hash,
                 required_chunks,
+                turn_blob_chunks: _,
                 forked_from,
             } => {
                 let sid_str = session_id.to_string();

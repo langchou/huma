@@ -2,7 +2,7 @@
 //! optional conditional puts, optional latency injection, and deterministic timestamp control
 //! for Phase 2 acceptance tests and benchmarks.
 
-use crate::stores::{normalize_object_key, normalize_prefix};
+use crate::stores::{normalize_object_key, normalize_prefix, slice_range_bytes};
 use crate::{
     ObjectMeta, ObjectPayload, ObjectStore, ProviderStorageQuota, PutOptions, PutReceipt,
     RemoteKind, StorageError, StorageResult, VerifyReport,
@@ -14,19 +14,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct MemoryEntry {
     bytes: Vec<u8>,
     etag: String,
     content_type: Option<String>,
     last_modified: String,
     put_count: u64,
+    full_get_count: AtomicU64,
+    range_get_count: AtomicU64,
+    range_bytes_read: AtomicU64,
 }
 
 /// Atomic snapshot of wire & operation metrics recorded by [`InMemoryObjectStore`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryStoreMetrics {
     pub gets: u64,
+    pub range_get_calls: u64,
+    pub range_bytes_read: u64,
     pub puts: u64,
     pub exists_calls: u64,
     pub list_calls: u64,
@@ -40,6 +45,8 @@ pub struct MemoryStoreMetrics {
 #[derive(Debug, Default)]
 struct AtomicMetrics {
     gets: AtomicU64,
+    range_get_calls: AtomicU64,
+    range_bytes_read: AtomicU64,
     puts: AtomicU64,
     exists_calls: AtomicU64,
     list_calls: AtomicU64,
@@ -104,6 +111,8 @@ impl InMemoryObjectStore {
     pub fn metrics(&self) -> MemoryStoreMetrics {
         MemoryStoreMetrics {
             gets: self.metrics.gets.load(Ordering::Relaxed),
+            range_get_calls: self.metrics.range_get_calls.load(Ordering::Relaxed),
+            range_bytes_read: self.metrics.range_bytes_read.load(Ordering::Relaxed),
             puts: self.metrics.puts.load(Ordering::Relaxed),
             exists_calls: self.metrics.exists_calls.load(Ordering::Relaxed),
             list_calls: self.metrics.list_calls.load(Ordering::Relaxed),
@@ -118,6 +127,8 @@ impl InMemoryObjectStore {
     /// Resets all request and wire-byte counters to zero (without deleting stored objects).
     pub fn reset_metrics(&self) {
         self.metrics.gets.store(0, Ordering::Relaxed);
+        self.metrics.range_get_calls.store(0, Ordering::Relaxed);
+        self.metrics.range_bytes_read.store(0, Ordering::Relaxed);
         self.metrics.puts.store(0, Ordering::Relaxed);
         self.metrics.exists_calls.store(0, Ordering::Relaxed);
         self.metrics.list_calls.store(0, Ordering::Relaxed);
@@ -126,6 +137,12 @@ impl InMemoryObjectStore {
         self.metrics.bytes_downloaded.store(0, Ordering::Relaxed);
         self.metrics.put_conflicts.store(0, Ordering::Relaxed);
         self.metrics.conditional_puts.store(0, Ordering::Relaxed);
+        let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
+        for entry in guard.values() {
+            entry.full_get_count.store(0, Ordering::Relaxed);
+            entry.range_get_count.store(0, Ordering::Relaxed);
+            entry.range_bytes_read.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Overrides the `last_modified` RFC 3339 timestamp of an existing object (for deterministic
@@ -150,6 +167,49 @@ impl InMemoryObjectStore {
         };
         let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
         guard.get(&norm).map(|e| e.put_count).unwrap_or(0)
+    }
+
+    /// Returns how many full `get()` reads have occurred on `key`.
+    pub fn full_get_count_for_key(&self, key: &str) -> u64 {
+        let Ok(norm) = normalize_object_key(key) else {
+            return 0;
+        };
+        let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
+        guard
+            .get(&norm)
+            .map(|e| e.full_get_count.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Returns how many `get_range()` calls have occurred on `key`.
+    pub fn range_get_count_for_key(&self, key: &str) -> u64 {
+        let Ok(norm) = normalize_object_key(key) else {
+            return 0;
+        };
+        let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
+        guard
+            .get(&norm)
+            .map(|e| e.range_get_count.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Returns total byte count read from `key` via `get_range()`.
+    pub fn range_bytes_for_key(&self, key: &str) -> u64 {
+        let Ok(norm) = normalize_object_key(key) else {
+            return 0;
+        };
+        let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
+        guard
+            .get(&norm)
+            .map(|e| e.range_bytes_read.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    /// Returns the stored byte size of `key`, if present.
+    pub fn object_size(&self, key: &str) -> Option<u64> {
+        let norm = normalize_object_key(key).ok()?;
+        let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
+        guard.get(&norm).map(|e| e.bytes.len() as u64)
     }
 
     /// Returns a snapshot of all currently stored normalized keys.
@@ -204,6 +264,7 @@ impl ObjectStore for InMemoryObjectStore {
         let Some(entry) = guard.get(&norm) else {
             return Ok(None);
         };
+        entry.full_get_count.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .bytes_downloaded
             .fetch_add(entry.bytes.len() as u64, Ordering::Relaxed);
@@ -213,6 +274,33 @@ impl ObjectStore for InMemoryObjectStore {
             content_type: entry.content_type.clone(),
             last_modified: Some(entry.last_modified.clone()),
         }))
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+    ) -> StorageResult<Option<Vec<u8>>> {
+        let norm = normalize_object_key(key)?;
+        self.maybe_sleep().await;
+        self.metrics.range_get_calls.fetch_add(1, Ordering::Relaxed);
+
+        let guard = self.entries.read().expect("InMemoryObjectStore lock poisoned");
+        let Some(entry) = guard.get(&norm) else {
+            return Ok(None);
+        };
+        let slice = slice_range_bytes(&entry.bytes, offset, length)?;
+        let read_len = slice.len() as u64;
+        entry.range_get_count.fetch_add(1, Ordering::Relaxed);
+        entry.range_bytes_read.fetch_add(read_len, Ordering::Relaxed);
+        self.metrics
+            .range_bytes_read
+            .fetch_add(read_len, Ordering::Relaxed);
+        self.metrics
+            .bytes_downloaded
+            .fetch_add(read_len, Ordering::Relaxed);
+        Ok(Some(slice))
     }
 
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt> {
@@ -255,6 +343,9 @@ impl ObjectStore for InMemoryObjectStore {
                 content_type: opts.content_type,
                 last_modified: now,
                 put_count: prev_put_count + 1,
+                full_get_count: AtomicU64::new(0),
+                range_get_count: AtomicU64::new(0),
+                range_bytes_read: AtomicU64::new(0),
             },
         );
         drop(guard);
