@@ -122,6 +122,47 @@ fn spawn_update_scheduler(app: tauri::AppHandle) {
     });
 }
 
+#[cfg(target_os = "macos")]
+fn apply_macos_runtime_dock_icon(resource_dir: Option<&std::path::Path>) {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    const FALLBACK_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    // Load bundled Contents/Resources/icon.icns first (Retina macOS artwork), falling back
+    // to the embedded white-background / black-Huma PNG in dev builds.
+    let bundled_bytes = resource_dir
+        .map(|dir| dir.join("icon.icns"))
+        .or_else(|| {
+            crate::updater::resolve_current_macos_app_bundle()
+                .ok()
+                .map(|bundle| bundle.join("Contents").join("Resources").join("icon.icns"))
+        })
+        .and_then(|path| {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return None;
+            }
+            std::fs::read(&path).ok().filter(|bytes| !bytes.is_empty())
+        });
+
+    let icon_bytes: &[u8] = bundled_bytes.as_deref().unwrap_or(FALLBACK_DOCK_ICON_PNG);
+    let data = NSData::with_bytes(icon_bytes);
+    if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
+        let app = NSApplication::sharedApplication(mtm);
+        // SAFETY: Passing a valid retained `&NSImage` on the main thread overrides the running
+        // macOS Dock tile icon immediately, bypassing any stale LaunchServices/Dock icon cache.
+        unsafe {
+            app.setApplicationIconImage(Some(&img));
+        }
+    }
+}
+
 pub fn run() {
     let paths = HumaPaths::resolve();
     let prefs = load_desktop_prefs(&paths);
@@ -147,6 +188,9 @@ pub fn run() {
             });
 
             let resource_dir = app.path().resource_dir().ok();
+            #[cfg(target_os = "macos")]
+            apply_macos_runtime_dock_icon(resource_dir.as_deref());
+
             let engine = Arc::new(V2Engine::new(paths.clone()));
             let sync_service = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
 

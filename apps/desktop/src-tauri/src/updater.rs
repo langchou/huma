@@ -1586,20 +1586,57 @@ pub fn cleanup_retired_bundles_on_boot() -> usize {
         let _ = fs::remove_dir(&update_root);
     }
     if removed > 0 {
-        // Also refresh LaunchServices / Dock icon cache on first boot after an in-app swap
-        // (covers upgrades from older releases whose swap helper did not run lsregister yet).
-        refresh_macos_bundle_icon_cache(&bundle_path);
+        // Also refresh LaunchServices registration on first boot after an in-app swap
+        // (Dock cache bust + one-time Dock restart is handled right after by
+        // `ensure_macos_bundle_icon_cache_fresh` when the icon fingerprint changes).
+        refresh_macos_bundle_icon_cache_with_options(
+            &bundle_path,
+            Path::new(MACOS_LSREGISTER_PATH),
+            None,
+            false,
+        );
     }
     removed
 }
 
+/// Resolves the current user's macOS Dock icon cache file path
+/// (`$(getconf DARWIN_USER_CACHE_DIR)/com.apple.dock.iconcache`) safely without invoking a shell.
+#[cfg(target_os = "macos")]
+pub fn resolve_macos_dock_icon_cache_path() -> Option<PathBuf> {
+    let output = std::process::Command::new("/usr/bin/getconf")
+        .arg("DARWIN_USER_CACHE_DIR")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let cache_dir = PathBuf::from(raw);
+    if !cache_dir.is_absolute() {
+        return None;
+    }
+    Some(cache_dir.join("com.apple.dock.iconcache"))
+}
+
 /// Best-effort, non-fatal macOS icon cache refresh for a `.app` bundle after in-app updates
 /// or manual DMG upgrades: updates mtimes on the `.app` bundle, `Contents/Info.plist`, and
-/// `Contents/Resources/icon.icns` via `/usr/bin/touch`, then re-registers the bundle with
-/// LaunchServices (`lsregister -f`) so Dock / Finder / Spotlight pick up updated `.icns` artwork.
+/// `Contents/Resources/icon.icns` via `/usr/bin/touch`, re-registers the bundle with
+/// LaunchServices (`lsregister -f`), deletes stale `com.apple.dock.iconcache`, and restarts Dock
+/// so Dock / Finder / Spotlight pick up updated `.icns` artwork permanently.
 #[cfg(target_os = "macos")]
 pub fn refresh_macos_bundle_icon_cache(app_bundle: &Path) {
-    refresh_macos_bundle_icon_cache_with_lsregister(app_bundle, Path::new(MACOS_LSREGISTER_PATH));
+    let dock_cache = resolve_macos_dock_icon_cache_path();
+    refresh_macos_bundle_icon_cache_with_options(
+        app_bundle,
+        Path::new(MACOS_LSREGISTER_PATH),
+        dock_cache.as_deref(),
+        true,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -1621,6 +1658,16 @@ fn touch_non_symlink_path(path: &Path) {
 
 #[cfg(target_os = "macos")]
 pub fn refresh_macos_bundle_icon_cache_with_lsregister(app_bundle: &Path, lsregister_path: &Path) {
+    refresh_macos_bundle_icon_cache_with_options(app_bundle, lsregister_path, None, false);
+}
+
+#[cfg(target_os = "macos")]
+pub fn refresh_macos_bundle_icon_cache_with_options(
+    app_bundle: &Path,
+    lsregister_path: &Path,
+    dock_cache_path: Option<&Path>,
+    restart_dock: bool,
+) {
     let Ok(meta) = fs::symlink_metadata(app_bundle) else {
         return;
     };
@@ -1641,21 +1688,42 @@ pub fn refresh_macos_bundle_icon_cache_with_lsregister(app_bundle: &Path, lsregi
             .stderr(std::process::Stdio::null())
             .status();
     }
+
+    if let Some(cache_path) = dock_cache_path {
+        if let Ok(cache_meta) = fs::symlink_metadata(cache_path) {
+            if cache_meta.file_type().is_file() && !cache_meta.file_type().is_symlink() {
+                let _ = fs::remove_file(cache_path);
+            }
+        }
+    }
+
+    if restart_dock {
+        let _ = std::process::Command::new("/usr/bin/killall")
+            .arg("Dock")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 /// Checks whether the running macOS `.app` bundle's `icon.icns` fingerprint has changed since
-/// the last LaunchServices refresh (covering both DMG drag-replace installs and in-app updates
-/// from older releases that shipped a dark-background icon). Runs at most once per icon change.
+/// the last LaunchServices + Dock cache refresh (covering both DMG drag-replace installs and
+/// in-app updates from older releases that shipped a dark-background icon). Runs at most once
+/// per `v2:` icon fingerprint change.
 #[cfg(target_os = "macos")]
 pub fn ensure_macos_bundle_icon_cache_fresh(paths: &HumaPaths) -> bool {
     let Ok(bundle_path) = resolve_current_macos_app_bundle() else {
         return false;
     };
     let marker_path = paths.home.join(".macos-icon-fingerprint");
-    ensure_macos_bundle_icon_cache_fresh_for_bundle(
+    let dock_cache = resolve_macos_dock_icon_cache_path();
+    ensure_macos_bundle_icon_cache_fresh_for_bundle_with_options(
         &bundle_path,
         &marker_path,
         Path::new(MACOS_LSREGISTER_PATH),
+        dock_cache.as_deref(),
+        true,
     )
 }
 
@@ -1664,6 +1732,23 @@ pub fn ensure_macos_bundle_icon_cache_fresh_for_bundle(
     app_bundle: &Path,
     marker_path: &Path,
     lsregister_path: &Path,
+) -> bool {
+    ensure_macos_bundle_icon_cache_fresh_for_bundle_with_options(
+        app_bundle,
+        marker_path,
+        lsregister_path,
+        None,
+        false,
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn ensure_macos_bundle_icon_cache_fresh_for_bundle_with_options(
+    app_bundle: &Path,
+    marker_path: &Path,
+    lsregister_path: &Path,
+    dock_cache_path: Option<&Path>,
+    restart_dock: bool,
 ) -> bool {
     let icon_path = app_bundle.join("Contents").join("Resources").join("icon.icns");
     let Ok(meta) = fs::symlink_metadata(&icon_path) else {
@@ -1676,7 +1761,7 @@ pub fn ensure_macos_bundle_icon_cache_fresh_for_bundle(
         return false;
     };
     let digest = hex::encode(Sha256::digest(&bytes));
-    let fingerprint = format!("{}:{digest}", app_bundle.display());
+    let fingerprint = format!("v2:{}:{digest}", app_bundle.display());
 
     if let Ok(existing) = fs::read_to_string(marker_path) {
         if existing.trim() == fingerprint {
@@ -1684,7 +1769,12 @@ pub fn ensure_macos_bundle_icon_cache_fresh_for_bundle(
         }
     }
 
-    refresh_macos_bundle_icon_cache_with_lsregister(app_bundle, lsregister_path);
+    refresh_macos_bundle_icon_cache_with_options(
+        app_bundle,
+        lsregister_path,
+        dock_cache_path,
+        restart_dock,
+    );
     if marker_path.parent().is_some_and(Path::is_dir) {
         let _ = fs::write(marker_path, format!("{fingerprint}\n"));
     }

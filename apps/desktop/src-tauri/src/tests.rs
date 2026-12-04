@@ -6469,3 +6469,555 @@ async fn v2_manual_checkpoint_enqueues_head_advance_outbox_and_switch_branch_per
     assert_eq!(matching_refs.len(), 1, "head branch must not be duplicated");
     assert!(matching_refs[0].is_current);
 }
+
+// ---------------------------------------------------------------------------
+// 19. v2.0.1 Fixes: macOS v2 Icon Cache Bust, Quota Cache, Single-Flight Guard & Live Progress
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_v2_icon_fingerprint_migration_deletes_dock_cache_and_refuses_symlink() {
+    use crate::updater::{
+        ensure_macos_bundle_icon_cache_fresh_for_bundle_with_options,
+        refresh_macos_bundle_icon_cache_with_options,
+    };
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let app_bundle = tmp.path().join("Huma.app");
+    let contents_res = app_bundle.join("Contents").join("Resources");
+    fs::create_dir_all(&contents_res).unwrap();
+    fs::write(app_bundle.join("Contents").join("Info.plist"), "<plist/>").unwrap();
+    let icon_bytes = b"white-bg-black-huma-v201-icns";
+    fs::write(contents_res.join("icon.icns"), icon_bytes).unwrap();
+
+    let marker_dir = tmp.path().join("huma-home");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let marker = marker_dir.join(".macos-icon-fingerprint");
+
+    // Seed legacy v2.0.0 marker (no `v2:` prefix) for the exact same icon bytes
+    let digest = hex::encode(Sha256::digest(icon_bytes));
+    fs::write(&marker, format!("{}:{digest}\n", app_bundle.display())).unwrap();
+
+    let dock_cache = tmp.path().join("com.apple.dock.iconcache");
+    fs::write(&dock_cache, b"stale-dark-dock-cache").unwrap();
+    assert!(dock_cache.is_file());
+
+    let log_file = tmp.path().join("lsregister-v2.log");
+    let fake_lsregister = tmp.path().join("fake-lsregister");
+    fs::write(
+        &fake_lsregister,
+        format!("#!/bin/sh\nprintf 'run\\n' >> \"{}\"\n", log_file.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_lsregister, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Legacy marker triggers one-time v2 migration refresh (restart_dock = false in test!)
+    assert!(
+        ensure_macos_bundle_icon_cache_fresh_for_bundle_with_options(
+            &app_bundle,
+            &marker,
+            &fake_lsregister,
+            Some(&dock_cache),
+            false,
+        ),
+        "legacy marker without v2: prefix must trigger one-time migration refresh"
+    );
+    assert!(
+        !dock_cache.exists(),
+        "stale non-symlink com.apple.dock.iconcache must be deleted"
+    );
+    let updated_marker = fs::read_to_string(&marker).unwrap();
+    assert_eq!(
+        updated_marker.trim(),
+        format!("v2:{}:{digest}", app_bundle.display())
+    );
+
+    // 2. Subsequent boot with matching v2: marker must skip refresh and leave recreated cache alone
+    fs::write(&dock_cache, b"fresh-dock-cache").unwrap();
+    assert!(
+        !ensure_macos_bundle_icon_cache_fresh_for_bundle_with_options(
+            &app_bundle,
+            &marker,
+            &fake_lsregister,
+            Some(&dock_cache),
+            false,
+        ),
+        "matching v2: marker must skip refresh on subsequent boots"
+    );
+    assert!(dock_cache.is_file(), "skipped boot must not remove dock cache");
+    assert_eq!(fs::read_to_string(&log_file).unwrap().lines().count(), 1);
+
+    // 3. Symlinked dock cache path must NEVER be deleted
+    let innocent_target = tmp.path().join("do-not-delete.txt");
+    fs::write(&innocent_target, b"keep-me").unwrap();
+    let symlink_cache = tmp.path().join("symlink.iconcache");
+    std::os::unix::fs::symlink(&innocent_target, &symlink_cache).unwrap();
+    refresh_macos_bundle_icon_cache_with_options(
+        &app_bundle,
+        &fake_lsregister,
+        Some(&symlink_cache),
+        false,
+    );
+    assert!(
+        symlink_cache.symlink_metadata().is_ok(),
+        "symlink dock cache path must not be removed"
+    );
+    assert!(
+        innocent_target.is_file(),
+        "symlink target must remain untouched"
+    );
+}
+
+#[tokio::test]
+async fn persistent_quota_cache_hits_bypasses_and_invalidates_on_url_and_mutations() {
+    use crate::remotes::{
+        compact_remote, gc_remote, get_remote_quota_with_options, remove_remote_sync,
+        set_remote_quota_sync, sync_remote_bidirectional_with_progress, upsert_remote_sync,
+    };
+    use huma_adapters::AdapterEnv;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-store");
+    let remote_dir_alt = tmp.path().join("remote-store-alt");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+    fs::create_dir_all(&remote_dir_alt).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-quota-cache"), Some("Quota Cache Mac"))
+        .await
+        .expect("init_huma");
+
+    upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "q-local".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("upsert local remote");
+
+    // Seed an object directly inside the local remote's v2/ layout
+    let pack_dir = remote_dir.join("v2").join("objects").join("packs");
+    fs::create_dir_all(&pack_dir).unwrap();
+    fs::write(pack_dir.join("seed.hpack"), vec![b'a'; 1024]).unwrap();
+
+    // 1. Cold miss probes live remote and writes ~/.huma/v2/quota-cache.json
+    let first = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("cold quota probe");
+    assert_eq!(first.from_cache, Some(false));
+    assert!(first.cached_at.is_some());
+    assert_eq!(first.total_used_bytes, 1024);
+    assert!(
+        paths.v2_quota_cache_path.is_file(),
+        "quota-cache.json must be persisted at ~/.huma/v2/quota-cache.json"
+    );
+
+    // 2. Add another file directly on disk WITHOUT invalidating cache -> cached hit returns old size!
+    fs::write(pack_dir.join("extra.hpack"), vec![b'b'; 2048]).unwrap();
+    let second = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("cached quota hit");
+    assert_eq!(second.from_cache, Some(true));
+    assert_eq!(second.cached_at, first.cached_at);
+    assert_eq!(
+        second.total_used_bytes, 1024,
+        "cache hit must return persisted quota without re-probing remote"
+    );
+
+    // 3. `force_refresh: true` bypasses cache and updates quota-cache.json
+    let forced = get_remote_quota_with_options(&paths, Some("q-local".to_string()), true)
+        .await
+        .expect("force refresh quota");
+    assert_eq!(forced.from_cache, Some(false));
+    assert_eq!(forced.total_used_bytes, 3072);
+
+    // 4. Changing remote URL (simulated by tampering stored URL in cache) forces cache miss
+    let mut raw_cache: serde_json::Map<String, Value> =
+        serde_json::from_str(&fs::read_to_string(&paths.v2_quota_cache_path).unwrap()).unwrap();
+    raw_cache
+        .get_mut("q-local")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "url".to_string(),
+            Value::String(remote_dir_alt.to_string_lossy().into_owned()),
+        );
+    fs::write(
+        &paths.v2_quota_cache_path,
+        serde_json::to_string_pretty(&raw_cache).unwrap(),
+    )
+    .unwrap();
+    let url_miss = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("url mismatch cache miss");
+    assert_eq!(
+        url_miss.from_cache,
+        Some(false),
+        "URL change must invalidate cached quota entry"
+    );
+
+    // 5. Mutation invalidations: set_remote_quota_sync
+    set_remote_quota_sync(
+        &paths,
+        "q-local",
+        &RemoteQuotaPolicy {
+            preset: Some("unlimited".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("set_remote_quota_sync");
+    let after_quota_edit =
+        get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+            .await
+            .expect("probe after set_remote_quota_sync");
+    assert_eq!(after_quota_edit.from_cache, Some(false));
+
+    // 6. Mutation invalidation: upsert_remote_sync (edit)
+    upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "q-local".to_string(),
+            mode: "edit".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("edit remote");
+    let after_upsert = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("probe after upsert_remote_sync");
+    assert_eq!(after_upsert.from_cache, Some(false));
+
+    // 7. compact_remote dry_run=true keeps cache; dry_run=false invalidates cache
+    let _ = compact_remote(&paths, Some("q-local"), true, 1).await;
+    let still_cached = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("dry_run compact preserves cache");
+    assert_eq!(still_cached.from_cache, Some(true));
+
+    let _ = compact_remote(&paths, Some("q-local"), false, 1).await;
+    let after_compact = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("real compact invalidates cache");
+    assert_eq!(after_compact.from_cache, Some(false));
+
+    // 8. gc_remote dry_run=true keeps cache; dry_run=false invalidates cache
+    let _ = gc_remote(&paths, Some("q-local"), true, 7, true, true).await;
+    let still_cached_gc =
+        get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+            .await
+            .expect("dry_run gc preserves cache");
+    assert_eq!(still_cached_gc.from_cache, Some(true));
+
+    let _ = gc_remote(&paths, Some("q-local"), false, 7, true, true).await;
+    let after_gc = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("real gc invalidates cache");
+    assert_eq!(after_gc.from_cache, Some(false));
+
+    // 9. sync_remote_bidirectional invalidates cache on completion
+    let outcome = sync_remote_bidirectional_with_progress(&paths, &engine, Some("q-local"), None)
+        .await
+        .expect("bidirectional sync");
+    assert!(!outcome.already_in_progress());
+    let after_sync = get_remote_quota_with_options(&paths, Some("q-local".to_string()), false)
+        .await
+        .expect("probe after sync");
+    assert_eq!(after_sync.from_cache, Some(false));
+
+    // 10. remove_remote_sync removes entry from quota-cache.json
+    remove_remote_sync(&paths, "q-local").expect("remove remote");
+    let final_cache: Value =
+        serde_json::from_str(&fs::read_to_string(&paths.v2_quota_cache_path).unwrap()).unwrap();
+    assert!(
+        final_cache.get("q-local").is_none(),
+        "removing remote must delete its entry from quota-cache.json"
+    );
+}
+
+#[tokio::test]
+async fn single_flight_remote_sync_guard_blocks_same_remote_and_allows_independent_remotes() {
+    use crate::remotes::{
+        is_remote_sync_in_flight, remote_sync_lock_key, sync_remote_bidirectional_with_progress,
+        upsert_remote_sync, RemoteSyncGuard,
+    };
+    use huma_adapters::AdapterEnv;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let dir_a = tmp.path().join("remote-a");
+    let dir_b = tmp.path().join("remote-b");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-single-flight"), Some("SingleFlight Mac"))
+        .await
+        .expect("init_huma");
+
+    upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "remote-a".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: dir_a.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .expect("add remote-a");
+    upsert_remote_sync(
+        &paths,
+        UpsertRemoteInput {
+            name: "remote-b".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: dir_b.to_string_lossy().into_owned(),
+            set_as_default: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("add remote-b");
+
+    let sync_service = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+
+    // Hold lock on remote-a
+    let guard_a = RemoteSyncGuard::try_acquire(remote_sync_lock_key(&paths, "remote-a"))
+        .expect("acquire remote-a guard");
+    assert!(is_remote_sync_in_flight(&paths, "remote-a"));
+    assert!(!is_remote_sync_in_flight(&paths, "remote-b"));
+
+    // Second acquire for remote-a fails immediately
+    assert!(
+        RemoteSyncGuard::try_acquire(remote_sync_lock_key(&paths, "remote-a")).is_none(),
+        "concurrent acquire for same remote must fail"
+    );
+
+    // Concurrent manual sync on remote-a returns alreadyInProgress: true immediately!
+    let outcome_a = sync_remote_bidirectional_with_progress(&paths, &engine, Some("remote-a"), None)
+        .await
+        .expect("guarded sync on locked remote-a");
+    assert!(outcome_a.already_in_progress());
+    let json_a = outcome_a.to_json(None);
+    assert_eq!(json_a["alreadyInProgress"], Value::Bool(true));
+    assert_eq!(json_a["remote"], Value::String("remote-a".to_string()));
+
+    // SyncService::sync_now for remote-a also returns alreadyInProgress: true in 0ms
+    let daemon_res = sync_service
+        .sync_now(Some("remote-a".to_string()), Some(true))
+        .await
+        .expect("sync_now on locked remote-a");
+    assert_eq!(daemon_res.already_in_progress, Some(true));
+    assert!(!daemon_res.triggered);
+
+    // Independent remote-b is NOT blocked while remote-a is locked!
+    let outcome_b = sync_remote_bidirectional_with_progress(&paths, &engine, Some("remote-b"), None)
+        .await
+        .expect("sync on independent remote-b must succeed");
+    assert!(!outcome_b.already_in_progress());
+    let json_b = outcome_b.to_json(None);
+    assert_eq!(json_b["alreadyInProgress"], Value::Bool(false));
+    assert_eq!(json_b["remote"], Value::String("remote-b".to_string()));
+
+    // Dropping guard_a releases the lock
+    drop(guard_a);
+    assert!(!is_remote_sync_in_flight(&paths, "remote-a"));
+    let outcome_a_after =
+        sync_remote_bidirectional_with_progress(&paths, &engine, Some("remote-a"), None)
+            .await
+            .expect("sync on remote-a after guard release");
+    assert!(!outcome_a_after.already_in_progress());
+
+    // RAII Drop safety: panic while holding guard MUST still release the lock!
+    let panic_key = remote_sync_lock_key(&paths, "remote-a");
+    let panic_res = std::panic::catch_unwind(move || {
+        let _g = RemoteSyncGuard::try_acquire(panic_key).expect("acquire before panic");
+        panic!("simulated task panic while syncing");
+    });
+    assert!(panic_res.is_err());
+    assert!(
+        !is_remote_sync_in_flight(&paths, "remote-a"),
+        "RAII guard must release lock on panic"
+    );
+}
+
+#[tokio::test]
+async fn upload_progress_report_and_daemon_state_json_match_typescript_contract() {
+    use crate::types::{GitSyncResult, UploadProgressReport};
+    use huma_adapters::AdapterEnv;
+    use huma_storage::mode_a::{BidirectionalSyncReport, PushProgress};
+    use std::sync::Mutex as StdMutex;
+
+    // 1. Exact camelCase serialization of UploadProgressReport matching apps/desktop/src/lib/types.ts
+    let progress = UploadProgressReport::from(PushProgress {
+        remote_name: "gdrive".to_string(),
+        stage: "uploading".to_string(),
+        completed_objects: 16,
+        total_objects: 64,
+        completed_bytes: 4_194_304,
+        total_bytes: 16_777_216,
+        completed_events: 10,
+        total_events: 40,
+        wave_index: 2,
+        total_waves: 4,
+        detail: Some("Uploading wave 2/4 (16 objects)".to_string()),
+    });
+    let progress_json = serde_json::to_value(&progress).expect("serialize UploadProgressReport");
+    assert_eq!(progress_json["remoteName"], "gdrive");
+    assert_eq!(progress_json["stage"], "uploading");
+    assert_eq!(progress_json["completedObjects"], 16);
+    assert_eq!(progress_json["totalObjects"], 64);
+    assert_eq!(progress_json["completedBytes"], 4_194_304);
+    assert_eq!(progress_json["totalBytes"], 16_777_216);
+    assert_eq!(progress_json["completedEvents"], 10);
+    assert_eq!(progress_json["totalEvents"], 40);
+    assert_eq!(progress_json["waveIndex"], 2);
+    assert_eq!(progress_json["totalWaves"], 4);
+    assert_eq!(progress_json["detail"], "Uploading wave 2/4 (16 objects)");
+
+    // Exact camelCase serialization of GitSyncResult
+    let git_sync_dto = GitSyncResult {
+        remote: "gdrive".to_string(),
+        branch: "v2".to_string(),
+        pulled: false,
+        pushed: false,
+        diverged: false,
+        already_in_progress: Some(true),
+        message: Some("Sync already in progress".to_string()),
+        local_snapshot: None,
+    };
+    let git_sync_json = serde_json::to_value(&git_sync_dto).expect("serialize GitSyncResult");
+    assert_eq!(git_sync_json["alreadyInProgress"], Value::Bool(true));
+
+    // 2. Live SyncService progress streaming + DaemonState JSON contract + error cleanup
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-progress"), Some("Progress Mac"))
+        .await
+        .expect("init_huma");
+
+    let sync_service = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+    let events: Arc<StdMutex<Vec<crate::types::DaemonStatusReport>>> =
+        Arc::new(StdMutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+    sync_service.set_state_change_callback(Arc::new(move |rep| {
+        events_cb.lock().unwrap().push(rep);
+    }));
+
+    let gen = sync_service.set_manual_remote_uploading("gdrive").await;
+    let cb = sync_service.make_upload_progress_callback("gdrive".to_string(), gen);
+
+    // Emit preparing -> uploading (wave 1) -> duplicate rapid intra-wave (throttled) -> committing (wave 1)
+    cb(PushProgress {
+        remote_name: "gdrive".to_string(),
+        stage: "preparing".to_string(),
+        completed_objects: 0,
+        total_objects: 32,
+        completed_bytes: 0,
+        total_bytes: 1_000_000,
+        completed_events: 0,
+        total_events: 10,
+        wave_index: 0,
+        total_waves: 2,
+        detail: Some("Prepared 2 waves".to_string()),
+    });
+    cb(PushProgress {
+        remote_name: "gdrive".to_string(),
+        stage: "uploading".to_string(),
+        completed_objects: 0,
+        total_objects: 32,
+        completed_bytes: 0,
+        total_bytes: 1_000_000,
+        completed_events: 0,
+        total_events: 10,
+        wave_index: 1,
+        total_waves: 2,
+        detail: Some("Uploading wave 1/2".to_string()),
+    });
+    let count_before_dup = events.lock().unwrap().len();
+    cb(PushProgress {
+        remote_name: "gdrive".to_string(),
+        stage: "uploading".to_string(),
+        completed_objects: 0,
+        total_objects: 32,
+        completed_bytes: 0,
+        total_bytes: 1_000_000,
+        completed_events: 0,
+        total_events: 10,
+        wave_index: 1,
+        total_waves: 2,
+        detail: Some("Uploading wave 1/2".to_string()),
+    });
+    assert_eq!(
+        events.lock().unwrap().len(),
+        count_before_dup,
+        "identical intra-wave progress within 300ms throttle window must be deduplicated"
+    );
+
+    let live_status = sync_service.status().await;
+    let live_state = live_status.state.expect("daemon state");
+    assert_eq!(live_state["phase"], "uploading");
+    assert_eq!(live_state["activeRemote"], "gdrive");
+    assert_eq!(live_state["uploadProgress"]["remoteName"], "gdrive");
+    assert_eq!(live_state["uploadProgress"]["stage"], "uploading");
+    assert_eq!(live_state["uploadProgress"]["waveIndex"], 1);
+    assert_eq!(live_state["uploadProgress"]["totalWaves"], 2);
+
+    // Finish cleanly -> uploadProgress and activeRemote cleared
+    sync_service
+        .finish_manual_remote_sync("gdrive", Ok(&BidirectionalSyncReport::default()))
+        .await;
+    let done_state = sync_service.status().await.state.expect("done state");
+    assert!(done_state["uploadProgress"].is_null());
+    assert!(done_state["activeRemote"].is_null());
+    assert!(done_state["lastError"].is_null());
+    assert_eq!(done_state["lastSync"]["remoteName"], "gdrive");
+
+    // Finish with ANSI-polluted error -> uploadProgress cleared & clean human-readable error stored
+    let _gen2 = sync_service.set_manual_remote_uploading("gdrive").await;
+    let err = IpcError::new(
+        "NETWORK_ERROR",
+        "\x1b[31mFailed to copy: oauth2: token expired\x1b[0m",
+    );
+    sync_service
+        .finish_manual_remote_sync("gdrive", Err(&err))
+        .await;
+    let err_state = sync_service.status().await.state.expect("err state");
+    assert_eq!(err_state["phase"], "error");
+    assert!(err_state["uploadProgress"].is_null());
+    assert!(err_state["activeRemote"].is_null());
+    assert_eq!(
+        err_state["lastError"],
+        "Failed to copy: oauth2: token expired"
+    );
+}

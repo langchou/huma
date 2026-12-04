@@ -2,6 +2,36 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.0.1] - 2026-12-04
+
+<!-- lang:en -->
+### Performance & Sync Reliability
+
+- **Batch `rclone copy` Uploads & Wave-by-Wave Durable Checkpointing**: Replaced per-object `rclone rcat` subprocess loops with staged batch `rclone copy` (`put_many`) transfers and bounded durable upload waves committed to SQLite after every wave, dramatically speeding up Google Drive / `rclone` backups while ensuring interrupted syncs resume cleanly from the next uncommitted wave without re-uploading.
+- **Per-Remote Single-Flight Sync Lock & Real-Time Upload Progress**: Added an RAII per-remote single-flight guard (`RemoteSyncGuard`) shared across background auto-sync and manual **Sync Now** triggers so concurrent clicks on the same remote immediately return `alreadyInProgress` instead of spawning competing upload storms; wired live wave/object/byte progress (`uploadProgress` / `activeRemote`) into both the sidebar upload card and remote cards.
+- **Instant Zero-Reload Remote Quota Cache**: Added a persistent 10-minute backend quota cache (`~/.huma/v2/quota-cache.json`) paired with instant frontend caching so switching tabs never triggers redundant `rclone` or network quota probes, automatically invalidating after sync, compaction, garbage collection, or remote configuration edits while preserving manual **Refresh** (`forceRefresh`).
+
+### Visual & UX Fixes
+
+- **Guaranteed White-Bg / Black-Huma macOS Dock Icon & Theme-Adaptive In-App Logo**: Applied an immediate runtime macOS Dock tile override (`NSApplication::setApplicationIconImage`) on launch plus a one-time `v2:` LaunchServices + `com.apple.dock.iconcache` cache bust so upgraded macOS installations drop stale dark `v0.3.x` Dock icons immediately, while restoring crisp Light/Dark theme-adaptive in-app logo contrast.
+- **Responsive Manual Sync & Clean Human-Readable Error Reporting**: Eliminated silent/stalled **Sync Now** feedback with instant sync state transitions, non-blocking progress feedback, and concise human-readable error extraction from verbose `rclone` diagnostics for both toasts and inline remote error cards.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 性能与同步可靠性
+
+- **批量 `rclone copy` 上传与逐波持久化检查点**：将逐对象启动 `rclone rcat` 子进程的上传方式升级为本地暂存 + 批量 `rclone copy`（`put_many`）分波传输，每完成一波即刻向 SQLite 提交持久化检查点，大幅提升 Google Drive / `rclone` 备份速度，并在网络中断后从下一未提交波次无损断点续传、零重复上传。
+- **单远端防并发单飞锁与实时上传进度**：新增跨后台自动同步与手动 **立即同步** 共享的 RAII 单远端单飞锁（`RemoteSyncGuard`），同一远端正在同步时再次点击会立即返回 `alreadyInProgress` 而不再触发并发 `rclone` 风暴；同时将按波次、对象数与字节数实时更新的 `uploadProgress` / `activeRemote` 贯通至侧边栏上传状态卡片与云端存储卡片。
+- **零重载远端存储配额持久化缓存**：新增 10 分钟持久化的后端配额缓存（`~/.huma/v2/quota-cache.json`）并与前端瞬时缓存联动，切换页面时实现 0 ms 展示且不再重复发起 `rclone` 或网络探测；在同步、压缩、垃圾回收与远端配置变更后自动失效，同时支持手动点击强制刷新（`forceRefresh`）。
+
+### 视觉与交互修复
+
+- **macOS 白底黑鸟 Dock 图标强制生效与主题自适应应用内标识**：应用启动时在主线程即时调用 `NSApplication::setApplicationIconImage` 覆盖运行中的 macOS Dock 图标，并配合一次性 `v2:` LaunchServices 与 `com.apple.dock.iconcache` 缓存清理，彻底告别旧版深色 Dock 残留图标；同时应用内标识恢复浅色 / 深色主题高对比度自适应显示。
+- **即时响应的手动同步与清晰可读的错误提示**：修复点击 **立即同步** 无响应或报错被静默吞掉的问题，提供即时状态反馈与精炼易读的 `rclone` 真实错误摘要，准确呈现在弹窗通知与远端卡片内联错误区域。
+<!-- /lang:zh-CN -->
+
 ## [v2.0.0] - 2026-12-03
 
 <!-- lang:en -->

@@ -16,18 +16,22 @@ use crate::engine::{IngestSessionsParams, V2Engine};
 use crate::error::{strip_ansi_escapes, IpcError, IpcResult};
 use crate::paths::{user_home_dir, HumaPaths};
 use crate::permissions::is_protected_or_symlink_to_protected;
-use crate::remotes::ModeBSseFingerprint;
+use crate::remotes::{
+    is_remote_sync_in_flight, remote_sync_lock_key, ModeBSseFingerprint, RemoteSyncGuard,
+};
 use crate::types::{
     DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse,
-    DaemonSyncNowResponse,
+    DaemonSyncNowResponse, UploadProgressReport,
 };
 use huma_core::model::SnapshotKind;
+use huma_storage::mode_a::{BidirectionalSyncReport, PushProgress, PushProgressCallback};
 use huma_storage::mode_b::{ModeBServerCatalog, ModeBSseEvent};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
@@ -37,6 +41,35 @@ const MAX_SYNC_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rolling cap
 const SSE_PULL_DEBOUNCE: Duration = Duration::from_millis(200);
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const UPLOAD_PROGRESS_THROTTLE: Duration = Duration::from_millis(300);
+
+/// Formats an [`IpcError`] into a clean, ANSI-free, non-duplicated single-line message suitable
+/// for `DaemonState.lastError` and `sync.log`.
+pub fn format_ipc_error_readable(err: &IpcError) -> String {
+    let msg = strip_ansi_escapes(&err.message).trim().to_string();
+    match err
+        .detail
+        .as_deref()
+        .map(|d| strip_ansi_escapes(d).trim().to_string())
+    {
+        Some(detail) if !detail.is_empty() && !msg.contains(&detail) => {
+            if msg.is_empty() {
+                detail
+            } else {
+                format!("{msg} ({detail})")
+            }
+        }
+        _ => msg,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ProgressThrottleState {
+    last_emit: Option<Instant>,
+    last_stage: String,
+    last_wave_index: usize,
+    last_completed_objects: usize,
+}
 
 pub type StateChangeCallback = Arc<dyn Fn(DaemonStatusReport) + Send + Sync>;
 
@@ -130,6 +163,8 @@ struct InnerState {
     tracked_sessions_count: u64,
     last_sync_now_nonce: Option<String>,
     sse_active: bool,
+    upload_progress: Option<UploadProgressReport>,
+    active_remote: Option<String>,
 }
 
 impl InnerState {
@@ -154,6 +189,8 @@ impl InnerState {
             tracked_sessions_count: 0,
             last_sync_now_nonce: None,
             sse_active: false,
+            upload_progress: None,
+            active_remote: None,
         }
     }
 
@@ -187,6 +224,8 @@ impl InnerState {
             "trackedSessionsCount": self.tracked_sessions_count,
             "lastSyncNowNonce": self.last_sync_now_nonce,
             "sseActive": self.sse_active,
+            "uploadProgress": self.upload_progress,
+            "activeRemote": self.active_remote,
         })
     }
 
@@ -246,6 +285,7 @@ pub struct SyncService {
     state: Arc<RwLock<InnerState>>,
     handle: tokio::sync::Mutex<Option<RunningHandle>>,
     on_state_change: Mutex<Option<StateChangeCallback>>,
+    progress_gen: Arc<AtomicU64>,
 }
 
 impl SyncService {
@@ -257,6 +297,7 @@ impl SyncService {
             state: Arc::new(RwLock::new(initial)),
             handle: tokio::sync::Mutex::new(None),
             on_state_change: Mutex::new(None),
+            progress_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -428,11 +469,14 @@ impl SyncService {
         };
 
         {
+            self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
             let mut st = self.state.write().await;
             st.running = false;
             st.paused = false;
             st.sse_active = false;
             st.phase = "idle".to_string();
+            st.upload_progress = None;
+            st.active_remote = None;
             st.stopped_at = Some(now_iso_string());
         }
 
@@ -528,7 +572,246 @@ impl SyncService {
         self.notify_state_changed(report);
     }
 
-    /// Triggers an immediate sync cycle (ingest + optional Mode A bidirectional remote sync).
+    /// Builds a throttled (~300ms + always on stage/wave boundaries) [`PushProgressCallback`]
+    /// that streams live `uploadProgress` updates into `DaemonState` and emits `daemon:state-changed`.
+    pub fn make_upload_progress_callback(
+        self: &Arc<Self>,
+        remote_name: String,
+        generation: u64,
+    ) -> PushProgressCallback {
+        let svc = Arc::clone(self);
+        let throttle = Arc::new(Mutex::new(ProgressThrottleState::default()));
+        Arc::new(move |progress: PushProgress| {
+            if svc.progress_gen.load(AtomicOrdering::SeqCst) != generation {
+                return;
+            }
+            let now = Instant::now();
+            let should_emit = {
+                let mut t = throttle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let stage_changed = t.last_stage != progress.stage;
+                let wave_changed = t.last_wave_index != progress.wave_index;
+                let objects_changed = t.last_completed_objects != progress.completed_objects;
+                let finished =
+                    progress.total_objects > 0 && progress.completed_objects >= progress.total_objects;
+                let interval_elapsed = t
+                    .last_emit
+                    .is_none_or(|prev| now.duration_since(prev) >= UPLOAD_PROGRESS_THROTTLE);
+                if stage_changed || wave_changed || objects_changed || finished || interval_elapsed {
+                    t.last_emit = Some(now);
+                    t.last_stage = progress.stage.clone();
+                    t.last_wave_index = progress.wave_index;
+                    t.last_completed_objects = progress.completed_objects;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_emit {
+                return;
+            }
+
+            let mut report_progress = UploadProgressReport::from(progress);
+            if report_progress.remote_name.trim().is_empty() {
+                report_progress.remote_name = remote_name.clone();
+            }
+
+            if let Ok(mut st) = svc.state.try_write() {
+                if svc.progress_gen.load(AtomicOrdering::SeqCst) != generation {
+                    return;
+                }
+                st.phase = "uploading".to_string();
+                st.active_remote = Some(report_progress.remote_name.clone());
+                st.upload_progress = Some(report_progress);
+                let status = st.to_status_report(&svc.paths);
+                drop(st);
+                svc.notify_state_changed(status);
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let svc_async = Arc::clone(&svc);
+                handle.spawn(async move {
+                    let mut st = svc_async.state.write().await;
+                    if svc_async.progress_gen.load(AtomicOrdering::SeqCst) != generation {
+                        return;
+                    }
+                    st.phase = "uploading".to_string();
+                    st.active_remote = Some(report_progress.remote_name.clone());
+                    st.upload_progress = Some(report_progress);
+                    let status = st.to_status_report(&svc_async.paths);
+                    drop(st);
+                    svc_async.notify_state_changed(status);
+                });
+            }
+        })
+    }
+
+    /// Marks the beginning of a manual remote sync (`git_sync`) in `DaemonState`.
+    pub async fn begin_manual_remote_sync(&self, remote_name: &str, phase: &str) -> u64 {
+        let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let report = {
+            let mut st = self.state.write().await;
+            st.phase = phase.to_string();
+            st.active_remote = Some(remote_name.to_string());
+            st.upload_progress = None;
+            st.last_error = None;
+            st.to_status_report(&self.paths)
+        };
+        self.notify_state_changed(report);
+        gen
+    }
+
+    /// Transitions an active manual remote sync into `"uploading"` with a fresh progress generation.
+    pub async fn set_manual_remote_uploading(&self, remote_name: &str) -> u64 {
+        let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let report = {
+            let mut st = self.state.write().await;
+            st.phase = "uploading".to_string();
+            st.active_remote = Some(remote_name.to_string());
+            st.last_error = None;
+            st.to_status_report(&self.paths)
+        };
+        self.notify_state_changed(report);
+        gen
+    }
+
+    /// Finalizes a manual remote sync (`git_sync`), clearing `uploadProgress` and `activeRemote`,
+    /// recording either the successful sync summary or clean readable error, and emitting
+    /// `daemon:state-changed`.
+    pub async fn finish_manual_remote_sync(
+        &self,
+        remote_name: &str,
+        outcome: Result<&BidirectionalSyncReport, &IpcError>,
+    ) {
+        self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
+        let now = now_iso_string();
+        let (tracked_count, pending_count) = match self.engine.open_store() {
+            Ok((db, _, _)) => {
+                let count = db.count_sessions(None).unwrap_or(0);
+                let pend = db
+                    .list_pending_outbox_events(remote_name, false, 10_000)
+                    .map(|v| v.len() as u64)
+                    .unwrap_or(0);
+                (count, pend)
+            }
+            Err(_) => (0, 0),
+        };
+
+        let report = match outcome {
+            Ok(rep) => {
+                let pushed = rep.push.events_pushed > 0;
+                let pulled = rep.pull.events_pulled > 0;
+                let summary_json = json!({
+                    "at": now,
+                    "timestamp": now,
+                    "ok": true,
+                    "trigger": "manual",
+                    "ingestedCreated": 0,
+                    "ingestedUpdated": 0,
+                    "turnsAdded": 0,
+                    "artifactsWritten": 0,
+                    "committed": false,
+                    "commitSha": Value::Null,
+                    "remoteName": remote_name,
+                    "pushed": pushed,
+                    "pulled": pulled,
+                    "eventsPulled": rep.pull.events_pulled,
+                    "turnsIndexed": rep.pull.turns_indexed,
+                    "diverged": false,
+                    "error": Value::Null,
+                });
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!(
+                        "[sync] manual remote={remote_name} pulled={} events pushed={} events (packs={}, chunks={})",
+                        rep.pull.events_pulled,
+                        rep.push.events_pushed,
+                        rep.push.packs_uploaded,
+                        rep.push.chunks_uploaded
+                    ),
+                );
+                let mut st = self.state.write().await;
+                st.total_syncs += 1;
+                st.last_tick_at = Some(now.clone());
+                if pushed {
+                    st.last_upload_at = Some(now);
+                }
+                st.tracked_sessions_count = tracked_count;
+                st.pending_upload_commits = pending_count;
+                st.pending_upload = pending_count > 0;
+                st.last_sync = Some(summary_json);
+                st.last_error = None;
+                if st.active_remote.as_deref() == Some(remote_name) {
+                    st.active_remote = None;
+                    st.upload_progress = None;
+                } else if st
+                    .upload_progress
+                    .as_ref()
+                    .is_some_and(|p| p.remote_name == remote_name)
+                {
+                    st.upload_progress = None;
+                }
+                if st.active_remote.is_none() {
+                    st.phase = if st.paused {
+                        "paused".to_string()
+                    } else if st.running {
+                        "watching".to_string()
+                    } else {
+                        "idle".to_string()
+                    };
+                }
+                st.to_status_report(&self.paths)
+            }
+            Err(err) => {
+                let clean_err = format_ipc_error_readable(err);
+                let summary_json = json!({
+                    "at": now,
+                    "timestamp": now,
+                    "ok": false,
+                    "trigger": "manual",
+                    "ingestedCreated": 0,
+                    "ingestedUpdated": 0,
+                    "turnsAdded": 0,
+                    "artifactsWritten": 0,
+                    "committed": false,
+                    "commitSha": Value::Null,
+                    "remoteName": remote_name,
+                    "pushed": false,
+                    "pulled": false,
+                    "diverged": false,
+                    "error": clean_err,
+                });
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!("[sync] manual remote={remote_name} error: {clean_err}"),
+                );
+                let mut st = self.state.write().await;
+                st.last_tick_at = Some(now);
+                st.tracked_sessions_count = tracked_count;
+                st.pending_upload_commits = pending_count;
+                st.pending_upload = pending_count > 0;
+                st.last_sync = Some(summary_json);
+                st.last_error = Some(clean_err);
+                if st.active_remote.as_deref() == Some(remote_name) {
+                    st.active_remote = None;
+                    st.upload_progress = None;
+                } else if st
+                    .upload_progress
+                    .as_ref()
+                    .is_some_and(|p| p.remote_name == remote_name)
+                {
+                    st.upload_progress = None;
+                }
+                if st.active_remote.is_none() {
+                    st.phase = "error".to_string();
+                }
+                st.to_status_report(&self.paths)
+            }
+        };
+
+        self.notify_state_changed(report);
+    }
+
+    /// Triggers an immediate sync cycle (ingest + optional Mode A/B bidirectional remote sync).
     pub async fn sync_now(
         self: &Arc<Self>,
         remote_name: Option<String>,
@@ -545,6 +828,48 @@ impl SyncService {
             Some(r) => Some(crate::paths::validate_remote_name(r)?),
             None => None,
         };
+
+        // Fast-path single-flight check BEFORE queuing onto `ControlMsg::SyncNow` so manual
+        // clicks while a background upload is in progress return `alreadyInProgress: true` in 0ms!
+        let (effective_remote, effective_push, is_running, last_sync) = {
+            let st = self.state.read().await;
+            let r = validated_remote
+                .clone()
+                .or_else(|| st.options.remote_name.clone())
+                .or_else(|| {
+                    read_json_object(&self.paths.config_path)
+                        .ok()
+                        .and_then(|c| {
+                            c.get("defaultRemote")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                });
+            (
+                r,
+                auto_push.unwrap_or(st.options.auto_push),
+                st.running,
+                st.last_sync.clone(),
+            )
+        };
+        if effective_push {
+            if let Some(ref rname) = effective_remote {
+                if is_remote_sync_in_flight(&self.paths, rname) {
+                    let report = self.status().await;
+                    return Ok(DaemonSyncNowResponse {
+                        mode: if is_running { "daemon" } else { "direct" }.to_string(),
+                        triggered: false,
+                        completed: false,
+                        already_in_progress: Some(true),
+                        pid: report.pid,
+                        summary: last_sync,
+                        state: report.state,
+                    });
+                }
+            }
+        }
 
         // Route through active service loop when running so ticks don't overlap
         let tx_opt = {
@@ -941,7 +1266,7 @@ impl SyncService {
     }
 
     async fn execute_sync_cycle(
-        &self,
+        self: &Arc<Self>,
         remote_override: Option<String>,
         auto_push_override: Option<bool>,
         mode: &str,
@@ -954,14 +1279,7 @@ impl SyncService {
         };
 
         let (resolved_remote, should_push) = {
-            let mut st = self.state.write().await;
-            st.phase = "snapshotting".to_string();
-            st.last_error = None;
-            st.total_ticks += 1;
-            st.last_tick_at = Some(now_iso_string());
-            if let Some(ref n) = nonce {
-                st.last_sync_now_nonce = Some(n.clone());
-            }
+            let st = self.state.read().await;
             let r = remote_override
                 .or_else(|| st.options.remote_name.clone())
                 .or_else(|| {
@@ -978,6 +1296,53 @@ impl SyncService {
             let push = auto_push_override.unwrap_or(st.options.auto_push);
             (r, push)
         };
+
+        // Acquire per-remote single-flight guard BEFORE touching state so overlapping
+        // background/manual syncs never spawn competing transfers or clobber active progress.
+        let _remote_guard: Option<RemoteSyncGuard> = if should_push {
+            if let Some(ref rname) = resolved_remote {
+                match RemoteSyncGuard::try_acquire(remote_sync_lock_key(&self.paths, rname)) {
+                    Some(guard) => Some(guard),
+                    None => {
+                        append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[sync] remote={rname} already in progress; skipping overlapping {mode} sync"
+                            ),
+                        );
+                        let report = self.status().await;
+                        let last_sync = self.state.read().await.last_sync.clone();
+                        return Ok(DaemonSyncNowResponse {
+                            mode: mode.to_string(),
+                            triggered: false,
+                            completed: false,
+                            already_in_progress: Some(true),
+                            pid: report.pid,
+                            summary: last_sync,
+                            state: report.state,
+                        });
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        {
+            let mut st = self.state.write().await;
+            st.phase = "snapshotting".to_string();
+            st.last_error = None;
+            st.total_ticks += 1;
+            st.last_tick_at = Some(now_iso_string());
+            if let Some(ref n) = nonce {
+                st.last_sync_now_nonce = Some(n.clone());
+            }
+            if should_push {
+                st.active_remote = resolved_remote.clone();
+            }
+        }
         self.notify_state_changed(self.status().await);
 
         // 1. In-process live session ingestion
@@ -999,11 +1364,13 @@ impl SyncService {
         let batch = match ingest_res {
             Ok(b) => b,
             Err(err) => {
-                let err_msg = err.message.clone();
+                let err_msg = format_ipc_error_readable(&err);
                 {
                     let mut st = self.state.write().await;
                     st.phase = "error".to_string();
                     st.last_error = Some(err_msg.clone());
+                    st.upload_progress = None;
+                    st.active_remote = None;
                 }
                 append_sync_log(
                     &self.paths.v2_sync_log_path,
@@ -1016,27 +1383,37 @@ impl SyncService {
 
         let committed = batch.created > 0 || batch.updated > 0 || batch.total_turns_added > 0;
 
-        // 2. Optional remote Mode A bidirectional sync
+        // 2. Optional remote Mode A / Mode B bidirectional sync with live PushProgress streaming
         let mut pushed = false;
         let mut pulled = false;
         let mut sync_error: Option<String> = None;
+        let mut sync_ipc_error: Option<IpcError> = None;
 
         if should_push {
             if let Some(ref rname) = resolved_remote {
+                let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
                 {
                     let mut st = self.state.write().await;
                     st.phase = "uploading".to_string();
+                    st.active_remote = Some(rname.clone());
+                    st.upload_progress = None;
                 }
                 self.notify_state_changed(self.status().await);
 
-                match crate::remotes::sync_remote_bidirectional(
+                let progress_cb = self.make_upload_progress_callback(rname.clone(), gen);
+
+                let sync_res = crate::remotes::sync_remote_bidirectional_with_held_guard(
                     &self.paths,
                     &self.engine,
                     Some(rname.as_str()),
+                    Some(progress_cb),
                 )
-                .await
-                {
-                    Ok(rep) => {
+                .await;
+
+                self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
+
+                match sync_res {
+                    Ok((_resolved, rep)) => {
                         pulled = rep.pull.events_pulled > 0;
                         pushed = rep.push.events_pushed > 0;
                         append_sync_log(
@@ -1051,10 +1428,12 @@ impl SyncService {
                         );
                     }
                     Err(err) => {
-                        sync_error = Some(err.message.clone());
+                        let readable = format_ipc_error_readable(&err);
+                        sync_error = Some(readable.clone());
+                        sync_ipc_error = Some(err);
                         append_sync_log(
                             &self.paths.v2_sync_log_path,
-                            &format!("[sync] remote={rname} error: {}", err.message),
+                            &format!("[sync] remote={rname} error: {readable}"),
                         );
                     }
                 }
@@ -1079,6 +1458,9 @@ impl SyncService {
 
         let summary_json = json!({
             "at": now,
+            "timestamp": now,
+            "ok": sync_error.is_none(),
+            "trigger": if manual_trigger { "manual" } else { "auto" },
             "ingestedCreated": batch.created,
             "ingestedUpdated": batch.updated,
             "turnsAdded": batch.total_turns_added,
@@ -1106,15 +1488,21 @@ impl SyncService {
             st.pending_upload = pending_count > 0;
             st.last_sync = Some(summary_json.clone());
             st.last_error = sync_error.clone();
-            st.phase = if sync_error.is_some() {
-                "error".to_string()
-            } else if st.paused {
-                "paused".to_string()
-            } else if st.running {
-                "watching".to_string()
-            } else {
-                "idle".to_string()
-            };
+            if resolved_remote.is_none() || st.active_remote == resolved_remote {
+                st.upload_progress = None;
+                st.active_remote = None;
+            }
+            if st.active_remote.is_none() {
+                st.phase = if sync_error.is_some() {
+                    "error".to_string()
+                } else if st.paused {
+                    "paused".to_string()
+                } else if st.running {
+                    "watching".to_string()
+                } else {
+                    "idle".to_string()
+                };
+            }
             st.to_status_report(&self.paths)
         };
 
@@ -1130,10 +1518,19 @@ impl SyncService {
         );
         self.notify_state_changed(report.clone());
 
+        drop(_remote_guard);
+
+        if manual_trigger {
+            if let Some(err) = sync_ipc_error {
+                return Err(err);
+            }
+        }
+
         Ok(DaemonSyncNowResponse {
             mode: mode.to_string(),
             triggered: true,
             completed: sync_error.is_none(),
+            already_in_progress: Some(false),
             pid: report.pid,
             summary: Some(summary_json),
             state: report.state,

@@ -165,15 +165,68 @@ pub struct DaemonControlResponse {
     pub state: Option<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadProgressReport {
+    pub remote_name: String,
+    pub stage: String,
+    pub completed_objects: usize,
+    pub total_objects: usize,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub completed_events: usize,
+    pub total_events: usize,
+    pub wave_index: usize,
+    pub total_waves: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl From<huma_storage::mode_a::PushProgress> for UploadProgressReport {
+    fn from(progress: huma_storage::mode_a::PushProgress) -> Self {
+        Self {
+            remote_name: progress.remote_name,
+            stage: progress.stage,
+            completed_objects: progress.completed_objects,
+            total_objects: progress.total_objects,
+            completed_bytes: progress.completed_bytes,
+            total_bytes: progress.total_bytes,
+            completed_events: progress.completed_events,
+            total_events: progress.total_events,
+            wave_index: progress.wave_index,
+            total_waves: progress.total_waves,
+            detail: progress.detail,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonSyncNowResponse {
     pub mode: String,
     pub triggered: bool,
     pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_in_progress: Option<bool>,
     pub pid: Option<u32>,
     pub summary: Option<Value>,
     pub state: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncResult {
+    pub remote: String,
+    pub branch: String,
+    pub pulled: bool,
+    pub pushed: bool,
+    pub diverged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub already_in_progress: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_snapshot: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,6 +686,11 @@ pub struct RemoteQuotaReport {
     pub wal_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch_count: Option<u64>,
+    // Persistent disk quota cache metadata
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_cache: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

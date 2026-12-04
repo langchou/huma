@@ -645,9 +645,28 @@ pub async fn git_sync(
     _auto_merge: Option<bool>,
     _auto_fork_on_diverge: Option<bool>,
 ) -> IpcResult<Value> {
+    let resolved_name = remotes::resolve_target_remote_name(&state.paths, remote_name.as_deref())?;
+    let lock_key = remotes::remote_sync_lock_key(&state.paths, &resolved_name);
+    let Some(_guard) = remotes::RemoteSyncGuard::try_acquire(lock_key) else {
+        return Ok(remotes::already_in_progress_sync_json(&resolved_name));
+    };
+
     emit_git_op(&app, "sync", true, None);
+    let do_commit_first = commit_first.unwrap_or(true);
+    let _initial_gen = state
+        .sync_service
+        .begin_manual_remote_sync(
+            &resolved_name,
+            if do_commit_first {
+                "snapshotting"
+            } else {
+                "uploading"
+            },
+        )
+        .await;
+
     let mut local_snapshot: Option<Value> = None;
-    if commit_first.unwrap_or(true) {
+    if do_commit_first {
         if let Ok(snap) = state
             .engine
             .snapshot_now(IngestSessionsParams {
@@ -661,32 +680,51 @@ pub async fn git_sync(
             local_snapshot = Some(snap);
         }
     }
-    let resolved_name = remote_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            load_config(&state.paths)
-                .ok()
-                .and_then(|c| c.get("defaultRemote").and_then(Value::as_str).map(ToString::to_string))
-        })
-        .unwrap_or_else(|| "origin".to_string());
 
-    let res = remotes::sync_remote_bidirectional(&state.paths, &state.engine, remote_name.as_deref())
-        .await
-        .map(|rep| {
-            let mut val = remotes::bidirectional_report_to_json(&resolved_name, &rep);
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "localSnapshot".to_string(),
-                    local_snapshot.unwrap_or(Value::Null),
-                );
-            }
-            val
-        });
+    let upload_gen = state
+        .sync_service
+        .set_manual_remote_uploading(&resolved_name)
+        .await;
+    let progress_cb = state
+        .sync_service
+        .make_upload_progress_callback(resolved_name.clone(), upload_gen);
+
+    let sync_res = remotes::sync_remote_bidirectional_with_held_guard(
+        &state.paths,
+        &state.engine,
+        Some(&resolved_name),
+        Some(progress_cb),
+    )
+    .await;
+
+    match &sync_res {
+        Ok((_name, rep)) => {
+            state
+                .sync_service
+                .finish_manual_remote_sync(&resolved_name, Ok(rep))
+                .await;
+        }
+        Err(err) => {
+            state
+                .sync_service
+                .finish_manual_remote_sync(&resolved_name, Err(err))
+                .await;
+        }
+    }
+
     emit_git_op(&app, "sync", false, None);
-    res
+    refresh_tray_menu(&app);
+
+    sync_res.map(|(_name, rep)| {
+        let mut val = remotes::bidirectional_report_to_json(&resolved_name, &rep);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "localSnapshot".to_string(),
+                local_snapshot.unwrap_or(Value::Null),
+            );
+        }
+        val
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -852,8 +890,14 @@ pub async fn mount_google_drive_oauth(
 pub async fn get_remote_quota(
     state: State<'_, AppState>,
     remote_name: Option<String>,
+    force_refresh: Option<bool>,
 ) -> IpcResult<RemoteQuotaReport> {
-    remotes::get_remote_quota(&state.paths, remote_name).await
+    remotes::get_remote_quota_with_options(
+        &state.paths,
+        remote_name,
+        force_refresh.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]

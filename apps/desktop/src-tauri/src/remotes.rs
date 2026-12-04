@@ -24,7 +24,7 @@ use crate::types::{
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use huma_core::crypto::providers::PassphraseKeyProvider;
 use huma_core::db::{SyncCursorRecord, V2Database};
 use huma_core::ids::{sanitize_device_id, ContentHash, OrgId, GLOBAL_PROJECT_ID};
@@ -33,7 +33,7 @@ use huma_core::traits::KeyProvider;
 use huma_core::wal::outbox_record_to_hwal_event;
 use huma_storage::mode_a::{
     BidirectionalSyncReport, HydrationMode, ModeACatalog, ModeASyncEngine, PullReport, PushOptions,
-    PushReport, VaultEncryptionConfig,
+    PushProgress, PushProgressCallback, PushReport, VaultEncryptionConfig,
 };
 use huma_storage::mode_b::{
     resolve_mode_b_passphrase_cipher, CipherMode, ModeBConfig, ModeBServerCatalog,
@@ -52,20 +52,223 @@ use huma_storage::url::{
 };
 use huma_storage::{CompactOptions, GcOptions, ObjectStore, StorageError, SyncCatalog};
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use url::Url;
 
 pub const GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS: u64 = 240;
+pub const QUOTA_CACHE_TTL_SECS: i64 = 10 * 60; // 10 minutes
 
 pub type UpsertRemoteParams = UpsertRemoteInput;
+
+// ---------------------------------------------------------------------------
+// Per-Remote Single-Flight Sync Guard & Persistent Quota Cache
+// ---------------------------------------------------------------------------
+
+static ACTIVE_REMOTE_SYNCS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
+static QUOTA_CACHE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+
+fn active_remote_syncs() -> &'static StdMutex<HashSet<String>> {
+    ACTIVE_REMOTE_SYNCS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+fn quota_cache_lock() -> &'static StdMutex<()> {
+    QUOTA_CACHE_LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+/// Builds a canonical per-Huma-home, per-remote lock key so production callers share one lock
+/// per remote while parallel unit tests with isolated temp homes never collide.
+pub fn remote_sync_lock_key(paths: &HumaPaths, remote_name: &str) -> String {
+    format!("{}::{remote_name}", paths.home.to_string_lossy())
+}
+
+/// RAII single-flight guard ensuring at most one active sync targets a given remote at a time.
+/// Panics, errors, and cancelled futures automatically drop this guard and release the lock.
+#[derive(Debug)]
+pub struct RemoteSyncGuard {
+    remote_key: String,
+}
+
+impl RemoteSyncGuard {
+    /// Attempts to claim exclusive sync ownership for `remote_key`.
+    /// Returns `None` immediately if a sync is already active for `remote_key`.
+    pub fn try_acquire(remote_key: impl Into<String>) -> Option<Self> {
+        let key = remote_key.into();
+        let mut set = active_remote_syncs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if set.insert(key.clone()) {
+            Some(Self { remote_key: key })
+        } else {
+            None
+        }
+    }
+
+    pub fn remote_key(&self) -> &str {
+        &self.remote_key
+    }
+}
+
+impl Drop for RemoteSyncGuard {
+    fn drop(&mut self) {
+        let mut set = active_remote_syncs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.remote_key);
+    }
+}
+
+/// Returns `true` when `remote_name` currently has an active sync in flight for `paths`.
+pub fn is_remote_sync_in_flight(paths: &HumaPaths, remote_name: &str) -> bool {
+    let key = remote_sync_lock_key(paths, remote_name);
+    let set = active_remote_syncs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.contains(&key)
+}
+
+/// Outcome of a single-flight guarded bidirectional sync call.
+#[derive(Debug, Clone)]
+pub enum BidirectionalSyncOutcome {
+    Completed {
+        remote_name: String,
+        report: BidirectionalSyncReport,
+    },
+    AlreadyInProgress {
+        remote_name: String,
+    },
+}
+
+impl BidirectionalSyncOutcome {
+    pub fn already_in_progress(&self) -> bool {
+        matches!(self, Self::AlreadyInProgress { .. })
+    }
+
+    pub fn remote_name(&self) -> &str {
+        match self {
+            Self::Completed { remote_name, .. } | Self::AlreadyInProgress { remote_name } => {
+                remote_name
+            }
+        }
+    }
+
+    pub fn to_json(&self, local_snapshot: Option<Value>) -> Value {
+        match self {
+            Self::Completed {
+                remote_name,
+                report,
+            } => {
+                let mut val = bidirectional_report_to_json(remote_name, report);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "localSnapshot".to_string(),
+                        local_snapshot.unwrap_or(Value::Null),
+                    );
+                }
+                val
+            }
+            Self::AlreadyInProgress { remote_name } => already_in_progress_sync_json(remote_name),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedQuotaEntry {
+    url: String,
+    cached_at: String,
+    report: RemoteQuotaReport,
+}
+
+fn read_quota_cache_map(paths: &HumaPaths) -> HashMap<String, CachedQuotaEntry> {
+    if !paths.v2_quota_cache_path.is_file() {
+        return HashMap::new();
+    }
+    fs::read_to_string(&paths.v2_quota_cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, CachedQuotaEntry>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn write_quota_cache_map(paths: &HumaPaths, map: &HashMap<String, CachedQuotaEntry>) {
+    if let Ok(val) = serde_json::to_value(map) {
+        let _ = write_json_atomic(&paths.v2_quota_cache_path, &val, 0o644);
+    }
+}
+
+fn load_valid_cached_quota(
+    paths: &HumaPaths,
+    remote_name: &str,
+    expected_url: &str,
+    now: DateTime<Utc>,
+) -> Option<RemoteQuotaReport> {
+    let _guard = quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = read_quota_cache_map(paths);
+    let entry = map.get(remote_name)?;
+    if entry.url != expected_url {
+        return None;
+    }
+    let cached_dt = DateTime::parse_from_rfc3339(&entry.cached_at)
+        .ok()?
+        .with_timezone(&Utc);
+    let age = now.signed_duration_since(cached_dt);
+    if age < ChronoDuration::seconds(-60) || age >= ChronoDuration::seconds(QUOTA_CACHE_TTL_SECS) {
+        return None;
+    }
+    let mut report = entry.report.clone();
+    report.cached_at = Some(entry.cached_at.clone());
+    report.from_cache = Some(true);
+    Some(report)
+}
+
+fn store_cached_quota(
+    paths: &HumaPaths,
+    remote_name: &str,
+    url: &str,
+    cached_at: &str,
+    report: &RemoteQuotaReport,
+) {
+    let _guard = quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = read_quota_cache_map(paths);
+    let mut stored = report.clone();
+    stored.cached_at = Some(cached_at.to_string());
+    stored.from_cache = Some(false);
+    map.insert(
+        remote_name.to_string(),
+        CachedQuotaEntry {
+            url: url.to_string(),
+            cached_at: cached_at.to_string(),
+            report: stored,
+        },
+    );
+    write_quota_cache_map(paths, &map);
+}
+
+/// Invalidates the persisted quota cache entry for `remote_name` in `~/.huma/v2/quota-cache.json`.
+pub fn invalidate_quota_cache(paths: &HumaPaths, remote_name: &str) {
+    let _guard = quota_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !paths.v2_quota_cache_path.is_file() {
+        return;
+    }
+    let mut map = read_quota_cache_map(paths);
+    if map.remove(remote_name).is_some() {
+        write_quota_cache_map(paths, &map);
+    }
+}
 
 fn is_rclone_gdrive_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -934,6 +1137,8 @@ pub fn upsert_remote_sync(
         save_credentials(paths, &creds)?;
     }
 
+    invalidate_quota_cache(paths, &name);
+
     let listed = list_remotes_sync(paths)?;
     listed
         .remotes
@@ -996,6 +1201,7 @@ pub fn remove_remote_sync(paths: &HumaPaths, name: &str) -> IpcResult<RemoveRemo
     root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
     write_json_atomic(&paths.config_path, &Value::Object(root), 0o644)?;
     let _ = clear_creds_file(paths, &valid_name);
+    invalidate_quota_cache(paths, &valid_name);
 
     Ok(RemoveRemoteResponse {
         removed: valid_name,
@@ -1072,6 +1278,15 @@ pub struct ModeBSseFingerprint {
     pub server_url: String,
     pub bearer_token_hash: String,
     pub org_id: Option<String>,
+}
+
+/// Resolves and validates the target remote name from an explicit argument or `config.defaultRemote`.
+pub fn resolve_target_remote_name(
+    paths: &HumaPaths,
+    remote_name: Option<&str>,
+) -> IpcResult<String> {
+    let spec = resolve_remote_spec(paths, remote_name)?;
+    Ok(spec.name)
 }
 
 fn resolve_remote_spec(
@@ -2076,16 +2291,18 @@ pub async fn push_remote(
         .push_pending(&db, &cas, &resolved_name, &push_opts)
         .await
         .map_err(map_storage_err)?;
+    if report.events_pushed > 0 {
+        invalidate_quota_cache(paths, &resolved_name);
+    }
     Ok((resolved_name, report))
 }
 
-/// Runs a full bidirectional sync (`pull` -> `push`) for Mode A or Mode B (`huma-server`) remotes.
-pub async fn sync_remote_bidirectional(
+async fn sync_remote_bidirectional_inner(
     paths: &HumaPaths,
     engine: &V2Engine,
-    remote_name: Option<&str>,
+    spec: &ResolvedRemoteSpec,
+    on_progress: Option<PushProgressCallback>,
 ) -> IpcResult<BidirectionalSyncReport> {
-    let spec = resolve_remote_spec(paths, remote_name)?;
     let (db, cas, clock) = engine.open_store()?;
 
     if spec.kind == "huma-server" {
@@ -2099,6 +2316,23 @@ pub async fn sync_remote_bidirectional(
             .cloned()
             .collect();
 
+        let total_waves = all_projects.len().max(1);
+        if let Some(ref cb) = on_progress {
+            cb(PushProgress {
+                remote_name: resolved_name.clone(),
+                stage: "preparing".to_string(),
+                completed_objects: 0,
+                total_objects: 0,
+                completed_bytes: 0,
+                total_bytes: 0,
+                completed_events: 0,
+                total_events: 0,
+                wave_index: 0,
+                total_waves,
+                detail: Some(format!("Preparing sync for {}", resolved_name)),
+            });
+        }
+
         let mut pull_rep = PullReport {
             hydration_mode,
             ..PullReport::default()
@@ -2106,7 +2340,8 @@ pub async fn sync_remote_bidirectional(
         let mut push_rep = PushReport::default();
         let mut max_seq: Option<u64> = None;
 
-        for pid in &all_projects {
+        for (idx, pid) in all_projects.iter().enumerate() {
+            let wave_num = idx + 1;
             if pending_projects.contains(pid) {
                 normalize_local_org_id_for_mode_b_push(
                     sync_engine.catalog(),
@@ -2115,6 +2350,21 @@ pub async fn sync_remote_bidirectional(
                     pid,
                 )
                 .await?;
+            }
+            if let Some(ref cb) = on_progress {
+                cb(PushProgress {
+                    remote_name: resolved_name.clone(),
+                    stage: "uploading".to_string(),
+                    completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                    total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                    completed_bytes: push_rep.wire_bytes_uploaded,
+                    total_bytes: push_rep.wire_bytes_uploaded,
+                    completed_events: push_rep.events_pushed,
+                    total_events: push_rep.events_pushed,
+                    wave_index: wave_num,
+                    total_waves,
+                    detail: Some(format!("Syncing project {wave_num}/{total_waves}")),
+                });
             }
             let (uncached_packs, _) =
                 count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
@@ -2164,10 +2414,27 @@ pub async fn sync_remote_bidirectional(
                     }
                 }
             }
+
+            if let Some(ref cb) = on_progress {
+                cb(PushProgress {
+                    remote_name: resolved_name.clone(),
+                    stage: "committing".to_string(),
+                    completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                    total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                    completed_bytes: push_rep.wire_bytes_uploaded,
+                    total_bytes: push_rep.wire_bytes_uploaded,
+                    completed_events: push_rep.events_pushed,
+                    total_events: push_rep.events_pushed,
+                    wave_index: wave_num,
+                    total_waves,
+                    detail: Some(format!("Committed project {wave_num}/{total_waves}")),
+                });
+            }
         }
 
         persist_mode_b_discovery_cursor(&db, &resolved_name, max_discovered_seq)?;
         push_rep.wal_cursor = max_seq.map(|s| format!("server_seq:{s}"));
+        invalidate_quota_cache(paths, &resolved_name);
         return Ok(BidirectionalSyncReport {
             pull: pull_rep,
             push: push_rep,
@@ -2176,11 +2443,63 @@ pub async fn sync_remote_bidirectional(
 
     let (resolved_name, sync_engine, hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
-    let push_opts = PushOptions::new(engine.resolve_device_id());
-    sync_engine
+    let mut push_opts = PushOptions::new(engine.resolve_device_id());
+    if let Some(cb) = on_progress {
+        push_opts = push_opts.with_progress(cb);
+    }
+    let report = sync_engine
         .sync_bidirectional(&db, &cas, &clock, &resolved_name, hydration_mode, &push_opts)
         .await
-        .map_err(map_storage_err)
+        .map_err(map_storage_err)?;
+    invalidate_quota_cache(paths, &resolved_name);
+    Ok(report)
+}
+
+/// Runs a full bidirectional sync (`pull` -> `push`) while the caller already holds the
+/// per-remote [`RemoteSyncGuard`], streaming live [`PushProgress`] updates when provided.
+pub async fn sync_remote_bidirectional_with_held_guard(
+    paths: &HumaPaths,
+    engine: &V2Engine,
+    remote_name: Option<&str>,
+    on_progress: Option<PushProgressCallback>,
+) -> IpcResult<(String, BidirectionalSyncReport)> {
+    let spec = resolve_remote_spec(paths, remote_name)?;
+    let report = sync_remote_bidirectional_inner(paths, engine, &spec, on_progress).await?;
+    Ok((spec.name, report))
+}
+
+/// Runs a full bidirectional sync (`pull` -> `push`) guarded by the per-remote single-flight
+/// [`RemoteSyncGuard`]. Immediately returns [`BidirectionalSyncOutcome::AlreadyInProgress`] if
+/// another sync is already active for that exact remote, without launching a second transfer.
+pub async fn sync_remote_bidirectional_with_progress(
+    paths: &HumaPaths,
+    engine: &V2Engine,
+    remote_name: Option<&str>,
+    on_progress: Option<PushProgressCallback>,
+) -> IpcResult<BidirectionalSyncOutcome> {
+    let spec = resolve_remote_spec(paths, remote_name)?;
+    let Some(_guard) = RemoteSyncGuard::try_acquire(remote_sync_lock_key(paths, &spec.name)) else {
+        return Ok(BidirectionalSyncOutcome::AlreadyInProgress {
+            remote_name: spec.name,
+        });
+    };
+    let report = sync_remote_bidirectional_inner(paths, engine, &spec, on_progress).await?;
+    Ok(BidirectionalSyncOutcome::Completed {
+        remote_name: spec.name,
+        report,
+    })
+}
+
+/// Runs a full bidirectional sync (`pull` -> `push`) for Mode A or Mode B (`huma-server`) remotes.
+pub async fn sync_remote_bidirectional(
+    paths: &HumaPaths,
+    engine: &V2Engine,
+    remote_name: Option<&str>,
+) -> IpcResult<BidirectionalSyncReport> {
+    match sync_remote_bidirectional_with_progress(paths, engine, remote_name, None).await? {
+        BidirectionalSyncOutcome::Completed { report, .. } => Ok(report),
+        BidirectionalSyncOutcome::AlreadyInProgress { .. } => Ok(BidirectionalSyncReport::default()),
+    }
 }
 
 /// Explicitly compacts Mode A Per-Writer WAL segments into an immutable `.hepoch` baseline (ADR-7).
@@ -2214,6 +2533,10 @@ pub async fn compact_remote(
         })
         .await
         .map_err(map_storage_err)?;
+
+    if !dry_run {
+        invalidate_quota_cache(paths, &spec.name);
+    }
 
     Ok(CompactRemoteResult {
         dry_run: report.dry_run,
@@ -2258,6 +2581,10 @@ pub async fn gc_remote(
         })
         .await
         .map_err(map_storage_err)?;
+
+    if !dry_run {
+        invalidate_quota_cache(paths, &spec.name);
+    }
 
     Ok(GcRemoteResult {
         dry_run: report.dry_run,
@@ -2864,26 +3191,45 @@ pub fn set_remote_quota_sync(
     root.insert("updatedAt".to_string(), Value::String(now));
 
     write_json_atomic(&paths.config_path, &Value::Object(root), 0o644)?;
+    invalidate_quota_cache(paths, &valid_name);
     Ok(normalized)
 }
 
-/// Live Pure-Rust remote quota measurement (`ObjectStore::list_prefix("v2/")` + `storage_quota()`),
-/// supporting real Google Drive 30 TB / Unlimited Workspace plans and v2 packs/chunks/WALs/epochs breakdown.
+/// Live Pure-Rust remote quota measurement with persistent 10-minute disk cache
+/// (`~/.huma/v2/quota-cache.json`). Pass `force_refresh = true` to bypass cache and probe live.
 pub async fn get_remote_quota(
     paths: &HumaPaths,
     remote_name: Option<String>,
 ) -> IpcResult<RemoteQuotaReport> {
+    get_remote_quota_with_options(paths, remote_name, false).await
+}
+
+/// Probes remote storage quota, returning a cached entry from `~/.huma/v2/quota-cache.json`
+/// in 0 ms (ZERO `rclone`/network calls) when `force_refresh == false`, the URL matches, and
+/// age `< 10 minutes`.
+pub async fn get_remote_quota_with_options(
+    paths: &HumaPaths,
+    remote_name: Option<String>,
+    force_refresh: bool,
+) -> IpcResult<RemoteQuotaReport> {
     let spec = resolve_remote_spec(paths, remote_name.as_deref())?;
+    if !force_refresh {
+        if let Some(cached) = load_valid_cached_quota(paths, &spec.name, &spec.url, Utc::now()) {
+            return Ok(cached);
+        }
+    }
+
     let policy = spec.quota_policy.clone().unwrap_or_default();
 
     if spec.kind == "huma-server" {
-        return Ok(RemoteQuotaReport {
-            remote_name: spec.name,
-            remote_url: spec.url,
+        let now_iso = now_iso_string();
+        let report = RemoteQuotaReport {
+            remote_name: spec.name.clone(),
+            remote_url: spec.url.clone(),
             kind: spec.kind,
             supported: true,
             reason: Some("Managed by Huma Enterprise Server".to_string()),
-            measured_at: now_iso_string(),
+            measured_at: now_iso.clone(),
             manifest_generation: 0,
             total_used_bytes: 0,
             bundles_bytes: 0,
@@ -2918,7 +3264,11 @@ pub async fn get_remote_quota(
             epochs_bytes: Some(0),
             wal_count: Some(0),
             epoch_count: Some(0),
-        });
+            cached_at: Some(now_iso.clone()),
+            from_cache: Some(false),
+        };
+        store_cached_quota(paths, &spec.name, &spec.url, &now_iso, &report);
+        return Ok(report);
     }
 
     let store = create_object_store(&spec.config, &spec.credentials).map_err(map_storage_err)?;
@@ -3053,13 +3403,14 @@ pub async fn get_remote_quota(
         source: Some(pq.source.clone()),
     });
 
-    Ok(RemoteQuotaReport {
-        remote_name: spec.name,
-        remote_url: spec.url,
+    let now_iso = now_iso_string();
+    let report = RemoteQuotaReport {
+        remote_name: spec.name.clone(),
+        remote_url: spec.url.clone(),
         kind: spec.kind,
         supported: true,
         reason: None,
-        measured_at: now_iso_string(),
+        measured_at: now_iso.clone(),
         manifest_generation: epoch_count,
         total_used_bytes,
         bundles_bytes: wals_bytes + epochs_bytes,
@@ -3094,7 +3445,11 @@ pub async fn get_remote_quota(
         epochs_bytes: Some(epochs_bytes),
         wal_count: Some(wal_count),
         epoch_count: Some(epoch_count),
-    })
+        cached_at: Some(now_iso.clone()),
+        from_cache: Some(false),
+    };
+    store_cached_quota(paths, &spec.name, &spec.url, &now_iso, &report);
+    Ok(report)
 }
 
 /// Legacy `rotate_remote` compatibility wrapper delegating cleanly to explicit v2 `compact_remote`
@@ -3154,7 +3509,8 @@ pub async fn rotate_remote(
         }
     };
 
-    let quota_after = get_remote_quota(paths, Some(target_name.clone())).await?;
+    let quota_after =
+        get_remote_quota_with_options(paths, Some(target_name.clone()), !is_dry_run).await?;
     let freed_bytes = gc_res.bytes_reclaimed;
     let after_bytes = if is_dry_run {
         before.total_used_bytes.saturating_sub(freed_bytes)
@@ -3219,10 +3575,24 @@ pub fn bidirectional_report_to_json(remote: &str, report: &BidirectionalSyncRepo
         "pulled": report.pull.events_pulled > 0,
         "pushed": report.push.events_pushed > 0,
         "diverged": false,
+        "alreadyInProgress": false,
         "message": format!(
             "Synced with {} (pulled {} events, pushed {} events)",
             remote, report.pull.events_pulled, report.push.events_pushed
         ),
+    })
+}
+
+pub fn already_in_progress_sync_json(remote: &str) -> Value {
+    json!({
+        "remote": remote,
+        "branch": "v2",
+        "pulled": false,
+        "pushed": false,
+        "diverged": false,
+        "alreadyInProgress": true,
+        "message": format!("Sync is already in progress for {remote}"),
+        "localSnapshot": Value::Null,
     })
 }
 
