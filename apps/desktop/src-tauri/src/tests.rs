@@ -7258,29 +7258,32 @@ async fn compact_local_storage_dry_run_live_and_v210_boot_auto_heal() {
     );
     assert_eq!(dry_json["bytesReclaimed"], json!(dry.bytes_reclaimed));
 
-    // 2. One-time v2.1.0 boot auto-heal executes cleanly, logs to sync.log, writes .coalesced-v210
-    assert!(!paths.v2_coalesced_v210_marker_path.exists());
+    // 2. One-time v2.1.1 boot auto-heal executes cleanly (even if prior .coalesced-v210 exists!),
+    //    logs [auto-heal v2.1.1] to sync.log, and writes .coalesced-v211.
+    fs::write(&paths.v2_coalesced_v210_marker_path, "{}").expect("seed legacy v2.1.0 marker");
+    let v211_marker = paths.v2_home.join(".coalesced-v211");
+    assert!(!v211_marker.exists());
     let healed = engine
         .run_v210_boot_auto_heal_if_needed()
         .expect("boot auto-heal")
-        .expect("auto-heal must run once when marker absent");
+        .expect("v2.1.1 auto-heal must run once even when legacy .coalesced-v210 is present");
     assert!(!healed.dry_run);
     assert_eq!(healed.snapshots_removed, dry.snapshots_removed);
     assert_eq!(healed.outbox_events_pruned, dry.outbox_events_pruned);
-    assert!(paths.v2_coalesced_v210_marker_path.is_file());
+    assert!(v211_marker.is_file());
     let sync_log = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
     assert!(
-        sync_log.contains("[auto-heal v2.1.0]"),
-        "boot auto-heal must log reclaimed stats to sync.log"
+        sync_log.contains("[auto-heal v2.1.1]"),
+        "boot auto-heal must log reclaimed stats under [auto-heal v2.1.1] to sync.log"
     );
 
-    // 3. Second boot auto-heal skips cleanly because .coalesced-v210 exists
+    // 3. Second boot auto-heal skips cleanly because .coalesced-v211 exists
     let second_boot = engine
         .run_v210_boot_auto_heal_if_needed()
         .expect("second boot auto-heal");
     assert!(
         second_boot.is_none(),
-        "marker ~/.huma/v2/.coalesced-v210 must prevent re-running boot auto-heal"
+        "marker ~/.huma/v2/.coalesced-v211 must prevent re-running boot auto-heal"
     );
 
     // 4. Live compact_local_storage is now idempotent (0 more snapshots to remove) & 100% turns preserved!
@@ -7692,4 +7695,199 @@ async fn remote_quota_report_packfiles_bytes_and_count_live_and_json() {
         serde_json::from_value(val).expect("deserialize RemoteQuotaReport");
     assert_eq!(roundtrip.packfile_count, quota.packfile_count);
     assert_eq!(roundtrip.packfiles_bytes, quota.packfiles_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// 36. v2.1.1 — SyncService Startup Pending Seeding, Fast Catch-Up Push,
+//     Quota Cache Invalidation & DaemonState pendingUploadSessions Contract
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sync_service_start_seeds_pending_outbox_and_runs_fast_catchup_push() {
+    use crate::remotes::{get_remote_quota_with_options, upsert_remote, UpsertRemoteParams};
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-catchup");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-startup-seed"), Some("Startup Seed Mac"))
+        .await
+        .expect("init_huma");
+
+    upsert_remote(
+        &paths,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert local remote");
+
+    // Populate quota-cache.json BEFORE startup push so we can prove catch-up upload invalidates it!
+    let pre_quota = get_remote_quota_with_options(&paths, Some("origin".to_string()), false)
+        .await
+        .expect("warm quota cache");
+    assert_eq!(pre_quota.from_cache, Some(false));
+    let cached_quota = get_remote_quota_with_options(&paths, Some("origin".to_string()), false)
+        .await
+        .expect("verify quota cache hit");
+    assert_eq!(cached_quota.from_cache, Some(true));
+
+    // Ingest 2 distinct sessions into SQLite -> creates pending outbox_events (NOT yet pushed!)
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-feedface12345678").unwrap(),
+        name: "startup-seed-proj".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("feedface12345678feedface12345678feedface".to_string()),
+        git_remote_url: Some("github.com/langchou/startup-seed-proj".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+
+    for idx in 1..=2usize {
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-startup-seed".to_string(),
+                harness: HarnessId::ClaudeCode,
+                conversation_id: Some(format!("conv-seed-{idx}")),
+                title: format!("Pending Startup Session #{idx}"),
+                project_identity_override: Some(proj.clone()),
+                created_at: format!("2026-12-04T06:0{idx}:00Z"),
+                updated_at: format!("2026-12-04T06:0{idx}:10Z"),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: format!("Pending outbox turn for session #{idx}"),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: format!("2026-12-04T06:0{idx}:05Z"),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .expect("ingest pending session");
+    }
+
+    let (expected_events, expected_sessions) =
+        db.count_pending_outbox("origin").expect("count_pending_outbox");
+    assert!(expected_events >= 4, "expected >= 4 pending outbox events");
+    assert_eq!(expected_sessions, 2, "expected 2 distinct pending sessions");
+
+    // 1. Start SyncService with auto_push=false first -> MUST immediately seed pending counts
+    //    on startup (NEVER falsely reporting 0!) and expose `pendingUploadSessions` in DaemonState JSON.
+    let svc_seed_only = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+    let started_no_push = svc_seed_only
+        .start(Some(3600.0), Some(300.0), Some("origin".to_string()), Some(false))
+        .await
+        .expect("start sync service (auto_push=false)");
+    let state_json = started_no_push.state.expect("daemon state JSON");
+    assert_eq!(state_json["pendingUpload"], Value::Bool(true));
+    assert_eq!(
+        state_json["pendingUploadCommits"].as_u64(),
+        Some(expected_events),
+        "SyncService::start() MUST immediately seed pendingUploadCommits from SQLite"
+    );
+    assert_eq!(
+        state_json["pendingUploadSessions"].as_u64(),
+        Some(2),
+        "DaemonState JSON MUST expose exact pendingUploadSessions on startup"
+    );
+    assert_eq!(state_json["trackedSessionsCount"].as_u64(), Some(2));
+    assert!(state_json["lastUploadAt"].is_null());
+    svc_seed_only.stop(false).await.expect("stop seed-only service");
+
+    // 2. Start SyncService with auto_push=true, 3600s poll interval, and a fast startup catch-up
+    //    delay -> startup catch-up timer MUST drain backlog without waiting 3600s, advance
+    //    `lastUploadAt`, clear pending counts to 0, and invalidate `quota-cache.json`!
+    let svc_catchup = Arc::new(
+        SyncService::new(paths.clone(), Arc::clone(&engine))
+            .with_startup_catchup_delay(Duration::from_millis(80)),
+    );
+    let started_catchup = svc_catchup
+        .start(Some(3600.0), Some(300.0), Some("origin".to_string()), Some(true))
+        .await
+        .expect("start sync service with catch-up");
+    let init_state = started_catchup.state.expect("initial catchup state");
+    assert_eq!(init_state["pendingUpload"], Value::Bool(true));
+    assert_eq!(init_state["pendingUploadCommits"].as_u64(), Some(expected_events));
+    assert_eq!(init_state["pendingUploadSessions"].as_u64(), Some(2));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut final_state = init_state;
+    while Instant::now() < deadline {
+        if let Some(st) = svc_catchup.status().await.state {
+            if st["pendingUploadCommits"].as_u64() == Some(0) && st["lastUploadAt"].is_string() {
+                final_state = st;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    assert_eq!(
+        final_state["pendingUpload"],
+        Value::Bool(false),
+        "startup catch-up push must drain backlog without waiting for 3600s poll interval"
+    );
+    assert_eq!(final_state["pendingUploadCommits"].as_u64(), Some(0));
+    assert_eq!(final_state["pendingUploadSessions"].as_u64(), Some(0));
+    assert!(
+        final_state["lastUploadAt"].is_string(),
+        "DaemonState.lastUploadAt MUST advance after startup catch-up upload"
+    );
+    assert_eq!(db.count_pending_outbox("origin").unwrap(), (0, 0));
+
+    // Quota cache MUST have been invalidated automatically by the catch-up push!
+    let post_quota = get_remote_quota_with_options(&paths, Some("origin".to_string()), false)
+        .await
+        .expect("probe quota after catch-up push");
+    assert_eq!(
+        post_quota.from_cache,
+        Some(false),
+        "quota-cache.json MUST invalidate immediately after upload"
+    );
+    assert!(
+        post_quota.packfile_count.unwrap_or(0) >= 1,
+        "remote quota should immediately reflect newly uploaded HPAK1 packfile"
+    );
+
+    svc_catchup.stop(false).await.expect("stop catch-up service");
 }

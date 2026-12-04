@@ -201,7 +201,7 @@ esac
     );
     assert!(
         lines[0].starts_with(
-            "copy --transfers 4 --checkers 4 --no-traverse --fast-list --retries 3 --low-level-retries 5 --drive-chunk-size 16M --log-level ERROR -- "
+            "copy --transfers 4 --checkers 4 --no-traverse --fast-list --retries 5 --retries-sleep 3s --low-level-retries 10 --drive-pacer-min-sleep 100ms --drive-chunk-size 8M --log-level ERROR -- "
         ),
         "unexpected rclone copy flags: {}",
         lines[0]
@@ -292,7 +292,8 @@ exit 1
         remote_path: "HumaSync".to_string(),
         rclone_bin: Some(fail_bin.to_string_lossy().into_owned()),
     })
-    .unwrap();
+    .unwrap()
+    .with_rate_limit_backoff(1, Vec::new());
 
     let err = fail_store
         .put_many(

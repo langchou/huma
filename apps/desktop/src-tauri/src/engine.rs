@@ -2642,13 +2642,15 @@ impl V2Engine {
         Ok(LocalCoalesceResult::from(report))
     }
 
-    /// One-time safe v2.1.0 boot auto-heal guarded by `~/.huma/v2/.coalesced-v210`.
+    /// One-time safe v2.1.1 boot auto-heal guarded by `~/.huma/v2/.coalesced-v211`.
     ///
-    /// If `~/.huma/v2/index.db` already exists and the marker file has not been written yet,
-    /// runs `coalesce_local_storage({ dry_run: false, keep_recent_hours: 24, prune_orphan_cas: true })`,
-    /// logs reclaimed stats to `sync.log`, and atomically writes the marker so subsequent launches skip it.
+    /// If `~/.huma/v2/index.db` already exists and the v2.1.1 marker file has not been written yet
+    /// (including users upgrading from v2.1.0 whose `.coalesced-v210` ran prior to dead-pack
+    /// outbox pruning), runs `coalesce_local_storage({ dry_run: false, keep_recent_hours: 24, prune_orphan_cas: true })`,
+    /// logs reclaimed stats to `sync.log`, and atomically writes `.coalesced-v211` so subsequent launches skip it.
     pub fn run_v210_boot_auto_heal_if_needed(&self) -> IpcResult<Option<LocalCoalesceResult>> {
-        if !self.paths.v2_db_path.is_file() || self.paths.v2_coalesced_v210_marker_path.exists() {
+        let marker_path = self.paths.v2_home.join(".coalesced-v211");
+        if !self.paths.v2_db_path.is_file() || marker_path.exists() {
             return Ok(None);
         }
 
@@ -2664,7 +2666,7 @@ impl V2Engine {
         crate::sync_service::append_sync_log(
             &self.paths.v2_sync_log_path,
             &format!(
-                "[auto-heal v2.1.0] coalesced local storage: snapshots_removed={} (identical={}), outbox_pruned={}, orphan_packs={}, orphan_chunks={}, bytes_reclaimed={}",
+                "[auto-heal v2.1.1] coalesced local storage: snapshots_removed={} (identical={}), outbox_pruned={}, orphan_packs={}, orphan_chunks={}, bytes_reclaimed={}",
                 result.snapshots_removed,
                 result.identical_snapshots_removed,
                 result.outbox_events_pruned,
@@ -2684,11 +2686,7 @@ impl V2Engine {
             "orphanChunksRemoved": result.orphan_chunks_removed,
             "bytesReclaimed": result.bytes_reclaimed,
         });
-        write_json_atomic(
-            &self.paths.v2_coalesced_v210_marker_path,
-            &marker_doc,
-            0o644,
-        )?;
+        write_json_atomic(&marker_path, &marker_doc, 0o644)?;
 
         Ok(Some(result))
     }

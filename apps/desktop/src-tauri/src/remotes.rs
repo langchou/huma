@@ -2281,19 +2281,34 @@ pub async fn push_remote(
             }
         }
         combined.wal_cursor = max_seq.map(|s| format!("server_seq:{s}"));
+        if combined.events_pushed > 0 || combined.wire_bytes_uploaded > 0 {
+            invalidate_quota_cache(paths, &resolved_name);
+        }
         return Ok((resolved_name, combined));
     }
 
     let (resolved_name, sync_engine, _hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
+    let (pending_before, _) = db.count_pending_outbox(&resolved_name).unwrap_or((0, 0));
     // Plan C (`v2.1.0`): `PushOptions::new` enables `use_packfiles: true` by default so cloud
     // pushes upload consolidated `HPAK1` `.hpak` containers instead of thousands of loose objects.
     let push_opts = PushOptions::new(engine.resolve_device_id());
-    let report = sync_engine
+    let report = match sync_engine
         .push_pending(&db, &cas, &resolved_name, &push_opts)
         .await
-        .map_err(map_storage_err)?;
-    if report.events_pushed > 0 {
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            let (pending_after, _) = db
+                .count_pending_outbox(&resolved_name)
+                .unwrap_or((pending_before, 0));
+            if pending_after < pending_before {
+                invalidate_quota_cache(paths, &resolved_name);
+            }
+            return Err(map_storage_err(err));
+        }
+    };
+    if report.events_pushed > 0 || report.wire_bytes_uploaded > 0 {
         invalidate_quota_cache(paths, &resolved_name);
     }
     Ok((resolved_name, report))
@@ -2445,15 +2460,28 @@ async fn sync_remote_bidirectional_inner(
 
     let (resolved_name, sync_engine, hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
+    let (pending_before, _) = db.count_pending_outbox(&resolved_name).unwrap_or((0, 0));
     // Plan C (`v2.1.0`): `PushOptions::new` enables `use_packfiles: true` by default.
     let mut push_opts = PushOptions::new(engine.resolve_device_id());
     if let Some(cb) = on_progress {
         push_opts = push_opts.with_progress(cb);
     }
-    let report = sync_engine
+    let report = match sync_engine
         .sync_bidirectional(&db, &cas, &clock, &resolved_name, hydration_mode, &push_opts)
         .await
-        .map_err(map_storage_err)?;
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            // If earlier waves committed before a later wave failed, invalidate quota cache immediately.
+            let (pending_after, _) = db
+                .count_pending_outbox(&resolved_name)
+                .unwrap_or((pending_before, 0));
+            if pending_after < pending_before {
+                invalidate_quota_cache(paths, &resolved_name);
+            }
+            return Err(map_storage_err(err));
+        }
+    };
     invalidate_quota_cache(paths, &resolved_name);
     Ok(report)
 }

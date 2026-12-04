@@ -21,13 +21,13 @@ use uuid::Uuid;
 
 /// Default maximum unique uncached CAS objects (packs + chunks) per committed upload wave when
 /// `HPAK1` packfile bundling is enabled (`use_packfiles == true`).
-pub const DEFAULT_MAX_WAVE_OBJECTS: usize = 512;
+pub const DEFAULT_MAX_WAVE_OBJECTS: usize = 1024;
 
-/// Default maximum aggregate CAS wire bytes per committed upload wave (16 MiB).
-pub const DEFAULT_MAX_WAVE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default maximum aggregate CAS wire bytes per committed upload wave (12 MiB, proxy-safe).
+pub const DEFAULT_MAX_WAVE_BYTES: u64 = 12 * 1024 * 1024;
 
 /// Default maximum outbox events per committed upload wave when `HPAK1` packfiles are enabled.
-pub const DEFAULT_MAX_EVENTS_PER_WAVE: usize = 512;
+pub const DEFAULT_MAX_EVENTS_PER_WAVE: usize = 1024;
 
 /// Legacy (`v2.0.x`) per-wave unique object cap used when `use_packfiles == false`.
 pub const LEGACY_MAX_WAVE_OBJECTS: usize = 32;
@@ -79,7 +79,7 @@ pub struct PushOptions {
     pub batch_limit: usize,
     /// Soft cap on unique uncached CAS objects (packs + chunks) per committed wave.
     pub max_wave_objects: usize,
-    /// Soft cap on aggregate CAS wire bytes per committed wave (default: 16 MiB).
+    /// Soft cap on aggregate CAS wire bytes per committed wave (default: 12 MiB).
     pub max_wave_bytes: u64,
     /// Maximum outbox events per committed wave.
     pub max_events_per_wave: usize,
