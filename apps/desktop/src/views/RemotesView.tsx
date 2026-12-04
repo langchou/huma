@@ -30,8 +30,9 @@ import {
   parseGoogleOAuthClientJson,
 } from "../lib/gdrive.ts";
 import { formatRelativeTime, type TranslationBundle } from "../lib/i18n.ts";
-import { formatIpcError, humaApi, stripAnsi } from "../lib/ipc.ts";
+import { formatIpcError, humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
 import {
+  buildHumanQuotaBreakdownItems,
   DEFAULT_GDRIVE_FREE_QUOTA_POLICY,
   DEFAULT_R2_FREE_QUOTA_POLICY,
   draftToQuotaPolicy,
@@ -52,11 +53,9 @@ import {
   type QuotaEditorDraft,
 } from "../lib/quota-helpers.ts";
 import type {
-  CompactRemoteResult,
   ConfiguredRemote,
   DaemonStatusReport,
   EncTier,
-  GcRemoteResult,
   HydrationMode,
   Locale,
   RemoteProvider,
@@ -380,7 +379,7 @@ export function RemotesView({
   const [testingName, setTestingName] = useState<string | null>(null);
   const [busyRemote, setBusyRemote] = useState<string | null>(null);
 
-  // Per-remote storage quota & explicit v2 Compact / 7-Day GC drawer state
+  // Per-remote storage quota & one-click cloud storage optimization drawer state
   const [quotas, setQuotas] = useState<Record<string, RemoteQuotaReport>>(() => ({
     ...getCachedRemoteQuotasSnapshot(),
     ...(cachedQuotas ?? {}),
@@ -391,14 +390,12 @@ export function RemotesView({
   const [expandedQuotaRemote, setExpandedQuotaRemote] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, QuotaEditorDraft>>({});
   const [savingQuotaRemote, setSavingQuotaRemote] = useState<string | null>(null);
-  const [compactResults, setCompactResults] = useState<Record<string, CompactRemoteResult>>({});
-  const [gcResults, setGcResults] = useState<Record<string, GcRemoteResult>>({});
-  const [gcGraceDaysMap, setGcGraceDaysMap] = useState<Record<string, number>>({});
-  const [gcPruneWalsMap, setGcPruneWalsMap] = useState<Record<string, boolean>>({});
-  const [gcPruneChunksMap, setGcPruneChunksMap] = useState<Record<string, boolean>>({});
-  const [compactBusy, setCompactBusy] = useState<{ name: string; dryRun: boolean } | null>(null);
-  const [gcBusy, setGcBusy] = useState<{ name: string; dryRun: boolean } | null>(null);
+  const [optimizeBusyRemote, setOptimizeBusyRemote] = useState<string | null>(null);
+  const [optimizeResults, setOptimizeResults] = useState<Record<string, string>>({});
   const requestedQuotasRef = useRef<Set<string>>(new Set());
+  const remotesRef = useRef<ConfiguredRemote[]>(remotes);
+  const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
+  remotesRef.current = remotes;
 
   // Mirror lifted cache updates from App (e.g., post-sync force refresh) immediately
   useEffect(() => {
@@ -468,6 +465,69 @@ export function RemotesView({
     }
   }, [remotes, loadQuota]);
 
+  // Subscribe to backend `quota:invalidated` events so RemotesView updates automatically after uploads
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void subscribeEvent("quota:invalidated", (payload) => {
+      if (!active) return;
+      const targetName = payload?.remoteName?.trim() || null;
+      if (targetName) {
+        invalidateCachedRemoteQuota(targetName);
+        const match = remotesRef.current.find(
+          (r) => r.name === targetName && isQuotaSupportedRemote(r),
+        );
+        if (match) {
+          void loadQuota(match.name, { forceRefresh: true });
+        }
+        return;
+      }
+      invalidateCachedRemoteQuota();
+      for (const r of remotesRef.current) {
+        if (isQuotaSupportedRemote(r)) {
+          void loadQuota(r.name, { forceRefresh: true });
+        }
+      }
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [loadQuota]);
+
+  // Also refresh cached quota whenever `daemon.state.lastUploadAt` advances after mount
+  useEffect(() => {
+    const nextUploadAt = daemon?.state?.lastUploadAt ?? null;
+    if (prevLastUploadAtRef.current === undefined) {
+      prevLastUploadAtRef.current = nextUploadAt;
+      return;
+    }
+    if (nextUploadAt && nextUploadAt !== prevLastUploadAtRef.current) {
+      prevLastUploadAtRef.current = nextUploadAt;
+      const targetName =
+        daemon?.state?.lastSync?.remoteName ??
+        daemon?.state?.remoteName ??
+        remotesRef.current.find((r) => r.isDefault)?.name ??
+        remotesRef.current[0]?.name ??
+        null;
+      if (targetName) {
+        invalidateCachedRemoteQuota(targetName);
+        const match = remotesRef.current.find(
+          (r) => r.name === targetName && isQuotaSupportedRemote(r),
+        );
+        if (match) {
+          void loadQuota(match.name, { forceRefresh: true });
+        }
+      }
+    }
+  }, [daemon?.state?.lastUploadAt, daemon?.state?.lastSync?.remoteName, daemon?.state?.remoteName, loadQuota]);
+
   const toggleQuotaDrawer = (remote: ConfiguredRemote) => {
     if (expandedQuotaRemote === remote.name) {
       setExpandedQuotaRemote(null);
@@ -530,73 +590,40 @@ export function RemotesView({
     }
   };
 
-  const handleCompactRemote = async (remote: ConfiguredRemote, dryRun: boolean) => {
+  const handleOptimizeRemote = async (remote: ConfiguredRemote) => {
     if (isEnterpriseServerRemote(remote)) {
       onNotify(tr.maintenance.enterpriseManagedNote, "info");
       return;
     }
-    setCompactBusy({ name: remote.name, dryRun });
+    setOptimizeBusyRemote(remote.name);
     try {
-      const result = await humaApi.compactRemote({
+      const compactRes = await humaApi.compactRemote({
         remoteName: remote.name,
-        dryRun,
+        dryRun: false,
       });
-      setCompactResults((prev) => ({ ...prev, [remote.name]: result }));
-      if (!dryRun) {
-        await loadQuota(remote.name, { forceRefresh: true });
-        onNotify(
-          result.walSegmentsCompacted > 0 && result.epochId
-            ? tr.maintenance.compactDoneResult(
-                result.epochId,
-                result.walSegmentsCompacted,
-                result.eventsCompacted,
-                formatQuotaBytes(result.bytesWritten),
-              )
-            : tr.maintenance.compactNothingNote,
-          "success",
-        );
-      }
-    } catch (err) {
-      onNotify(formatIpcError(err), "error");
-    } finally {
-      setCompactBusy(null);
-    }
-  };
+      const gcRes = await humaApi.gcRemote({
+        remoteName: remote.name,
+        dryRun: false,
+        graceDays: 7,
+        pruneOldWals: true,
+        pruneOrphanChunks: true,
+      });
+      invalidateCachedRemoteQuota(remote.name);
+      await loadQuota(remote.name, { forceRefresh: true });
 
-  const handleGcRemote = async (remote: ConfiguredRemote, dryRun: boolean) => {
-    if (isEnterpriseServerRemote(remote)) {
-      onNotify(tr.maintenance.enterpriseManagedNote, "info");
-      return;
-    }
-    const graceDays = Math.max(1, Math.min(365, Math.round(gcGraceDaysMap[remote.name] ?? 7)));
-    const pruneOldWals = gcPruneWalsMap[remote.name] ?? true;
-    const pruneOrphanChunks = gcPruneChunksMap[remote.name] ?? true;
-    setGcBusy({ name: remote.name, dryRun });
-    try {
-      const result = await humaApi.gcRemote({
-        remoteName: remote.name,
-        dryRun,
-        graceDays,
-        pruneOldWals,
-        pruneOrphanChunks,
-      });
-      setGcResults((prev) => ({ ...prev, [remote.name]: result }));
-      if (!dryRun) {
-        await loadQuota(remote.name, { forceRefresh: true });
-        onNotify(
-          tr.maintenance.gcDoneResult(
-            result.walsDeleted,
-            result.chunksDeleted,
-            formatQuotaBytes(result.bytesReclaimed),
-            result.skippedWithinGrace,
-          ),
-          "success",
-        );
-      }
+      const message =
+        gcRes.bytesReclaimed > 0
+          ? tr.maintenance.optimizeFreedResult(formatQuotaBytes(gcRes.bytesReclaimed))
+          : compactRes.walSegmentsCompacted > 0
+            ? tr.maintenance.optimizeConsolidatedResult
+            : tr.maintenance.optimizeAlreadyClean;
+
+      setOptimizeResults((prev) => ({ ...prev, [remote.name]: message }));
+      onNotify(message, "success");
     } catch (err) {
       onNotify(formatIpcError(err), "error");
     } finally {
-      setGcBusy(null);
+      setOptimizeBusyRemote(null);
     }
   };
 
@@ -2010,25 +2037,8 @@ export function RemotesView({
                 drafts[r.name] ??
                 quotaPolicyToDraft(report?.policy ?? r.quota, defaultFreePresetForRemote(r, report));
               const isSavingPolicy = savingQuotaRemote === r.name;
-
-              const compactRes = compactResults[r.name] ?? null;
-              const gcRes = gcResults[r.name] ?? null;
-              const gcGraceDays = gcGraceDaysMap[r.name] ?? 7;
-              const gcPruneWals = gcPruneWalsMap[r.name] ?? true;
-              const gcPruneChunks = gcPruneChunksMap[r.name] ?? true;
-              const isCompactDryRunning = compactBusy?.name === r.name && compactBusy.dryRun;
-              const isCompactRunning = compactBusy?.name === r.name && !compactBusy.dryRun;
-              const isGcDryRunning = gcBusy?.name === r.name && gcBusy.dryRun;
-              const isGcRunning = gcBusy?.name === r.name && !gcBusy.dryRun;
-              const anyMaintBusy = compactBusy?.name === r.name || gcBusy?.name === r.name;
-              const canConfirmCompact = Boolean(
-                compactRes && compactRes.dryRun && compactRes.walSegmentsCompacted > 0,
-              );
-              const canConfirmGc = Boolean(
-                gcRes &&
-                  gcRes.dryRun &&
-                  (gcRes.walsDeleted > 0 || gcRes.chunksDeleted > 0 || gcRes.bytesReclaimed > 0),
-              );
+              const isOptimizing = optimizeBusyRemote === r.name;
+              const optimizeResultMessage = optimizeResults[r.name] ?? null;
 
               const gdriveCapacity = gdriveRemote ? resolveGoogleDriveCapacity(report) : null;
               const isGdriveFreeTier = Boolean(
@@ -2089,17 +2099,9 @@ export function RemotesView({
                       ? tr.remotes.e2eeBadge
                       : null;
               const hydrationMode = r.hydrationMode ?? "on-demand";
-              const hasPackfiles = Boolean(
-                report &&
-                  ((report.packfileCount ?? 0) > 0 || (report.packfilesBytes ?? 0) > 0),
-              );
-              const hasV2Breakdown = Boolean(
-                report &&
-                  (hasPackfiles ||
-                    report.packsBytes !== undefined ||
-                    report.chunksBytes !== undefined ||
-                    report.walsBytes !== undefined),
-              );
+              const breakdownItems = report
+                ? buildHumanQuotaBreakdownItems(report, freeTierContextLabel, tr)
+                : [];
 
               const isSyncingThis =
                 syncingRemoteName === r.name ||
@@ -2491,128 +2493,46 @@ export function RemotesView({
                             </div>
                           )}
 
-                          <div className="quota-breakdown tabular">
-                            {hasV2Breakdown ? (
-                              <>
-                                {hasPackfiles && (
-                                  <span>
-                                    {tr.maintenance.packfilesLabel}:{" "}
-                                    {report.packfileCount !== undefined && report.packfileCount > 0 ? (
-                                      <>
-                                        <strong className="mono">
-                                          {tr.maintenance.packfilesCount(report.packfileCount)}
-                                        </strong>{" "}
-                                        <span style={{ color: "var(--muted)" }}>
-                                          ({formatQuotaBytes(report.packfilesBytes ?? 0)})
-                                        </span>
-                                      </>
-                                    ) : (
-                                      <strong className="mono">
-                                        {formatQuotaBytes(report.packfilesBytes ?? 0)}
-                                      </strong>
-                                    )}
-                                  </span>
-                                )}
-                                {(!hasPackfiles || (report.packsBytes ?? 0) > 0) && (
-                                  <>
-                                    {hasPackfiles && (
-                                      <span className="quota-sep" aria-hidden="true">
-                                        ·
-                                      </span>
-                                    )}
-                                    <span>
-                                      {tr.maintenance.packsLabel}:{" "}
-                                      <strong className="mono">
-                                        {formatQuotaBytes(report.packsBytes ?? 0)}
-                                      </strong>
-                                    </span>
-                                  </>
-                                )}
-                                {(!hasPackfiles || (report.chunksBytes ?? 0) > 0) && (
-                                  <>
+                          {breakdownItems.length > 0 && (
+                            <div className="quota-breakdown tabular">
+                              {breakdownItems.map((item, idx) => (
+                                <span
+                                  key={item.key}
+                                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                                >
+                                  {idx > 0 && (
                                     <span className="quota-sep" aria-hidden="true">
                                       ·
                                     </span>
+                                  )}
+                                  {item.label ? (
                                     <span>
-                                      {tr.maintenance.chunksLabel}:{" "}
-                                      <strong className="mono">
-                                        {formatQuotaBytes(report.chunksBytes ?? 0)}
-                                      </strong>
-                                    </span>
-                                  </>
-                                )}
-                                {(report.walsBytes !== undefined || report.walCount !== undefined) && (
-                                  <>
-                                    <span className="quota-sep" aria-hidden="true">
-                                      ·
-                                    </span>
-                                    <span>
-                                      {tr.maintenance.walsLabel}:{" "}
-                                      <strong className="mono">
-                                        {formatQuotaBytes(report.walsBytes ?? 0)}
-                                      </strong>{" "}
-                                      {report.walCount !== undefined && (
-                                        <span style={{ color: "var(--muted)" }}>
-                                          ({report.walCount})
-                                        </span>
+                                      {item.label}:{" "}
+                                      <strong className="mono">{item.value}</strong>
+                                      {item.mutedDetail && (
+                                        <>
+                                          {" "}
+                                          <span style={{ color: "var(--muted)" }}>
+                                            {item.mutedDetail}
+                                          </span>
+                                        </>
                                       )}
                                     </span>
-                                  </>
-                                )}
-                                {report.epochCount !== undefined && (
-                                  <>
-                                    <span className="quota-sep" aria-hidden="true">
-                                      ·
+                                  ) : (
+                                    <span style={{ color: "var(--muted)" }}>
+                                      {item.mutedDetail}
                                     </span>
-                                    <span>
-                                      {tr.maintenance.epochsLabel}:{" "}
-                                      <strong className="mono">{report.epochCount}</strong>
-                                    </span>
-                                  </>
-                                )}
-                              </>
-                            ) : (
-                              <>
-                                <span>
-                                  {tr.quota.bundlesLabel}:{" "}
-                                  <strong className="mono">
-                                    {formatQuotaBytes(report.bundlesBytes)}
-                                  </strong>{" "}
-                                  <span style={{ color: "var(--muted)" }}>
-                                    ({report.bundleCount})
-                                  </span>
+                                  )}
                                 </span>
-                                <span className="quota-sep" aria-hidden="true">
-                                  ·
-                                </span>
-                                <span>
-                                  {tr.quota.blobsLabel}:{" "}
-                                  <strong className="mono">
-                                    {formatQuotaBytes(report.blobsBytes)}
-                                  </strong>{" "}
-                                  <span style={{ color: "var(--muted)" }}>
-                                    ({report.blobCount})
-                                  </span>
-                                </span>
-                              </>
-                            )}
-                            {freeTierContextLabel && (
-                              <>
-                                <span className="quota-sep" aria-hidden="true">
-                                  ·
-                                </span>
-                                <span style={{ color: "var(--muted)" }}>
-                                  {freeTierContextLabel}
-                                </span>
-                              </>
-                            )}
-                          </div>
+                              ))}
+                            </div>
+                          )}
                         </>
                       )}
                     </div>
                   )}
 
-                  {/* Expandable Quota Policy + Explicit Storage Maintenance (Compact & 7-Day GC) Drawer */}
+                  {/* Expandable Storage Quota & One-Click Cloud Storage Optimization Drawer */}
                   {quotaSupported && isExpanded && (
                     <div className="quota-drawer">
                       {enterpriseRemote ? (
@@ -2681,7 +2601,7 @@ export function RemotesView({
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-primary chrome"
-                                  disabled={isSavingPolicy || anyMaintBusy}
+                                  disabled={isSavingPolicy || isOptimizing}
                                   onClick={() => void handleSaveQuotaPolicy(r)}
                                 >
                                   {isSavingPolicy
@@ -2695,7 +2615,7 @@ export function RemotesView({
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-primary chrome"
-                                  disabled={isSavingPolicy || anyMaintBusy}
+                                  disabled={isSavingPolicy || isOptimizing}
                                   onClick={() => void handleSaveQuotaPolicy(r)}
                                 >
                                   {isSavingPolicy
@@ -2706,25 +2626,16 @@ export function RemotesView({
                             )}
                           </div>
 
-                          {/* Explicit Storage Maintenance (ADR-7: Compact & 7-Day GC with Mandatory Dry-Run) */}
+                          {/* Simple Plain-Language One-Click Cloud Storage Optimization */}
                           {modeAMaintenance && (
                             <div className="maint-panel">
                               <div className="maint-header">
-                                <span className="field-label">{tr.maintenance.heading}</span>
+                                <span className="field-label">{tr.maintenance.optimizeHeading}</span>
                               </div>
-                              <div className="notice-box notice-neutral" style={{ fontSize: 12 }}>
-                                <IconShieldCheck size={14} />
-                                <span>{tr.maintenance.appendOnlyNotice}</span>
-                              </div>
-
-                              {/* 1. Compact WAL -> Immutable Epoch */}
                               <div className="maint-action-block">
                                 <div className="maint-action-copy">
-                                  <div style={{ fontWeight: 560, fontSize: 12.5 }}>
-                                    {tr.maintenance.compactTitle}
-                                  </div>
-                                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                    {tr.maintenance.compactDesc}
+                                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                                    {tr.maintenance.optimizeDesc}
                                   </div>
                                 </div>
 
@@ -2732,192 +2643,22 @@ export function RemotesView({
                                   <button
                                     type="button"
                                     className="btn btn-sm chrome"
-                                    disabled={anyMaintBusy || isSavingPolicy}
-                                    onClick={() => void handleCompactRemote(r, true)}
+                                    disabled={isOptimizing || isSavingPolicy}
+                                    onClick={() => void handleOptimizeRemote(r)}
                                   >
-                                    {isCompactDryRunning
-                                      ? tr.quota.dryRunning
-                                      : tr.maintenance.compactDryRunBtn}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm btn-primary chrome"
-                                    disabled={!canConfirmCompact || anyMaintBusy || isSavingPolicy}
-                                    onClick={() => void handleCompactRemote(r, false)}
-                                  >
-                                    {isCompactRunning
-                                      ? tr.maintenance.compacting
-                                      : tr.maintenance.compactConfirmBtn}
-                                  </button>
-                                  {!canConfirmCompact && !compactRes && (
-                                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                      {tr.maintenance.dryRunRequiredHint}
+                                    {isOptimizing && <IconSync size={12} className="spin" />}
+                                    <span>
+                                      {isOptimizing
+                                        ? tr.maintenance.optimizingBtn
+                                        : tr.maintenance.optimizeBtn}
                                     </span>
-                                  )}
+                                  </button>
                                 </div>
 
-                                {compactRes && (
-                                  <div
-                                    className={`notice-box ${
-                                      compactRes.dryRun ? "quota-preview-box" : "notice-green"
-                                    }`}
-                                    style={{ fontSize: 12 }}
-                                  >
-                                    {compactRes.dryRun ? (
-                                      <IconSliders size={13} />
-                                    ) : (
-                                      <IconCheck size={13} />
-                                    )}
-                                    <span className="tabular">
-                                      {compactRes.walSegmentsCompacted === 0
-                                        ? tr.maintenance.compactNothingNote
-                                        : compactRes.dryRun
-                                          ? tr.maintenance.compactPreviewResult(
-                                              compactRes.walSegmentsCompacted,
-                                              compactRes.eventsCompacted,
-                                              formatQuotaBytes(compactRes.bytesWritten),
-                                            )
-                                          : tr.maintenance.compactDoneResult(
-                                              compactRes.epochId ?? "epoch",
-                                              compactRes.walSegmentsCompacted,
-                                              compactRes.eventsCompacted,
-                                              formatQuotaBytes(compactRes.bytesWritten),
-                                            )}
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
-
-                              {/* 2. Garbage Collection (7-Day Safety Grace Period) */}
-                              <div className="maint-action-block">
-                                <div className="maint-action-copy">
-                                  <div style={{ fontWeight: 560, fontSize: 12.5 }}>
-                                    {tr.maintenance.gcTitle}
-                                  </div>
-                                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                    {tr.maintenance.gcDesc}
-                                  </div>
-                                </div>
-
-                                <div className="quota-inline-inputs">
-                                  <label className="field" style={{ maxWidth: 165 }}>
-                                    <span className="field-label">
-                                      {tr.maintenance.gcGraceDaysLabel}
-                                    </span>
-                                    <input
-                                      type="number"
-                                      className="input input-sm mono tabular"
-                                      min={1}
-                                      max={365}
-                                      value={gcGraceDays}
-                                      onChange={(e) => {
-                                        const val = Math.max(1, Number(e.target.value) || 7);
-                                        setGcGraceDaysMap((prev) => ({ ...prev, [r.name]: val }));
-                                        setGcResults((prev) => {
-                                          const copy = { ...prev };
-                                          delete copy[r.name];
-                                          return copy;
-                                        });
-                                      }}
-                                    />
-                                  </label>
-                                  <label className="checkbox-row">
-                                    <input
-                                      type="checkbox"
-                                      checked={gcPruneWals}
-                                      onChange={(e) => {
-                                        setGcPruneWalsMap((prev) => ({
-                                          ...prev,
-                                          [r.name]: e.target.checked,
-                                        }));
-                                        setGcResults((prev) => {
-                                          const copy = { ...prev };
-                                          delete copy[r.name];
-                                          return copy;
-                                        });
-                                      }}
-                                    />
-                                    <span>{tr.maintenance.gcPruneWals}</span>
-                                  </label>
-                                  <label className="checkbox-row">
-                                    <input
-                                      type="checkbox"
-                                      checked={gcPruneChunks}
-                                      onChange={(e) => {
-                                        setGcPruneChunksMap((prev) => ({
-                                          ...prev,
-                                          [r.name]: e.target.checked,
-                                        }));
-                                        setGcResults((prev) => {
-                                          const copy = { ...prev };
-                                          delete copy[r.name];
-                                          return copy;
-                                        });
-                                      }}
-                                    />
-                                    <span>{tr.maintenance.gcPruneChunks}</span>
-                                  </label>
-                                </div>
-
-                                <div className="maint-btn-row">
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm chrome"
-                                    disabled={
-                                      anyMaintBusy ||
-                                      isSavingPolicy ||
-                                      (!gcPruneWals && !gcPruneChunks)
-                                    }
-                                    onClick={() => void handleGcRemote(r, true)}
-                                  >
-                                    {isGcDryRunning
-                                      ? tr.quota.dryRunning
-                                      : tr.maintenance.gcDryRunBtn}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm btn-danger chrome"
-                                    disabled={!canConfirmGc || anyMaintBusy || isSavingPolicy}
-                                    onClick={() => void handleGcRemote(r, false)}
-                                  >
-                                    {isGcRunning
-                                      ? tr.maintenance.gcRunning
-                                      : tr.maintenance.gcConfirmBtn}
-                                  </button>
-                                  {!canConfirmGc && !gcRes && (
-                                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                      {tr.maintenance.dryRunRequiredHint}
-                                    </span>
-                                  )}
-                                </div>
-
-                                {gcRes && (
-                                  <div
-                                    className={`notice-box ${
-                                      gcRes.dryRun ? "quota-preview-box" : "notice-green"
-                                    }`}
-                                    style={{ fontSize: 12 }}
-                                  >
-                                    {gcRes.dryRun ? (
-                                      <IconSliders size={13} />
-                                    ) : (
-                                      <IconCheck size={13} />
-                                    )}
-                                    <span className="tabular">
-                                      {gcRes.dryRun
-                                        ? tr.maintenance.gcPreviewResult(
-                                            gcRes.walsDeleted,
-                                            gcRes.chunksDeleted,
-                                            formatQuotaBytes(gcRes.bytesReclaimed),
-                                            gcRes.skippedWithinGrace,
-                                          )
-                                        : tr.maintenance.gcDoneResult(
-                                            gcRes.walsDeleted,
-                                            gcRes.chunksDeleted,
-                                            formatQuotaBytes(gcRes.bytesReclaimed),
-                                            gcRes.skippedWithinGrace,
-                                          )}
-                                    </span>
+                                {optimizeResultMessage && (
+                                  <div className="notice-box notice-green" style={{ fontSize: 12 }}>
+                                    <IconCheck size={13} />
+                                    <span className="tabular">{optimizeResultMessage}</span>
                                   </div>
                                 )}
                               </div>

@@ -545,6 +545,171 @@ export function formatPackfileSummary(
   return `${tr.maintenance.packfilesLabel}: ${formatQuotaBytes(bytes ?? 0)}`;
 }
 
+export interface HonestSyncCoverageInput {
+  /** Total sessions in the current scope (all agents or one selected agent). */
+  scopedTotal: number;
+  /** Locally snapshotted ("synced") sessions in the current scope. */
+  scopedLocallySynced: number;
+  /** True when the scope covers all agents (Overview or Popover "All"). */
+  isAllScope: boolean;
+  /** True when a default cloud remote is configured. */
+  hasCloudRemote: boolean;
+  /** Pending outbox events awaiting remote upload (`daemon.state.pendingUploadCommits`). */
+  pendingUploadCommits: number;
+  /** Distinct sessions awaiting remote upload (`daemon.state.pendingUploadSessions`). */
+  pendingUploadSessions?: number | null;
+}
+
+export interface HonestSyncCoverageResult {
+  /** Honestly cloud+local synced sessions in scope. */
+  syncedCount: number;
+  /** Total sessions in scope. */
+  totalCount: number;
+  /** Local unsnapshotted sessions in scope. */
+  localPendingSessions: number;
+  /** Distinct sessions pending cloud upload (bounded by locally synced sessions in all-scope). */
+  cloudPendingSessions: number;
+  /** Raw pending upload commits when a cloud remote exists (`0` in local-only mode). */
+  pendingUploadCommits: number;
+  /** True when a cloud remote has pending uploads (`pendingUploadCommits > 0 || pendingUploadSessions > 0`). */
+  hasCloudPending: boolean;
+  /** True when either local or cloud sync work remains pending. */
+  hasPendingWork: boolean;
+  /** Honest percentage `0..100` — strictly `<= 99` whenever cloud or local work is still pending. */
+  percent: number;
+}
+
+/**
+ * Computes honest sync coverage across both local snapshots and remote cloud outbox state.
+ * Never reports `100%` synced when a cloud remote still has pending upload commits or sessions.
+ */
+export function computeHonestSyncCoverage(
+  input: HonestSyncCoverageInput,
+): HonestSyncCoverageResult {
+  const totalCount = Math.max(0, Math.round(Number.isFinite(input.scopedTotal) ? input.scopedTotal : 0));
+  const locallySynced = Math.min(
+    totalCount,
+    Math.max(0, Math.round(Number.isFinite(input.scopedLocallySynced) ? input.scopedLocallySynced : 0)),
+  );
+  const localPendingSessions = Math.max(0, totalCount - locallySynced);
+
+  const pendingUploadCommits = input.hasCloudRemote
+    ? Math.max(0, Math.round(Number.isFinite(input.pendingUploadCommits) ? input.pendingUploadCommits : 0))
+    : 0;
+  const rawPendingSessions =
+    input.hasCloudRemote &&
+    typeof input.pendingUploadSessions === "number" &&
+    Number.isFinite(input.pendingUploadSessions)
+      ? Math.max(0, Math.round(input.pendingUploadSessions))
+      : 0;
+
+  const hasCloudPending =
+    input.hasCloudRemote && (pendingUploadCommits > 0 || rawPendingSessions > 0);
+
+  let cloudPendingSessions = 0;
+  let syncedCount = locallySynced;
+
+  if (hasCloudPending && input.isAllScope) {
+    cloudPendingSessions =
+      totalCount > 0
+        ? Math.min(locallySynced, Math.max(rawPendingSessions, pendingUploadCommits > 0 ? 1 : 0))
+        : rawPendingSessions;
+    syncedCount = Math.max(0, locallySynced - cloudPendingSessions);
+  } else if (hasCloudPending) {
+    cloudPendingSessions = rawPendingSessions;
+  }
+
+  const hasPendingWork = localPendingSessions > 0 || hasCloudPending;
+  let percent = totalCount > 0 ? Math.round((syncedCount / totalCount) * 100) : hasCloudPending ? 0 : 100;
+  if (hasPendingWork && percent >= 100) {
+    percent = 99;
+  }
+  percent = Math.max(0, Math.min(100, percent));
+
+  return {
+    syncedCount,
+    totalCount,
+    localPendingSessions,
+    cloudPendingSessions,
+    pendingUploadCommits,
+    hasCloudPending,
+    hasPendingWork,
+    percent,
+  };
+}
+
+export interface HumanQuotaBreakdownItem {
+  key: "packfiles" | "session-data" | "provider-context";
+  label?: string;
+  value?: string;
+  mutedDetail?: string;
+}
+
+/**
+ * Builds plain-language, non-zero storage breakdown items for `RemotesView`,
+ * hiding internal WAL/Epoch plumbing (`WAL 日志`, `Epoch 基线`) and zero-byte rows.
+ */
+export function buildHumanQuotaBreakdownItems(
+  report: Pick<
+    RemoteQuotaReport,
+    | "packfileCount"
+    | "packfilesBytes"
+    | "packsBytes"
+    | "chunksBytes"
+    | "bundlesBytes"
+    | "blobsBytes"
+  >,
+  providerContextLabel: string | null,
+  tr: TranslationBundle,
+): HumanQuotaBreakdownItem[] {
+  const items: HumanQuotaBreakdownItem[] = [];
+
+  const packfileCount = typeof report.packfileCount === "number" ? report.packfileCount : 0;
+  const packfilesBytes = typeof report.packfilesBytes === "number" ? report.packfilesBytes : 0;
+  if (packfileCount > 0 || packfilesBytes > 0) {
+    if (packfileCount > 0) {
+      items.push({
+        key: "packfiles",
+        label: tr.maintenance.archivePacksLabel,
+        value: tr.maintenance.packfilesCount(packfileCount),
+        mutedDetail: `(${formatQuotaBytes(packfilesBytes)})`,
+      });
+    } else {
+      items.push({
+        key: "packfiles",
+        label: tr.maintenance.archivePacksLabel,
+        value: formatQuotaBytes(packfilesBytes),
+      });
+    }
+  }
+
+  const hasV2Counters =
+    report.packsBytes !== undefined ||
+    report.chunksBytes !== undefined ||
+    report.packfilesBytes !== undefined ||
+    report.packfileCount !== undefined;
+  const sessionDataBytes = hasV2Counters
+    ? Math.max(0, report.packsBytes ?? 0) + Math.max(0, report.chunksBytes ?? 0)
+    : Math.max(0, report.bundlesBytes ?? 0) + Math.max(0, report.blobsBytes ?? 0);
+
+  if (sessionDataBytes > 0) {
+    items.push({
+      key: "session-data",
+      label: tr.maintenance.sessionDataLabel,
+      value: formatQuotaBytes(sessionDataBytes),
+    });
+  }
+
+  if (providerContextLabel) {
+    items.push({
+      key: "provider-context",
+      mutedDetail: providerContextLabel,
+    });
+  }
+
+  return items;
+}
+
 export interface QuotaEditorDraft {
   preset: RemoteQuotaPreset;
   customGb: string;

@@ -308,6 +308,8 @@ export const TRANSLATIONS = {
       syncedStatus: "已同步",
       availableStatus: "剩余",
       pendingCount: (n: number) => `${n} 待同步`,
+      pendingUploadItemsCount: (n: number) => `待上传 ${n.toLocaleString()} 项`,
+      pendingUploadSessionsCount: (n: number) => `${n.toLocaleString()} 个会话待上传`,
       syncedRatio: (synced: number, total: number) => `已同步 ${synced}/${total}`,
       kpiTurns1d: "近 1 天轮次",
       kpiSessions30d: "30 天会话",
@@ -315,6 +317,7 @@ export const TRANSLATIONS = {
       cloudRemoteHeading: "云端上游",
       localMode: "本地模式",
       daemonWatching: "后台监听",
+      daemonPendingUpload: "待上传",
       daemonUploading: (done: number, total: number) => `上传中 ${done}/${total}`,
       daemonSyncError: "同步异常",
       packfileBadge: "大包",
@@ -658,8 +661,18 @@ export const TRANSLATIONS = {
       } as Record<RemoteProvider, string>,
     },
     maintenance: {
-      toggleBtn: "配额与维护",
+      toggleBtn: "容量设置",
       heading: "显式存储维护（Compact 与 7 天安全 GC）",
+      optimizeHeading: "云端空间优化",
+      optimizeDesc:
+        "Huma 会自动在后台整理并清理过期的冗余云端数据，你也可以随时手动整理一次。",
+      optimizeBtn: "一键整理空间",
+      optimizingBtn: "正在整理空间…",
+      optimizeFreedResult: (freed: string) => `整理完成，已释放 ${freed} 云端空间`,
+      optimizeConsolidatedResult: "整理完成，已合并云端历史记录以提升同步速度",
+      optimizeAlreadyClean: "云端存储已处于最佳状态，无需清理",
+      archivePacksLabel: "归档包",
+      sessionDataLabel: "会话数据",
       appendOnlyNotice:
         "Mode A 日常同步严格纯追加（零锁竞争、零后台自动删除）。压缩 WAL 与垃圾回收均需先执行 Dry-Run 预览，再由你显式确认执行。",
       enterpriseManagedBadge: "服务端托管压缩与 GC",
@@ -1267,6 +1280,9 @@ export const TRANSLATIONS = {
       syncedStatus: "Synced",
       availableStatus: "Available",
       pendingCount: (n: number) => `${n} pending`,
+      pendingUploadItemsCount: (n: number) => `${n.toLocaleString()} to upload`,
+      pendingUploadSessionsCount: (n: number) =>
+        `${n.toLocaleString()} ${n === 1 ? "session" : "sessions"} to upload`,
       syncedRatio: (synced: number, total: number) => `${synced}/${total} synced`,
       kpiTurns1d: "24h Turns",
       kpiSessions30d: "30d Sessions",
@@ -1274,6 +1290,7 @@ export const TRANSLATIONS = {
       cloudRemoteHeading: "Cloud Remote",
       localMode: "Local Mode",
       daemonWatching: "Watching",
+      daemonPendingUpload: "Pending",
       daemonUploading: (done: number, total: number) => `Uploading ${done}/${total}`,
       daemonSyncError: "Sync Error",
       packfileBadge: "Pack",
@@ -1627,8 +1644,20 @@ export const TRANSLATIONS = {
       } as Record<RemoteProvider, string>,
     },
     maintenance: {
-      toggleBtn: "Quota & Maintenance",
+      toggleBtn: "Storage Quota",
       heading: "Explicit Storage Maintenance (Compact & 7-Day GC)",
+      optimizeHeading: "Cloud Storage Optimization",
+      optimizeDesc:
+        "Huma automatically consolidates and cleans up expired cloud data in the background. You can also run a quick optimization anytime.",
+      optimizeBtn: "Optimize Now",
+      optimizingBtn: "Optimizing…",
+      optimizeFreedResult: (freed: string) =>
+        `Optimization complete — reclaimed ${freed} of cloud storage`,
+      optimizeConsolidatedResult:
+        "Optimization complete — consolidated cloud history for faster sync",
+      optimizeAlreadyClean: "Cloud storage is already optimized — nothing to clean up",
+      archivePacksLabel: "Archive Packs",
+      sessionDataLabel: "Session Data",
       appendOnlyNotice:
         "Daily Mode A sync is strictly append-only (0 lock contention, 0 background deletes). Run a Dry-Run preview first to inspect impact before confirming Compaction or GC.",
       enterpriseManagedBadge: "Server-managed Compact & GC",

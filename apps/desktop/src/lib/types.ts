@@ -432,6 +432,7 @@ export interface DaemonState {
   idleSeconds: number;
   pendingUpload: boolean;
   pendingUploadCommits: number;
+  pendingUploadSessions?: number;
   lastActivityAt: string | null;
   lastUploadAt: string | null;
   trackedSessionsCount: number;

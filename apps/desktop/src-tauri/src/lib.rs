@@ -192,15 +192,57 @@ pub fn run() {
 
             let resource_dir = app.path().resource_dir().ok();
             #[cfg(target_os = "macos")]
-            apply_macos_runtime_dock_icon(resource_dir.as_deref());
+            {
+                apply_macos_runtime_dock_icon(resource_dir.as_deref());
+                if let Some(popover) = app.get_webview_window(POPOVER_WINDOW_LABEL) {
+                    crate::tray::apply_macos_popover_vibrancy(&popover);
+                }
+            }
 
             let engine = Arc::new(V2Engine::new(paths.clone()));
             let sync_service = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
 
-            // Push live `daemon:state-changed` events & tray menu updates on every transition
+            // Push live `daemon:state-changed` events, emit `quota:invalidated` whenever
+            // `lastUploadAt` advances, and refresh tray menu on every transition.
             let app_for_sync_events = app.handle().clone();
+            let last_seen_upload_at = Arc::new(std::sync::Mutex::new(None::<String>));
             sync_service.set_state_change_callback(Arc::new(move |report| {
                 let _ = app_for_sync_events.emit("daemon:state-changed", &report);
+                if let Some(st) = report.state.as_ref() {
+                    if let Some(upload_at) = st
+                        .get("lastUploadAt")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let changed = match last_seen_upload_at.lock() {
+                            Ok(mut guard) => {
+                                if guard.as_deref() != Some(upload_at) {
+                                    *guard = Some(upload_at.to_string());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            Err(_) => false,
+                        };
+                        if changed {
+                            let remote_name = st
+                                .get("lastSync")
+                                .and_then(|s| s.get("remoteName"))
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    st.get("remoteName").and_then(serde_json::Value::as_str)
+                                });
+                            let _ = app_for_sync_events.emit(
+                                "quota:invalidated",
+                                serde_json::json!({
+                                    "remoteName": remote_name,
+                                    "uploadedAt": upload_at,
+                                }),
+                            );
+                        }
+                    }
+                }
                 refresh_tray_menu(&app_for_sync_events);
             }));
 
@@ -411,6 +453,7 @@ pub fn run() {
             commands::open_main_window,
             commands::hide_popover,
             commands::set_popover_pinned,
+            commands::set_popover_appearance,
             commands::get_activity_heatmap,
             commands::quit_app,
             // Permissions & Onboarding

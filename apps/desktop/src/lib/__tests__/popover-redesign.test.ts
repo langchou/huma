@@ -214,10 +214,13 @@ describe("Concave-flared top docking SVG geometry & CSS", () => {
     const floatingShell = /\.popover-shell\.is-floating\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
     expect(floatingShell).toContain("border-radius: 18px;");
 
-    expect(popoverCss).toContain("drop-shadow(0 12px 13px rgba(0, 0, 0, 0.48))");
+    expect(popoverCss).toContain("--pop-shell-top: rgba(14, 16, 24, 0.44);");
+    expect(popoverCss).toContain("--pop-shell-top: rgba(250, 251, 255, 0.42);");
+    expect(popoverCss).not.toContain("filter: var(--pop-drop-shadow);");
     expect(popoverCss).toContain("--pop-emerald: #10e956;");
     expect(popoverCss).toContain("--pop-emerald: #16a34a;");
     expect(shellTsx).toContain("buildConcaveShellPaths");
+    expect(shellTsx).toContain("pop-shell-shadow");
   });
 });
 

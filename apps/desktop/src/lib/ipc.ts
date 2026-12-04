@@ -78,6 +78,7 @@ import type {
   StatusReport,
   StorageSyncResult,
   SynthesizeHeadsResult,
+  ThemePreference,
   ToolAvailability,
   UninstallExecuteResponse,
   UninstallOptions,
@@ -171,7 +172,13 @@ type EventName =
   | "nav:navigate"
   | "huma:navigate"
   | "popover:shown"
-  | "harnesses:changed";
+  | "harnesses:changed"
+  | "quota:invalidated";
+
+export interface QuotaInvalidatedEvent {
+  remoteName?: string | null;
+  uploadedAt?: string | null;
+}
 
 type EventPayloadMap = {
   "daemon:state-changed": DaemonStatusReport;
@@ -181,6 +188,7 @@ type EventPayloadMap = {
   "huma:navigate": NavNavigateEvent;
   "popover:shown": unknown;
   "harnesses:changed": unknown;
+  "quota:invalidated": QuotaInvalidatedEvent | null | undefined;
 };
 
 let demoStoreInstance: DemoStore | null = null;
@@ -553,6 +561,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         s.daemon.state.phase = "idle";
         s.daemon.state.pendingUpload = false;
         s.daemon.state.pendingUploadCommits = 0;
+        s.daemon.state.pendingUploadSessions = 0;
         s.daemon.state.lastUploadAt = nowIso;
         s.daemon.state.totalSyncs += 1;
         s.daemon.state.uploadProgress = null;
@@ -565,6 +574,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         `${nowIso.slice(0, 19)}Z [sync] manual sync completed cleanly -> ${targetRemote}`,
       );
       emitDemoEvent("daemon:state-changed", s.daemon);
+      emitDemoEvent("quota:invalidated", { remoteName: targetRemote, uploadedAt: nowIso });
       emitDemoEvent("git:operation-status", { op: "sync", running: false });
       return clone({
         mode: "daemon",
@@ -958,6 +968,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         q.epochCount = (q.epochCount ?? 2) + 1;
         q.epochsBytes = (q.epochsBytes ?? 18_000) + bytesWritten;
         q.walCount = 1;
+        emitDemoEvent("quota:invalidated", { remoteName: targetName });
       }
       return {
         dryRun,
@@ -1000,6 +1011,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           q.orphanBlobCount = 0;
         }
         q.reclaimableBytes = Math.max(0, q.reclaimableBytes - bytesReclaimed);
+        emitDemoEvent("quota:invalidated", { remoteName: targetName });
       }
 
       return {
@@ -2261,6 +2273,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
 
     case "hide_popover":
     case "quit_app":
+    case "set_popover_appearance":
       return undefined as T;
 
     case "set_popover_pinned": {
@@ -2717,4 +2730,6 @@ export const humaApi = {
     }),
   setPopoverPinned: (pinned: boolean) =>
     invokeCommand<{ pinned: boolean }>("set_popover_pinned", { pinned }),
+  setPopoverAppearance: (theme: ThemePreference) =>
+    invokeCommand<void>("set_popover_appearance", { theme }),
 };

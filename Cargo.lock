@@ -2068,6 +2068,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "plist",
+ "png",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "rusqlite",

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   ActivityTrendChart,
@@ -34,10 +34,13 @@ import {
   getHarnessMeta,
   type TranslationBundle,
 } from "../lib/i18n.ts";
-import { stripAnsi } from "../lib/ipc.ts";
+import { humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
 import {
+  computeHonestSyncCoverage,
+  fetchRemoteQuotaCached,
   formatQuotaBytes,
   getQuotaMeterSummary,
+  invalidateCachedRemoteQuota,
   isQuotaSupportedRemote,
   resolveOverviewQuotaDisplay,
   type OverviewProviderIconKind,
@@ -138,6 +141,8 @@ export function OverviewView({
 }: OverviewViewProps) {
   const [activityMode, setActivityMode] = useState<ActivityMode>("day");
   const [agentsExpanded, setAgentsExpanded] = useState(false);
+  const [liveQuotaOverride, setLiveQuotaOverride] = useState<RemoteQuotaReport | null>(null);
+  const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
 
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
   const isRunning = Boolean(daemon?.running);
@@ -148,15 +153,10 @@ export function OverviewView({
     daemon?.state?.phase === "snapshotting";
   const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
   const pendingCommits = daemon?.state?.pendingUploadCommits ?? 0;
+  const pendingUploadSessions = daemon?.state?.pendingUploadSessions ?? 0;
   const lastUploadText = daemon?.state?.lastUploadAt
     ? formatRelativeTime(daemon.state.lastUploadAt, locale)
     : tr.daemon.never;
-
-  const syncedCount = syncedSessionsCount ?? totalSessionsCount;
-  const localPendingCount = Math.max(0, totalSessionsCount - syncedCount);
-  const totalPending = pendingCommits + localPendingCount;
-  const syncedPct =
-    totalSessionsCount > 0 ? Math.round((syncedCount / totalSessionsCount) * 100) : 0;
 
   const defaultRemote =
     remotes.find((r) => r.isDefault) ??
@@ -164,17 +164,91 @@ export function OverviewView({
     remotes[0] ??
     null;
 
+  const syncCoverage = useMemo(
+    () =>
+      computeHonestSyncCoverage({
+        scopedTotal: totalSessionsCount,
+        scopedLocallySynced: syncedSessionsCount ?? totalSessionsCount,
+        isAllScope: true,
+        hasCloudRemote: Boolean(defaultRemote),
+        pendingUploadCommits: pendingCommits,
+        pendingUploadSessions,
+      }),
+    [totalSessionsCount, syncedSessionsCount, defaultRemote, pendingCommits, pendingUploadSessions],
+  );
+  const syncedCount = syncCoverage.syncedCount;
+  const syncedPct = totalSessionsCount > 0 ? syncCoverage.percent : 0;
+
+  // Clear local override whenever the parent supplies a fresh report for the default remote
+  useEffect(() => {
+    setLiveQuotaOverride(null);
+  }, [defaultRemote?.name, defaultRemoteQuota?.measuredAt]);
+
+  const refreshDefaultQuotaSilently = useCallback(async (remote: ConfiguredRemote | null) => {
+    if (!remote || !isQuotaSupportedRemote(remote)) return;
+    invalidateCachedRemoteQuota(remote.name);
+    try {
+      const { report } = await fetchRemoteQuotaCached(
+        remote.name,
+        (name, opts) => humaApi.getRemoteQuota(name, opts),
+        { forceRefresh: true },
+      );
+      setLiveQuotaOverride(report);
+    } catch {
+      // Keep existing displayed quota intact without flicker
+    }
+  }, []);
+
+  // Subscribe to backend `quota:invalidated` events so Overview updates without flicker
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void subscribeEvent("quota:invalidated", (payload) => {
+      if (!active || !defaultRemote) return;
+      if (payload?.remoteName && payload.remoteName !== defaultRemote.name) return;
+      void refreshDefaultQuotaSilently(defaultRemote);
+    }).then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [defaultRemote, refreshDefaultQuotaSilently]);
+
+  // Also refresh cached quota cleanly whenever `daemon.state.lastUploadAt` advances
+  useEffect(() => {
+    const nextUploadAt = daemon?.state?.lastUploadAt ?? null;
+    if (prevLastUploadAtRef.current === undefined) {
+      prevLastUploadAtRef.current = nextUploadAt;
+      return;
+    }
+    if (nextUploadAt && nextUploadAt !== prevLastUploadAtRef.current) {
+      prevLastUploadAtRef.current = nextUploadAt;
+      void refreshDefaultQuotaSilently(defaultRemote);
+    }
+  }, [daemon?.state?.lastUploadAt, defaultRemote, refreshDefaultQuotaSilently]);
+
+  const effectiveDefaultQuota =
+    liveQuotaOverride && defaultRemote && liveQuotaOverride.remoteName === defaultRemote.name
+      ? liveQuotaOverride
+      : defaultRemoteQuota;
+
   const activeQuotaSummary =
     defaultRemote &&
-    defaultRemoteQuota &&
-    defaultRemoteQuota.supported &&
-    defaultRemoteQuota.remoteName === defaultRemote.name
-      ? getQuotaMeterSummary(defaultRemoteQuota)
+    effectiveDefaultQuota &&
+    effectiveDefaultQuota.supported &&
+    effectiveDefaultQuota.remoteName === defaultRemote.name
+      ? getQuotaMeterSummary(effectiveDefaultQuota)
       : null;
 
   const quotaDisplay = resolveOverviewQuotaDisplay(
     defaultRemote,
-    defaultRemoteQuota,
+    effectiveDefaultQuota,
     activeQuotaSummary,
     tr,
   );
@@ -188,7 +262,7 @@ export function OverviewView({
       const pct = activeQuotaSummary.displayPercent;
       return pct >= 10 || pct === 0 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
     }
-    return formatQuotaBytes(defaultRemoteQuota?.totalUsedBytes ?? 0);
+    return formatQuotaBytes(effectiveDefaultQuota?.totalUsedBytes ?? 0);
   })();
 
   const syncDotTone = !isRunning
@@ -300,9 +374,13 @@ export function OverviewView({
                 <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
                   {totalSessionsCount === 0
                     ? tr.popover.noSessionsYet
-                    : totalPending > 0
-                      ? tr.popover.pendingSuffix(totalPending)
-                      : tr.popover.allSyncedNote}
+                    : syncCoverage.hasCloudPending
+                      ? pendingUploadSessions > 0
+                        ? tr.popover.pendingUploadSessionsCount(syncCoverage.cloudPendingSessions)
+                        : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
+                      : syncCoverage.localPendingSessions > 0
+                        ? tr.popover.pendingSuffix(syncCoverage.localPendingSessions)
+                        : tr.popover.allSyncedNote}
                 </span>
                 <span className="tag-chip mono">{currentBranch}</span>
               </div>

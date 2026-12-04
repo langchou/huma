@@ -52,6 +52,15 @@ fn emit_git_op(app: &AppHandle, op: &str, running: bool, message: Option<String>
     );
 }
 
+fn emit_quota_invalidated(app: &AppHandle, remote_name: Option<&str>) {
+    let _ = app.emit(
+        "quota:invalidated",
+        json!({
+            "remoteName": remote_name,
+        }),
+    );
+}
+
 fn current_platform_name() -> &'static str {
     #[cfg(target_os = "macos")]
     {
@@ -628,11 +637,14 @@ pub async fn git_push(
     _auto_fork_on_diverge: Option<bool>,
 ) -> IpcResult<Value> {
     emit_git_op(&app, "push", true, None);
-    let res = remotes::push_remote(&state.paths, &state.engine, remote_name.as_deref())
-        .await
-        .map(|(remote, rep)| remotes::push_report_to_json(&remote, &rep));
+    let res = remotes::push_remote(&state.paths, &state.engine, remote_name.as_deref()).await;
     emit_git_op(&app, "push", false, None);
-    res
+    res.map(|(remote, rep)| {
+        if rep.events_pushed > 0 || rep.wire_bytes_uploaded > 0 {
+            emit_quota_invalidated(&app, Some(&remote));
+        }
+        remotes::push_report_to_json(&remote, &rep)
+    })
 }
 
 #[tauri::command]
@@ -703,6 +715,9 @@ pub async fn git_sync(
                 .sync_service
                 .finish_manual_remote_sync(&resolved_name, Ok(rep))
                 .await;
+            if rep.push.events_pushed > 0 || rep.push.wire_bytes_uploaded > 0 {
+                emit_quota_invalidated(&app, Some(&resolved_name));
+            }
         }
         Err(err) => {
             state
@@ -1264,6 +1279,20 @@ pub async fn set_popover_pinned(
 }
 
 #[tauri::command]
+pub async fn set_popover_appearance(app: AppHandle, theme: String) -> IpcResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::Manager;
+        if let Some(popover) = app.get_webview_window(crate::tray::POPOVER_WINDOW_LABEL) {
+            crate::tray::set_macos_popover_appearance(&popover, &theme);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, theme);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn get_activity_heatmap(
     state: State<'_, AppState>,
     harness: Option<String>,
@@ -1613,22 +1642,29 @@ pub async fn export_git_layout(
 
 #[tauri::command]
 pub async fn compact_remote(
+    app: AppHandle,
     state: State<'_, AppState>,
     remote_name: Option<String>,
     dry_run: Option<bool>,
     min_wal_segments: Option<usize>,
 ) -> IpcResult<CompactRemoteResult> {
-    remotes::compact_remote(
+    let dry = dry_run.unwrap_or(true);
+    let res = remotes::compact_remote(
         &state.paths,
         remote_name.as_deref(),
-        dry_run.unwrap_or(true),
+        dry,
         min_wal_segments.unwrap_or(1),
     )
-    .await
+    .await?;
+    if !dry && res.wal_segments_compacted > 0 {
+        emit_quota_invalidated(&app, remote_name.as_deref());
+    }
+    Ok(res)
 }
 
 #[tauri::command]
 pub async fn gc_remote(
+    app: AppHandle,
     state: State<'_, AppState>,
     remote_name: Option<String>,
     dry_run: Option<bool>,
@@ -1636,15 +1672,20 @@ pub async fn gc_remote(
     prune_old_wals: Option<bool>,
     prune_orphan_chunks: Option<bool>,
 ) -> IpcResult<GcRemoteResult> {
-    remotes::gc_remote(
+    let dry = dry_run.unwrap_or(true);
+    let res = remotes::gc_remote(
         &state.paths,
         remote_name.as_deref(),
-        dry_run.unwrap_or(true),
+        dry,
         grace_days.unwrap_or(7),
         prune_old_wals.unwrap_or(true),
         prune_orphan_chunks.unwrap_or(true),
     )
-    .await
+    .await?;
+    if !dry && (res.wals_deleted > 0 || res.chunks_deleted > 0 || res.bytes_reclaimed > 0) {
+        emit_quota_invalidated(&app, remote_name.as_deref());
+    }
+    Ok(res)
 }
 
 #[tauri::command]

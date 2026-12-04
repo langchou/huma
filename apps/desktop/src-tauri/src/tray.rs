@@ -16,6 +16,9 @@ pub const TRAY_ID: &str = "huma-tray";
 pub const POPOVER_WINDOW_LABEL: &str = "popover";
 pub const POPOVER_LOGICAL_WIDTH: f64 = 448.0;
 pub const POPOVER_LOGICAL_HEIGHT: f64 = 596.0;
+pub const POPOVER_SHELL_HEIGHT_LOGICAL: u32 = 576;
+pub const POPOVER_SHOULDER_LOGICAL: u32 = 14;
+pub const POPOVER_BOTTOM_RADIUS_LOGICAL: u32 = 22;
 pub const POPOVER_EDGE_MARGIN_LOGICAL: f64 = 8.0;
 pub const POPOVER_TRAY_GAP_LOGICAL: f64 = 4.0;
 pub const POPOVER_BLUR_DEBOUNCE_MS: u64 = 260;
@@ -286,12 +289,248 @@ pub fn toggle_tray_popover(app: &AppHandle, tray_rect: Option<tauri::Rect>) {
 
     #[cfg(target_os = "macos")]
     {
+        apply_macos_popover_vibrancy(&popover);
         let _ = popover.set_visible_on_all_workspaces(true);
     }
     let _ = popover.set_always_on_top(true);
     let _ = popover.show();
     let _ = popover.set_focus();
     let _ = app.emit_to(POPOVER_WINDOW_LABEL, "popover:shown", ());
+}
+
+#[inline]
+fn is_inside_concave_shell(x: f64, y: f64, w: f64, h: f64, s: f64, r: f64) -> bool {
+    if y < 0.0 || y >= h || x < 0.0 || x >= w {
+        return false;
+    }
+    let (x_left, x_right) = if y < s && s > 0.0 {
+        // Exact analytical inverse of SVG `M 0,0 Q s,0 s,s`:
+        // B(t) = (s*(2t - t^2), s*t^2), t = sqrt(y/s) => x_left = s*(2*sqrt(y/s) - y/s).
+        let u = (y / s).clamp(0.0, 1.0);
+        let xl = s * (2.0 * u.sqrt() - u);
+        (xl, w - xl)
+    } else if y > h - r && r > 0.0 {
+        let dy = y - (h - r);
+        let dx = (r * r - dy * dy).max(0.0).sqrt();
+        ((s + r) - dx, (w - s - r) + dx)
+    } else {
+        (s, w - s)
+    };
+    x >= x_left && x <= x_right
+}
+
+/// Generates a Retina-resolution RGBA PNG alpha mask matching `ConcaveShell.tsx`'s exact
+/// concave-ear silhouette (`M 0,0 Q s,0 s,s` left & mirror right, rounded bottom corners,
+/// and fully transparent bottom shadow apron for `y >= shell_height_pt`).
+///
+/// Uses 4×4 stratified supersampling along curved boundaries so macOS `NSVisualEffectView`
+/// behind-window vibrancy clips with razor-smooth anti-aliased Retina edges.
+pub fn generate_concave_mask_png(
+    width_pt: u32,
+    height_pt: u32,
+    shell_height_pt: u32,
+    shoulder_pt: u32,
+    bottom_radius_pt: u32,
+    scale: u32,
+) -> Vec<u8> {
+    let scale = scale.max(1);
+    let w_pt = width_pt.max(1);
+    let h_total_pt = height_pt.max(1);
+    let h_shell_pt = shell_height_pt.min(h_total_pt);
+
+    let img_w = w_pt.saturating_mul(scale);
+    let img_h = h_total_pt.saturating_mul(scale);
+
+    let w = f64::from(w_pt);
+    let h = f64::from(h_shell_pt);
+    let s = f64::from(shoulder_pt).min(w / 6.0).max(0.0);
+    let r = f64::from(bottom_radius_pt)
+        .min(((w - 2.0 * s) / 2.0).max(0.0))
+        .min((h - s).max(0.0))
+        .max(0.0);
+    let scale_f = f64::from(scale);
+
+    let shell_h_px = h_shell_pt.saturating_mul(scale);
+    let s_px_ceil = (s * scale_f).ceil() as u32;
+    let bottom_start_px = ((h - r).max(0.0) * scale_f).floor() as u32;
+    let right_inner_px = img_w.saturating_sub(s_px_ceil);
+
+    let mut rgba = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
+
+    for py in 0..img_h {
+        if py >= shell_h_px {
+            // Bottom shadow apron (`y >= shell_height_pt`) remains completely transparent.
+            continue;
+        }
+        let row_offset = (py as usize) * (img_w as usize) * 4;
+        let in_middle_band = py >= s_px_ceil && py < bottom_start_px;
+
+        for px in 0..img_w {
+            let alpha = if in_middle_band && px >= s_px_ceil && px < right_inner_px {
+                255u8
+            } else {
+                let mut hits = 0u32;
+                for sy in 0..4u32 {
+                    let y = (f64::from(py) + (f64::from(sy) + 0.5) * 0.25) / scale_f;
+                    for sx in 0..4u32 {
+                        let x = (f64::from(px) + (f64::from(sx) + 0.5) * 0.25) / scale_f;
+                        if is_inside_concave_shell(x, y, w, h, s, r) {
+                            hits += 1;
+                        }
+                    }
+                }
+                ((hits * 255 + 8) / 16) as u8
+            };
+
+            if alpha > 0 {
+                let idx = row_offset + (px as usize) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = alpha;
+            }
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, img_w, img_h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().expect("valid concave mask PNG header");
+        writer
+            .write_image_data(&rgba)
+            .expect("valid concave mask PNG pixels");
+    }
+    png_bytes
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_popover_vibrancy_on_main(
+    popover: &tauri::WebviewWindow,
+    mtm: objc2::MainThreadMarker,
+) {
+    use objc2::{AnyThread, ClassType, MainThreadOnly};
+    use objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSColor, NSImage, NSVisualEffectBlendingMode,
+        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow,
+        NSWindowOrderingMode,
+    };
+    use objc2_foundation::{NSData, NSObjectProtocol, NSSize};
+
+    let Ok(raw_win) = popover.ns_window() else {
+        return;
+    };
+    if raw_win.is_null() {
+        return;
+    }
+
+    // SAFETY: `popover.ns_window()` yields Tauri's live `NSWindow` pointer, and `mtm` proves
+    // we are executing on the macOS AppKit main thread.
+    let ns_win: &NSWindow = unsafe { &*raw_win.cast::<NSWindow>() };
+    ns_win.setOpaque(false);
+    ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
+
+    let Some(content_view) = ns_win.contentView() else {
+        return;
+    };
+
+    // Idempotent guard: never attach duplicate `NSVisualEffectView` layers.
+    let subviews = content_view.subviews();
+    if subviews
+        .iter()
+        .any(|view| view.isKindOfClass(NSVisualEffectView::class()))
+    {
+        return;
+    }
+
+    let bounds = content_view.bounds();
+    let vev = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
+    vev.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    vev.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    vev.setMaterial(NSVisualEffectMaterial::Popover);
+    vev.setState(NSVisualEffectState::Active);
+
+    let mask_png = generate_concave_mask_png(
+        POPOVER_LOGICAL_WIDTH as u32,
+        POPOVER_LOGICAL_HEIGHT as u32,
+        POPOVER_SHELL_HEIGHT_LOGICAL,
+        POPOVER_SHOULDER_LOGICAL,
+        POPOVER_BOTTOM_RADIUS_LOGICAL,
+        2,
+    );
+    let mask_data = NSData::with_bytes(&mask_png);
+    if let Some(mask_img) = NSImage::initWithData(NSImage::alloc(), &mask_data) {
+        mask_img.setSize(NSSize::new(POPOVER_LOGICAL_WIDTH, POPOVER_LOGICAL_HEIGHT));
+        vev.setMaskImage(Some(&mask_img));
+    }
+
+    let first_subview = subviews.firstObject();
+    content_view.addSubview_positioned_relativeTo(
+        &vev,
+        NSWindowOrderingMode::Below,
+        first_subview.as_deref(),
+    );
+}
+
+/// Attaches a native macOS behind-window frosted glass `NSVisualEffectView` masked to Huma's
+/// concave-ear silhouette beneath the popover's transparent `WKWebView`. Safe to call multiple
+/// times (idempotent) and from any thread.
+#[cfg(target_os = "macos")]
+pub fn apply_macos_popover_vibrancy(popover: &tauri::WebviewWindow) {
+    if let Some(mtm) = objc2::MainThreadMarker::new() {
+        apply_macos_popover_vibrancy_on_main(popover, mtm);
+        return;
+    }
+    let popover_clone = popover.clone();
+    let _ = popover.run_on_main_thread(move || {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            apply_macos_popover_vibrancy_on_main(&popover_clone, mtm);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_popover_appearance_on_main(popover: &tauri::WebviewWindow, theme: &str) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+        NSWindow,
+    };
+
+    let Ok(raw_win) = popover.ns_window() else {
+        return;
+    };
+    if raw_win.is_null() {
+        return;
+    }
+
+    // SAFETY: `popover.ns_window()` yields Tauri's live `NSWindow` pointer on the main thread,
+    // and AppKit's static `NSAppearanceName*` constants are valid immutable `NSString` globals.
+    let ns_win: &NSWindow = unsafe { &*raw_win.cast::<NSWindow>() };
+    let appearance = match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+        "light" => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+        _ => None,
+    };
+    ns_win.setAppearance(appearance.as_deref());
+}
+
+/// Synchronizes the popover `NSWindow` (and its behind-window `NSVisualEffectView`) to dark,
+/// light, or live macOS system appearance.
+#[cfg(target_os = "macos")]
+pub fn set_macos_popover_appearance(popover: &tauri::WebviewWindow, theme: &str) {
+    if objc2::MainThreadMarker::new().is_some() {
+        set_macos_popover_appearance_on_main(popover, theme);
+        return;
+    }
+    let popover_clone = popover.clone();
+    let theme_owned = theme.to_string();
+    let _ = popover.run_on_main_thread(move || {
+        set_macos_popover_appearance_on_main(&popover_clone, &theme_owned);
+    });
 }
 
 fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> String {
@@ -638,4 +877,94 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .build(app)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn decode_rgba(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("decode concave mask PNG header");
+        let mut buf = vec![0u8; reader.output_buffer_size().expect("mask buffer size")];
+        let info = reader.next_frame(&mut buf).expect("decode concave mask frame");
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    fn alpha_at(rgba: &[u8], width: u32, px: u32, py: u32) -> u8 {
+        let idx = ((py as usize) * (width as usize) + (px as usize)) * 4 + 3;
+        rgba[idx]
+    }
+
+    #[test]
+    fn concave_mask_png_matches_exact_retina_geometry_and_transparent_apron() {
+        let bytes = generate_concave_mask_png(448, 596, 576, 14, 22, 2);
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (w, h, rgba) = decode_rgba(&bytes);
+        assert_eq!((w, h), (896, 1192));
+
+        // Top-left concave ear flare interior (x=10.25pt < 14pt shoulder, y=0.75pt => x_left=5.73pt)
+        assert_eq!(alpha_at(&rgba, w, 20, 1), 255);
+        // Mirror right concave ear flare interior
+        assert_eq!(alpha_at(&rgba, w, w - 21, 1), 255);
+        // Top-center along menu bar seam is fully opaque
+        assert_eq!(alpha_at(&rgba, w, 448, 1), 255);
+        // Exterior directly beneath the left concave ear is fully transparent
+        assert_eq!(alpha_at(&rgba, w, 2, 22), 0);
+        // Mirror exterior directly beneath the right concave ear is fully transparent
+        assert_eq!(alpha_at(&rgba, w, w - 3, 22), 0);
+        // Center body is fully opaque
+        assert_eq!(alpha_at(&rgba, w, 448, 400), 255);
+        // Left & right side gutters outside the 420pt body are transparent
+        assert_eq!(alpha_at(&rgba, w, 10, 400), 0);
+        assert_eq!(alpha_at(&rgba, w, w - 11, 400), 0);
+        // Bottom-left rounded corner exterior (`x=14.75pt, y=575.75pt`) is transparent
+        assert_eq!(alpha_at(&rgba, w, 28 + 1, 576 * 2 - 1), 0);
+        // Mirror bottom-right rounded corner exterior is transparent
+        assert_eq!(alpha_at(&rgba, w, w - 30, 576 * 2 - 1), 0);
+        // Bottom center just inside shell bottom edge is opaque
+        assert_eq!(alpha_at(&rgba, w, 448, 576 * 2 - 2), 255);
+        // Bottom 20pt shadow apron (`y >= 576pt`) is completely transparent
+        assert_eq!(alpha_at(&rgba, w, 448, 576 * 2), 0);
+        assert_eq!(alpha_at(&rgba, w, 448, 585 * 2), 0);
+        assert_eq!(alpha_at(&rgba, w, 448, 596 * 2 - 1), 0);
+    }
+
+    #[test]
+    fn concave_mask_png_has_smooth_antialiased_boundary_and_exact_bezier_symmetry() {
+        let bytes = generate_concave_mask_png(448, 596, 576, 14, 22, 2);
+        let (w, _h, rgba) = decode_rgba(&bytes);
+
+        // Verify exact left-right mirror symmetry across top concave ears and bottom corners
+        for py in [1u32, 4, 10, 18, 26, 1120, 1140, 1150] {
+            for px in 0..448u32 {
+                assert_eq!(
+                    alpha_at(&rgba, w, px, py),
+                    alpha_at(&rgba, w, w - 1 - px, py),
+                    "horizontal symmetry mismatch at ({px}, {py})"
+                );
+            }
+        }
+
+        // Verify 4x4 supersampling produces intermediate anti-aliased alpha along the ear curve
+        let mut saw_antialiased_ear = false;
+        for py in 0..28u32 {
+            for px in 0..28u32 {
+                let a = alpha_at(&rgba, w, px, py);
+                if a > 0 && a < 255 {
+                    saw_antialiased_ear = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_antialiased_ear,
+            "expected smooth anti-aliased pixels along concave quadratic ear fillet"
+        );
+    }
 }

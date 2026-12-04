@@ -23,10 +23,13 @@ import { filterConnectedAgents, filterDetectedAgents } from "../lib/agent-icons-
 import { getHarnessMeta, getTranslations } from "../lib/i18n.ts";
 import { formatIpcError, humaApi, isTauriRuntime, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
 import {
+  computeHonestSyncCoverage,
   formatQuotaBytes,
   getQuotaMeterSummary,
+  invalidateCachedRemoteQuota,
   isQuotaSupportedRemote,
   resolveOverviewQuotaDisplay,
+  setCachedRemoteQuota,
   type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
 import {
@@ -207,9 +210,14 @@ export function TrayPopoverApp() {
   const loadSeqRef = useRef(0);
   const heatmapSeqRef = useRef(0);
   const selectedHarnessRef = useRef<HarnessType | "all">("all");
+  const remotesRef = useRef<ConfiguredRemote[]>([]);
+  const defaultRemoteNameRef = useRef<string | null>(null);
+  const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
   const pillStripRef = useRef<HTMLDivElement | null>(null);
 
   selectedHarnessRef.current = selectedHarness;
+  remotesRef.current = remotes;
+  defaultRemoteNameRef.current = config?.defaultRemote ?? null;
   const tr = useMemo(() => getTranslations(locale), [locale]);
 
   const isMacDocked = useMemo(() => {
@@ -220,9 +228,10 @@ export function TrayPopoverApp() {
     return detectInitialMacPlatform();
   }, [bootstrap]);
 
-  // Sync theme & lang attributes on documentElement
+  // Sync theme & lang attributes on documentElement + native macOS NSVisualEffectView appearance
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    void humaApi.setPopoverAppearance(theme).catch(() => {});
   }, [theme]);
 
   useEffect(() => {
@@ -240,7 +249,11 @@ export function TrayPopoverApp() {
   }, []);
 
   const refreshQuotaAsync = useCallback(
-    async (remoteList: ConfiguredRemote[], defaultName?: string | null) => {
+    async (
+      remoteList: ConfiguredRemote[],
+      defaultName?: string | null,
+      options?: { forceRefresh?: boolean },
+    ) => {
       const target =
         remoteList.find((r) => r.isDefault) ??
         (defaultName ? remoteList.find((r) => r.name === defaultName) : undefined) ??
@@ -251,10 +264,13 @@ export function TrayPopoverApp() {
         return;
       }
       try {
-        const rep = await humaApi.getRemoteQuota(target.name);
+        const rep = await humaApi.getRemoteQuota(target.name, {
+          forceRefresh: Boolean(options?.forceRefresh),
+        });
+        setCachedRemoteQuota(target.name, rep);
         setQuotaReport(rep.supported ? rep : null);
       } catch {
-        // Non-fatal; popover stays responsive
+        // Non-fatal; popover keeps existing quota visible without flicker
       }
     },
     [],
@@ -412,6 +428,15 @@ export function TrayPopoverApp() {
             setSyncing(payload.running);
           }
         }),
+        subscribeEvent("quota:invalidated", (payload) => {
+          if (!active) return;
+          invalidateCachedRemoteQuota(payload?.remoteName ?? undefined);
+          if (remotesRef.current.length > 0) {
+            void refreshQuotaAsync(remotesRef.current, defaultRemoteNameRef.current, {
+              forceRefresh: true,
+            });
+          }
+        }),
       ]);
       if (!active) {
         for (const u of subs) u();
@@ -425,7 +450,25 @@ export function TrayPopoverApp() {
       active = false;
       for (const u of unlisteners) u();
     };
-  }, [loadPopoverData]);
+  }, [loadPopoverData, refreshQuotaAsync]);
+
+  // Also refresh cached quota whenever `daemon.state.lastUploadAt` advances after mount
+  useEffect(() => {
+    const nextUploadAt = daemon?.state?.lastUploadAt ?? null;
+    if (prevLastUploadAtRef.current === undefined) {
+      prevLastUploadAtRef.current = nextUploadAt;
+      return;
+    }
+    if (nextUploadAt && nextUploadAt !== prevLastUploadAtRef.current) {
+      prevLastUploadAtRef.current = nextUploadAt;
+      invalidateCachedRemoteQuota();
+      if (remotesRef.current.length > 0) {
+        void refreshQuotaAsync(remotesRef.current, defaultRemoteNameRef.current, {
+          forceRefresh: true,
+        });
+      }
+    }
+  }, [daemon?.state?.lastUploadAt, refreshQuotaAsync]);
 
   // Esc collapses popover cleanly
   useEffect(() => {
@@ -516,6 +559,7 @@ export function TrayPopoverApp() {
     daemon?.state?.phase === "snapshotting" ||
     Boolean(uploadProgress && uploadProgress.totalObjects > 0);
   const pendingUploadCommits = daemon?.state?.pendingUploadCommits ?? 0;
+  const pendingUploadSessions = daemon?.state?.pendingUploadSessions ?? 0;
 
   // Hero sync coverage / cloud storage calculation
   const scopedSessions = useMemo(
@@ -530,9 +574,25 @@ export function TrayPopoverApp() {
     () => scopedSessions.filter((s) => s.state === "synced").length,
     [scopedSessions],
   );
-  const scopedPending =
-    Math.max(0, scopedTotal - scopedSynced) +
-    (selectedHarness === "all" ? pendingUploadCommits : 0);
+  const syncCoverage = useMemo(
+    () =>
+      computeHonestSyncCoverage({
+        scopedTotal,
+        scopedLocallySynced: scopedSynced,
+        isAllScope: selectedHarness === "all",
+        hasCloudRemote: Boolean(defaultRemote),
+        pendingUploadCommits,
+        pendingUploadSessions,
+      }),
+    [
+      scopedTotal,
+      scopedSynced,
+      selectedHarness,
+      defaultRemote,
+      pendingUploadCommits,
+      pendingUploadSessions,
+    ],
+  );
 
   const selectedAgentInfo =
     selectedHarness === "all"
@@ -564,22 +624,45 @@ export function TrayPopoverApp() {
     }
 
     if (scopedTotal > 0) {
-      let pct = Math.round((scopedSynced / scopedTotal) * 100);
-      if (scopedPending > 0 && pct >= 100) pct = 99;
-      const rightMeta =
-        scopedPending > 0
-          ? tr.popover.pendingCount(scopedPending)
+      const rightMeta = syncCoverage.hasCloudPending
+        ? pendingUploadSessions > 0
+          ? tr.popover.pendingUploadSessionsCount(
+              selectedHarness === "all" ? syncCoverage.cloudPendingSessions : pendingUploadSessions,
+            )
+          : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
+        : syncCoverage.localPendingSessions > 0
+          ? tr.popover.pendingCount(syncCoverage.localPendingSessions)
           : selectedHarness === "all" && quotaSummary
             ? quotaDisplay.subtitle
             : tr.popover.pendingCount(0);
       return {
         label: tr.popover.syncCoverage,
         rightMeta,
-        percentText: `${pct}%`,
+        percentText: `${syncCoverage.percent}%`,
         statusText: tr.popover.syncedStatus,
-        baselineNote: tr.popover.syncedRatio(scopedSynced, scopedTotal),
-        barPercent: pct,
-        tone: isError ? ("danger" as const) : scopedPending > 0 ? ("warn" as const) : ("healthy" as const),
+        baselineNote: tr.popover.syncedRatio(syncCoverage.syncedCount, syncCoverage.totalCount),
+        barPercent: syncCoverage.percent,
+        tone: isError
+          ? ("danger" as const)
+          : syncCoverage.hasPendingWork || isUploading
+            ? ("warn" as const)
+            : ("healthy" as const),
+      };
+    }
+
+    if (syncCoverage.hasCloudPending) {
+      const rightMeta =
+        pendingUploadSessions > 0
+          ? tr.popover.pendingUploadSessionsCount(pendingUploadSessions)
+          : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits);
+      return {
+        label: tr.popover.syncCoverage,
+        rightMeta,
+        percentText: "0%",
+        statusText: tr.popover.syncedStatus,
+        baselineNote: rightMeta,
+        barPercent: 0,
+        tone: isError ? ("danger" as const) : ("warn" as const),
       };
     }
 
@@ -614,8 +697,8 @@ export function TrayPopoverApp() {
     isUploading,
     uploadProgress,
     scopedTotal,
-    scopedSynced,
-    scopedPending,
+    syncCoverage,
+    pendingUploadSessions,
     selectedHarness,
     quotaSummary,
     quotaDisplay.subtitle,
@@ -636,13 +719,15 @@ export function TrayPopoverApp() {
           ? tr.popover.daemonSyncError
           : isPaused
             ? tr.popover.statePaused
-            : isRunning
-              ? tr.popover.daemonWatching
-              : tr.popover.stateStopped;
+            : isRunning && syncCoverage.hasCloudPending
+              ? tr.popover.daemonPendingUpload
+              : isRunning
+                ? tr.popover.daemonWatching
+                : tr.popover.stateStopped;
 
   const daemonDotTone = isError
     ? "danger"
-    : isUploading || isPaused
+    : isUploading || isPaused || syncCoverage.hasCloudPending
       ? "warn"
       : isRunning
         ? "healthy"

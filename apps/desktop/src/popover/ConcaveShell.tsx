@@ -69,6 +69,11 @@ export function ConcaveShell({
   const bgGradId = `pop-bg-${uid}`;
   const glowGradId = `pop-glow-${uid}`;
   const strokeGradId = `pop-stroke-${uid}`;
+  const shadowBlurId = `pop-shadow-blur-${uid}`;
+  const shadowMaskId = `pop-shadow-mask-${uid}`;
+  const shadowApron = 20;
+  const shadowCanvasHeight = geom.height + shadowApron;
+  const shadowClipTop = geom.shoulder + 2;
 
   if (!docked) {
     return (
@@ -83,7 +88,53 @@ export function ConcaveShell({
   return (
     <div className="popover-viewport is-docked chrome">
       <div ref={shellRef} className="popover-shell is-docked">
-        {/* Backplate SVG: organic drop-shadow + deep obsidian/alabaster glass fill + ambient depth */}
+        {/* Downward-only ambient drop shadow strictly below the top concave ears (zero ear smudge,
+            punched out over the translucent glass interior so behind-window vibrancy stays pure) */}
+        <svg
+          className="pop-shell-shadow"
+          width={geom.width}
+          height={shadowCanvasHeight}
+          viewBox={`0 0 ${geom.width} ${shadowCanvasHeight}`}
+          fill="none"
+          aria-hidden="true"
+        >
+          <defs>
+            <filter id={shadowBlurId} x="-15%" y="-15%" width="130%" height="130%">
+              <feGaussianBlur in="SourceGraphic" stdDeviation="5.5" />
+            </filter>
+            <mask
+              id={shadowMaskId}
+              maskUnits="userSpaceOnUse"
+              x="0"
+              y="0"
+              width={geom.width}
+              height={shadowCanvasHeight}
+            >
+              <rect
+                x="0"
+                y={shadowClipTop}
+                width={geom.width}
+                height={Math.max(0, shadowCanvasHeight - shadowClipTop)}
+                fill="white"
+              />
+              <path d={geom.fillPath} fill="black" />
+            </mask>
+          </defs>
+          <g mask={`url(#${shadowMaskId})`}>
+            <rect
+              x={geom.shoulder + 1}
+              y={geom.shoulder + 20}
+              width={Math.max(16, geom.bodyWidth - 2)}
+              height={Math.max(16, geom.height - geom.shoulder - 13)}
+              rx={geom.bottomRadius}
+              ry={geom.bottomRadius}
+              fill="var(--pop-shadow-fill)"
+              filter={`url(#${shadowBlurId})`}
+            />
+          </g>
+        </svg>
+
+        {/* Backplate SVG: translucent smoked/frosted glass tint layered over native NSVisualEffectView */}
         <svg
           className="pop-shell-svg"
           width={geom.width}
@@ -108,7 +159,7 @@ export function ConcaveShell({
           <path d={geom.fillPath} fill={`url(#${glowGradId})`} />
         </svg>
 
-        {/* Live backdrop-filter layer clipped strictly to the concave silhouette */}
+        {/* Subtle inner clip layer (fallback frosted surface outside macOS native vibrancy) */}
         <div
           className="pop-shell-glass"
           style={{ clipPath: geom.clipPath, WebkitClipPath: geom.clipPath }}
