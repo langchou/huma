@@ -673,7 +673,7 @@ pub struct RemoteQuotaReport {
     pub over_cap: bool,
     #[serde(default)]
     pub unfetched_refs: Vec<String>,
-    // v2 Mode A object breakdown
+    // v2 Mode A object breakdown & Plan C HPAK1 packfile stats
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packs_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -686,6 +686,10 @@ pub struct RemoteQuotaReport {
     pub wal_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packfiles_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packfile_count: Option<u64>,
     // Persistent disk quota cache metadata
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_at: Option<String>,
@@ -1231,4 +1235,63 @@ pub struct GcRemoteResult {
     pub chunks_deleted: usize,
     pub bytes_reclaimed: u64,
     pub skipped_within_grace: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalCoalesceResult {
+    pub dry_run: bool,
+    pub snapshots_removed: u64,
+    pub identical_snapshots_removed: u64,
+    pub outbox_events_pruned: u64,
+    pub orphan_packs_removed: u64,
+    pub orphan_chunks_removed: u64,
+    pub bytes_reclaimed: u64,
+}
+
+impl From<huma_core::LocalCoalesceReport> for LocalCoalesceResult {
+    fn from(r: huma_core::LocalCoalesceReport) -> Self {
+        Self {
+            dry_run: r.dry_run,
+            snapshots_removed: r.snapshots_removed,
+            identical_snapshots_removed: r.identical_snapshots_removed,
+            outbox_events_pruned: r.outbox_events_pruned,
+            orphan_packs_removed: r.orphan_packs_removed,
+            orphan_chunks_removed: r.orphan_chunks_removed,
+            bytes_reclaimed: r.bytes_reclaimed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetPopoverPinnedResult {
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityHeatmapDay {
+    pub date: String,
+    pub sessions: u64,
+    pub turns: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityHeatmapReport {
+    pub harness: Option<String>,
+    pub days: Vec<ActivityHeatmapDay>,
+    pub today_sessions: u64,
+    pub today_turns: u64,
+    #[serde(rename = "last30dSessions")]
+    pub last_30d_sessions: u64,
+    #[serde(rename = "last30dTurns")]
+    pub last_30d_turns: u64,
+    pub total_sessions: u64,
+    pub total_turns: u64,
+    #[serde(rename = "activeDays30d")]
+    pub active_days_30d: u64,
+    pub peak_daily_turns: u64,
 }

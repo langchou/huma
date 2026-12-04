@@ -9,15 +9,15 @@ use crate::config::{
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{expand_tilde, HumaPaths};
 use crate::types::{
-    CheckpointRef, CommitFileStat, ConfigPatch, DeleteBranchResponse, DetectHarnessesResponse,
-    DlpAuditEventItem, ExportGitLayoutResult, GitCommitDetailResponse, GitLogEntry, GitLogResponse,
-    GitRefsResponse, HarnessDetectionItem, HydrateHeadResult, InitHumaResponse,
-    ListSessionsResponse, LocalBranchRef, ProjectSummary, SearchSessionHit, SearchSessionsResult,
-    SearchTurnHit, SessionArtifactEntry, SessionDetailResponse, SessionHeadSummary,
-    SetupAntigravityResponse, StatusResponse, SynthesizeHeadsResult, V1MigrationReport,
-    V1MigrationStatus,
+    ActivityHeatmapDay, ActivityHeatmapReport, CheckpointRef, CommitFileStat, ConfigPatch,
+    DeleteBranchResponse, DetectHarnessesResponse, DlpAuditEventItem, ExportGitLayoutResult,
+    GitCommitDetailResponse, GitLogEntry, GitLogResponse, GitRefsResponse, HarnessDetectionItem,
+    HydrateHeadResult, InitHumaResponse, ListSessionsResponse, LocalBranchRef, LocalCoalesceResult,
+    ProjectSummary, SearchSessionHit, SearchSessionsResult, SearchTurnHit, SessionArtifactEntry,
+    SessionDetailResponse, SessionHeadSummary, SetupAntigravityResponse, StatusResponse,
+    SynthesizeHeadsResult, V1MigrationReport, V1MigrationStatus,
 };
-use chrono::{SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, SecondsFormat, TimeZone, Utc};
 use huma_adapters::{
     exported_session_to_ingest_request, hydrated_head_data_to_snapshot_with_options, AdapterEnv,
     AdapterRegistry, ExportOptions, HydrateBridgeOptions, IngestBridgeOptions, ListFilter,
@@ -2623,6 +2623,297 @@ impl V2Engine {
             skipped_unhydrated: report.skipped_unhydrated_artifacts.len(),
         })
     }
+
+    /// Losslessly coalesces redundant local snapshots, prunes superseded 0-turn outbox events,
+    /// and optionally reclaims orphaned `.hpack` / `.hchk` CAS files (`huma-core` Plan C).
+    pub fn compact_local_storage(
+        &self,
+        dry_run: bool,
+        keep_recent_hours: u64,
+        prune_orphan_cas: bool,
+    ) -> IpcResult<LocalCoalesceResult> {
+        let (db, cas, _clock) = self.open_store()?;
+        let opts = huma_core::LocalCoalesceOptions {
+            dry_run,
+            keep_recent_hours,
+            prune_orphan_cas,
+        };
+        let report = huma_core::coalesce_local_storage(&db, &cas, &opts).map_err(map_core_err)?;
+        Ok(LocalCoalesceResult::from(report))
+    }
+
+    /// One-time safe v2.1.0 boot auto-heal guarded by `~/.huma/v2/.coalesced-v210`.
+    ///
+    /// If `~/.huma/v2/index.db` already exists and the marker file has not been written yet,
+    /// runs `coalesce_local_storage({ dry_run: false, keep_recent_hours: 24, prune_orphan_cas: true })`,
+    /// logs reclaimed stats to `sync.log`, and atomically writes the marker so subsequent launches skip it.
+    pub fn run_v210_boot_auto_heal_if_needed(&self) -> IpcResult<Option<LocalCoalesceResult>> {
+        if !self.paths.v2_db_path.is_file() || self.paths.v2_coalesced_v210_marker_path.exists() {
+            return Ok(None);
+        }
+
+        let (db, cas, _clock) = self.open_store_inner(true)?;
+        let opts = huma_core::LocalCoalesceOptions {
+            dry_run: false,
+            keep_recent_hours: huma_core::DEFAULT_KEEP_RECENT_HOURS,
+            prune_orphan_cas: true,
+        };
+        let report = huma_core::coalesce_local_storage(&db, &cas, &opts).map_err(map_core_err)?;
+        let result = LocalCoalesceResult::from(report);
+
+        crate::sync_service::append_sync_log(
+            &self.paths.v2_sync_log_path,
+            &format!(
+                "[auto-heal v2.1.0] coalesced local storage: snapshots_removed={} (identical={}), outbox_pruned={}, orphan_packs={}, orphan_chunks={}, bytes_reclaimed={}",
+                result.snapshots_removed,
+                result.identical_snapshots_removed,
+                result.outbox_events_pruned,
+                result.orphan_packs_removed,
+                result.orphan_chunks_removed,
+                result.bytes_reclaimed,
+            ),
+        );
+
+        let marker_doc = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "coalescedAt": now_iso_string(),
+            "snapshotsRemoved": result.snapshots_removed,
+            "identicalSnapshotsRemoved": result.identical_snapshots_removed,
+            "outboxEventsPruned": result.outbox_events_pruned,
+            "orphanPacksRemoved": result.orphan_packs_removed,
+            "orphanChunksRemoved": result.orphan_chunks_removed,
+            "bytesReclaimed": result.bytes_reclaimed,
+        });
+        write_json_atomic(
+            &self.paths.v2_coalesced_v210_marker_path,
+            &marker_doc,
+            0o644,
+        )?;
+
+        Ok(Some(result))
+    }
+
+    /// Aggregates dense local-time daily activity across SQLite `turns` + `sessions` for the
+    /// Notch-Style Menubar Popover (clamped to `7..=365`, default `182` days ending today).
+    pub fn get_activity_heatmap(
+        &self,
+        harness: Option<&str>,
+        days: Option<u32>,
+    ) -> IpcResult<ActivityHeatmapReport> {
+        let days_len = days.unwrap_or(182).clamp(7, 365) as usize;
+        let normalized_harness = match harness.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) if raw.eq_ignore_ascii_case("all") => None,
+            Some(raw) => {
+                let parsed = HarnessId::from_str(raw)
+                    .map_err(|e| IpcError::invalid_input(format!("Invalid harness: {e}")))?;
+                Some(parsed.as_str().to_string())
+            }
+            None => None,
+        };
+
+        let today = Local::now().date_naive();
+        let start_date = today - ChronoDuration::days((days_len - 1) as i64);
+        let last_30d_start = today - ChronoDuration::days(29);
+        let today_str = today.format("%Y-%m-%d").to_string();
+        let last_30d_start_str = last_30d_start.format("%Y-%m-%d").to_string();
+
+        if !self.paths.v2_db_path.is_file() {
+            let empty_days = (0..days_len)
+                .map(|i| {
+                    let d = start_date + ChronoDuration::days(i as i64);
+                    ActivityHeatmapDay {
+                        date: d.format("%Y-%m-%d").to_string(),
+                        sessions: 0,
+                        turns: 0,
+                        bytes: 0,
+                    }
+                })
+                .collect();
+            return Ok(ActivityHeatmapReport {
+                harness: normalized_harness,
+                days: empty_days,
+                today_sessions: 0,
+                today_turns: 0,
+                last_30d_sessions: 0,
+                last_30d_turns: 0,
+                total_sessions: 0,
+                total_turns: 0,
+                active_days_30d: 0,
+                peak_daily_turns: 0,
+            });
+        }
+
+        let (db, _cas, _clock) = self.open_store_inner(true)?;
+
+        #[derive(Default)]
+        struct DayBucket {
+            sessions: u64,
+            turns: u64,
+            bytes: u64,
+        }
+
+        let (day_map, total_sessions, total_turns, last_30d_sessions) = db
+            .with_raw_connection(|conn| {
+                let mut buckets: HashMap<String, DayBucket> = HashMap::new();
+                let mut total_turns_acc = 0u64;
+
+                // 1. Grouped daily turn metrics over turns JOIN sessions (localtime)
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT
+                             COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) AS day_key,
+                             COUNT(DISTINCT t.session_id) AS session_cnt,
+                             COUNT(*) AS turn_cnt,
+                             COALESCE(SUM(COALESCE(LENGTH(CAST(t.content_text AS BLOB)), LENGTH(CAST(t.content_preview AS BLOB)), 0)), 0) AS byte_cnt
+                         FROM turns t
+                         INNER JOIN sessions s ON s.session_id = t.session_id
+                         WHERE (?1 IS NULL OR s.origin_harness = ?1)
+                         GROUP BY day_key",
+                    )?;
+                    let rows = stmt.query_map(rusqlite::params![normalized_harness.as_deref()], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (day_key, sess_cnt, turn_cnt, byte_cnt) = row?;
+                        let s_u64 = sess_cnt.max(0) as u64;
+                        let t_u64 = turn_cnt.max(0) as u64;
+                        let b_u64 = byte_cnt.max(0) as u64;
+                        total_turns_acc = total_turns_acc.saturating_add(t_u64);
+                        let entry = buckets.entry(day_key).or_default();
+                        entry.sessions = entry.sessions.saturating_add(s_u64);
+                        entry.turns = entry.turns.saturating_add(t_u64);
+                        entry.bytes = entry.bytes.saturating_add(b_u64);
+                    }
+                }
+
+                // 2. Total distinct sessions matching optional origin_harness
+                let total_sessions_cnt: u64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sessions s WHERE (?1 IS NULL OR s.origin_harness = ?1)",
+                        rusqlite::params![normalized_harness.as_deref()],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as u64;
+
+                // 3. Distinct sessions with >= 1 turn in the last 30 local days
+                let mut last_30d_sessions_cnt: u64 = conn
+                    .query_row(
+                        "SELECT COUNT(DISTINCT t.session_id)
+                         FROM turns t
+                         INNER JOIN sessions s ON s.session_id = t.session_id
+                         WHERE (?1 IS NULL OR s.origin_harness = ?1)
+                           AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) >= ?2
+                           AND COALESCE(date(t.created_at, 'localtime'), substr(t.created_at, 1, 10)) <= ?3",
+                        rusqlite::params![
+                            normalized_harness.as_deref(),
+                            &last_30d_start_str,
+                            &today_str
+                        ],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as u64;
+
+                // 4. Fallback for sessions with 0 turns using session updated_hlc / created_at
+                {
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT s.created_at, s.updated_hlc
+                         FROM sessions s
+                         WHERE (?1 IS NULL OR s.origin_harness = ?1)
+                           AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.session_id = s.session_id)",
+                    )?;
+                    let rows = stmt.query_map(rusqlite::params![normalized_harness.as_deref()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for row in rows {
+                        let (created_at, updated_hlc) = row?;
+                        if let Some(d) = parse_session_fallback_local_date(&updated_hlc, &created_at) {
+                            let key = d.format("%Y-%m-%d").to_string();
+                            let entry = buckets.entry(key).or_default();
+                            entry.sessions = entry.sessions.saturating_add(1);
+                            if d >= last_30d_start && d <= today {
+                                last_30d_sessions_cnt = last_30d_sessions_cnt.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+
+                Ok((buckets, total_sessions_cnt, total_turns_acc, last_30d_sessions_cnt))
+            })
+            .map_err(map_core_err)?;
+
+        let mut days_vec = Vec::with_capacity(days_len);
+        let mut peak_daily_turns = 0u64;
+        for i in 0..days_len {
+            let d = start_date + ChronoDuration::days(i as i64);
+            let key = d.format("%Y-%m-%d").to_string();
+            let (sessions, turns, bytes) = day_map
+                .get(&key)
+                .map(|b| (b.sessions, b.turns, b.bytes))
+                .unwrap_or((0, 0, 0));
+            if turns > peak_daily_turns {
+                peak_daily_turns = turns;
+            }
+            days_vec.push(ActivityHeatmapDay {
+                date: key,
+                sessions,
+                turns,
+                bytes,
+            });
+        }
+
+        let (today_sessions, today_turns) = day_map
+            .get(&today_str)
+            .map(|b| (b.sessions, b.turns))
+            .unwrap_or((0, 0));
+
+        let mut last_30d_turns = 0u64;
+        let mut active_days_30d = 0u64;
+        for offset in 0..30i64 {
+            let d = last_30d_start + ChronoDuration::days(offset);
+            let key = d.format("%Y-%m-%d").to_string();
+            if let Some(b) = day_map.get(&key) {
+                last_30d_turns = last_30d_turns.saturating_add(b.turns);
+                if b.turns > 0 || b.sessions > 0 {
+                    active_days_30d += 1;
+                }
+            }
+        }
+
+        Ok(ActivityHeatmapReport {
+            harness: normalized_harness,
+            days: days_vec,
+            today_sessions,
+            today_turns,
+            last_30d_sessions,
+            last_30d_turns,
+            total_sessions,
+            total_turns,
+            active_days_30d,
+            peak_daily_turns,
+        })
+    }
+}
+
+fn parse_session_fallback_local_date(updated_hlc: &str, created_at: &str) -> Option<NaiveDate> {
+    if let Some(dt_utc) = Hlc::from_str(updated_hlc.trim())
+        .ok()
+        .filter(|hlc| hlc.physical_ms > 0)
+        .and_then(|hlc| Utc.timestamp_millis_opt(hlc.physical_ms as i64).single())
+    {
+        return Some(dt_utc.with_timezone(&Local).date_naive());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(created_at.trim()) {
+        return Some(dt.with_timezone(&Local).date_naive());
+    }
+    created_at
+        .trim()
+        .get(0..10)
+        .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
 }
 
 /// Pure-Rust Antigravity skill installer/uninstaller (replaces legacy `huma setup antigravity`).
@@ -3186,6 +3477,7 @@ fn create_checkpoint_on_latest_head(
             tip_turn_hash: head.tip_turn_hash.clone(),
             pack_hash,
             required_chunks,
+            turn_blob_chunks: Vec::new(),
             forked_from: head.forked_from.clone(),
         },
     };

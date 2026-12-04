@@ -14,8 +14,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub const TRAY_ID: &str = "huma-tray";
 pub const POPOVER_WINDOW_LABEL: &str = "popover";
-pub const POPOVER_LOGICAL_WIDTH: f64 = 368.0;
-pub const POPOVER_LOGICAL_HEIGHT: f64 = 606.0;
+pub const POPOVER_LOGICAL_WIDTH: f64 = 448.0;
+pub const POPOVER_LOGICAL_HEIGHT: f64 = 596.0;
 pub const POPOVER_EDGE_MARGIN_LOGICAL: f64 = 8.0;
 pub const POPOVER_TRAY_GAP_LOGICAL: f64 = 4.0;
 pub const POPOVER_BLUR_DEBOUNCE_MS: u64 = 260;
@@ -54,11 +54,19 @@ pub fn should_suppress_reopen_after_blur(last_blur_ms: u64, now_ms: u64) -> bool
     elapsed < POPOVER_BLUR_DEBOUNCE_MS
 }
 
+/// Returns `true` when focus loss should automatically dismiss the popover window.
+/// Skips auto-hide whenever the user has pinned the popover via `set_popover_pinned(true)`.
+pub fn should_hide_popover_on_blur(is_visible: bool, is_pinned: bool) -> bool {
+    is_visible && !is_pinned
+}
+
 /// Compute the target top-left physical pixel position `(x, y)` for the tray popover
 /// anchored to the tray icon rect and clamped cleanly within the monitor bounds.
 ///
 /// All coordinates and dimensions (`tray_*`, `pop_*`, `mon_*`) are in physical pixels;
-/// `scale_factor` scales the logical monitor edge margin (`8pt`) and vertical gap (`4pt`).
+/// `scale_factor` scales the logical monitor edge margin (`8pt`) and non-macOS vertical gap (`4pt`).
+/// On macOS (`is_macos == true`), docks FLUSH against the bottom edge of the menu bar
+/// (`gap = 0.0`, `min_y = mon_y`) so the concave top shoulder curves melt directly into the bar.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_popover_position(
     tray_x: f64,
@@ -80,7 +88,11 @@ pub fn compute_popover_position(
         1.0
     };
     let margin = POPOVER_EDGE_MARGIN_LOGICAL * scale;
-    let gap = POPOVER_TRAY_GAP_LOGICAL * scale;
+    let gap = if is_macos {
+        0.0
+    } else {
+        POPOVER_TRAY_GAP_LOGICAL * scale
+    };
 
     // Horizontally center popover on the tray icon, clamped to monitor bounds with margin.
     let raw_x = tray_x + tray_w / 2.0 - pop_w / 2.0;
@@ -88,8 +100,9 @@ pub fn compute_popover_position(
     let max_x = (mon_x + mon_w - pop_w - margin).max(min_x);
     let x = raw_x.clamp(min_x, max_x);
 
-    // Vertically anchor below tray icon on macOS or when tray sits in the upper half
-    // of the monitor (e.g., Linux top bar / top taskbar); otherwise anchor above it.
+    // Vertically dock FLUSH below the macOS menu bar (`gap = 0.0`, `min_y = mon_y`) so the
+    // concave top ear fillets sit seamlessly against the menu bar; on Linux/Windows anchor
+    // below or above the taskbar with `POPOVER_TRAY_GAP_LOGICAL`.
     let tray_center_y = tray_y + tray_h / 2.0;
     let place_below = is_macos || tray_center_y < mon_y + mon_h / 2.0;
     let raw_y = if place_below {
@@ -97,7 +110,7 @@ pub fn compute_popover_position(
     } else {
         tray_y - pop_h - gap
     };
-    let min_y = mon_y + margin;
+    let min_y = if is_macos { mon_y } else { mon_y + margin };
     let max_y = (mon_y + mon_h - pop_h - margin).max(min_y);
     let y = raw_y.clamp(min_y, max_y);
 

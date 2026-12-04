@@ -13,6 +13,7 @@ pub struct HumaPaths {
     pub v2_db_path: PathBuf,
     pub v2_sync_log_path: PathBuf,
     pub v2_quota_cache_path: PathBuf,
+    pub v2_coalesced_v210_marker_path: PathBuf,
     pub v2_migration_report_path: PathBuf,
     pub config_path: PathBuf,
     pub credentials_path: PathBuf,
@@ -38,6 +39,7 @@ impl HumaPaths {
         let v2_db_path = v2_home.join("index.db");
         let v2_sync_log_path = v2_home.join("sync.log");
         let v2_quota_cache_path = v2_home.join("quota-cache.json");
+        let v2_coalesced_v210_marker_path = v2_home.join(".coalesced-v210");
         let v2_migration_report_path =
             v2_home.join(huma_core::migrate::MIGRATION_REPORT_FILENAME);
         let repo_dir = home.join("repo");
@@ -56,6 +58,7 @@ impl HumaPaths {
             v2_db_path,
             v2_sync_log_path,
             v2_quota_cache_path,
+            v2_coalesced_v210_marker_path,
             v2_migration_report_path,
             repo_dir,
             projects_dir,

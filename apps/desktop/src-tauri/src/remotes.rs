@@ -41,9 +41,9 @@ use huma_storage::mode_b::{
 };
 use huma_storage::quota::{
     evaluate_quota, is_gdrive_paid_or_unlimited, resolve_gdrive_quota_policy,
-    QuotaExceedAction as StorageQuotaExceedAction, RemoteQuotaPolicy as StorageQuotaPolicy,
-    RemoteQuotaPreset as StorageQuotaPreset, CLOUDFLARE_R2_FREE_CLASS_A_OPS,
-    CLOUDFLARE_R2_FREE_CLASS_B_OPS,
+    summarize_remote_storage, QuotaExceedAction as StorageQuotaExceedAction,
+    RemoteQuotaPolicy as StorageQuotaPolicy, RemoteQuotaPreset as StorageQuotaPreset,
+    CLOUDFLARE_R2_FREE_CLASS_A_OPS, CLOUDFLARE_R2_FREE_CLASS_B_OPS,
 };
 use huma_storage::stores::create_object_store;
 use huma_storage::url::{
@@ -2286,6 +2286,8 @@ pub async fn push_remote(
 
     let (resolved_name, sync_engine, _hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
+    // Plan C (`v2.1.0`): `PushOptions::new` enables `use_packfiles: true` by default so cloud
+    // pushes upload consolidated `HPAK1` `.hpak` containers instead of thousands of loose objects.
     let push_opts = PushOptions::new(engine.resolve_device_id());
     let report = sync_engine
         .push_pending(&db, &cas, &resolved_name, &push_opts)
@@ -2443,6 +2445,7 @@ async fn sync_remote_bidirectional_inner(
 
     let (resolved_name, sync_engine, hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
+    // Plan C (`v2.1.0`): `PushOptions::new` enables `use_packfiles: true` by default.
     let mut push_opts = PushOptions::new(engine.resolve_device_id());
     if let Some(cb) = on_progress {
         push_opts = push_opts.with_progress(cb);
@@ -3264,6 +3267,8 @@ pub async fn get_remote_quota_with_options(
             epochs_bytes: Some(0),
             wal_count: Some(0),
             epoch_count: Some(0),
+            packfiles_bytes: Some(0),
+            packfile_count: Some(0),
             cached_at: Some(now_iso.clone()),
             from_cache: Some(false),
         };
@@ -3275,45 +3280,16 @@ pub async fn get_remote_quota_with_options(
     let objects = store.list_prefix("v2/").await.map_err(map_storage_err)?;
     let live_provider_quota = store.storage_quota().await.ok().flatten();
 
-    let mut packs_bytes = 0u64;
-    let mut pack_count = 0u64;
-    let mut chunks_bytes = 0u64;
-    let mut chunk_count = 0u64;
-    let mut wals_bytes = 0u64;
-    let mut wal_count = 0u64;
-    let mut epochs_bytes = 0u64;
-    let mut epoch_count = 0u64;
-    let mut manifest_bytes = 0u64;
-    let mut newest_ts: Option<String> = None;
-    let mut oldest_ts: Option<String> = None;
-
-    for obj in &objects {
-        if let Some(ref lm) = obj.last_modified {
-            if newest_ts.as_deref().is_none_or(|cur| lm.as_str() > cur) {
-                newest_ts = Some(lm.clone());
-            }
-            if oldest_ts.as_deref().is_none_or(|cur| lm.as_str() < cur) {
-                oldest_ts = Some(lm.clone());
-            }
-        }
-        if obj.key.contains("/objects/packs/") || obj.key.starts_with("v2/objects/packs/") {
-            packs_bytes += obj.size_bytes;
-            pack_count += 1;
-        } else if obj.key.contains("/objects/chunks/") || obj.key.starts_with("v2/objects/chunks/") {
-            chunks_bytes += obj.size_bytes;
-            chunk_count += 1;
-        } else if obj.key.ends_with(".hwal") {
-            wals_bytes += obj.size_bytes;
-            wal_count += 1;
-        } else if obj.key.ends_with(".hepoch") {
-            epochs_bytes += obj.size_bytes;
-            epoch_count += 1;
-        } else {
-            manifest_bytes += obj.size_bytes;
-        }
-    }
-
-    let total_used_bytes = packs_bytes + chunks_bytes + wals_bytes + epochs_bytes + manifest_bytes;
+    let breakdown = summarize_remote_storage(&objects);
+    let total_used_bytes = breakdown.total_used_bytes;
+    let content_bytes = breakdown
+        .packs_bytes
+        .saturating_add(breakdown.chunks_bytes)
+        .saturating_add(breakdown.packfiles_bytes);
+    let content_count = breakdown
+        .pack_count
+        .saturating_add(breakdown.chunk_count)
+        .saturating_add(breakdown.packfile_count);
     let is_gdrive = spec.kind == "gdrive"
         || (spec.kind == "rclone" && is_rclone_gdrive_url(&spec.url));
     let is_r2 = spec.kind == "cf-r2"
@@ -3411,23 +3387,23 @@ pub async fn get_remote_quota_with_options(
         supported: true,
         reason: None,
         measured_at: now_iso.clone(),
-        manifest_generation: epoch_count,
+        manifest_generation: breakdown.epoch_count,
         total_used_bytes,
-        bundles_bytes: wals_bytes + epochs_bytes,
-        bundle_count: wal_count + epoch_count,
-        active_bundles_bytes: epochs_bytes,
-        superseded_bundles_bytes: wals_bytes,
-        superseded_bundle_count: wal_count,
-        blobs_bytes: packs_bytes + chunks_bytes,
-        blob_count: pack_count + chunk_count,
-        referenced_blobs_bytes: packs_bytes + chunks_bytes,
+        bundles_bytes: breakdown.wals_bytes.saturating_add(breakdown.epochs_bytes),
+        bundle_count: breakdown.wal_count.saturating_add(breakdown.epoch_count),
+        active_bundles_bytes: breakdown.epochs_bytes,
+        superseded_bundles_bytes: breakdown.wals_bytes,
+        superseded_bundle_count: breakdown.wal_count,
+        blobs_bytes: content_bytes,
+        blob_count: content_count,
+        referenced_blobs_bytes: content_bytes,
         orphan_blobs_bytes: 0,
         orphan_blob_count: 0,
-        manifest_bytes,
-        reclaimable_bytes: wals_bytes,
-        active_ref_count: wal_count.min(1) + epoch_count.min(1),
-        oldest_blob_at: oldest_ts,
-        newest_bundle_at: newest_ts,
+        manifest_bytes: breakdown.manifest_bytes,
+        reclaimable_bytes: breakdown.wals_bytes,
+        active_ref_count: breakdown.wal_count.min(1) + breakdown.epoch_count.min(1),
+        oldest_blob_at: breakdown.oldest_object_at,
+        newest_bundle_at: breakdown.newest_object_at,
         free_tier,
         provider_total_bytes: live_provider_quota.as_ref().and_then(|p| p.total_bytes),
         provider_used_bytes: live_provider_quota.as_ref().and_then(|p| p.used_bytes),
@@ -3439,12 +3415,14 @@ pub async fn get_remote_quota_with_options(
         over_warning: eval.over_warning,
         over_cap: eval.over_cap,
         unfetched_refs: Vec::new(),
-        packs_bytes: Some(packs_bytes),
-        chunks_bytes: Some(chunks_bytes),
-        wals_bytes: Some(wals_bytes),
-        epochs_bytes: Some(epochs_bytes),
-        wal_count: Some(wal_count),
-        epoch_count: Some(epoch_count),
+        packs_bytes: Some(breakdown.packs_bytes),
+        chunks_bytes: Some(breakdown.chunks_bytes),
+        wals_bytes: Some(breakdown.wals_bytes),
+        epochs_bytes: Some(breakdown.epochs_bytes),
+        wal_count: Some(breakdown.wal_count),
+        epoch_count: Some(breakdown.epoch_count),
+        packfiles_bytes: Some(breakdown.packfiles_bytes),
+        packfile_count: Some(breakdown.packfile_count),
         cached_at: Some(now_iso.clone()),
         from_cache: Some(false),
     };

@@ -1,6 +1,6 @@
 use crate::commands::{
-    build_navigate_event, canonicalize_reveal_target, status_response_from_value,
-    validate_external_http_url,
+    apply_popover_pinned, build_navigate_event, canonicalize_reveal_target,
+    status_response_from_value, validate_external_http_url,
 };
 use crate::config::{
     apply_harness_overrides, clear_remote_credentials, detect_harnesses_in_home,
@@ -34,7 +34,8 @@ use crate::sync_service::{
 };
 use crate::tray::{
     compute_popover_position, extract_usable_tray_rect_physical, is_tray_sync_enabled,
-    should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS, POPOVER_WINDOW_LABEL,
+    should_hide_popover_on_blur, should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS,
+    POPOVER_LOGICAL_HEIGHT, POPOVER_LOGICAL_WIDTH, POPOVER_WINDOW_LABEL,
 };
 use crate::types::{
     ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
@@ -2246,111 +2247,116 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
 
 #[test]
 fn popover_position_macos_windows_hidpi_and_multimonitor() {
-    // 1. macOS top bar centered (1.0x)
-    // tray center x = 1100 + 14 = 1114; pop_w = 368 -> x = 1114 - 184 = 930
-    // y = tray_y(0) + tray_h(24) + gap(4) = 28
+    assert_eq!(POPOVER_LOGICAL_WIDTH, 448.0);
+    assert_eq!(POPOVER_LOGICAL_HEIGHT, 596.0);
+
+    // 1. macOS top bar centered (1.0x) — FLUSH docking (`gap = 0`, `y == tray_y + tray_h`)
+    // tray center x = 1100 + 14 = 1114; pop_w = 448 -> x = 1114 - 224 = 890
+    // y = tray_y(0) + tray_h(24) + gap(0) = 24
     assert_eq!(
         compute_popover_position(
-            1100.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+            1100.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
         ),
-        (930, 28)
+        (890, 24)
     );
 
-    // 2. macOS right-edge clamping (1.0x): max_x = 1440 - 368 - 8 = 1064
+    // 2. macOS right-edge clamping (1.0x): max_x = 1440 - 448 - 8 = 984, flush y = 24
     assert_eq!(
         compute_popover_position(
-            1400.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+            1400.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
         ),
-        (1064, 28)
+        (984, 24)
     );
 
-    // 3. macOS left-edge clamping (1.0x): min_x = 0 + 8 = 8
+    // 3. macOS left-edge clamping (1.0x): min_x = 0 + 8 = 8, flush y = 24
     assert_eq!(
         compute_popover_position(
-            12.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
+            12.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, 1.0, true
         ),
-        (8, 28)
+        (8, 24)
     );
 
-    // 4. Windows bottom taskbar (1.0x): tray in bottom half -> place ABOVE tray
-    // raw_x = 1750 + 16 - 184 = 1582 -> clamped to 1920 - 368 - 8 = 1544
-    // raw_y = 1040 - 606 - 4 = 430 (within [8, 1080 - 606 - 8 = 466])
+    // 4. Windows bottom taskbar (1.0x): tray in bottom half -> place ABOVE tray with 4pt gap
+    // raw_x = 1750 + 16 - 224 = 1542 -> clamped to 1920 - 448 - 8 = 1464
+    // raw_y = 1040 - 596 - 4 = 440 (within [8, 1080 - 596 - 8 = 476])
     assert_eq!(
         compute_popover_position(
-            1750.0, 1040.0, 32.0, 40.0, 368.0, 606.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+            1750.0, 1040.0, 32.0, 40.0, 448.0, 596.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
         ),
-        (1544, 430)
+        (1464, 440)
     );
 
-    // 5. Linux / non-macOS top bar (1.0x): tray in upper half -> place BELOW tray
+    // 5. Linux / non-macOS top bar (1.0x): tray in upper half -> place BELOW tray with 4pt gap
+    // raw_x = 1200 + 14 - 224 = 990; raw_y = 0 + 28 + 4 = 32
     assert_eq!(
         compute_popover_position(
-            1200.0, 0.0, 28.0, 28.0, 368.0, 606.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
+            1200.0, 0.0, 28.0, 28.0, 448.0, 596.0, 0.0, 0.0, 1920.0, 1080.0, 1.0, false
         ),
-        (1030, 32)
+        (990, 32)
     );
 
-    // 6. HiDPI 2.0x scale factor (macOS Retina): margin = 16, gap = 8
-    // Centered: raw_x = 2200 + 28 - 368 = 1860, y = 0 + 48 + 8 = 56
+    // 6. HiDPI 2.0x scale factor (macOS Retina): margin = 16, flush gap = 0
+    // Centered: raw_x = 2200 + 28 - 448 = 1780, y = 0 + 48 + 0 = 48
     assert_eq!(
         compute_popover_position(
-            2200.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+            2200.0, 0.0, 56.0, 48.0, 896.0, 1192.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
         ),
-        (1860, 56)
+        (1780, 48)
     );
-    // Right-edge clamp at 2.0x: max_x = 2880 - 736 - 16 = 2128
+    // Right-edge clamp at 2.0x: max_x = 2880 - 896 - 16 = 1968, flush y = 48
     assert_eq!(
         compute_popover_position(
-            2810.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+            2810.0, 0.0, 56.0, 48.0, 896.0, 1192.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
         ),
-        (2128, 56)
+        (1968, 48)
     );
-    // Left-edge clamp at 2.0x: min_x = 16
+    // Left-edge clamp at 2.0x: min_x = 16, flush y = 48
     assert_eq!(
         compute_popover_position(
-            10.0, 0.0, 56.0, 48.0, 736.0, 1212.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
+            10.0, 0.0, 56.0, 48.0, 896.0, 1192.0, 0.0, 0.0, 2880.0, 1800.0, 2.0, true
         ),
-        (16, 56)
-    );
-
-    // 7. Multi-monitor negative mon_x (secondary display left of primary)
-    // mon_x = -1920, mon_w = 1920 -> right edge = 0 -> max_x = 0 - 368 - 8 = -376
-    assert_eq!(
-        compute_popover_position(
-            -50.0, 0.0, 28.0, 24.0, 368.0, 606.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
-        ),
-        (-376, 28)
-    );
-    // Centered on negative-x monitor: raw_x = -960 + 14 - 184 = -1130
-    assert_eq!(
-        compute_popover_position(
-            -960.0, 0.0, 28.0, 24.0, 368.0, 606.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
-        ),
-        (-1130, 28)
+        (16, 48)
     );
 
-    // 8. Multi-monitor positive offset (mon_x = 2880, mon_y = 120)
-    // raw_x = 4600 + 14 - 184 = 4430, max_x = 2880 + 1920 - 368 - 8 = 4424 -> clamped to 4424
-    // raw_y = 120 + 24 + 4 = 148
+    // 7. Multi-monitor negative mon_x (secondary display left of primary), macOS flush
+    // mon_x = -1920, mon_w = 1920 -> right edge = 0 -> max_x = 0 - 448 - 8 = -456, y = 24
     assert_eq!(
         compute_popover_position(
-            4600.0, 120.0, 28.0, 24.0, 368.0, 606.0, 2880.0, 120.0, 1920.0, 1080.0, 1.0, true
+            -50.0, 0.0, 28.0, 24.0, 448.0, 596.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
         ),
-        (4424, 148)
+        (-456, 24)
+    );
+    // Centered on negative-x monitor: raw_x = -960 + 14 - 224 = -1170, y = 24
+    assert_eq!(
+        compute_popover_position(
+            -960.0, 0.0, 28.0, 24.0, 448.0, 596.0, -1920.0, 0.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (-1170, 24)
+    );
+
+    // 8. Multi-monitor positive offset (mon_x = 2880, mon_y = 120), macOS flush
+    // raw_x = 4600 + 14 - 224 = 4390, max_x = 2880 + 1920 - 448 - 8 = 4344 -> clamped to 4344
+    // raw_y = 120 + 24 + 0 = 144 (flush against menu bar bottom on secondary monitor!)
+    assert_eq!(
+        compute_popover_position(
+            4600.0, 120.0, 28.0, 24.0, 448.0, 596.0, 2880.0, 120.0, 1920.0, 1080.0, 1.0, true
+        ),
+        (4344, 144)
     );
 
     // 9. Defensive edge cases: invalid scale & tiny monitor must never panic
+    // On macOS, min_y = mon_y (0) so tiny monitor clamps cleanly to (8, 0).
     assert_eq!(
         compute_popover_position(
-            50.0, 0.0, 20.0, 20.0, 368.0, 606.0, 0.0, 0.0, 300.0, 400.0, 0.0, true
+            50.0, 0.0, 20.0, 20.0, 448.0, 596.0, 0.0, 0.0, 300.0, 400.0, 0.0, true
         ),
-        (8, 8)
+        (8, 0)
     );
     assert_eq!(
         compute_popover_position(
-            1100.0, 0.0, 28.0, 24.0, 368.0, 606.0, 0.0, 0.0, 1440.0, 900.0, f64::NAN, true
+            1100.0, 0.0, 28.0, 24.0, 448.0, 596.0, 0.0, 0.0, 1440.0, 900.0, f64::NAN, true
         ),
-        (930, 28)
+        (890, 24)
     );
 }
 
@@ -7020,4 +7026,670 @@ async fn upload_progress_report_and_daemon_state_json_match_typescript_contract(
         err_state["lastError"],
         "Failed to copy: oauth2: token expired"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 35. v2.1.0 — Popover Pinning, Local Storage Coalescing & Boot Auto-Heal,
+//     Activity Heatmap SQLite Aggregation & Packfile Quota Serialization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_popover_pinned_toggles_state_and_controls_blur_dismiss() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrd};
+
+    let pinned = AtomicBool::new(false);
+    assert!(!pinned.load(AtomicOrd::SeqCst));
+    assert!(should_hide_popover_on_blur(true, false));
+    assert!(!should_hide_popover_on_blur(false, false));
+
+    let res_on = apply_popover_pinned(&pinned, true);
+    assert!(res_on.pinned);
+    assert!(pinned.load(AtomicOrd::SeqCst));
+    assert_eq!(serde_json::to_value(&res_on).unwrap(), json!({ "pinned": true }));
+    assert!(
+        !should_hide_popover_on_blur(true, pinned.load(AtomicOrd::SeqCst)),
+        "blur MUST NOT hide popover while pinned"
+    );
+
+    let res_off = apply_popover_pinned(&pinned, false);
+    assert!(!res_off.pinned);
+    assert!(!pinned.load(AtomicOrd::SeqCst));
+    assert_eq!(serde_json::to_value(&res_off).unwrap(), json!({ "pinned": false }));
+    assert!(
+        should_hide_popover_on_blur(true, pinned.load(AtomicOrd::SeqCst)),
+        "blur MUST hide popover once unpinned"
+    );
+}
+
+#[tokio::test]
+async fn compact_local_storage_dry_run_live_and_v210_boot_auto_heal() {
+    use huma_core::cas::pack_entry_for_snapshot;
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::hash::{hash_snapshot, SnapshotHashInput};
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{
+        HwalEvent, HwalEventPayload, ProjectKind, SnapshotKind, SnapshotObject, TurnRole,
+        TurnStatus, TurnType,
+    };
+    use huma_core::traits::{CasStore, DlpPolicy};
+    use huma_core::wal::hwal_event_to_outbox_record;
+    use uuid::Uuid;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-coalesce"), Some("Coalesce Mac"))
+        .await
+        .expect("init_huma");
+
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-abcdef1234567890").unwrap(),
+        name: "huma-v210".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("abcdef1234567890abcdef1234567890abcdef12".to_string()),
+        git_remote_url: Some("github.com/langchou/huma".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+
+    // Ingest a real session with 2 turns so turns are guaranteed preserved
+    let ingested = ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-coalesce".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-autoheal".to_string()),
+            title: "Plan C Auto-Heal Session".to_string(),
+            project_identity_override: Some(proj),
+            created_at: "2026-12-03T10:00:00Z".to_string(),
+            updated_at: "2026-12-03T10:05:00Z".to_string(),
+            turns: vec![
+                IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Implement HPAK1 packfiles".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("claude-sonnet".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T10:00:00Z".to_string(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(1),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: "Done implementing HPAK1 packfiles.".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("claude-sonnet".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-03T10:05:00Z".to_string(),
+                    metadata: None,
+                },
+            ],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("initial ingest");
+
+    // Simulate legacy v2.0.x phantom duplicate Auto snapshots (5 identical 0-turn snapshots + outbox rows)
+    let mut head = db
+        .get_head(ingested.session_id, &ingested.head_id)
+        .unwrap()
+        .expect("head exists");
+    let mut parent_hash = head.head_snapshot_hash.clone();
+    for i in 0..5u32 {
+        let created_at = format!("2026-12-03T11:0{i}:00Z");
+        let hlc = clock.tick();
+        let snap_hash = hash_snapshot(&SnapshotHashInput {
+            session_id: ingested.session_id,
+            head_id: head.head_id.clone(),
+            parent_snapshot_hash: parent_hash.clone(),
+            tip_turn_hash: head.tip_turn_hash.clone(),
+            snapshot_kind: SnapshotKind::Auto,
+            checkpoint_name: None,
+            context_blob_sha256: None,
+            artifacts: Vec::new(),
+            created_at: created_at.clone(),
+        })
+        .unwrap();
+        let mut snap = SnapshotObject {
+            snapshot_hash: snap_hash.clone(),
+            session_id: ingested.session_id,
+            head_id: head.head_id.clone(),
+            parent_snapshot_hash: parent_hash.clone(),
+            tip_turn_hash: head.tip_turn_hash.clone(),
+            snapshot_kind: SnapshotKind::Auto,
+            checkpoint_name: None,
+            context_blob_sha256: None,
+            artifacts: Vec::new(),
+            pack_hash: None,
+            created_at: created_at.clone(),
+            hlc,
+        };
+        let entry = pack_entry_for_snapshot(&snap).unwrap();
+        let receipt = CasStore::write_pack(&*cas, &[entry]).unwrap();
+        snap.pack_hash = Some(receipt.pack_hash.clone());
+        let ev = HwalEvent {
+            event_id: Uuid::now_v7(),
+            hlc,
+            payload: HwalEventPayload::HeadAdvance {
+                project_id: ProjectId::new("git-abcdef1234567890").unwrap(),
+                session_id: ingested.session_id,
+                head_id: head.head_id.clone(),
+                harness: HarnessId::ClaudeCode,
+                source_conversation_id: head.source_conversation_id.clone(),
+                snapshot_hash: snap_hash.clone(),
+                tip_turn_hash: head.tip_turn_hash.clone(),
+                pack_hash: receipt.pack_hash.clone(),
+                required_chunks: Vec::new(),
+                turn_blob_chunks: Vec::new(),
+                forked_from: None,
+            },
+        };
+        let outbox = hwal_event_to_outbox_record(&ev, &created_at).unwrap();
+        head.head_snapshot_hash = Some(snap_hash.clone());
+        head.updated_hlc = hlc;
+        db.with_immediate_tx(|tx| {
+            tx.insert_snapshot(&snap)?;
+            tx.upsert_head(&head)?;
+            tx.enqueue_outbox_event(&outbox)?;
+            Ok(())
+        })
+        .unwrap();
+        parent_hash = Some(snap_hash);
+    }
+
+    // 1. Dry-run compact_local_storage reports duplicates & camelCase JSON without modifying DB
+    let dry = engine
+        .compact_local_storage(true, 24, true)
+        .expect("dry-run compact_local_storage");
+    assert!(dry.dry_run);
+    assert!(
+        dry.snapshots_removed >= 4,
+        "dry-run should detect identical phantom Auto snapshots, got {dry:?}"
+    );
+    assert_eq!(dry.identical_snapshots_removed, dry.snapshots_removed);
+    assert!(dry.outbox_events_pruned >= 4);
+    assert!(dry.orphan_packs_removed >= 4);
+    assert!(dry.bytes_reclaimed > 0);
+
+    let dry_json = serde_json::to_value(&dry).expect("serialize LocalCoalesceResult");
+    assert_eq!(dry_json["dryRun"], Value::Bool(true));
+    assert_eq!(dry_json["snapshotsRemoved"], json!(dry.snapshots_removed));
+    assert_eq!(
+        dry_json["identicalSnapshotsRemoved"],
+        json!(dry.identical_snapshots_removed)
+    );
+    assert_eq!(
+        dry_json["outboxEventsPruned"],
+        json!(dry.outbox_events_pruned)
+    );
+    assert_eq!(
+        dry_json["orphanPacksRemoved"],
+        json!(dry.orphan_packs_removed)
+    );
+    assert_eq!(
+        dry_json["orphanChunksRemoved"],
+        json!(dry.orphan_chunks_removed)
+    );
+    assert_eq!(dry_json["bytesReclaimed"], json!(dry.bytes_reclaimed));
+
+    // 2. One-time v2.1.0 boot auto-heal executes cleanly, logs to sync.log, writes .coalesced-v210
+    assert!(!paths.v2_coalesced_v210_marker_path.exists());
+    let healed = engine
+        .run_v210_boot_auto_heal_if_needed()
+        .expect("boot auto-heal")
+        .expect("auto-heal must run once when marker absent");
+    assert!(!healed.dry_run);
+    assert_eq!(healed.snapshots_removed, dry.snapshots_removed);
+    assert_eq!(healed.outbox_events_pruned, dry.outbox_events_pruned);
+    assert!(paths.v2_coalesced_v210_marker_path.is_file());
+    let sync_log = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
+    assert!(
+        sync_log.contains("[auto-heal v2.1.0]"),
+        "boot auto-heal must log reclaimed stats to sync.log"
+    );
+
+    // 3. Second boot auto-heal skips cleanly because .coalesced-v210 exists
+    let second_boot = engine
+        .run_v210_boot_auto_heal_if_needed()
+        .expect("second boot auto-heal");
+    assert!(
+        second_boot.is_none(),
+        "marker ~/.huma/v2/.coalesced-v210 must prevent re-running boot auto-heal"
+    );
+
+    // 4. Live compact_local_storage is now idempotent (0 more snapshots to remove) & 100% turns preserved!
+    let live_after = engine
+        .compact_local_storage(false, 24, true)
+        .expect("live compact_local_storage after heal");
+    assert!(!live_after.dry_run);
+    assert_eq!(live_after.snapshots_removed, 0);
+    let surviving_turns = db.list_turns_for_session(ingested.session_id).unwrap();
+    assert_eq!(
+        surviving_turns.len(),
+        2,
+        "coalescing MUST NEVER delete any conversation turns"
+    );
+}
+
+#[tokio::test]
+async fn get_activity_heatmap_all_harnesses_filter_zero_turn_fallback_and_camel_case_json() {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone};
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::hlc::Hlc;
+    use huma_core::ids::{HarnessId, OrgId, ProjectId, SessionId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{
+        ProjectKind, Session, SessionVisibility, SnapshotKind, TurnRole, TurnStatus, TurnType,
+    };
+    use huma_core::traits::DlpPolicy;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+
+    // Before DB exists -> returns dense zero-filled default 182-day report cleanly
+    let pre_init = engine
+        .get_activity_heatmap(None, None)
+        .expect("pre-init heatmap");
+    assert_eq!(pre_init.days.len(), 182);
+    assert_eq!(pre_init.total_sessions, 0);
+    assert_eq!(pre_init.total_turns, 0);
+
+    engine
+        .init_huma(None, Some("dev-heatmap"), Some("Heatmap Mac"))
+        .await
+        .expect("init_huma");
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-9988776655443322").unwrap(),
+        name: "heatmap-repo".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("9988776655443322998877665544332299887766".to_string()),
+        git_remote_url: Some("github.com/langchou/heatmap".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+
+    // Helper: local noon RFC3339 UTC timestamp for `today - offset_days` (immune to midnight/DST edges)
+    let today_local = Local::now().date_naive();
+    let local_noon_iso = |days_ago: i64| -> (String, u64) {
+        let d = today_local - ChronoDuration::days(days_ago);
+        let naive_dt = d.and_hms_opt(12, 0, 0).unwrap();
+        let dt_local = Local
+            .from_local_datetime(&naive_dt)
+            .earliest()
+            .expect("local noon");
+        let dt_utc = dt_local.to_utc();
+        (dt_utc.to_rfc3339(), dt_utc.timestamp_millis().max(1) as u64)
+    };
+
+    let (ts_today, _) = local_noon_iso(0);
+    let (ts_5d_ago, _) = local_noon_iso(5);
+    let (ts_45d_ago, _) = local_noon_iso(45);
+    let (ts_2d_ago, ms_2d_ago) = local_noon_iso(2);
+
+    // Session 1 (claude-code): 2 turns today + 1 turn 5 days ago + 1 turn 45 days ago
+    ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-heatmap".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-claude-1".to_string()),
+            title: "Claude Multi-Day Session".to_string(),
+            project_identity_override: Some(proj.clone()),
+            created_at: ts_45d_ago.clone(),
+            updated_at: ts_today.clone(),
+            turns: vec![
+                IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "45 days ago prompt".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_45d_ago.clone(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(1),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: "5 days ago reply".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_5d_ago.clone(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(2),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Today turn one".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_today.clone(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(3),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: "Today turn two with extra bytes".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_today.clone(),
+                    metadata: None,
+                },
+            ],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("ingest claude session");
+
+    // Session 2 (codex): 3 turns 5 days ago
+    ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-heatmap".to_string(),
+            harness: HarnessId::Codex,
+            conversation_id: Some("conv-codex-1".to_string()),
+            title: "Codex Session".to_string(),
+            project_identity_override: Some(proj.clone()),
+            created_at: ts_5d_ago.clone(),
+            updated_at: ts_5d_ago.clone(),
+            turns: (0..3u64)
+                .map(|i| IngestTurn {
+                    step_index: Some(i),
+                    role: if i % 2 == 0 {
+                        TurnRole::User
+                    } else {
+                        TurnRole::Assistant
+                    },
+                    turn_type: TurnType::Message,
+                    content: format!("Codex message #{i}"),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: ts_5d_ago.clone(),
+                    metadata: None,
+                })
+                .collect(),
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("ingest codex session");
+
+    // Session 3 (codex): 0 turns, updated 2 days ago (verifies session fallback!)
+    let zero_turn_hlc = Hlc::new(ms_2d_ago, 0, Hlc::node_id_from_device("dev-heatmap")).unwrap();
+    db.upsert_session(&Session {
+        session_id: SessionId::new_random_v7(),
+        org_id: OrgId::local(),
+        project_id: proj.project_id.clone(),
+        display_slug: "codex-empty-session".to_string(),
+        title: "Codex Empty Session".to_string(),
+        title_hlc: zero_turn_hlc,
+        origin_harness: HarnessId::Codex,
+        origin_conversation_id: Some("conv-codex-empty".to_string()),
+        origin_device_id: "dev-heatmap".to_string(),
+        visibility: SessionVisibility::Private,
+        visibility_hlc: zero_turn_hlc,
+        archived: false,
+        archived_hlc: zero_turn_hlc,
+        created_at: ts_2d_ago.clone(),
+        updated_hlc: zero_turn_hlc,
+    })
+    .expect("insert 0-turn session");
+
+    // 1. All harnesses (default 182 days)
+    let started = Instant::now();
+    let all_rep = engine
+        .get_activity_heatmap(None, None)
+        .expect("get_activity_heatmap all");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "heatmap query should execute quickly"
+    );
+    assert_eq!(all_rep.harness, None);
+    assert_eq!(all_rep.days.len(), 182);
+    assert_eq!(
+        all_rep.days.last().unwrap().date,
+        today_local.format("%Y-%m-%d").to_string()
+    );
+    assert_eq!(all_rep.today_sessions, 1);
+    assert_eq!(all_rep.today_turns, 2);
+    assert_eq!(all_rep.total_sessions, 3);
+    assert_eq!(all_rep.total_turns, 7);
+    // Distinct sessions in last 30d: claude-1 (today + 5d ago) + codex-1 (5d ago) + codex-empty (2d ago) = 3
+    assert_eq!(all_rep.last_30d_sessions, 3);
+    // Turns in last 30d: 2 (today) + 1 (claude 5d ago) + 3 (codex 5d ago) = 6 (45d ago excluded!)
+    assert_eq!(all_rep.last_30d_turns, 6);
+    // Active days in last 30d: today + 2d ago (0-turn session!) + 5d ago = 3
+    assert_eq!(all_rep.active_days_30d, 3);
+    // Peak daily turns: 5d ago had 1 + 3 = 4 turns
+    assert_eq!(all_rep.peak_daily_turns, 4);
+    assert!(all_rep.days.last().unwrap().bytes > 0);
+
+    // Verify exact camelCase JSON contract keys (`#112`)
+    let val = serde_json::to_value(&all_rep).expect("serialize ActivityHeatmapReport");
+    assert!(val["harness"].is_null());
+    assert_eq!(val["todaySessions"], 1);
+    assert_eq!(val["todayTurns"], 2);
+    assert_eq!(val["last30dSessions"], 3);
+    assert_eq!(val["last30dTurns"], 6);
+    assert_eq!(val["totalSessions"], 3);
+    assert_eq!(val["totalTurns"], 7);
+    assert_eq!(val["activeDays30d"], 3);
+    assert_eq!(val["peakDailyTurns"], 4);
+
+    // 2. Harness filter (`claude-code`) & days clamping (`days = 2` -> 7, `days = 999` -> 365)
+    let claude_rep = engine
+        .get_activity_heatmap(Some("claude-code"), Some(2))
+        .expect("get_activity_heatmap claude-code");
+    assert_eq!(claude_rep.harness.as_deref(), Some("claude-code"));
+    assert_eq!(claude_rep.days.len(), 7, "days < 7 must clamp to 7");
+    assert_eq!(claude_rep.total_sessions, 1);
+    assert_eq!(claude_rep.total_turns, 4);
+    assert_eq!(claude_rep.today_sessions, 1);
+    assert_eq!(claude_rep.today_turns, 2);
+    assert_eq!(claude_rep.last_30d_sessions, 1);
+    assert_eq!(claude_rep.last_30d_turns, 3);
+    assert_eq!(claude_rep.active_days_30d, 2);
+
+    let codex_rep = engine
+        .get_activity_heatmap(Some("codex"), Some(999))
+        .expect("get_activity_heatmap codex");
+    assert_eq!(codex_rep.harness.as_deref(), Some("codex"));
+    assert_eq!(codex_rep.days.len(), 365, "days > 365 must clamp to 365");
+    assert_eq!(codex_rep.total_sessions, 2);
+    assert_eq!(codex_rep.total_turns, 3);
+    assert_eq!(codex_rep.today_sessions, 0);
+    assert_eq!(codex_rep.today_turns, 0);
+    assert_eq!(codex_rep.last_30d_sessions, 2);
+    assert_eq!(codex_rep.last_30d_turns, 3);
+    assert_eq!(codex_rep.active_days_30d, 2);
+}
+
+#[tokio::test]
+async fn remote_quota_report_packfiles_bytes_and_count_live_and_json() {
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-packfiles");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-hpak"), Some("Packfile Mac"))
+        .await
+        .expect("init_huma");
+
+    upsert_remote(
+        &paths,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert local remote");
+
+    let (db, cas, clock) = engine.open_store().expect("open_store");
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-1234567890abcdef").unwrap(),
+        name: "packfile-proj".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("1234567890abcdef1234567890abcdef12345678".to_string()),
+        git_remote_url: Some("github.com/langchou/packfile-proj".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+
+    ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-hpak".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-hpak-1".to_string()),
+            title: "Packfile Push Test".to_string(),
+            project_identity_override: Some(proj),
+            created_at: "2026-12-04T09:00:00Z".to_string(),
+            updated_at: "2026-12-04T09:01:00Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Verify HPAK1 packfile push & quota breakdown.".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-04T09:00:00Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .expect("ingest session");
+
+    // Mode A push uses PushOptions::new (use_packfiles: true) -> creates .hpak under v2/packfiles/
+    let (_remote_name, push_rep) = push_remote(&paths, &engine, Some("origin"))
+        .await
+        .expect("push_remote with packfiles");
+    assert!(push_rep.events_pushed >= 1);
+
+    let quota = get_remote_quota(&paths, Some("origin".to_string()))
+        .await
+        .expect("get_remote_quota");
+    assert!(
+        quota.packfile_count.unwrap_or(0) >= 1,
+        "Mode A default push MUST produce >= 1 HPAK1 packfile, got {quota:?}"
+    );
+    assert!(
+        quota.packfiles_bytes.unwrap_or(0) > 0,
+        "packfilesBytes MUST be > 0 after Mode A packfile push"
+    );
+    assert_eq!(
+        quota.packs_bytes,
+        Some(0),
+        "default Plan C push should not emit loose v2/objects/packs files"
+    );
+    assert!(quota.total_used_bytes >= quota.packfiles_bytes.unwrap());
+
+    // Exact camelCase JSON serialization round-trip for packfilesBytes & packfileCount
+    let val = serde_json::to_value(&quota).expect("serialize RemoteQuotaReport");
+    assert_eq!(val["packfileCount"], json!(quota.packfile_count.unwrap()));
+    assert_eq!(val["packfilesBytes"], json!(quota.packfiles_bytes.unwrap()));
+    let roundtrip: RemoteQuotaReport =
+        serde_json::from_value(val).expect("deserialize RemoteQuotaReport");
+    assert_eq!(roundtrip.packfile_count, quota.packfile_count);
+    assert_eq!(roundtrip.packfiles_bytes, quota.packfiles_bytes);
 }
