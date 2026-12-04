@@ -2,6 +2,34 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.2] - 2026-12-04
+
+<!-- lang:en -->
+### Compact Menubar Popover & Monotonic Sync Coverage
+
+- **36% Smaller Compact Popover (`368 × 468`) with Zero Right-Edge Clipping**: Compacted the macOS menubar dropdown popover from `448 × 596` down to a refined `368 × 468` footprint (`348 × 452` shell with `10pt` concave shoulder fillets and a `16pt` transparent shadow apron, matching `736 × 936` Retina `NSVisualEffectView` mask), enforced `box-sizing: border-box` and tight proportional spacing across all 6 rows, and right-aligned trailing heatmap month labels so the rightmost column and `Dec` label never clip.
+- **Strictly Monotonic Cloud Sync Coverage**: Anchored the popover's primary **Sync Coverage** percentage exclusively to cloud-synced sessions (`cloudSyncedSessions / totalSessions`) instead of replacing it mid-upload with resetting per-run object counters (`0/remaining`), and refreshed `pendingUploadSessions` / `pendingUploadCommits` live after every committed upload wave so the percentage climbs smoothly without jumping back and forth.
+
+### Sync Timeout Resilience & Faster Release CI/CD
+
+- **Eliminate 90s Timeouts on Single-Packfile `rclone` Waves**: Routed single large objects (`>= 256 KiB`, such as solo `HPAK1` `text-*.hpak` waves) in `RcloneObjectStore::put_many` through staged `rclone copy` (`600s` timeout, `--drive-chunk-size 8M`, automatic rate-limit retries) and extended direct large `put()` timeouts to `600s`, preventing `rclone rcat timed out after 90s` failures over slower or proxied uplinks.
+- **Parallelized Release Pipeline & Consolidated Platform Builders**: Parallelized `test` alongside all platform builds in `.github/workflows/release.yml` (gating `publish-release` on both), consolidated `huma-server` builds into the matching macOS and Linux desktop runners (cutting simultaneous macOS runners from 4 to 2 and reusing compiled workspace crates), shared `workspace-test` Rust caches across `ci.yml` and `release.yml`, and eliminated duplicate `v2` push CI triggers.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 紧凑菜单栏浮窗与单调递增同步率
+
+- **占屏比缩小 36% 的紧凑浮窗（`368 × 468`）与零右侧裁切**：将 macOS 菜单栏下拉浮窗由 `448 × 596` 精简为更克制精致的 `368 × 468`（主壳体 `348 × 452`、`10pt` 柔和凹角、`16pt` 透明投影余量及 `736 × 936` Retina 原生磨砂遮罩），统一加固 `box-sizing: border-box` 并按比例压缩 6 行排布，同时对热力图末尾月份标签做右对齐防溢出处理，彻底消除右侧热力图列与 `12月` 贴边裁切。
+- **单调递增的云端同步覆盖率（告别忽高忽低）**：主视觉大号 **同步覆盖率** 永久锁定「已上云会话 / 总会话」单一口径，不再在上传波次启动时被会反复清零的「当前轮次剩余对象进度」覆盖，并在每提交一波后实时刷新 SQLite 待传会话数与配额缓存，确保百分比只平滑上升不倒退跳变，同时在副标题、云端卡片与底栏清晰展示实时对象上传进度。
+
+### 单大包超时修复与并行化 CI/CD 提速
+
+- **修复单大包波次触发 `rclone rcat` 90 秒超时**：`RcloneObjectStore::put_many` 针对单个 `>= 256 KiB` 的大对象（如仅含单个 `HPAK1` `text-*.hpak` 的波次）不再降级到 `90s` 超时的 `rclone rcat`，而是统一走 `600s` 超时、`--drive-chunk-size 8M` 与 403 限流退避重试的 `rclone copy`，同时对大文件直写 `put()` 放宽至 `600s` 超时。
+- **CI/CD 发版流水线并行加速与构建机合并**：移除构建任务对 `test` 的串行等待（改为由 `publish-release` 统一把关），将 `darwin-arm64/x64` 与 `linux-x64` 的 `huma-server` 合并至同平台桌面端构建机复用编译缓存（macOS 并发机从 4 台减半为 2 台），打通 `ci.yml` 与 `release.yml` 的 `workspace-test` 共享缓存并消除 `v2` 分支重复 CI 触发。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.1] - 2026-12-04
 
 <!-- lang:en -->
