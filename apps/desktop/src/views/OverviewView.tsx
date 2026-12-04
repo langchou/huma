@@ -7,13 +7,21 @@ import {
 } from "../components/EditorialVisuals.tsx";
 import {
   IconArrowUpRight,
+  IconBranch,
   IconCamera,
   IconChevronDown,
   IconChevronRight,
   IconChevronUp,
+  IconCloudflare,
+  IconEnterpriseServer,
   IconGoogleDrive,
+  IconLocalFolderColor,
   IconLock,
+  IconOssCloud,
+  IconRclone,
+  IconS3Bucket,
   IconSync,
+  IconWebDavNas,
 } from "../components/Icons.tsx";
 import { buildActivitySeries, type ActivityMode } from "../lib/activity.ts";
 import {
@@ -30,9 +38,9 @@ import { stripAnsi } from "../lib/ipc.ts";
 import {
   formatQuotaBytes,
   getQuotaMeterSummary,
-  isGdriveRemote,
   isQuotaSupportedRemote,
-  resolveGoogleDriveCapacity,
+  resolveOverviewQuotaDisplay,
+  type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
 import type {
   AppBootstrap,
@@ -77,6 +85,29 @@ interface OverviewViewProps {
   onNavigateAgents: () => void;
   onOpenAgentSessions: (harness: HarnessType) => void;
   onJumpToCommit: (sha: string) => void;
+}
+
+function renderOverviewProviderIcon(icon: OverviewProviderIconKind, size = 11) {
+  switch (icon) {
+    case "gdrive":
+      return <IconGoogleDrive size={size} />;
+    case "r2":
+      return <IconCloudflare size={size + 1} />;
+    case "s3":
+      return <IconS3Bucket size={size} />;
+    case "oss":
+      return <IconOssCloud size={size} />;
+    case "webdav":
+      return <IconWebDavNas size={size} />;
+    case "enterprise":
+      return <IconEnterpriseServer size={size} />;
+    case "local":
+      return <IconLocalFolderColor size={size} />;
+    case "rclone":
+      return <IconRclone size={size} />;
+    case "git":
+      return <IconBranch size={size} />;
+  }
 }
 
 export function OverviewView({
@@ -141,43 +172,12 @@ export function OverviewView({
       ? getQuotaMeterSummary(defaultRemoteQuota)
       : null;
 
-  const activeFreeTier =
-    activeQuotaSummary && defaultRemoteQuota?.freeTier ? defaultRemoteQuota.freeTier : null;
-  const isGdriveDefault = Boolean(defaultRemote && isGdriveRemote(defaultRemote));
-  const gdriveCapacity =
-    isGdriveDefault && activeQuotaSummary
-      ? resolveGoogleDriveCapacity(defaultRemoteQuota)
-      : null;
-  const isGdriveFreeTier = Boolean(
-    activeFreeTier?.provider === "google-drive" || gdriveCapacity?.isFreeTier,
+  const quotaDisplay = resolveOverviewQuotaDisplay(
+    defaultRemote,
+    defaultRemoteQuota,
+    activeQuotaSummary,
+    tr,
   );
-  const freeTierBadgeLabel = isGdriveDefault
-    ? gdriveCapacity?.unlimited
-      ? tr.quota.gdriveUnlimitedBadge
-      : gdriveCapacity?.isFreeTier
-        ? tr.quota.gdriveFreeBadge
-        : gdriveCapacity?.formattedTotal
-          ? tr.quota.gdriveStorageBadge(gdriveCapacity.formattedTotal)
-          : tr.quota.gdriveGenericBadge
-    : activeFreeTier
-      ? tr.quota.r2FreeBadge
-      : null;
-  const freeTierContextTitle = isGdriveDefault
-    ? gdriveCapacity?.unlimited
-      ? tr.quota.gdriveUnlimitedContext
-      : gdriveCapacity?.isFreeTier && activeFreeTier
-        ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
-        : gdriveCapacity?.formattedTotal &&
-            activeQuotaSummary?.displayPercent !== null &&
-            activeQuotaSummary?.displayPercent !== undefined
-          ? tr.quota.gdriveStorageContext(
-              activeQuotaSummary.displayPercent,
-              gdriveCapacity.formattedTotal,
-            )
-          : tr.quota.overviewPillTitle
-    : activeFreeTier
-      ? tr.quota.r2FreeContext(activeFreeTier.usagePercent)
-      : tr.quota.overviewPillTitle;
 
   const quotaHeadline = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
@@ -189,14 +189,6 @@ export function OverviewView({
       return pct >= 10 || pct === 0 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
     }
     return formatQuotaBytes(defaultRemoteQuota?.totalUsedBytes ?? 0);
-  })();
-
-  const quotaSubtitle = (() => {
-    if (!defaultRemote) return tr.popover.quotaNoRemote;
-    if (activeQuotaSummary) {
-      return `${activeQuotaSummary.compactLabel} · ${defaultRemote.name}`;
-    }
-    return `${defaultRemote.name} · ${defaultRemote.url}`;
   })();
 
   const syncDotTone = !isRunning
@@ -344,10 +336,10 @@ export function OverviewView({
               type="button"
               className="bento-kpi-card chrome"
               onClick={onNavigateRemotes}
-              title={freeTierContextTitle}
+              title={quotaDisplay.providerBadge?.tooltip ?? quotaDisplay.subtitleTooltip}
             >
               <div className="bento-kpi-head">
-                <span className="bento-kpi-label">{tr.popover.quotaTitle}</span>
+                <span className="bento-kpi-label truncate">{tr.popover.quotaTitle}</span>
                 <QuotaDonutRing
                   percent={activeQuotaSummary?.displayPercent ?? null}
                   tone={activeQuotaSummary?.tone}
@@ -357,21 +349,31 @@ export function OverviewView({
               </div>
               <div className="bento-kpi-value tabular truncate">{quotaHeadline}</div>
               <div className="bento-kpi-foot">
-                <div className="bento-kpi-sub tabular truncate" title={quotaSubtitle}>
-                  {quotaSubtitle}
+                <div
+                  className="bento-kpi-sub tabular truncate"
+                  title={quotaDisplay.subtitleTooltip}
+                >
+                  {quotaDisplay.subtitle}
                 </div>
-                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                  {freeTierBadgeLabel && (
-                    <span className="pill tabular" title={freeTierContextTitle}>
-                      {(isGdriveFreeTier || isGdriveDefault) && <IconGoogleDrive size={11} />}
-                      <span>{freeTierBadgeLabel}</span>
+                <div className="bento-kpi-pills">
+                  {quotaDisplay.providerBadge && (
+                    <span className="pill tabular" title={quotaDisplay.providerBadge.tooltip}>
+                      {renderOverviewProviderIcon(quotaDisplay.providerBadge.icon, 11)}
+                      <span className="truncate">{quotaDisplay.providerBadge.label}</span>
                     </span>
                   )}
                   {(defaultRemote?.hasEncryptionPassphrase ||
                     defaultRemote?.encTier === "enterprise-kms") && (
-                    <span className="pill pill-green">
+                    <span
+                      className="pill pill-green"
+                      title={
+                        defaultRemote.encTier === "enterprise-kms"
+                          ? tr.remotes.encTierEnterpriseKms
+                          : tr.overview.e2eeOn
+                      }
+                    >
                       <IconLock size={10} />
-                      <span>
+                      <span className="truncate">
                         {defaultRemote.encTier === "enterprise-kms"
                           ? tr.remotes.encTierEnterpriseKms
                           : tr.overview.e2eeOn}
@@ -379,7 +381,9 @@ export function OverviewView({
                     </span>
                   )}
                   {!defaultRemote && (
-                    <span className="pill">{tr.overview.mountFirst}</span>
+                    <span className="pill">
+                      <span className="truncate">{tr.overview.mountFirst}</span>
+                    </span>
                   )}
                 </div>
               </div>
@@ -388,7 +392,7 @@ export function OverviewView({
             {/* Daemon Sync Bento Card */}
             <div className="bento-kpi-card" style={{ cursor: "default" }}>
               <div className="bento-kpi-head">
-                <span className="bento-kpi-label">{tr.popover.syncTitle}</span>
+                <span className="bento-kpi-label truncate">{tr.popover.syncTitle}</span>
                 <span className="bento-live-pill">
                   <span
                     className={`status-dot ${
@@ -410,7 +414,7 @@ export function OverviewView({
                     ? cleanDaemonError
                     : `${lastUploadText} · ${idleSeconds}s`}
                 </div>
-                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <div className="bento-kpi-pills">
                   <button
                     type="button"
                     className="btn btn-sm chrome"

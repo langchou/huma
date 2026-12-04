@@ -246,13 +246,15 @@ export interface RemoteQuotaReport {
   overWarning: boolean;
   overCap: boolean;
   unfetchedRefs: string[];
-  // Optional Huma v2 CAS/WAL storage breakdown fields
+  // Optional Huma v2 CAS/WAL & Plan C Packfile storage breakdown fields
   packsBytes?: number;
   chunksBytes?: number;
   walsBytes?: number;
   epochsBytes?: number;
   walCount?: number;
   epochCount?: number;
+  packfilesBytes?: number;
+  packfileCount?: number;
   // Optional server/disk quota cache metadata
   cachedAt?: string | null;
   fromCache?: boolean;
@@ -763,6 +765,16 @@ export interface GcRemoteResult {
   chunksDeleted: number;
   bytesReclaimed: number;
   skippedWithinGrace: number;
+}
+
+export interface LocalCoalesceResult {
+  dryRun: boolean;
+  snapshotsRemoved: number;
+  identicalSnapshotsRemoved: number;
+  outboxEventsPruned: number;
+  orphanPacksRemoved: number;
+  orphanChunksRemoved: number;
+  bytesReclaimed: number;
 }
 
 export interface SnapshotResult {

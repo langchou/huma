@@ -411,6 +411,21 @@ html.popover-mode #root {
   justify-content: space-between;
   gap: 6px;
   min-height: 24px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pop-mini-head .pop-card-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.pop-mini-head .pop-card-label > svg {
+  flex-shrink: 0;
 }
 
 .pop-mini-value {
@@ -426,6 +441,8 @@ html.popover-mode #root {
   font-size: 10.5px;
   letter-spacing: -0.01em;
   color: var(--muted);
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

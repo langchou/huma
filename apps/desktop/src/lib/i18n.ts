@@ -252,6 +252,14 @@ export const TRANSLATIONS = {
       lastWeekLegend: "上周",
       forecast: "预计",
       commitsUnit: "次提交",
+      deltaVsYesterday: (delta: string) => `较昨日 ${delta}`,
+      deltaVsLastWeek: (delta: string) => `较上周 ${delta}`,
+      deltaSameYesterday: "较昨日持平",
+      deltaSameLastWeek: "较上周持平",
+      deltaDayTooltip: (current: number, prev: number) =>
+        `今日累计 ${current} 次提交，昨日同时段 ${prev} 次`,
+      deltaWeekTooltip: (current: number, prev: number) =>
+        `本周累计 ${current} 次提交，上周同时段 ${prev} 次`,
       quotaTitle: "云端配额",
       quotaLocal: "本地",
       quotaNoRemote: "未挂载云端上游",
@@ -619,6 +627,8 @@ export const TRANSLATIONS = {
       chunksLabel: "去重分块",
       walsLabel: "WAL 日志",
       epochsLabel: "Epoch 基线",
+      packfilesLabel: "大包容器",
+      packfilesCount: (count: number) => `${count} 个`,
       compactTitle: "1. 压缩历史 WAL → 不可变 Epoch 基线",
       compactDesc:
         "将多端已落盘的 .hwal 事件段合成为新的不可变 .hepoch 基线，显著加快新设备首次拉取速度。",
@@ -695,10 +705,47 @@ export const TRANSLATIONS = {
       gitExportSkippedUnhydrated: (n: number) =>
         `已跳过 ${n} 个尚未在本地拉取的云端原生镜像（文本轮次已完整导出）。`,
       revealExportBtn: "在访达/文件管理器中打开",
+      localOptimizeTitle: "本地冗余快照整理",
+      localOptimizeDesc:
+        "合并重复的自动快照、清理冗余待上传队列与孤儿本地分块以回收空间（绝不删除任何对话轮次或检查点）。",
+      localOptimizePreviewBtn: "Dry-Run 预览",
+      localOptimizePreviewingBtn: "扫描中…",
+      localOptimizeConfirmBtn: "确认整理",
+      localOptimizeRunningBtn: "正在整理…",
+      localOptimizePreviewTitle: "预演结果（尚未修改本地存储）",
+      localOptimizeDoneTitle: "已完成本地存储整理",
+      localOptimizeNothingNote:
+        "本地存储已处于紧凑状态，暂无冗余自动快照、队列事件或孤儿缓存需要清理。",
+      localOptimizeSnapshotsStat: (total: number, identical: number) =>
+        identical > 0
+          ? `${total} 个冗余快照（含 ${identical} 个完全重复）`
+          : `${total} 个冗余快照`,
+      localOptimizeOutboxStat: (count: number) => `${count} 条冗余队列事件`,
+      localOptimizeOrphansStat: (packs: number, chunks: number, bytes: string) =>
+        `${packs + chunks} 个孤儿缓存对象 · 可释放 ${bytes}`,
+      localOptimizeOrphansDoneStat: (packs: number, chunks: number, bytes: string) =>
+        `已清理 ${packs + chunks} 个孤儿缓存对象 · 已释放 ${bytes}`,
+      localOptimizeSafetyNote:
+        "100% 无损安全：所有对话轮次、当前活跃分支、分叉记录与手动检查点均完整保留。",
+      localOptimizeToast: (snapshots: number, bytes: string) =>
+        snapshots > 0
+          ? `已完成本地存储整理：合并 ${snapshots} 个冗余快照，释放 ${bytes}`
+          : `已完成本地存储整理，释放 ${bytes}`,
     },
     quota: {
       toggleBtn: "配额与轮转",
       usageLabel: "存储用量",
+      overviewGdrivePill: "Google Drive",
+      overviewGdriveFreePill: "Drive 15 GB",
+      overviewR2Pill: "Cloudflare R2",
+      overviewR2FreePill: "R2 10 GB",
+      overviewS3Pill: "S3",
+      overviewOssPill: "OSS",
+      overviewWebdavPill: "WebDAV",
+      overviewEnterprisePill: "企业版",
+      overviewLocalPill: "本地目录",
+      overviewRclonePill: "rclone",
+      overviewGitPill: "Git",
       r2FreeBadge: "R2 免费 10 GB",
       r2FreeContext: (usedPct: number) => `R2 免费额度已用 ${usedPct.toFixed(1)}% (10 GB / 月)`,
       gdriveFreeBadge: "Google Drive 15 GB",
@@ -1122,6 +1169,14 @@ export const TRANSLATIONS = {
       lastWeekLegend: "Last week",
       forecast: "Forecast",
       commitsUnit: "commits",
+      deltaVsYesterday: (delta: string) => `${delta} vs yesterday`,
+      deltaVsLastWeek: (delta: string) => `${delta} vs last week`,
+      deltaSameYesterday: "Same as yesterday",
+      deltaSameLastWeek: "Same as last week",
+      deltaDayTooltip: (current: number, prev: number) =>
+        `Today: ${current} commits vs ${prev} by this hour yesterday`,
+      deltaWeekTooltip: (current: number, prev: number) =>
+        `This week: ${current} commits vs ${prev} at this point last week`,
       quotaTitle: "Quota",
       quotaLocal: "Local",
       quotaNoRemote: "No cloud remote",
@@ -1499,6 +1554,8 @@ export const TRANSLATIONS = {
       chunksLabel: "Chunks",
       walsLabel: "WALs",
       epochsLabel: "Epochs",
+      packfilesLabel: "Packfiles",
+      packfilesCount: (count: number) => `${count}`,
       compactTitle: "1. Compact WALs → Immutable Epoch",
       compactDesc:
         "Roll historical per-device .hwal segments into a new immutable .hepoch baseline to accelerate initial sync on new devices.",
@@ -1575,10 +1632,48 @@ export const TRANSLATIONS = {
       gitExportSkippedUnhydrated: (n: number) =>
         `Skipped ${n} unhydrated cloud native ${n === 1 ? "mirror" : "mirrors"} (all text turns exported cleanly).`,
       revealExportBtn: "Reveal Export Folder",
+      localOptimizeTitle: "Optimize Local Storage",
+      localOptimizeDesc:
+        "Coalesce redundant auto snapshots, prune phantom outbox events, and reclaim orphan local CAS space. Zero conversation turns or checkpoints are ever deleted.",
+      localOptimizePreviewBtn: "Preview Cleanup",
+      localOptimizePreviewingBtn: "Scanning…",
+      localOptimizeConfirmBtn: "Optimize Now",
+      localOptimizeRunningBtn: "Optimizing…",
+      localOptimizePreviewTitle: "Dry-run preview (no local data modified)",
+      localOptimizeDoneTitle: "Local storage optimization complete",
+      localOptimizeNothingNote:
+        "Local storage is already compact — no redundant auto snapshots, phantom outbox events, or orphan CAS objects to reclaim.",
+      localOptimizeSnapshotsStat: (total: number, identical: number) =>
+        identical > 0
+          ? `${total} redundant ${total === 1 ? "snapshot" : "snapshots"} (${identical} identical)`
+          : `${total} redundant ${total === 1 ? "snapshot" : "snapshots"}`,
+      localOptimizeOutboxStat: (count: number) =>
+        `${count} phantom outbox ${count === 1 ? "event" : "events"}`,
+      localOptimizeOrphansStat: (packs: number, chunks: number, bytes: string) =>
+        `${packs + chunks} orphan CAS ${packs + chunks === 1 ? "object" : "objects"} · ${bytes} reclaimable`,
+      localOptimizeOrphansDoneStat: (packs: number, chunks: number, bytes: string) =>
+        `Removed ${packs + chunks} orphan CAS ${packs + chunks === 1 ? "object" : "objects"} · reclaimed ${bytes}`,
+      localOptimizeSafetyNote:
+        "100% lossless: zero conversation turns, active heads, forks, or checkpoints are ever deleted.",
+      localOptimizeToast: (snapshots: number, bytes: string) =>
+        snapshots > 0
+          ? `Optimized local storage: removed ${snapshots} redundant ${snapshots === 1 ? "snapshot" : "snapshots"}, reclaimed ${bytes}`
+          : `Optimized local storage: reclaimed ${bytes}`,
     },
     quota: {
       toggleBtn: "Quota & Rotate",
       usageLabel: "Storage Usage",
+      overviewGdrivePill: "Google Drive",
+      overviewGdriveFreePill: "Drive 15 GB",
+      overviewR2Pill: "Cloudflare R2",
+      overviewR2FreePill: "R2 10 GB",
+      overviewS3Pill: "S3",
+      overviewOssPill: "OSS",
+      overviewWebdavPill: "WebDAV",
+      overviewEnterprisePill: "Enterprise",
+      overviewLocalPill: "Local",
+      overviewRclonePill: "rclone",
+      overviewGitPill: "Git",
       r2FreeBadge: "R2 Free 10 GB",
       r2FreeContext: (usedPct: number) => `R2 free tier ${usedPct.toFixed(1)}% of 10 GB/mo`,
       gdriveFreeBadge: "Google Drive 15 GB",

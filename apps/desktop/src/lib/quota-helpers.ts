@@ -1,3 +1,4 @@
+import type { TranslationBundle } from "./i18n.ts";
 import type {
   ConfiguredRemote,
   RemoteQuotaExceedAction,
@@ -330,6 +331,218 @@ export function getQuotaMeterSummary(report: RemoteQuotaReport): QuotaMeterSumma
     tone,
     compactLabel,
   };
+}
+
+export type OverviewProviderIconKind =
+  | "gdrive"
+  | "r2"
+  | "s3"
+  | "oss"
+  | "webdav"
+  | "enterprise"
+  | "local"
+  | "rclone"
+  | "git";
+
+export interface OverviewProviderBadge {
+  icon: OverviewProviderIconKind;
+  label: string;
+  tooltip: string;
+}
+
+export interface OverviewQuotaDisplay {
+  /** Clean quota subtitle (e.g. "4.5 MB / 32.99 TB") without trailing "· origin" truncation. */
+  subtitle: string;
+  /** Full hover tooltip with remote name, quota pair, and URL. */
+  subtitleTooltip: string;
+  /** Concise provider pill that never duplicates total capacity already displayed in subtitle. */
+  providerBadge: OverviewProviderBadge | null;
+}
+
+/**
+ * Resolves the editorial Overview & Tray Popover quota subtitle, tooltip, and concise provider badge.
+ * Never appends `· <remoteName>` after `compactLabel` (preventing `4.5 MB / 32.99 TB · ...` clipping)
+ * and never repeats paid/custom total capacity inside the provider pill (e.g. shows `Google Drive`
+ * instead of `Google Drive 32.99 TB`).
+ */
+export function resolveOverviewQuotaDisplay(
+  remote: Pick<ConfiguredRemote, "name" | "url" | "kind" | "providerHint" | "quota"> | null | undefined,
+  quotaReport: RemoteQuotaReport | null | undefined,
+  quotaSummary: QuotaMeterSummary | null | undefined,
+  tr: TranslationBundle,
+): OverviewQuotaDisplay {
+  if (!remote) {
+    return {
+      subtitle: tr.popover.quotaNoRemote,
+      subtitleTooltip: tr.popover.quotaNoRemote,
+      providerBadge: null,
+    };
+  }
+
+  const subtitle = quotaSummary ? quotaSummary.compactLabel : remote.name;
+  const subtitleTooltip = quotaSummary
+    ? `${remote.name} · ${quotaSummary.compactLabel}${remote.url ? ` (${remote.url})` : ""}`
+    : `${remote.name}${remote.url ? ` · ${remote.url}` : ""}`;
+
+  const gdrive = isGdriveRemote(remote);
+  const r2 = isR2Remote(remote);
+  const enterprise = isEnterpriseServerRemote(remote);
+  const activeFreeTier = quotaSummary && quotaReport?.freeTier ? quotaReport.freeTier : null;
+
+  if (gdrive) {
+    const gdriveCap = quotaSummary ? resolveGoogleDriveCapacity(quotaReport) : null;
+    const isFree = Boolean(
+      gdriveCap
+        ? gdriveCap.isFreeTier
+        : activeFreeTier?.provider === "google-drive" || remote.quota?.preset === "gdrive-free",
+    );
+    const label = isFree ? tr.quota.overviewGdriveFreePill : tr.quota.overviewGdrivePill;
+    const context = gdriveCap?.unlimited
+      ? tr.quota.gdriveUnlimitedContext
+      : isFree && activeFreeTier
+        ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
+        : gdriveCap?.formattedTotal &&
+            quotaSummary?.displayPercent !== null &&
+            quotaSummary?.displayPercent !== undefined
+          ? tr.quota.gdriveStorageContext(quotaSummary.displayPercent, gdriveCap.formattedTotal)
+          : tr.quota.overviewPillTitle;
+
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "gdrive",
+        label,
+        tooltip: `${remote.name} · ${context}`,
+      },
+    };
+  }
+
+  if (r2) {
+    const hasLargerPaidCap =
+      typeof quotaSummary?.capBytes === "number" &&
+      quotaSummary.capBytes > CLOUDFLARE_R2_FREE_STORAGE_BYTES;
+    const isFree = Boolean(
+      !hasLargerPaidCap &&
+        (activeFreeTier?.provider === "cloudflare-r2" || remote.quota?.preset === "r2-free"),
+    );
+    const label = isFree ? tr.quota.overviewR2FreePill : tr.quota.overviewR2Pill;
+    const context = activeFreeTier
+      ? tr.quota.r2FreeContext(activeFreeTier.usagePercent)
+      : tr.quota.overviewPillTitle;
+
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "r2",
+        label,
+        tooltip: `${remote.name} · ${context}`,
+      },
+    };
+  }
+
+  if (enterprise) {
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "enterprise",
+        label: tr.quota.overviewEnterprisePill,
+        tooltip: `${remote.name} · ${tr.remotes.providers["huma-server"]}`,
+      },
+    };
+  }
+
+  if (remote.providerHint === "oss" || remote.kind === "oss") {
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "oss",
+        label: tr.quota.overviewOssPill,
+        tooltip: `${remote.name} · ${tr.remotes.providers.oss}`,
+      },
+    };
+  }
+
+  if (remote.providerHint === "s3" || remote.kind === "s3") {
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "s3",
+        label: tr.quota.overviewS3Pill,
+        tooltip: `${remote.name} · ${tr.remotes.providers.s3}`,
+      },
+    };
+  }
+
+  if (remote.providerHint === "webdav" || remote.kind === "webdav") {
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "webdav",
+        label: tr.quota.overviewWebdavPill,
+        tooltip: `${remote.name} · ${tr.remotes.providers.webdav}`,
+      },
+    };
+  }
+
+  if (remote.providerHint === "local-folder" || remote.kind === "local") {
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "local",
+        label: tr.quota.overviewLocalPill,
+        tooltip: `${remote.name} · ${tr.remotes.providers["local-folder"]}`,
+      },
+    };
+  }
+
+  if (remote.providerHint === "rclone" || remote.kind === "rclone") {
+    return {
+      subtitle,
+      subtitleTooltip,
+      providerBadge: {
+        icon: "rclone",
+        label: tr.quota.overviewRclonePill,
+        tooltip: `${remote.name} · ${tr.remotes.providers.rclone}`,
+      },
+    };
+  }
+
+  return {
+    subtitle,
+    subtitleTooltip,
+    providerBadge: {
+      icon: "git",
+      label: tr.quota.overviewGitPill,
+      tooltip: `${remote.name} · ${tr.remotes.providers["git-remote"]}`,
+    },
+  };
+}
+
+/**
+ * Formats Plan C packfile storage breakdown (`v2/packfiles/*.hpak`) when present,
+ * e.g. `大包容器: 18 个 (142 MB)` or `Packfiles: 18 (142 MB)`.
+ */
+export function formatPackfileSummary(
+  report: Pick<RemoteQuotaReport, "packfileCount" | "packfilesBytes"> | null | undefined,
+  tr: TranslationBundle,
+): string | null {
+  if (!report) return null;
+  const count = typeof report.packfileCount === "number" ? report.packfileCount : null;
+  const bytes = typeof report.packfilesBytes === "number" ? report.packfilesBytes : null;
+  if ((count === null || count <= 0) && (bytes === null || bytes <= 0)) {
+    return null;
+  }
+  if (count !== null && count > 0) {
+    return `${tr.maintenance.packfilesLabel}: ${tr.maintenance.packfilesCount(count)} (${formatQuotaBytes(bytes ?? 0)})`;
+  }
+  return `${tr.maintenance.packfilesLabel}: ${formatQuotaBytes(bytes ?? 0)}`;
 }
 
 export interface QuotaEditorDraft {

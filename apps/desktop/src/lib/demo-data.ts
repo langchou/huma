@@ -135,6 +135,14 @@ export interface DemoStore {
   commitDetails: Record<string, GitCommitDetail>;
   remotes: ConfiguredRemote[];
   remoteQuotas: Record<string, RemoteQuotaReport>;
+  localCoalescePending: {
+    snapshotsRemoved: number;
+    identicalSnapshotsRemoved: number;
+    outboxEventsPruned: number;
+    orphanPacksRemoved: number;
+    orphanChunksRemoved: number;
+    bytesReclaimed: number;
+  };
   tools: ToolAvailability;
   updateState: DesktopUpdateState;
   skillInstalled: boolean;
@@ -1760,7 +1768,17 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
         epochsBytes: 18_000,
         walCount: 14,
         epochCount: 2,
+        packfilesBytes: 142_000_000,
+        packfileCount: 18,
       },
+    },
+    localCoalescePending: {
+      snapshotsRemoved: 34,
+      identicalSnapshotsRemoved: 27,
+      outboxEventsPruned: 118,
+      orphanPacksRemoved: 29,
+      orphanChunksRemoved: 42,
+      bytesReclaimed: 18_640_000,
     },
     tools: {
       git: false,

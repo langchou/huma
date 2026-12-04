@@ -1,3 +1,4 @@
+import type { TranslationBundle } from "./i18n.ts";
 import type { GitLogEntry, HarnessType, Locale } from "./types.ts";
 
 export type ActivityMode = "day" | "week";
@@ -292,4 +293,39 @@ export function filterCommitsByHarness(
     }
     return false;
   });
+}
+
+export interface ActivityDeltaDisplay {
+  label: string;
+  tooltip: string;
+}
+
+/**
+ * Formats the activity trend period-over-period delta with explicit semantic context
+ * (e.g. "较昨日 -4" / "-4 vs yesterday") instead of a cryptic bare "-4".
+ * Returns null when both current and comparison periods have 0 commits.
+ */
+export function formatActivityDelta(
+  series: Pick<ActivitySeries, "mode" | "delta" | "currentTotal" | "previousAtSamePoint">,
+  tr: TranslationBundle,
+): ActivityDeltaDisplay | null {
+  if (series.currentTotal === 0 && series.previousAtSamePoint === 0) {
+    return null;
+  }
+  const signed = series.delta > 0 ? `+${series.delta}` : `${series.delta}`;
+  const label =
+    series.delta === 0
+      ? series.mode === "day"
+        ? tr.popover.deltaSameYesterday
+        : tr.popover.deltaSameLastWeek
+      : series.mode === "day"
+        ? tr.popover.deltaVsYesterday(signed)
+        : tr.popover.deltaVsLastWeek(signed);
+
+  const tooltip =
+    series.mode === "day"
+      ? tr.popover.deltaDayTooltip(series.currentTotal, series.previousAtSamePoint)
+      : tr.popover.deltaWeekTooltip(series.currentTotal, series.previousAtSamePoint);
+
+  return { label, tooltip };
 }

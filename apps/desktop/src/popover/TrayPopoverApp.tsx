@@ -9,14 +9,22 @@ import {
   HumaBirdMark,
   IconAlert,
   IconArrowUp,
+  IconBranch,
   IconCheck,
+  IconCloudflare,
+  IconEnterpriseServer,
   IconGoogleDrive,
+  IconLocalFolderColor,
   IconMoreHorizontal,
+  IconOssCloud,
   IconPause,
   IconPlay,
   IconPower,
+  IconRclone,
+  IconS3Bucket,
   IconSettings,
   IconSync,
+  IconWebDavNas,
 } from "../components/Icons.tsx";
 import {
   buildActivitySeries,
@@ -29,9 +37,9 @@ import { formatIpcError, humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.t
 import {
   formatQuotaBytes,
   getQuotaMeterSummary,
-  isGdriveRemote,
   isQuotaSupportedRemote,
-  resolveGoogleDriveCapacity,
+  resolveOverviewQuotaDisplay,
+  type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
 import {
   hidePopover,
@@ -58,6 +66,29 @@ import type {
 import { buildUnifiedSessions } from "../views/SessionsView.tsx";
 
 const MAX_INLINE_AGENTS = 4;
+
+function renderPopoverProviderIcon(icon: OverviewProviderIconKind, size = 12) {
+  switch (icon) {
+    case "gdrive":
+      return <IconGoogleDrive size={size} />;
+    case "r2":
+      return <IconCloudflare size={size + 1} />;
+    case "s3":
+      return <IconS3Bucket size={size} />;
+    case "oss":
+      return <IconOssCloud size={size} />;
+    case "webdav":
+      return <IconWebDavNas size={size} />;
+    case "enterprise":
+      return <IconEnterpriseServer size={size} />;
+    case "local":
+      return <IconLocalFolderColor size={size} />;
+    case "rclone":
+      return <IconRclone size={size} />;
+    case "git":
+      return <IconBranch size={size} />;
+  }
+}
 
 export function TrayPopoverApp() {
   const [theme, setTheme] = useState<ThemePreference>(readInitialTheme);
@@ -436,38 +467,9 @@ export function TrayPopoverApp() {
       ? getQuotaMeterSummary(quotaReport)
       : null;
 
-  const isGdriveDefault = Boolean(defaultRemote && isGdriveRemote(defaultRemote));
-  const activeFreeTier = quotaSummary && quotaReport?.freeTier ? quotaReport.freeTier : null;
-  const gdriveCapacity =
-    isGdriveDefault && quotaSummary ? resolveGoogleDriveCapacity(quotaReport) : null;
-  const isGdriveFreeTier = Boolean(
-    activeFreeTier?.provider === "google-drive" || gdriveCapacity?.isFreeTier,
-  );
-  const quotaCardLabel = isGdriveDefault
-    ? gdriveCapacity?.unlimited
-      ? tr.quota.gdriveUnlimitedBadge
-      : gdriveCapacity?.isFreeTier
-        ? tr.quota.gdriveFreeBadge
-        : gdriveCapacity?.formattedTotal
-          ? tr.quota.gdriveStorageBadge(gdriveCapacity.formattedTotal)
-          : tr.quota.gdriveGenericBadge
-    : tr.popover.quotaTitle;
-  const quotaCardTitle = isGdriveDefault
-    ? gdriveCapacity?.unlimited
-      ? tr.quota.gdriveUnlimitedContext
-      : gdriveCapacity?.isFreeTier && activeFreeTier
-        ? tr.quota.gdriveFreeContext(activeFreeTier.usagePercent)
-        : gdriveCapacity?.formattedTotal &&
-            quotaSummary?.displayPercent !== null &&
-            quotaSummary?.displayPercent !== undefined
-          ? tr.quota.gdriveStorageContext(
-              quotaSummary.displayPercent,
-              gdriveCapacity.formattedTotal,
-            )
-          : tr.quota.gdriveGenericBadge
-    : activeFreeTier
-      ? tr.quota.r2FreeContext(activeFreeTier.usagePercent)
-      : undefined;
+  const quotaDisplay = resolveOverviewQuotaDisplay(defaultRemote, quotaReport, quotaSummary, tr);
+  const quotaCardLabel = quotaDisplay.providerBadge?.label ?? tr.popover.quotaTitle;
+  const quotaCardTitle = quotaDisplay.providerBadge?.tooltip ?? quotaDisplay.subtitleTooltip;
 
   const quotaDisplayValue = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
@@ -481,17 +483,7 @@ export function TrayPopoverApp() {
     return formatQuotaBytes(quotaReport?.totalUsedBytes ?? 0);
   })();
 
-  const quotaSubText = (() => {
-    if (!defaultRemote) return tr.popover.quotaNoRemote;
-    if (quotaSummary && quotaReport) {
-      const usedShort = formatQuotaBytes(quotaReport.totalUsedBytes);
-      const compactPair = quotaSummary.capBytes
-        ? `${usedShort} / ${formatQuotaBytes(quotaSummary.capBytes)}`
-        : usedShort;
-      return `${compactPair} · ${defaultRemote.name}`;
-    }
-    return defaultRemote.name;
-  })();
+  const quotaSubText = quotaDisplay.subtitle;
 
   // Daemon sync card derivation
   const isRunning = Boolean(daemon?.running);
@@ -833,16 +825,9 @@ export function TrayPopoverApp() {
                 onClick={() => void openMainWindow("remotes")}
               >
                 <div className="pop-mini-head">
-                  <span
-                    className="pop-card-label"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      minWidth: 0,
-                    }}
-                  >
-                    {(isGdriveFreeTier || isGdriveDefault) && <IconGoogleDrive size={12} />}
+                  <span className="pop-card-label">
+                    {quotaDisplay.providerBadge &&
+                      renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 12)}
                     <span className="truncate">{quotaCardLabel}</span>
                   </span>
                   <QuotaDonutRing
@@ -853,7 +838,7 @@ export function TrayPopoverApp() {
                   />
                 </div>
                 <div className="pop-mini-value tabular truncate">{quotaDisplayValue}</div>
-                <div className="pop-mini-sub tabular" title={quotaSubText}>
+                <div className="pop-mini-sub tabular" title={quotaDisplay.subtitleTooltip}>
                   {quotaSubText}
                 </div>
               </button>

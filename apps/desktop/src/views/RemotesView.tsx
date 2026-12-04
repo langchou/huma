@@ -2089,11 +2089,17 @@ export function RemotesView({
                       ? tr.remotes.e2eeBadge
                       : null;
               const hydrationMode = r.hydrationMode ?? "on-demand";
-              const hasV2Breakdown =
+              const hasPackfiles = Boolean(
                 report &&
-                (report.packsBytes !== undefined ||
-                  report.chunksBytes !== undefined ||
-                  report.walsBytes !== undefined);
+                  ((report.packfileCount ?? 0) > 0 || (report.packfilesBytes ?? 0) > 0),
+              );
+              const hasV2Breakdown = Boolean(
+                report &&
+                  (hasPackfiles ||
+                    report.packsBytes !== undefined ||
+                    report.chunksBytes !== undefined ||
+                    report.walsBytes !== undefined),
+              );
 
               const isSyncingThis =
                 syncingRemoteName === r.name ||
@@ -2488,35 +2494,71 @@ export function RemotesView({
                           <div className="quota-breakdown tabular">
                             {hasV2Breakdown ? (
                               <>
-                                <span>
-                                  {tr.maintenance.packsLabel}:{" "}
-                                  <strong className="mono">
-                                    {formatQuotaBytes(report.packsBytes ?? 0)}
-                                  </strong>
-                                </span>
-                                <span className="quota-sep" aria-hidden="true">
-                                  ·
-                                </span>
-                                <span>
-                                  {tr.maintenance.chunksLabel}:{" "}
-                                  <strong className="mono">
-                                    {formatQuotaBytes(report.chunksBytes ?? 0)}
-                                  </strong>
-                                </span>
-                                <span className="quota-sep" aria-hidden="true">
-                                  ·
-                                </span>
-                                <span>
-                                  {tr.maintenance.walsLabel}:{" "}
-                                  <strong className="mono">
-                                    {formatQuotaBytes(report.walsBytes ?? 0)}
-                                  </strong>{" "}
-                                  {report.walCount !== undefined && (
-                                    <span style={{ color: "var(--muted)" }}>
-                                      ({report.walCount})
+                                {hasPackfiles && (
+                                  <span>
+                                    {tr.maintenance.packfilesLabel}:{" "}
+                                    {report.packfileCount !== undefined && report.packfileCount > 0 ? (
+                                      <>
+                                        <strong className="mono">
+                                          {tr.maintenance.packfilesCount(report.packfileCount)}
+                                        </strong>{" "}
+                                        <span style={{ color: "var(--muted)" }}>
+                                          ({formatQuotaBytes(report.packfilesBytes ?? 0)})
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <strong className="mono">
+                                        {formatQuotaBytes(report.packfilesBytes ?? 0)}
+                                      </strong>
+                                    )}
+                                  </span>
+                                )}
+                                {(!hasPackfiles || (report.packsBytes ?? 0) > 0) && (
+                                  <>
+                                    {hasPackfiles && (
+                                      <span className="quota-sep" aria-hidden="true">
+                                        ·
+                                      </span>
+                                    )}
+                                    <span>
+                                      {tr.maintenance.packsLabel}:{" "}
+                                      <strong className="mono">
+                                        {formatQuotaBytes(report.packsBytes ?? 0)}
+                                      </strong>
                                     </span>
-                                  )}
-                                </span>
+                                  </>
+                                )}
+                                {(!hasPackfiles || (report.chunksBytes ?? 0) > 0) && (
+                                  <>
+                                    <span className="quota-sep" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span>
+                                      {tr.maintenance.chunksLabel}:{" "}
+                                      <strong className="mono">
+                                        {formatQuotaBytes(report.chunksBytes ?? 0)}
+                                      </strong>
+                                    </span>
+                                  </>
+                                )}
+                                {(report.walsBytes !== undefined || report.walCount !== undefined) && (
+                                  <>
+                                    <span className="quota-sep" aria-hidden="true">
+                                      ·
+                                    </span>
+                                    <span>
+                                      {tr.maintenance.walsLabel}:{" "}
+                                      <strong className="mono">
+                                        {formatQuotaBytes(report.walsBytes ?? 0)}
+                                      </strong>{" "}
+                                      {report.walCount !== undefined && (
+                                        <span style={{ color: "var(--muted)" }}>
+                                          ({report.walCount})
+                                        </span>
+                                      )}
+                                    </span>
+                                  </>
+                                )}
                                 {report.epochCount !== undefined && (
                                   <>
                                     <span className="quota-sep" aria-hidden="true">

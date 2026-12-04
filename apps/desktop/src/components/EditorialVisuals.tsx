@@ -1,5 +1,5 @@
 import { useId } from "react";
-import type { ActivitySeries } from "../lib/activity.ts";
+import { formatActivityDelta, type ActivitySeries } from "../lib/activity.ts";
 import type { TranslationBundle } from "../lib/i18n.ts";
 
 // ============================================================================
@@ -267,7 +267,7 @@ export function ActivityTrendChart({
   const curLabelY = Math.max(13, lastCur.y - 10);
   const forecastLabelY = Math.max(13, forecastY - 10);
 
-  const deltaSign = series.delta > 0 ? `+${series.delta}` : `${series.delta}`;
+  const activityDelta = formatActivityDelta(series, tr);
   const currentLegend =
     series.mode === "day" ? tr.popover.today : tr.popover.thisWeekLegend;
   const prevLegend =
@@ -420,7 +420,11 @@ export function ActivityTrendChart({
             <span>{tr.popover.forecast}</span>
           </span>
         </div>
-        <span className="activity-legend-delta">{deltaSign}</span>
+        {activityDelta && (
+          <span className="activity-legend-delta" title={activityDelta.tooltip}>
+            {activityDelta.label}
+          </span>
+        )}
       </div>
     </div>
   );

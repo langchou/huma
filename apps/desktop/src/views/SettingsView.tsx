@@ -10,6 +10,7 @@ import {
   IconFolder,
   IconLock,
   IconShieldCheck,
+  IconSliders,
   IconSync,
   IconX,
 } from "../components/Icons.tsx";
@@ -27,6 +28,7 @@ import {
 } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
 import { summarizeDirectoryAudit } from "../lib/permissions-helper.ts";
+import { formatQuotaBytes } from "../lib/quota-helpers.ts";
 import type {
   AppBootstrap,
   AutostartStatus,
@@ -38,6 +40,7 @@ import type {
   HarnessType,
   HumaConfig,
   LanguagePreference,
+  LocalCoalesceResult,
   PermissionPane,
   PermissionsStatusReport,
   ResourceProfile,
@@ -123,6 +126,8 @@ export function SettingsView({
   const [showNotFoundDirs, setShowNotFoundDirs] = useState(false);
   const [exportingGit, setExportingGit] = useState(false);
   const [gitExportResult, setGitExportResult] = useState<ExportGitLayoutResult | null>(null);
+  const [localCoalesceBusy, setLocalCoalesceBusy] = useState<"preview" | "apply" | null>(null);
+  const [localCoalesceResult, setLocalCoalesceResult] = useState<LocalCoalesceResult | null>(null);
 
   // Uninstall confirmation modal state
   const [uninstallOpen, setUninstallOpen] = useState(false);
@@ -247,6 +252,32 @@ export function SettingsView({
     }
   };
 
+  const handleCompactLocalStorage = async (dryRun: boolean) => {
+    if (localCoalesceBusy) return;
+    setLocalCoalesceBusy(dryRun ? "preview" : "apply");
+    try {
+      const res = await humaApi.compactLocalStorage({
+        dryRun,
+        keepRecentHours: 24,
+        pruneOrphanCas: true,
+      });
+      setLocalCoalesceResult(res);
+      if (!dryRun) {
+        onNotify(
+          tr.migration.localOptimizeToast(
+            res.snapshotsRemoved,
+            formatQuotaBytes(res.bytesReclaimed),
+          ),
+          "success",
+        );
+      }
+    } catch (err) {
+      onNotify(formatIpcError(err), "error");
+    } finally {
+      setLocalCoalesceBusy(null);
+    }
+  };
+
   const saveGeneralIdentity = () => {
     const patch: ConfigPatch = {};
     if (deviceName.trim() && deviceName.trim() !== config?.deviceName) {
@@ -304,6 +335,17 @@ export function SettingsView({
   const updatePhase = updateState?.phase ?? "idle";
   const checkIntervalHours = config?.update?.checkIntervalHours ?? 6;
   const resourceProfile: ResourceProfile = config?.resourceProfile ?? "balanced";
+  const localCoalesceHasReclaimable = Boolean(
+    localCoalesceResult &&
+      (localCoalesceResult.snapshotsRemoved > 0 ||
+        localCoalesceResult.outboxEventsPruned > 0 ||
+        localCoalesceResult.orphanPacksRemoved > 0 ||
+        localCoalesceResult.orphanChunksRemoved > 0 ||
+        localCoalesceResult.bytesReclaimed > 0),
+  );
+  const canConfirmLocalCoalesce = Boolean(
+    localCoalesceResult?.dryRun && localCoalesceHasReclaimable,
+  );
 
   return (
     <div className="page-scroll">
@@ -599,6 +641,146 @@ export function SettingsView({
                           <span>{tr.migration.revealExportBtn}</span>
                         </button>
                       </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Plan C (v2.1.0): Lossless Local Snapshot Coalescing & Orphan CAS Cleanup */}
+              <div
+                className="list-row"
+                style={{
+                  flexDirection: "column",
+                  alignItems: "stretch",
+                  gap: 10,
+                  padding: "12px 16px",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ flex: 1, minWidth: 240 }}>
+                    <div style={{ fontWeight: 540 }}>{tr.migration.localOptimizeTitle}</div>
+                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
+                      {tr.migration.localOptimizeDesc}
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 8,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm chrome"
+                      disabled={localCoalesceBusy !== null}
+                      onClick={() => void handleCompactLocalStorage(true)}
+                    >
+                      <IconSliders size={12} />
+                      <span>
+                        {localCoalesceBusy === "preview"
+                          ? tr.migration.localOptimizePreviewingBtn
+                          : tr.migration.localOptimizePreviewBtn}
+                      </span>
+                    </button>
+                    {canConfirmLocalCoalesce && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary chrome"
+                        disabled={localCoalesceBusy !== null}
+                        onClick={() => void handleCompactLocalStorage(false)}
+                      >
+                        <IconCheck size={12} />
+                        <span>
+                          {localCoalesceBusy === "apply"
+                            ? tr.migration.localOptimizeRunningBtn
+                            : tr.migration.localOptimizeConfirmBtn}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {localCoalesceResult && (
+                  <div
+                    className={`notice-box ${
+                      localCoalesceResult.dryRun && localCoalesceHasReclaimable
+                        ? "quota-preview-box"
+                        : "notice-green"
+                    }`}
+                  >
+                    {localCoalesceResult.dryRun && localCoalesceHasReclaimable ? (
+                      <IconSliders size={14} />
+                    ) : (
+                      <IconCheck size={14} />
+                    )}
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      {!localCoalesceHasReclaimable ? (
+                        <div style={{ fontWeight: 540 }}>
+                          {tr.migration.localOptimizeNothingNote}
+                        </div>
+                      ) : (
+                        <>
+                          <div style={{ fontWeight: 580 }}>
+                            {localCoalesceResult.dryRun
+                              ? tr.migration.localOptimizePreviewTitle
+                              : tr.migration.localOptimizeDoneTitle}
+                          </div>
+                          <div className="quota-breakdown tabular">
+                            <span>
+                              {tr.migration.localOptimizeSnapshotsStat(
+                                localCoalesceResult.snapshotsRemoved,
+                                localCoalesceResult.identicalSnapshotsRemoved,
+                              )}
+                            </span>
+                            <span className="quota-sep" aria-hidden="true">
+                              ·
+                            </span>
+                            <span>
+                              {tr.migration.localOptimizeOutboxStat(
+                                localCoalesceResult.outboxEventsPruned,
+                              )}
+                            </span>
+                            <span className="quota-sep" aria-hidden="true">
+                              ·
+                            </span>
+                            <span>
+                              {localCoalesceResult.dryRun
+                                ? tr.migration.localOptimizeOrphansStat(
+                                    localCoalesceResult.orphanPacksRemoved,
+                                    localCoalesceResult.orphanChunksRemoved,
+                                    formatQuotaBytes(localCoalesceResult.bytesReclaimed),
+                                  )
+                                : tr.migration.localOptimizeOrphansDoneStat(
+                                    localCoalesceResult.orphanPacksRemoved,
+                                    localCoalesceResult.orphanChunksRemoved,
+                                    formatQuotaBytes(localCoalesceResult.bytesReclaimed),
+                                  )}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                            {tr.migration.localOptimizeSafetyNote}
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
                 )}

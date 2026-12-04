@@ -49,6 +49,7 @@ import type {
   IpcError,
   LanguagePreference,
   ListSessionsResult,
+  LocalCoalesceResult,
   Locale,
   MountCloudflareResult,
   MountGoogleDriveOauthInput,
@@ -884,6 +885,60 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         bytesReclaimed,
         skippedWithinGrace,
       } satisfies GcRemoteResult as T;
+    }
+
+    case "compact_local_storage": {
+      const dryRun = Boolean(args.dryRun);
+      const keepRecentHours =
+        typeof args.keepRecentHours === "number" &&
+        Number.isFinite(args.keepRecentHours) &&
+        args.keepRecentHours >= 0
+          ? args.keepRecentHours
+          : 24;
+      const pruneOrphanCas = args.pruneOrphanCas !== false;
+      const pending = s.localCoalescePending;
+
+      const identicalSnapshotsRemoved = pending.identicalSnapshotsRemoved;
+      const extraLinear = Math.max(0, pending.snapshotsRemoved - identicalSnapshotsRemoved);
+      const linearRemoved =
+        keepRecentHours > 72 ? Math.floor(extraLinear / 2) : extraLinear;
+      const snapshotsRemoved = identicalSnapshotsRemoved + linearRemoved;
+      const outboxEventsPruned = snapshotsRemoved > 0 ? pending.outboxEventsPruned : 0;
+      const orphanPacksRemoved = pruneOrphanCas ? pending.orphanPacksRemoved : 0;
+      const orphanChunksRemoved = pruneOrphanCas ? pending.orphanChunksRemoved : 0;
+      const bytesReclaimed =
+        snapshotsRemoved === 0 && orphanPacksRemoved === 0 && orphanChunksRemoved === 0
+          ? 0
+          : pruneOrphanCas
+            ? pending.bytesReclaimed
+            : Math.round(pending.bytesReclaimed * 0.08);
+
+      if (!dryRun) {
+        pending.identicalSnapshotsRemoved = 0;
+        pending.snapshotsRemoved = Math.max(0, pending.snapshotsRemoved - snapshotsRemoved);
+        pending.outboxEventsPruned = Math.max(0, pending.outboxEventsPruned - outboxEventsPruned);
+        if (pruneOrphanCas) {
+          pending.orphanPacksRemoved = 0;
+          pending.orphanChunksRemoved = 0;
+          pending.bytesReclaimed = 0;
+        } else {
+          pending.bytesReclaimed = Math.max(0, pending.bytesReclaimed - bytesReclaimed);
+        }
+        const nowIso = new Date().toISOString();
+        s.daemonLogs.push(
+          `${nowIso.slice(0, 19)}Z [compact-local] coalesced ${snapshotsRemoved} snapshots (${identicalSnapshotsRemoved} identical), pruned ${outboxEventsPruned} outbox events, reclaimed ${bytesReclaimed} B`,
+        );
+      }
+
+      return {
+        dryRun,
+        snapshotsRemoved,
+        identicalSnapshotsRemoved,
+        outboxEventsPruned,
+        orphanPacksRemoved,
+        orphanChunksRemoved,
+        bytesReclaimed,
+      } satisfies LocalCoalesceResult as T;
     }
 
     case "snapshot_now": {
@@ -2460,6 +2515,11 @@ export const humaApi = {
     sessionId?: string;
     includeArchived?: boolean;
   }) => invokeCommand<ExportGitLayoutResult>("export_git_layout", args),
+  compactLocalStorage: (options?: {
+    dryRun?: boolean;
+    keepRecentHours?: number;
+    pruneOrphanCas?: boolean;
+  }) => invokeCommand<LocalCoalesceResult>("compact_local_storage", options),
 
   // 3.6 Updates & System Utilities
   updateGetState: () => invokeCommand<DesktopUpdateState>("update_get_state"),
