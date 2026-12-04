@@ -14,21 +14,21 @@ use crate::tray::{
     emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
 };
 use crate::types::{
-    AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse, CompactRemoteResult,
-    CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote, DaemonControlResponse,
-    DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse,
-    DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse, DlpAuditEventItem,
-    ExportGitLayoutResult, GcRemoteResult, GitCommitDetailResponse, GitLogResponse,
-    GitOperationStatusEvent, GitRefsResponse, HydrateHeadResult, InitHumaResponse,
-    ListRemotesResponse, ListSessionsResponse, MountCloudflareOauthResponse,
+    ActivityHeatmapReport, AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
+    CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote,
+    DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse,
+    DaemonSyncNowResponse, DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse,
+    DlpAuditEventItem, ExportGitLayoutResult, GcRemoteResult, GitCommitDetailResponse,
+    GitLogResponse, GitOperationStatusEvent, GitRefsResponse, HydrateHeadResult, InitHumaResponse,
+    ListRemotesResponse, ListSessionsResponse, LocalCoalesceResult, MountCloudflareOauthResponse,
     MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse, NavigateEvent, OkResponse,
     OpenPermissionSettingsResponse, PermissionPane, PermissionsStatusReport,
     PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotateResult,
     RemoveRemoteResponse, ResetOnboardingResponse, SearchSessionsResult, SessionDetailResponse,
-    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetupAntigravityResponse,
-    StatusResponse, SynthesizeHeadsResult, ToolAvailabilityResponse, UninstallExecuteResponse,
-    UninstallOptions, UninstallPreviewResponse, UpdateLaunchResponse, V1MigrationReport,
-    V1MigrationStatus, VerifyRemoteResponse,
+    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetPopoverPinnedResult,
+    SetupAntigravityResponse, StatusResponse, SynthesizeHeadsResult, ToolAvailabilityResponse,
+    UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse, UpdateLaunchResponse,
+    V1MigrationReport, V1MigrationStatus, VerifyRemoteResponse,
 };
 use crate::uninstall;
 use crate::AppState;
@@ -1244,6 +1244,37 @@ pub async fn hide_popover(app: AppHandle) -> IpcResult<()> {
     Ok(())
 }
 
+/// Pure state helper updating the popover pin flag and returning the persisted state.
+pub fn apply_popover_pinned(
+    flag: &std::sync::atomic::AtomicBool,
+    pinned: bool,
+) -> SetPopoverPinnedResult {
+    flag.store(pinned, Ordering::SeqCst);
+    SetPopoverPinnedResult {
+        pinned: flag.load(Ordering::SeqCst),
+    }
+}
+
+#[tauri::command]
+pub async fn set_popover_pinned(
+    state: State<'_, AppState>,
+    pinned: bool,
+) -> IpcResult<SetPopoverPinnedResult> {
+    Ok(apply_popover_pinned(&state.popover_pinned, pinned))
+}
+
+#[tauri::command]
+pub async fn get_activity_heatmap(
+    state: State<'_, AppState>,
+    harness: Option<String>,
+    days: Option<u32>,
+) -> IpcResult<ActivityHeatmapReport> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.get_activity_heatmap(harness.as_deref(), days))
+        .await
+        .map_err(|e| IpcError::internal(format!("get_activity_heatmap task failed: {e}")))?
+}
+
 #[tauri::command]
 pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> IpcResult<()> {
     state.explicit_quit.store(true, Ordering::SeqCst);
@@ -1614,6 +1645,44 @@ pub async fn gc_remote(
         prune_orphan_chunks.unwrap_or(true),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn compact_local_storage(
+    state: State<'_, AppState>,
+    dry_run: Option<bool>,
+    keep_recent_hours: Option<u64>,
+    prune_orphan_cas: Option<bool>,
+) -> IpcResult<LocalCoalesceResult> {
+    let engine = state.engine.clone();
+    let sync_log_path = state.paths.v2_sync_log_path.clone();
+    let dry = dry_run.unwrap_or(false);
+    let keep_hours = keep_recent_hours.unwrap_or(huma_core::DEFAULT_KEEP_RECENT_HOURS);
+    let prune = prune_orphan_cas.unwrap_or(true);
+    let res = tokio::task::spawn_blocking(move || {
+        engine.compact_local_storage(dry, keep_hours, prune)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("compact_local_storage task failed: {e}")))??;
+
+    if !res.dry_run
+        && (res.snapshots_removed > 0 || res.outbox_events_pruned > 0 || res.bytes_reclaimed > 0)
+    {
+        crate::sync_service::append_sync_log(
+            &sync_log_path,
+            &format!(
+                "[local-coalesce] snapshots_removed={} (identical={}), outbox_pruned={}, orphan_packs={}, orphan_chunks={}, bytes_reclaimed={}",
+                res.snapshots_removed,
+                res.identical_snapshots_removed,
+                res.outbox_events_pruned,
+                res.orphan_packs_removed,
+                res.orphan_chunks_removed,
+                res.bytes_reclaimed,
+            ),
+        );
+    }
+
+    Ok(res)
 }
 
 /// Helper kept for unit tests validating `StatusResponse` shape from JSON values.

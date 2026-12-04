@@ -2,6 +2,50 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.0] - 2026-12-04
+
+<!-- lang:en -->
+### Plan C Semantic Content & Packfile Storage Engine
+
+- **`HPAK1` Append-Only Packfile Containers (100–200× Fewer Cloud Files)**: Replaced thousands of loose per-snapshot `.hpack` / `.hchk` cloud objects with dual-class `HPAK1` append-only packfiles — 4–8 MiB solid Zstd `Text` packs for session metadata, turns, and disaggregated text blobs plus 16–32 MiB byte-range-addressable `Mirror` packs for native binary mirrors (supporting whole-container and per-chunk `HUMAENC2` encryption) — reducing typical cloud upload file counts by 100–200× and accelerating Google Drive / `rclone` / S3 / R2 / OSS / WebDAV sync dramatically.
+- **HTTP `Range` Lazy Hydration Across All 6 Storage Backends**: Implemented true zero-full-download byte-range reads (`ObjectStore::get_range`) across S3, Cloudflare R2, OSS, WebDAV, Google Drive REST API v3, `rclone` (`rclone cat --offset --count`), and local folders so on-demand hydration fetches only exact requested `Mirror` chunks without downloading entire packfiles, while automatically preserving seamless backward compatibility with legacy `v2.0.x` loose objects.
+- **Semantic Turn Content Blob Disaggregation (`>= 4 KiB`) & Global Deduplication**: Automatically extracts large conversation turn payloads (`>= 4 KiB`, such as embedded tool outputs, stack traces, and file dumps) into globally deduplicated content-addressed `TurnBlob` chunks (`<<HUMA_BLOB:...>>` wire tokens) while keeping full rehydrated text locally in SQLite and FTS5 for instant search.
+- **LSM L0 → L1 Packfile Compaction, 7-Day GC & Packfile Quota Breakdown**: Extended explicit remote **Compact** to merge small L0 `Text` packfiles into consolidated L1 packfiles (`v2/packfiles/l1/`) and extended 7-day grace-period **GC** to reclaim unreferenced packfiles safely, surfaced alongside live `packfilesBytes` / `packfileCount` metrics in remote storage quota reports.
+- **Zero-Noop Ingest Fix, One-Click Local Storage Optimization & First-Boot Auto-Heal**: Fixed unchanged session polling to short-circuit before creating `.hpack` / `snapshots` / `outbox_events` rows (permanently eliminating phantom repeated Auto snapshots), added lossless **Optimize Local Storage** (`compact_local_storage`) with Dry-Run Preview in `Settings › General` (zero conversation turns or checkpoints ever removed), and added a safe one-time first-boot auto-heal (`~/.huma/v2/.coalesced-v210`) that automatically cleans existing `v2.0.x` databases before their first `HPAK1` cloud push.
+
+### Notch-Style Menubar Popover Redesign
+
+- **Seamless Concave-Flared Menu Bar Docking & Pin Toggle**: Redesigned the macOS Menu Bar Popover (`448 × 596`, transparent glass) with precision concave top shoulder curves docked flush (`gap = 0`) against the bottom edge of the macOS menu bar, plus an interactive **Pin** button (`set_popover_pinned`) that keeps the popover open across focus changes while tray-click and collapse controls continue to dismiss it cleanly.
+- **Per-Agent Filter Pills, Frosted Status Cards, 24-Day Bar Chart & 6-Month Activity Heatmap**: Added live per-agent filter pills, a dual-column hero sync coverage & frosted cloud remote status card, a 24-day monochrome vertical activity histogram, and an interactive 7 × 26 rounded-square activity heatmap (`Daily / Weekly / Cumulative`) powered by sub-10ms live SQLite aggregation (`get_activity_heatmap`).
+
+### Overview & Quota Polish
+
+- **Overflow-Safe Overview & Popover Cloud Quota Cards**: Rebalanced the Overview hero bento grid and enforced truncation guards on quota subtitles and concise provider pills so multi-terabyte Google Drive (`32.99 TB`) and R2 capacities never clip or wrap awkwardly.
+- **Semantic Contextual Activity Delta Captions**: Replaced bare numeric activity deltas with clear localized comparison captions (`-4 vs yesterday`, `+2 vs last week`, `Same as yesterday`) and exact comparison tooltips.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### Plan C 语义内容分块与 Packfile 大包存储引擎
+
+- **`HPAK1` 追加写 Packfile 大包容器（云端文件数骤降 100–200×）**：以双类型 `HPAK1` 追加写大包容器取代成千上万个零散 `.hpack` / `.hchk` 云端对象——4–8 MiB 整包 Zstd 固实压缩的 `Text` 大包用于会话元数据、轮次与拆离文本块，16–32 MiB 支持字节范围寻址的 `Mirror` 大包用于原生二进制镜像（完整支持整包与逐块 `HUMAENC2` 端到端加密）——将云端上传文件数量压缩 100–200 倍，大幅提升 Google Drive、`rclone`、S3、Cloudflare R2、OSS 与 WebDAV 同步速度。
+- **全 6 大存储后端 HTTP `Range` 字节范围按需懒加载**：在 S3、Cloudflare R2、OSS、WebDAV、Google Drive REST API v3、`rclone`（`rclone cat --offset --count`）及本地目录存储全面实现真字节范围读取（`ObjectStore::get_range`），按需懒加载仅精准拉取所需 `Mirror` 块区间而无需下载整份大包，同时 100% 向后兼容 `v2.0.x` 旧版零散对象。
+- **语义级 Turn 长正文自动拆离（`>= 4 KiB`）与全局去重**：自动将单轮超过 `4 KiB` 的大段工具输出、日志堆栈与代码转储拆离为全局内容寻址去重的 `TurnBlob` 块（传输层使用 `<<HUMA_BLOB:...>>` 令牌），本地 SQLite 与 FTS5 仍完整保留还原正文以维持毫秒级全文检索。
+- **LSM L0 → L1 大包压缩、7 天宽限期 GC 与大包配额明细**：远端 **压缩（Compact）** 支持将多个小型 L0 `Text` 大包合并为紧致 L1 大包（`v2/packfiles/l1/`），7 天宽限期 **垃圾回收（GC）** 自动安全回收无引用旧大包；云端存储配额面板同步展示大包容器数量与体积（`packfileCount` / `packfilesBytes`）。
+- **零空转摄取修复、一键本地冗余快照整理与首次启动无损自愈**：修复会话内容无变更时仍重复生成空 `Auto` 快照与出站事件的问题；在「设置 › 常规」新增支持预览的 **本地冗余快照整理**（`compact_local_storage`，严格保证零对话轮次与零检查点丢失）；并在升级至 `v2.1.0` 首次启动时执行一次性安全自愈（由 `~/.huma/v2/.coalesced-v210` 标记保护），在首次 `HPAK1` 大包上传前自动清理旧版冗余快照与过期出站事件。
+
+### 灵动岛风格菜单栏下拉浮窗重塑
+
+- **贴合菜单栏的凹角双耳无缝停靠与固定（Pin）开关**：重构 macOS 菜单栏下拉浮窗（`448 × 596`，通透磨砂玻璃质感），采用零缝隙（`gap = 0`）顶部凹角双耳曲线直接与 macOS 菜单栏底边无缝融合；新增 **固定（Pin）** 开关（`set_popover_pinned`），开启后失焦不会自动收起，再次点击托盘图标或收起按钮仍可随时关闭。
+- **按 Agent 切换胶囊、磨砂状态双栏、24 天柱状图与 6 个月活跃热力图**：新增按 AI 工具即时筛选胶囊、同步覆盖率与云端远端磨砂状态双栏卡片、24 天单色竖向活跃柱状图，以及由亚 10ms 实时 SQLite 聚合驱动（`get_activity_heatmap`）的 7 × 26 圆角方块活跃热力图（支持 **每天 / 每周 / 累计** 三态切换）。
+
+### 概览与云端配额体验打磨
+
+- **零截断的概览与浮窗云端配额卡片**：重新平衡概览页顶部便当网格比例并加固副标题与精炼服务商胶囊的溢出保护，彻底解决 Google Drive `32.99 TB` 等超大容量显示截断与换行挤压问题。
+- **语义化活跃度环比文案**：为趋势图图例补充清晰直观的本地化对比说明（`较昨日 -4`、`较上周 +2`、`较昨日持平`）与完整周期对比悬浮提示。
+<!-- /lang:zh-CN -->
+
 ## [v2.0.1] - 2026-12-04
 
 <!-- lang:en -->

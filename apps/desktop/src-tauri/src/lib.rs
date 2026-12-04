@@ -21,7 +21,8 @@ use crate::paths::HumaPaths;
 use crate::permissions::should_auto_start_daemon;
 use crate::sync_service::SyncService;
 use crate::tray::{
-    monotonic_now_ms, refresh_tray_menu, setup_tray, show_main_window, POPOVER_WINDOW_LABEL,
+    monotonic_now_ms, refresh_tray_menu, setup_tray, should_hide_popover_on_blur,
+    show_main_window, POPOVER_WINDOW_LABEL,
 };
 use crate::types::UpdatePhase;
 use crate::updater::{
@@ -73,6 +74,7 @@ pub struct AppState {
     pub explicit_quit: Arc<AtomicBool>,
     pub close_to_tray: Arc<AtomicBool>,
     pub popover_last_blur_ms: Arc<AtomicU64>,
+    pub popover_pinned: Arc<AtomicBool>,
 }
 
 fn spawn_update_scheduler(app: tauri::AppHandle) {
@@ -169,6 +171,7 @@ pub fn run() {
     let explicit_quit = Arc::new(AtomicBool::new(false));
     let close_to_tray = Arc::new(AtomicBool::new(prefs.close_to_tray));
     let popover_last_blur_ms = Arc::new(AtomicU64::new(0));
+    let popover_pinned = Arc::new(AtomicBool::new(false));
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -213,12 +216,13 @@ pub fn run() {
             app.manage(AppState {
                 paths: paths.clone(),
                 resource_dir: resource_dir.clone(),
-                engine,
+                engine: Arc::clone(&engine),
                 sync_service: Arc::clone(&sync_service),
                 updater,
                 explicit_quit: explicit_quit.clone(),
                 close_to_tray: close_to_tray.clone(),
                 popover_last_blur_ms: popover_last_blur_ms.clone(),
+                popover_pinned: popover_pinned.clone(),
             });
 
             // 2. Setup adaptive system tray icon & menu
@@ -226,13 +230,36 @@ pub fn run() {
                 eprintln!("warning: failed to initialize system tray: {err}");
             }
 
-            // 3. Auto-start in-process Tokio SyncService on app launch ONLY after onboarding is completed,
-            //    Huma v2 is initialized, and the user has not explicitly stopped it.
+            // 3. One-time safe v2.1.0 boot auto-heal (strips duplicate phantom Auto snapshots &
+            //    stale outbox events guarded by ~/.huma/v2/.coalesced-v210), then auto-start the
+            //    in-process Tokio SyncService after onboarding is completed and Huma v2 is initialized.
             let app_for_sync = app.handle().clone();
             let paths_for_sync = paths.clone();
             let prefs_for_sync = prefs.clone();
+            let engine_for_boot = Arc::clone(&engine);
             let svc_for_boot = Arc::clone(&sync_service);
             tauri::async_runtime::spawn(async move {
+                let engine_for_heal = Arc::clone(&engine_for_boot);
+                match tokio::task::spawn_blocking(move || {
+                    engine_for_heal.run_v210_boot_auto_heal_if_needed()
+                })
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        crate::sync_service::append_sync_log(
+                            &paths_for_sync.v2_sync_log_path,
+                            &format!(
+                                "[auto-heal v2.1.0] warning: local coalescing failed: {}",
+                                err.message
+                            ),
+                        );
+                    }
+                    Err(join_err) => {
+                        eprintln!("warning: v2.1.0 boot auto-heal task failed: {join_err}");
+                    }
+                }
+
                 if should_auto_start_daemon(&prefs_for_sync, paths_for_sync.is_initialized()) {
                     let _ = svc_for_boot.start(None, None, None, None).await;
                     let updated = svc_for_boot.status().await;
@@ -250,8 +277,11 @@ pub fn run() {
             if window.label() == POPOVER_WINDOW_LABEL {
                 match event {
                     WindowEvent::Focused(false) => {
-                        if window.is_visible().unwrap_or(true) {
-                            let state = window.app_handle().state::<AppState>();
+                        let state = window.app_handle().state::<AppState>();
+                        if should_hide_popover_on_blur(
+                            window.is_visible().unwrap_or(true),
+                            state.popover_pinned.load(Ordering::SeqCst),
+                        ) {
                             state
                                 .popover_last_blur_ms
                                 .store(monotonic_now_ms(), Ordering::SeqCst);
@@ -380,6 +410,8 @@ pub fn run() {
             // Popover & Window Handoff
             commands::open_main_window,
             commands::hide_popover,
+            commands::set_popover_pinned,
+            commands::get_activity_heatmap,
             commands::quit_app,
             // Permissions & Onboarding
             commands::get_permissions_status,
@@ -399,6 +431,7 @@ pub fn run() {
             commands::export_git_layout,
             commands::compact_remote,
             commands::gc_remote,
+            commands::compact_local_storage,
         ]);
 
     let app = builder
