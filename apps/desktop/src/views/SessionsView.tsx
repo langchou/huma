@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
@@ -26,6 +26,7 @@ import {
   type TranslationBundle,
 } from "../lib/i18n.ts";
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
+import { computeScrollTopForIndex, computeVisibleWindow } from "../lib/list-window.ts";
 import {
   buildSessionHeadTree,
   countSessionHeads,
@@ -64,6 +65,7 @@ export interface UnifiedSessionRow {
   dlpRedactionsCount: number;
   hasUnhydratedMirror: boolean;
   updatedAt: string;
+  updatedAtMs: number;
   conversationId: string | null;
   isUntrackedLive: boolean;
 }
@@ -114,6 +116,140 @@ function formatSessionProjectLabel(projectName: string): string {
 type DetailTab = "merges" | "overview" | "restore";
 type RestoreMode = "native" | "handoff" | "cross";
 
+const SESSION_ROW_ESTIMATED_HEIGHT = 100;
+const SESSION_LIST_OVERSCAN = 8;
+const SESSION_LIST_INITIAL_FALLBACK_COUNT = 40;
+
+function parseTimestampMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+function renderSyncStatePill(st: LiveSyncState, sessionsTr: TranslationBundle["sessions"]) {
+  if (st === "synced") return <span className="pill pill-green">{sessionsTr.stateSynced}</span>;
+  if (st === "modified") return <span className="pill pill-amber">{sessionsTr.stateModified}</span>;
+  return <span className="pill">{sessionsTr.stateUntracked}</span>;
+}
+
+interface SessionListRowProps {
+  row: UnifiedSessionRow;
+  selected: boolean;
+  locale: Locale;
+  ftsSnippet: string | null;
+  sessionsTr: TranslationBundle["sessions"];
+  onSelect: (key: string) => void;
+}
+
+const SessionListRow = React.memo(function SessionListRow({
+  row,
+  selected,
+  locale,
+  ftsSnippet,
+  sessionsTr,
+  onSelect,
+}: SessionListRowProps) {
+  const vis = getHarnessMeta(row.harness);
+  const projectLabel = formatSessionProjectLabel(row.projectName);
+  const projectTip = shortenHomePath(row.projectName);
+  const handleClick = useCallback(() => {
+    onSelect(row.key);
+  }, [onSelect, row.key]);
+
+  return (
+    <button
+      type="button"
+      className={`session-row ${selected ? "selected" : ""}`}
+      style={{ flexShrink: 0 }}
+      onClick={handleClick}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <div
+          className="truncate"
+          style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
+        >
+          {row.title}
+        </div>
+        <span
+          className="tabular"
+          style={{ fontSize: 11.5, color: "var(--muted)", flexShrink: 0 }}
+        >
+          {formatRelativeTime(row.updatedAt, locale)}
+        </span>
+      </div>
+
+      <div
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 6,
+          fontSize: 11.5,
+        }}
+      >
+        <span className="tag-chip">
+          <AgentIcon harness={row.harness} variant="bare" size={13} />
+          <span>{vis.displayName}</span>
+        </span>
+        <span
+          className="mono truncate"
+          title={projectTip !== projectLabel ? projectTip : undefined}
+          style={{ color: "var(--muted)", maxWidth: 150 }}
+        >
+          {projectLabel}
+        </span>
+        <span className="tabular" style={{ color: "var(--muted)" }}>
+          · {row.turnsCount} {sessionsTr.turnsUnit}
+        </span>
+        {row.headCount > 1 && (
+          <span className="pill pill-accent tabular">
+            <IconBranch size={10} />
+            <span>{sessionsTr.headsCountBadge(row.headCount)}</span>
+          </span>
+        )}
+        {row.dlpRedactionsCount > 0 && (
+          <span className="pill pill-amber tabular">
+            <IconShieldCheck size={10} />
+            <span>{sessionsTr.dlpBadge(row.dlpRedactionsCount)}</span>
+          </span>
+        )}
+        {row.hasUnhydratedMirror && (
+          <span className="pill tabular" title={sessionsTr.headOnDemand}>
+            <IconCloudDownload size={10} />
+            <span>{sessionsTr.cloudLazyBadge}</span>
+          </span>
+        )}
+      </div>
+
+      {ftsSnippet && <div className="session-fts-snippet truncate">{ftsSnippet}</div>}
+
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <span
+          className="mono truncate"
+          style={{ fontSize: 11.5, color: "var(--muted)" }}
+        >
+          {row.slug}
+        </span>
+        {renderSyncStatePill(row.state, sessionsTr)}
+      </div>
+    </button>
+  );
+});
+
 export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSessionRow[] {
   if (!data) return [];
   const liveBySlug = new Map<string, LiveSyncState>();
@@ -138,6 +274,7 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       : "";
     const liveState =
       liveBySlug.get(key) ?? (convKey ? liveByConvId.get(convKey) : undefined) ?? "synced";
+    const updatedAt = s.lastTurnAt || s.meta.updatedAt;
     return {
       key,
       sessionId: s.sessionId || s.meta.id,
@@ -153,7 +290,8 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       heads: s.heads ?? [],
       dlpRedactionsCount: s.dlpRedactionsCount ?? 0,
       hasUnhydratedMirror: hasUnhydratedHeads(s),
-      updatedAt: s.lastTurnAt || s.meta.updatedAt,
+      updatedAt,
+      updatedAtMs: parseTimestampMs(updatedAt),
       conversationId: s.meta.sourceConversationId,
       isUntrackedLive: false,
     };
@@ -161,6 +299,7 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
 
   for (const untracked of data.untrackedLiveSessions) {
     const slug = `${untracked.summary.harness}-${untracked.summary.conversationId.slice(0, 8)}`;
+    const updatedAt = untracked.summary.updatedAt;
     rows.push({
       key: `live:${untracked.projectFingerprint}/${untracked.summary.conversationId}`,
       projectFingerprint: untracked.projectFingerprint,
@@ -175,13 +314,14 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       heads: [],
       dlpRedactionsCount: 0,
       hasUnhydratedMirror: false,
-      updatedAt: untracked.summary.updatedAt,
+      updatedAt,
+      updatedAtMs: parseTimestampMs(updatedAt),
       conversationId: untracked.summary.conversationId,
       isUntrackedLive: true,
     });
   }
 
-  rows.sort((a, b) => Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"));
+  rows.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
   return rows;
 }
 
@@ -227,6 +367,15 @@ export function SessionsView({
   const [synthesizing, setSynthesizing] = useState(false);
 
   const searchSeqRef = useRef(0);
+  const listPaneRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const lastScrollBucketRef = useRef(0);
+  const lastUserClickedKeyRef = useRef<string | null>(null);
+  const lastAutoScrolledKeyRef = useRef<string | null>(null);
+  const prevFilterKeyRef = useRef<string | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+
   const allRows = useMemo(() => buildUnifiedSessions(sessionsData), [sessionsData]);
 
   const countsByAgent = useMemo(() => {
@@ -356,6 +505,125 @@ export function SessionsView({
     }
   }, [currentRow, selectedSessionKey, onSelectSessionKey]);
 
+  // Track visible list pane height for virtual windowing
+  useEffect(() => {
+    const el = listPaneRef.current;
+    if (!el) return;
+    const measure = () => {
+      const nextHeight = el.clientHeight;
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Clean up any pending rAF scroll tick on unmount
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  // Reset scrollTop to top whenever search/agent/state filters change
+  const filterKey = `${search}\0${selectedAgent}\0${stateFilter}`;
+  useEffect(() => {
+    if (prevFilterKeyRef.current === null) {
+      prevFilterKeyRef.current = filterKey;
+      return;
+    }
+    if (prevFilterKeyRef.current === filterKey) return;
+    prevFilterKeyRef.current = filterKey;
+    lastScrollBucketRef.current = 0;
+    setScrollTop(0);
+    if (listPaneRef.current) {
+      listPaneRef.current.scrollTop = 0;
+    }
+  }, [filterKey]);
+
+  // Smoothly scroll programmatically selected rows (e.g. jump from Overview/Popover/History) into view
+  useEffect(() => {
+    if (!currentRow || viewportHeight <= 0) return;
+    const key = currentRow.key;
+    if (lastUserClickedKeyRef.current === key) {
+      lastUserClickedKeyRef.current = null;
+      return;
+    }
+    if (lastAutoScrolledKeyRef.current === key) return;
+    const el = listPaneRef.current;
+    if (!el) return;
+    const idx = filtered.findIndex((r) => r.key === key);
+    if (idx < 0) return;
+    lastAutoScrolledKeyRef.current = key;
+    const targetTop = computeScrollTopForIndex({
+      index: idx,
+      totalCount: filtered.length,
+      scrollTop: el.scrollTop,
+      viewportHeight,
+      itemHeight: SESSION_ROW_ESTIMATED_HEIGHT,
+    });
+    if (targetTop === null) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: targetTop, behavior: "smooth" });
+    } else {
+      el.scrollTop = targetTop;
+    }
+    lastScrollBucketRef.current = Math.floor(targetTop / SESSION_ROW_ESTIMATED_HEIGHT);
+    setScrollTop(targetTop);
+  }, [currentRow, filtered, viewportHeight]);
+
+  const handleListScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    const flush = () => {
+      scrollRafRef.current = null;
+      const el = listPaneRef.current;
+      if (!el) return;
+      const nextTop = el.scrollTop;
+      const nextBucket = Math.floor(nextTop / SESSION_ROW_ESTIMATED_HEIGHT);
+      if (nextTop === 0 || nextBucket !== lastScrollBucketRef.current) {
+        lastScrollBucketRef.current = nextBucket;
+        setScrollTop((prev) => (prev === nextTop ? prev : nextTop));
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      scrollRafRef.current = requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }, []);
+
+  const handleSelectRow = useCallback(
+    (key: string) => {
+      lastUserClickedKeyRef.current = key;
+      lastAutoScrolledKeyRef.current = key;
+      onSelectSessionKey(key);
+    },
+    [onSelectSessionKey],
+  );
+
+  const visibleWindow = useMemo(
+    () =>
+      computeVisibleWindow({
+        totalCount: filtered.length,
+        scrollTop,
+        viewportHeight,
+        itemHeight: SESSION_ROW_ESTIMATED_HEIGHT,
+        overscan: SESSION_LIST_OVERSCAN,
+        fallbackCount: SESSION_LIST_INITIAL_FALLBACK_COUNT,
+      }),
+    [filtered.length, scrollTop, viewportHeight],
+  );
+
+  const visibleRows = useMemo(
+    () => filtered.slice(visibleWindow.startIndex, visibleWindow.endIndex),
+    [filtered, visibleWindow.startIndex, visibleWindow.endIndex],
+  );
+  const hasSearchQuery = search.trim().length > 0;
+
   // Reset per-session head selection & DLP disclosure when switching sessions
   useEffect(() => {
     setSelectedHeadId(null);
@@ -474,12 +742,7 @@ export function SessionsView({
     return items;
   }, [detail, tr]);
 
-  const renderStatePill = (st: LiveSyncState) => {
-    if (st === "synced") return <span className="pill pill-green">{tr.sessions.stateSynced}</span>;
-    if (st === "modified")
-      return <span className="pill pill-amber">{tr.sessions.stateModified}</span>;
-    return <span className="pill">{tr.sessions.stateUntracked}</span>;
-  };
+  const renderStatePill = (st: LiveSyncState) => renderSyncStatePill(st, tr.sessions);
 
   const handleHydrateHead = useCallback(
     async (head: SessionHeadSummary) => {
@@ -656,117 +919,47 @@ export function SessionsView({
 
       {/* Master-Detail Split */}
       <div className="sessions-split">
-        <div className="sessions-list-pane">
+        <div ref={listPaneRef} className="sessions-list-pane" onScroll={handleListScroll}>
           {filtered.length === 0 ? (
             <div className="empty-state">
               <div className="empty-state-title">{tr.sessions.emptyTitle}</div>
               <div className="empty-state-desc">{tr.sessions.emptyDesc}</div>
             </div>
           ) : (
-            filtered.map((row) => {
-              const vis = getHarnessMeta(row.harness);
-              const selected = currentRow?.key === row.key;
-              const projectLabel = formatSessionProjectLabel(row.projectName);
-              const projectTip = shortenHomePath(row.projectName);
-              const ftsSnippet =
-                (row.sessionId && ftsSnippetByKey.get(`id:${row.sessionId}`)) ||
-                ftsSnippetByKey.get(`key:${row.key}`) ||
-                null;
-              return (
-                <button
-                  key={row.key}
-                  type="button"
-                  className={`session-row ${selected ? "selected" : ""}`}
-                  onClick={() => onSelectSessionKey(row.key)}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "flex-start",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <div
-                      className="truncate"
-                      style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
-                    >
-                      {row.title}
-                    </div>
-                    <span
-                      className="tabular"
-                      style={{ fontSize: 11.5, color: "var(--muted)", flexShrink: 0 }}
-                    >
-                      {formatRelativeTime(row.updatedAt, locale)}
-                    </span>
-                  </div>
-
-                  <div
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      gap: 6,
-                      fontSize: 11.5,
-                    }}
-                  >
-                    <span className="tag-chip">
-                      <AgentIcon harness={row.harness} variant="bare" size={13} />
-                      <span>{vis.displayName}</span>
-                    </span>
-                    <span
-                      className="mono truncate"
-                      title={projectTip !== projectLabel ? projectTip : undefined}
-                      style={{ color: "var(--muted)", maxWidth: 150 }}
-                    >
-                      {projectLabel}
-                    </span>
-                    <span className="tabular" style={{ color: "var(--muted)" }}>
-                      · {row.turnsCount} {tr.sessions.turnsUnit}
-                    </span>
-                    {row.headCount > 1 && (
-                      <span className="pill pill-accent tabular">
-                        <IconBranch size={10} />
-                        <span>{tr.sessions.headsCountBadge(row.headCount)}</span>
-                      </span>
-                    )}
-                    {row.dlpRedactionsCount > 0 && (
-                      <span className="pill pill-amber tabular">
-                        <IconShieldCheck size={10} />
-                        <span>{tr.sessions.dlpBadge(row.dlpRedactionsCount)}</span>
-                      </span>
-                    )}
-                    {row.hasUnhydratedMirror && (
-                      <span className="pill tabular" title={tr.sessions.headOnDemand}>
-                        <IconCloudDownload size={10} />
-                        <span>{tr.sessions.cloudLazyBadge}</span>
-                      </span>
-                    )}
-                  </div>
-
-                  {ftsSnippet && search.trim().length > 0 && (
-                    <div className="session-fts-snippet truncate">{ftsSnippet}</div>
-                  )}
-
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                    }}
-                  >
-                    <span
-                      className="mono truncate"
-                      style={{ fontSize: 11.5, color: "var(--muted)" }}
-                    >
-                      {row.slug}
-                    </span>
-                    {renderStatePill(row.state)}
-                  </div>
-                </button>
-              );
-            })
+            <>
+              {visibleWindow.topSpacerHeight > 0 && (
+                <div
+                  className="sessions-list-spacer"
+                  style={{ height: visibleWindow.topSpacerHeight, flexShrink: 0 }}
+                  aria-hidden="true"
+                />
+              )}
+              {visibleRows.map((row) => {
+                const ftsSnippet = hasSearchQuery
+                  ? (row.sessionId && ftsSnippetByKey.get(`id:${row.sessionId}`)) ||
+                    ftsSnippetByKey.get(`key:${row.key}`) ||
+                    null
+                  : null;
+                return (
+                  <SessionListRow
+                    key={row.key}
+                    row={row}
+                    selected={currentRow?.key === row.key}
+                    locale={locale}
+                    ftsSnippet={ftsSnippet}
+                    sessionsTr={tr.sessions}
+                    onSelect={handleSelectRow}
+                  />
+                );
+              })}
+              {visibleWindow.bottomSpacerHeight > 0 && (
+                <div
+                  className="sessions-list-spacer"
+                  style={{ height: visibleWindow.bottomSpacerHeight, flexShrink: 0 }}
+                  aria-hidden="true"
+                />
+              )}
+            </>
           )}
         </div>
 

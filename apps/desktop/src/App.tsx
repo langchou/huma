@@ -65,6 +65,8 @@ import {
 } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
 
+const HARNESS_CACHE_TTL_MS = 30_000;
+
 const VALID_NAV_VIEWS: ReadonlySet<NavView> = new Set([
   "overview",
   "agents",
@@ -137,6 +139,13 @@ export function App() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshSeqRef = useRef(0);
+  const inFlightRefreshRef = useRef<Map<boolean, Promise<void>>>(new Map());
+  const inFlightLiveOverlayRef = useRef<Promise<void> | null>(null);
+  const harnessesCacheRef = useRef<{ value: DetectedHarnessInfo[]; fetchedAt: number } | null>(
+    null,
+  );
+  const inFlightHarnessesRef = useRef<Promise<DetectedHarnessInfo[]> | null>(null);
+  const harnessesSeqRef = useRef(0);
 
   const tr = useMemo(() => getTranslations(locale), [locale]);
   const trRef = useRef(tr);
@@ -205,47 +214,96 @@ export function App() {
     }
   }, []);
 
+  const fetchHarnesses = useCallback(
+    async (options?: { force?: boolean }): Promise<DetectedHarnessInfo[]> => {
+      const force = Boolean(options?.force);
+      if (!force) {
+        const cached = harnessesCacheRef.current;
+        if (cached && Date.now() - cached.fetchedAt < HARNESS_CACHE_TTL_MS) {
+          setHarnesses(cached.value);
+          return cached.value;
+        }
+        if (inFlightHarnessesRef.current) {
+          return inFlightHarnessesRef.current;
+        }
+      }
+
+      const seq = ++harnessesSeqRef.current;
+      const promise = humaApi
+        .detectHarnesses()
+        .then((res) => {
+          if (harnessesSeqRef.current === seq) {
+            harnessesCacheRef.current = { value: res.harnesses, fetchedAt: Date.now() };
+            setHarnesses(res.harnesses);
+          }
+          return res.harnesses;
+        })
+        .finally(() => {
+          if (inFlightHarnessesRef.current === promise) {
+            inFlightHarnessesRef.current = null;
+          }
+        });
+      inFlightHarnessesRef.current = promise;
+      return promise;
+    },
+    [],
+  );
+
   const refreshGitAndSessions = useCallback(
     async (options?: { includeLive?: boolean }) => {
       const includeLive = options?.includeLive ?? false;
+      const existing = inFlightRefreshRef.current.get(includeLive);
+      if (existing) {
+        return existing;
+      }
+
       const seq = ++refreshSeqRef.current;
 
       // Fire each independent IPC call progressively without a blocking barrier
       // so the UI paints immediately (<30ms) as each pure-Rust reader resolves.
-      const tasks = [
-        humaApi
-          .getStatus({ includeLive })
-          .then((st) => {
-            if (refreshSeqRef.current === seq) setStatus(st);
-          })
-          .catch(flagPermissionError),
-        humaApi
-          .listSessions({ includeLive })
-          .then((sess) => {
-            if (refreshSeqRef.current === seq) setSessionsData(sess);
-          })
-          .catch(flagPermissionError),
-        humaApi
-          .gitListRefs()
-          .then((refs) => {
-            if (refreshSeqRef.current === seq) setGitRefs(refs);
-          })
-          .catch(flagPermissionError),
-        humaApi
-          .gitLog({ limit: 160, all: true })
-          .then((log) => {
-            if (refreshSeqRef.current === seq) {
-              setCommits(log.entries);
-              setHasMoreCommits(log.hasMore);
-            }
-          })
-          .catch(flagPermissionError),
-      ];
+      const promise = (async () => {
+        const tasks = [
+          humaApi
+            .getStatus({ includeLive })
+            .then((st) => {
+              if (refreshSeqRef.current === seq) setStatus(st);
+            })
+            .catch(flagPermissionError),
+          humaApi
+            .listSessions({ includeLive })
+            .then((sess) => {
+              if (refreshSeqRef.current === seq) setSessionsData(sess);
+            })
+            .catch(flagPermissionError),
+          humaApi
+            .gitListRefs()
+            .then((refs) => {
+              if (refreshSeqRef.current === seq) setGitRefs(refs);
+            })
+            .catch(flagPermissionError),
+          humaApi
+            .gitLog({ limit: 160, all: true })
+            .then((log) => {
+              if (refreshSeqRef.current === seq) {
+                setCommits(log.entries);
+                setHasMoreCommits(log.hasMore);
+              }
+            })
+            .catch(flagPermissionError),
+        ];
 
-      await Promise.allSettled(tasks);
-      if (refreshSeqRef.current === seq) {
-        setRefreshToken((n) => n + 1);
-      }
+        await Promise.allSettled(tasks);
+        if (refreshSeqRef.current === seq) {
+          setRefreshToken((n) => n + 1);
+        }
+      })().finally(() => {
+        if (inFlightRefreshRef.current.get(includeLive) === promise) {
+          inFlightRefreshRef.current.delete(includeLive);
+        }
+      });
+
+      inFlightRefreshRef.current.set(includeLive, promise);
+      return promise;
     },
     [flagPermissionError],
   );
@@ -253,19 +311,31 @@ export function App() {
   // Explicit non-blocking background live-session overlay used ONLY after user-triggered
   // Sync Now / Snapshot Now so heavy live harness discovery never blocks interactive state.
   const refreshLiveOverlayInBackground = useCallback(() => {
+    if (inFlightLiveOverlayRef.current) {
+      return;
+    }
     const seq = ++refreshSeqRef.current;
-    void humaApi
-      .getStatus({ includeLive: true })
-      .then((st) => {
-        if (refreshSeqRef.current === seq) setStatus(st);
-      })
-      .catch(flagPermissionError);
-    void humaApi
-      .listSessions({ includeLive: true })
-      .then((sess) => {
-        if (refreshSeqRef.current === seq) setSessionsData(sess);
-      })
-      .catch(flagPermissionError);
+    const promise = Promise.allSettled([
+      humaApi
+        .getStatus({ includeLive: true })
+        .then((st) => {
+          if (refreshSeqRef.current === seq) setStatus(st);
+        })
+        .catch(flagPermissionError),
+      humaApi
+        .listSessions({ includeLive: true })
+        .then((sess) => {
+          if (refreshSeqRef.current === seq) setSessionsData(sess);
+        })
+        .catch(flagPermissionError),
+    ])
+      .then(() => undefined)
+      .finally(() => {
+        if (inFlightLiveOverlayRef.current === promise) {
+          inFlightLiveOverlayRef.current = null;
+        }
+      });
+    inFlightLiveOverlayRef.current = promise;
   }, [flagPermissionError]);
 
   const refreshRemoteQuota = useCallback(
@@ -358,10 +428,7 @@ export function App() {
       const progressiveTasks: Promise<unknown>[] = [
         humaApi.getPermissionsStatus().then(setPermissions).catch(() => {}),
         humaApi.getConfig().then(setConfig).catch(() => {}),
-        humaApi
-          .detectHarnesses()
-          .then((res) => setHarnesses(res.harnesses))
-          .catch(() => {}),
+        fetchHarnesses().catch(() => {}),
         humaApi.getDaemonStatus().then(setDaemon).catch(() => {}),
         humaApi.getAutostartStatus().then(setAutostart).catch(() => {}),
         humaApi
@@ -386,7 +453,7 @@ export function App() {
     } catch (err) {
       notifyError(err);
     }
-  }, [notifyError, refreshDefaultRemoteQuota, refreshGitAndSessions]);
+  }, [fetchHarnesses, notifyError, refreshDefaultRemoteQuota, refreshGitAndSessions]);
 
   useEffect(() => {
     void loadAll();
@@ -465,12 +532,8 @@ export function App() {
         subscribeEvent("huma:navigate", handleNavigateEvent),
         subscribeEvent("harnesses:changed", () => {
           if (!active) return;
-          void humaApi
-            .detectHarnesses()
-            .then((res) => {
-              if (active) setHarnesses(res.harnesses);
-            })
-            .catch(() => {});
+          harnessesCacheRef.current = null;
+          void fetchHarnesses({ force: true }).catch(() => {});
         }),
       ]);
       if (!active) {
@@ -485,7 +548,7 @@ export function App() {
       active = false;
       for (const u of unlisteners) u();
     };
-  }, []);
+  }, [fetchHarnesses]);
 
   // Derived session counts per agent
   const unifiedSessions = useMemo(
@@ -814,6 +877,7 @@ export function App() {
   const handleToggleHarness = async (harness: HarnessType, enabled: boolean) => {
     try {
       const next = await humaApi.setHarnessEnabled(harness, enabled);
+      harnessesCacheRef.current = null;
       setConfig(next);
       setHarnesses((prev) =>
         prev.map((h) => (h.harness === harness ? { ...h, enabled } : h)),
@@ -825,8 +889,7 @@ export function App() {
 
   const handleRescanHarnesses = async () => {
     try {
-      const res = await humaApi.detectHarnesses();
-      setHarnesses(res.harnesses);
+      await fetchHarnesses({ force: true });
       notify(tr.toasts.configSaved, "info");
     } catch (err) {
       notifyError(err);
@@ -835,14 +898,12 @@ export function App() {
 
   const handleScanHarnessesForOnboarding = useCallback(async (): Promise<DetectedHarnessInfo[]> => {
     try {
-      const res = await humaApi.detectHarnesses();
-      setHarnesses(res.harnesses);
-      return res.harnesses;
+      return await fetchHarnesses({ force: true });
     } catch (err) {
       notifyError(err);
       return [];
     }
-  }, [notifyError]);
+  }, [fetchHarnesses, notifyError]);
 
   const handleOpenPermissionSettings = useCallback(
     async (pane: PermissionPane) => {
@@ -877,6 +938,10 @@ export function App() {
         initIfNeeded: !bootstrap?.initialized,
         ...(Object.keys(harnessOverrides).length > 0 ? { harnessOverrides } : {}),
       });
+
+      if (Object.keys(harnessOverrides).length > 0) {
+        harnessesCacheRef.current = null;
+      }
 
       setOnboardingOpen(false);
       setNav(options.destination);

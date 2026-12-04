@@ -61,6 +61,7 @@ import { ActivityHistogram } from "./ActivityHistogram.tsx";
 import { ConcaveShell } from "./ConcaveShell.tsx";
 
 const HEATMAP_WINDOW_DAYS = 182;
+const STATIC_CACHE_TTL_MS = 30_000;
 
 function renderPopoverProviderIcon(icon: OverviewProviderIconKind, size = 16) {
   switch (icon) {
@@ -129,8 +130,8 @@ function synthesizeFallbackHeatmap(
   const todayKey = toLocalYmd(now);
 
   for (const s of scoped) {
-    const parsed = Date.parse(s.updatedAt);
-    if (Number.isNaN(parsed)) continue;
+    const parsed = typeof s.updatedAtMs === "number" ? s.updatedAtMs : Date.parse(s.updatedAt);
+    if (!parsed || Number.isNaN(parsed)) continue;
     const key = toLocalYmd(new Date(parsed));
     const existing = byDate.get(key) ?? { date: key, sessions: 0, turns: 0, bytes: 0 };
     existing.sessions += 1;
@@ -210,6 +211,11 @@ export function TrayPopoverApp() {
 
   const loadSeqRef = useRef(0);
   const heatmapSeqRef = useRef(0);
+  const heatmapCacheRef = useRef<Map<string, ActivityHeatmapReport>>(new Map());
+  const bootstrapCacheRef = useRef<{ value: AppBootstrap; fetchedAt: number } | null>(null);
+  const harnessesCacheRef = useRef<{ value: DetectedHarnessInfo[]; fetchedAt: number } | null>(
+    null,
+  );
   const selectedHarnessRef = useRef<HarnessType | "all">("all");
   const remotesRef = useRef<ConfiguredRemote[]>([]);
   const defaultRemoteNameRef = useRef<string | null>(null);
@@ -284,34 +290,137 @@ export function TrayPopoverApp() {
         harness: harness === "all" ? null : harness,
         days: HEATMAP_WINDOW_DAYS,
       });
+      heatmapCacheRef.current.set(harness, report);
       if (heatmapSeqRef.current === seq) {
         setHeatmapReport(report);
       }
     } catch {
-      if (heatmapSeqRef.current === seq) {
+      if (heatmapSeqRef.current === seq && !heatmapCacheRef.current.has(harness)) {
         setHeatmapReport(null);
       }
     }
   }, []);
 
-  const loadPopoverData = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    try {
-      const boot = await humaApi.getAppBootstrap();
-      if (loadSeqRef.current !== seq) return;
-      setBootstrap(boot);
-      const langOverride = readPreviewQueryOverride("lang");
-      setLocale(
-        langOverride === "zh-CN" || langOverride === "en" ? langOverride : boot.locale,
-      );
-      setIpcError(null);
+  const loadPopoverData = useCallback(
+    async (options?: { forceFull?: boolean }) => {
+      const seq = ++loadSeqRef.current;
+      const now = Date.now();
+      const forceFull = Boolean(options?.forceFull);
+      const cachedBootstrap = bootstrapCacheRef.current;
+      const bootstrapFresh =
+        !forceFull &&
+        cachedBootstrap !== null &&
+        cachedBootstrap.value.onboardingCompleted &&
+        cachedBootstrap.value.initialized &&
+        now - cachedBootstrap.fetchedAt < STATIC_CACHE_TTL_MS;
 
-      if (!boot.onboardingCompleted || !boot.initialized) {
+      try {
+        if (bootstrapFresh) {
+          const activeHarness = selectedHarnessRef.current;
+          const cachedHarnesses = harnessesCacheRef.current;
+          const harnessesFresh =
+            cachedHarnesses !== null && now - cachedHarnesses.fetchedAt < STATIC_CACHE_TTL_MS;
+
+          const dynamicTasks: Promise<unknown>[] = [
+            humaApi
+              .getDaemonStatus()
+              .then((dae) => {
+                if (loadSeqRef.current === seq) setDaemon(dae);
+              })
+              .catch(() => {}),
+            humaApi
+              .listSessions({ includeLive: false })
+              .then((sess) => {
+                if (loadSeqRef.current === seq) setSessionsData(sess);
+              })
+              .catch(() => {}),
+            fetchHeatmap(activeHarness),
+          ];
+
+          if (!harnessesFresh) {
+            dynamicTasks.push(
+              humaApi
+                .detectHarnesses()
+                .then((har) => {
+                  harnessesCacheRef.current = { value: har.harnesses, fetchedAt: Date.now() };
+                  if (loadSeqRef.current === seq) setHarnesses(har.harnesses);
+                })
+                .catch(() => {}),
+            );
+          }
+
+          await Promise.allSettled(dynamicTasks);
+          if (loadSeqRef.current === seq) {
+            setIpcError(null);
+            setLastUpdatedAt(new Date());
+          }
+          return;
+        }
+
+        const boot = await humaApi.getAppBootstrap();
+        if (loadSeqRef.current !== seq) return;
+        bootstrapCacheRef.current = { value: boot, fetchedAt: Date.now() };
+        setBootstrap(boot);
+        const langOverride = readPreviewQueryOverride("lang");
+        setLocale(
+          langOverride === "zh-CN" || langOverride === "en" ? langOverride : boot.locale,
+        );
+        setIpcError(null);
+
+        if (!boot.onboardingCompleted || !boot.initialized) {
+          await Promise.allSettled([
+            humaApi
+              .getDaemonStatus()
+              .then((dae) => {
+                if (loadSeqRef.current === seq) setDaemon(dae);
+              })
+              .catch(() => {}),
+            humaApi
+              .updateGetState()
+              .then((upd) => {
+                if (loadSeqRef.current === seq) setUpdateState(upd);
+              })
+              .catch(() => {}),
+          ]);
+          if (loadSeqRef.current === seq) setLastUpdatedAt(new Date());
+          return;
+        }
+
+        const activeHarness = selectedHarnessRef.current;
+
+        // Progressive sub-20ms pure-Rust reads (`includeLive: false` — never blocks popover open)
         await Promise.allSettled([
+          humaApi
+            .getConfig()
+            .then((cfg) => {
+              if (loadSeqRef.current === seq) setConfig(cfg);
+            })
+            .catch(() => {}),
+          humaApi
+            .detectHarnesses()
+            .then((har) => {
+              harnessesCacheRef.current = { value: har.harnesses, fetchedAt: Date.now() };
+              if (loadSeqRef.current === seq) setHarnesses(har.harnesses);
+            })
+            .catch(() => {}),
           humaApi
             .getDaemonStatus()
             .then((dae) => {
               if (loadSeqRef.current === seq) setDaemon(dae);
+            })
+            .catch(() => {}),
+          humaApi
+            .listSessions({ includeLive: false })
+            .then((sess) => {
+              if (loadSeqRef.current === seq) setSessionsData(sess);
+            })
+            .catch(() => {}),
+          humaApi
+            .listRemotes()
+            .then((rem) => {
+              if (loadSeqRef.current !== seq) return;
+              setRemotes(rem.remotes);
+              void refreshQuotaAsync(rem.remotes, rem.defaultRemote);
             })
             .catch(() => {}),
           humaApi
@@ -320,75 +429,34 @@ export function TrayPopoverApp() {
               if (loadSeqRef.current === seq) setUpdateState(upd);
             })
             .catch(() => {}),
+          fetchHeatmap(activeHarness),
         ]);
-        if (loadSeqRef.current === seq) setLastUpdatedAt(new Date());
-        return;
-      }
 
-      const activeHarness = selectedHarnessRef.current;
-
-      // Progressive sub-20ms pure-Rust reads (`includeLive: false` — never blocks popover open)
-      await Promise.allSettled([
-        humaApi
-          .getConfig()
-          .then((cfg) => {
-            if (loadSeqRef.current === seq) setConfig(cfg);
-          })
-          .catch(() => {}),
-        humaApi
-          .detectHarnesses()
-          .then((har) => {
-            if (loadSeqRef.current === seq) setHarnesses(har.harnesses);
-          })
-          .catch(() => {}),
-        humaApi
-          .getDaemonStatus()
-          .then((dae) => {
-            if (loadSeqRef.current === seq) setDaemon(dae);
-          })
-          .catch(() => {}),
-        humaApi
-          .listSessions({ includeLive: false })
-          .then((sess) => {
-            if (loadSeqRef.current === seq) setSessionsData(sess);
-          })
-          .catch(() => {}),
-        humaApi
-          .listRemotes()
-          .then((rem) => {
-            if (loadSeqRef.current !== seq) return;
-            setRemotes(rem.remotes);
-            void refreshQuotaAsync(rem.remotes, rem.defaultRemote);
-          })
-          .catch(() => {}),
-        humaApi
-          .updateGetState()
-          .then((upd) => {
-            if (loadSeqRef.current === seq) setUpdateState(upd);
-          })
-          .catch(() => {}),
-        fetchHeatmap(activeHarness),
-      ]);
-
-      if (loadSeqRef.current === seq) {
-        setLastUpdatedAt(new Date());
+        if (loadSeqRef.current === seq) {
+          setLastUpdatedAt(new Date());
+        }
+      } catch (err) {
+        if (loadSeqRef.current === seq) {
+          setIpcError(formatIpcError(err));
+        }
       }
-    } catch (err) {
-      if (loadSeqRef.current === seq) {
-        setIpcError(formatIpcError(err));
-      }
-    }
-  }, [fetchHeatmap, refreshQuotaAsync]);
+    },
+    [fetchHeatmap, refreshQuotaAsync],
+  );
 
   useEffect(() => {
     void loadPopoverData();
   }, [loadPopoverData]);
 
-  // Refetch activity heatmap live whenever user switches the agent filter pill
+  // Instant 0ms stale-while-revalidate switch when switching agent filter pills
   const handleSelectHarness = useCallback(
     (next: HarnessType | "all") => {
       if (next === selectedHarnessRef.current) return;
       setSelectedHarness(next);
+      const cached = heatmapCacheRef.current.get(next);
+      if (cached) {
+        setHeatmapReport(cached);
+      }
       void fetchHeatmap(next);
     },
     [fetchHeatmap],
@@ -408,10 +476,14 @@ export function TrayPopoverApp() {
         }),
         subscribeEvent("harnesses:changed", () => {
           if (!active) return;
+          harnessesCacheRef.current = null;
           void humaApi
             .detectHarnesses()
             .then((res) => {
-              if (active) setHarnesses(res.harnesses);
+              if (active) {
+                harnessesCacheRef.current = { value: res.harnesses, fetchedAt: Date.now() };
+                setHarnesses(res.harnesses);
+              }
             })
             .catch(() => {});
         }),
@@ -515,6 +587,10 @@ export function TrayPopoverApp() {
       !filterAgents.some((agent) => agent.harness === selectedHarness)
     ) {
       setSelectedHarness("all");
+      const cachedAll = heatmapCacheRef.current.get("all");
+      if (cachedAll) {
+        setHeatmapReport(cachedAll);
+      }
       void fetchHeatmap("all");
     }
   }, [selectedHarness, filterAgents, fetchHeatmap]);
@@ -525,6 +601,10 @@ export function TrayPopoverApp() {
       (heatmapReport.harness ?? "all") === (selectedHarness === "all" ? "all" : selectedHarness)
     ) {
       return heatmapReport;
+    }
+    const cached = heatmapCacheRef.current.get(selectedHarness);
+    if (cached) {
+      return cached;
     }
     return synthesizeFallbackHeatmap(unifiedSessions, selectedHarness);
   }, [heatmapReport, unifiedSessions, selectedHarness]);
@@ -713,7 +793,7 @@ export function TrayPopoverApp() {
     setIpcError(null);
     try {
       await humaApi.daemonSyncNow();
-      await loadPopoverData();
+      await loadPopoverData({ forceFull: true });
       void humaApi
         .listSessions({ includeLive: true })
         .then((sess) => setSessionsData(sess))
@@ -901,7 +981,7 @@ export function TrayPopoverApp() {
               <button
                 type="button"
                 className="pop-error-retry"
-                onClick={() => void loadPopoverData()}
+                onClick={() => void loadPopoverData({ forceFull: true })}
               >
                 {tr.popover.retryBtn}
               </button>
