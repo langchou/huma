@@ -57,7 +57,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2682,6 +2683,154 @@ fn parse_oauth_callback_query(http_req: &str) -> HashMap<String, String> {
     out
 }
 
+async fn run_rclone_gdrive_oauth(
+    rclone_bin: &Path,
+    remote_name: &str,
+    app_data: bool,
+    timeout: Duration,
+) -> IpcResult<()> {
+    let scope_arg = if app_data {
+        "scope=drive.appfolder"
+    } else {
+        "scope=drive.file"
+    };
+
+    let mut cmd = tokio::process::Command::new(rclone_bin);
+    cmd.args([
+        "config",
+        "create",
+        remote_name,
+        "drive",
+        scope_arg,
+        "config_is_local=true",
+        "config_change_team_drive=false",
+        "team_drive=",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .env("NO_COLOR", "1");
+
+    let child = cmd.spawn().map_err(|e| {
+        IpcError::with_detail("RCLONE_ERROR", "Failed launching rclone OAuth", e.to_string())
+    })?;
+
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            IpcError::new(
+                "GDRIVE_OAUTH_TIMEOUT",
+                "Timed out waiting for Google Drive authorization via rclone. If another rclone window is stuck on port 53682, close it and retry.",
+            )
+        })?
+        .map_err(|e| {
+            IpcError::with_detail("RCLONE_ERROR", "Failed waiting for rclone OAuth", e.to_string())
+        })?;
+
+    if !output.status.success() {
+        let stderr = strip_ansi_escapes(&String::from_utf8_lossy(&output.stderr));
+        let stdout = strip_ansi_escapes(&String::from_utf8_lossy(&output.stdout));
+        let combined = match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
+            (false, false) => format!("{stderr}\n{stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => String::new(),
+        };
+        let detail = if combined.is_empty() {
+            format!("rclone exited with status {}", output.status)
+        } else {
+            huma_storage::extract_rclone_error(&combined)
+        };
+        return Err(IpcError::with_detail(
+            "GDRIVE_OAUTH_FAILED",
+            "Google Drive authorization via rclone was cancelled or failed.",
+            detail,
+        ));
+    }
+
+    Ok(())
+}
+
+async fn accept_oauth_loopback_callback(
+    listener: &TcpListener,
+    expected_path: &str,
+    timeout: Duration,
+) -> IpcResult<HashMap<String, String>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (mut socket, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .map_err(|_| {
+                IpcError::new(
+                    "GDRIVE_OAUTH_TIMEOUT",
+                    "Timed out waiting for Google Drive browser authorization.",
+                )
+            })?
+            .map_err(|e| IpcError::io("Failed accepting OAuth loopback callback", e))?;
+
+        let read_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
+        let mut req_buf = Vec::with_capacity(2048);
+        let mut chunk = [0u8; 2048];
+        loop {
+            match tokio::time::timeout_at(read_deadline, socket.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                        || req_buf.windows(2).any(|w| w == b"\n\n")
+                        || req_buf.len() >= 8192
+                    {
+                        break;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+
+        if req_buf.is_empty() {
+            let _ = socket.shutdown().await;
+            continue;
+        }
+
+        let req_text = String::from_utf8_lossy(&req_buf);
+        let mut req_line_parts = req_text
+            .lines()
+            .next()
+            .map(str::split_whitespace)
+            .into_iter()
+            .flatten();
+        let method = req_line_parts.next();
+        let target = req_line_parts.next();
+        let path = target.map(|t| t.split('?').next().unwrap_or(t));
+
+        if method != Some("GET") || path != Some(expected_path) {
+            let not_found =
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(not_found).await;
+            let _ = socket.flush().await;
+            let _ = socket.shutdown().await;
+            continue;
+        }
+
+        let params = parse_oauth_callback_query(&req_text);
+        let body = if params.contains_key("error") {
+            "<!doctype html><html><body style=\"font-family:system-ui;padding:32px;text-align:center\"><h2>Google Drive Authorization Failed</h2><p>You can close this tab and return to Huma Desktop.</p></body></html>"
+        } else {
+            "<!doctype html><html><body style=\"font-family:system-ui;padding:32px;text-align:center\"><h2>Huma Connected to Google Drive</h2><p>You can close this tab and return to Huma Desktop.</p></body></html>"
+        };
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = socket.write_all(response.as_bytes()).await;
+        let _ = socket.flush().await;
+        let _ = socket.shutdown().await;
+        return Ok(params);
+    }
+}
+
 /// Pure-Rust Cloudflare R2 mount (no `wrangler` CLI dependency!).
 #[allow(clippy::too_many_arguments)]
 pub async fn mount_cloudflare_oauth(
@@ -2818,19 +2967,13 @@ pub async fn mount_google_drive_oauth(
     let Some(cid) = client_id else {
         // Optional rclone fallback if installed (zero `huma` CLI!)
         if let Some(rclone_bin) = find_binary_in_path("rclone", None) {
-            let status = tokio::process::Command::new(&rclone_bin)
-                .args(["config", "create", "huma-gdrive", "drive", "scope=drive.file"])
-                .status()
-                .await
-                .map_err(|e| {
-                    IpcError::with_detail("RCLONE_ERROR", "Failed launching rclone OAuth", e.to_string())
-                })?;
-            if !status.success() {
-                return Err(IpcError::new(
-                    "GDRIVE_OAUTH_FAILED",
-                    "Google Drive authorization via rclone was cancelled or failed.",
-                ));
-            }
+            run_rclone_gdrive_oauth(
+                &rclone_bin,
+                "huma-gdrive",
+                app_data,
+                Duration::from_secs(GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS),
+            )
+            .await?;
             let rclone_url = format!("rclone://huma-gdrive/{display_folder}");
             let quota_policy = if input.apply_free_tier_cap == Some(true) {
                 Some(RemoteQuotaPolicy {
@@ -2906,27 +3049,12 @@ pub async fn mount_google_drive_oauth(
 
     open_browser_url(auth_url.as_str())?;
 
-    let (mut socket, _) = tokio::time::timeout(
+    let params = accept_oauth_loopback_callback(
+        &listener,
+        "/oauth2callback",
         Duration::from_secs(GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS),
-        listener.accept(),
     )
-    .await
-    .map_err(|_| {
-        IpcError::new(
-            "GDRIVE_OAUTH_TIMEOUT",
-            "Timed out waiting for Google Drive browser authorization.",
-        )
-    })?
-    .map_err(|e| IpcError::io("Failed accepting OAuth loopback callback", e))?;
-
-    let mut req_buf = vec![0u8; 8192];
-    let n = socket.read(&mut req_buf).await.unwrap_or(0);
-    let req_text = String::from_utf8_lossy(&req_buf[..n]);
-    let params = parse_oauth_callback_query(&req_text);
-
-    let html = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><html><body style=\"font-family:system-ui;padding:32px;text-align:center\"><h2>Huma Connected to Google Drive</h2><p>You can close this tab and return to Huma Desktop.</p></body></html>";
-    let _ = socket.write_all(html.as_bytes()).await;
-    let _ = socket.shutdown().await;
+    .await?;
 
     if let Some(err) = params.get("error") {
         return Err(IpcError::new(
@@ -2997,6 +3125,7 @@ pub async fn mount_google_drive_oauth(
         match http
             .get("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)")
             .bearer_auth(at)
+            .timeout(Duration::from_secs(10))
             .send()
             .await
         {
@@ -3948,6 +4077,223 @@ mod mode_b_vault_sync_tests {
         assert_eq!(
             mat_b.artifacts[0].bytes, mirror_bytes,
             "Device B hydrated & decrypted mirror bytes MUST match Device A bit-for-bit!"
+        );
+    }
+}
+
+#[cfg(test)]
+mod oauth_mount_tests {
+    use super::*;
+    use std::time::Instant;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn accept_oauth_loopback_callback_survives_preconnect_and_favicon() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            // 1. Speculative 0-byte browser preconnect socket that closes immediately.
+            let preconnect = TcpStream::connect(addr).await.unwrap();
+            drop(preconnect);
+
+            // 2. Browser `/favicon.ico` probe must get a clean 404 and NOT abort the callback loop.
+            let mut fav = TcpStream::connect(addr).await.unwrap();
+            fav.write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut fav_resp = String::new();
+            fav.read_to_string(&mut fav_resp).await.unwrap();
+            assert!(
+                fav_resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "expected 404 for /favicon.ico, got: {fav_resp}"
+            );
+            assert!(fav_resp.contains("Content-Length: 0\r\n"));
+
+            // 3. Actual OAuth redirect callback must receive 200 OK with Content-Length & HTML.
+            let mut cb = TcpStream::connect(addr).await.unwrap();
+            cb.write_all(
+                b"GET /oauth2callback?code=abc123&state=xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut cb_resp = String::new();
+            cb.read_to_string(&mut cb_resp).await.unwrap();
+            assert!(
+                cb_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+                "expected 200 OK for callback, got: {cb_resp}"
+            );
+            assert!(cb_resp.contains("Content-Length: "));
+            assert!(cb_resp.contains("Connection: close\r\n"));
+            assert!(cb_resp.contains("Huma Connected to Google Drive"));
+        });
+
+        let params =
+            accept_oauth_loopback_callback(&listener, "/oauth2callback", Duration::from_secs(5))
+                .await
+                .expect("callback should succeed after preconnect + favicon");
+        client.await.unwrap();
+
+        assert_eq!(params.get("code").map(String::as_str), Some("abc123"));
+        assert_eq!(params.get("state").map(String::as_str), Some("xyz"));
+    }
+
+    #[tokio::test]
+    async fn accept_oauth_loopback_callback_handles_error_param_and_timeout() {
+        // 1. Error query parameter returns error HTML page and surfaces params cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client = tokio::spawn(async move {
+            let mut cb = TcpStream::connect(addr).await.unwrap();
+            cb.write_all(
+                b"GET /oauth2callback?error=access_denied&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut resp = String::new();
+            cb.read_to_string(&mut resp).await.unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+            assert!(resp.contains("Content-Length: "));
+            assert!(resp.contains("Google Drive Authorization Failed"));
+        });
+
+        let params =
+            accept_oauth_loopback_callback(&listener, "/oauth2callback", Duration::from_secs(5))
+                .await
+                .unwrap();
+        client.await.unwrap();
+        assert_eq!(
+            params.get("error").map(String::as_str),
+            Some("access_denied")
+        );
+
+        // 2. Timeout when no matching callback arrives.
+        let timeout_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = accept_oauth_loopback_callback(
+            &timeout_listener,
+            "/oauth2callback",
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "GDRIVE_OAUTH_TIMEOUT");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_rclone_gdrive_oauth_uses_noninteractive_args_closed_stdin_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let args_log = dir.path().join("args.log");
+        let env_log = dir.path().join("env.log");
+
+        // 1. Happy path: records argv & NO_COLOR, verifies stdin is closed (read returns EOF
+        //    immediately without hanging).
+        let ok_bin = dir.path().join("fake-rclone-ok");
+        let ok_script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{args}'
+printf 'NO_COLOR=%s\n' "${{NO_COLOR:-}}" >> '{env}'
+# If stdin were inherited/open to a pipe/TTY, this read would block; with Stdio::null() it gets immediate EOF.
+if IFS= read -r _line; then
+  echo "unexpected stdin input" >&2
+  exit 2
+fi
+exit 0
+"#,
+            args = args_log.display(),
+            env = env_log.display()
+        );
+        fs::write(&ok_bin, ok_script).unwrap();
+        let mut perms = fs::metadata(&ok_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ok_bin, perms).unwrap();
+
+        let started = Instant::now();
+        run_rclone_gdrive_oauth(&ok_bin, "huma-gdrive", false, Duration::from_secs(5))
+            .await
+            .expect("drive.file rclone oauth should succeed");
+        run_rclone_gdrive_oauth(&ok_bin, "huma-gdrive-app", true, Duration::from_secs(5))
+            .await
+            .expect("drive.appfolder rclone oauth should succeed");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "closed stdin must return immediately without hanging"
+        );
+
+        let logged_args: Vec<String> = fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            logged_args,
+            vec![
+                "config create huma-gdrive drive scope=drive.file config_is_local=true config_change_team_drive=false team_drive=",
+                "config create huma-gdrive-app drive scope=drive.appfolder config_is_local=true config_change_team_drive=false team_drive=",
+            ]
+        );
+        let logged_env = fs::read_to_string(&env_log).unwrap();
+        assert!(logged_env.contains("NO_COLOR=1"));
+
+        // 2. Non-zero exit surfaces sanitized stderr/stdout snippet (stripping NOTICE banners).
+        let fail_bin = dir.path().join("fake-rclone-fail");
+        let fail_script = r#"#!/bin/sh
+cat >&2 <<'EOF'
+2026/12/04 12:00:00 NOTICE: Config file "/tmp/rclone.conf" not found - using defaults
+2026/12/04 12:00:01 ERROR : Failed to configure token: listen tcp 127.0.0.1:53682: bind: address already in use
+EOF
+exit 1
+"#;
+        fs::write(&fail_bin, fail_script).unwrap();
+        let mut fail_perms = fs::metadata(&fail_bin).unwrap().permissions();
+        fail_perms.set_mode(0o755);
+        fs::set_permissions(&fail_bin, fail_perms).unwrap();
+
+        let fail_err =
+            run_rclone_gdrive_oauth(&fail_bin, "huma-gdrive", false, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert_eq!(fail_err.code, "GDRIVE_OAUTH_FAILED");
+        let detail = fail_err.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("address already in use"),
+            "expected root cause in detail, got: {detail}"
+        );
+        assert!(
+            !detail.contains("NOTICE:"),
+            "NOTICE banner should be stripped from detail, got: {detail}"
+        );
+
+        // 3. Hung rclone child is cleanly killed on timeout and returns GDRIVE_OAUTH_TIMEOUT.
+        let hang_bin = dir.path().join("fake-rclone-hang");
+        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut hang_perms = fs::metadata(&hang_bin).unwrap().permissions();
+        hang_perms.set_mode(0o755);
+        fs::set_permissions(&hang_bin, hang_perms).unwrap();
+
+        let hang_started = Instant::now();
+        let timeout_err = run_rclone_gdrive_oauth(
+            &hang_bin,
+            "huma-gdrive",
+            false,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err.code, "GDRIVE_OAUTH_TIMEOUT");
+        assert!(
+            timeout_err.message.contains("53682"),
+            "timeout message should mention port 53682 hint, got: {}",
+            timeout_err.message
+        );
+        assert!(
+            hang_started.elapsed() < Duration::from_secs(5),
+            "kill_on_drop must terminate hung rclone promptly, elapsed={:?}",
+            hang_started.elapsed()
         );
     }
 }

@@ -783,13 +783,14 @@ impl ObjectStore for RcloneObjectStore {
 
         let remote_root = self.target("");
         let staging_os = temp_dir.path().as_os_str();
-        let args: [&OsStr; 22] = [
+        let args: [&OsStr; 23] = [
             OsStr::new("copy"),
             OsStr::new("--transfers"),
-            OsStr::new("4"),
+            OsStr::new("8"),
             OsStr::new("--checkers"),
-            OsStr::new("4"),
+            OsStr::new("8"),
             OsStr::new("--no-traverse"),
+            OsStr::new("--no-check-dest"),
             OsStr::new("--fast-list"),
             OsStr::new("--retries"),
             OsStr::new("5"),
@@ -1355,7 +1356,7 @@ esac
         assert_eq!(lines.len(), 2, "expected 2 invocations, got: {lines:?}");
         assert!(
             lines[0].starts_with(
-                "copy --transfers 4 --checkers 4 --no-traverse --fast-list --retries 5 --retries-sleep 3s --low-level-retries 10 --drive-pacer-min-sleep 100ms --drive-chunk-size 8M --log-level ERROR -- "
+                "copy --transfers 8 --checkers 8 --no-traverse --no-check-dest --fast-list --retries 5 --retries-sleep 3s --low-level-retries 10 --drive-pacer-min-sleep 100ms --drive-chunk-size 8M --log-level ERROR -- "
             ),
             "single large item (>= 256 KiB) MUST use staged rclone copy with chunk/retry flags, got: {}",
             lines[0]
