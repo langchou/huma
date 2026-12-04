@@ -24,6 +24,12 @@ pub const RCLONE_SINGLE_OP_TIMEOUT: Duration = Duration::from_secs(90);
 /// Default timeout for wave batch `rclone copy` uploads in [`RcloneObjectStore::put_many`] (10 min).
 pub const RCLONE_BATCH_COPY_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Maximum single-object payload size (256 KiB) routed through streaming `rclone rcat` with
+/// [`RCLONE_SINGLE_OP_TIMEOUT`]. Payloads `>= RCLONE_RCAT_MAX_BYTES` use [`RCLONE_BATCH_COPY_TIMEOUT`]
+/// and `--drive-chunk-size 8M` in [`RcloneObjectStore::put`], and the staged `rclone copy`
+/// path (with retries and pacing flags) in [`RcloneObjectStore::put_many`].
+pub const RCLONE_RCAT_MAX_BYTES: usize = 256 * 1024;
+
 /// Default maximum attempts for transient rate-limit (`StorageError::QuotaOrRateLimit`) retries.
 pub const RCLONE_RATE_LIMIT_MAX_ATTEMPTS: usize = 4;
 
@@ -624,11 +630,29 @@ impl ObjectStore for RcloneObjectStore {
         let target = self.target(&norm);
         let bytes_written = bytes.len() as u64;
         let bytes_ref = bytes.as_slice();
-        let timeout = self.single_op_timeout;
+        let is_large = bytes.len() >= RCLONE_RCAT_MAX_BYTES;
+        let timeout = if is_large {
+            self.batch_copy_timeout
+        } else {
+            self.single_op_timeout
+        };
+        let rcat_args: Vec<&str> = if is_large {
+            vec![
+                "rcat",
+                "--drive-chunk-size",
+                "8M",
+                "--log-level",
+                "ERROR",
+                "--",
+                &target,
+            ]
+        } else {
+            vec!["rcat", "--log-level", "ERROR", "--", &target]
+        };
 
         self.retry_on_rate_limit(|| async {
             let mut child = Command::new(&self.bin)
-                .args(["rcat", "--log-level", "ERROR", "--", &target])
+                .args(&rcat_args)
                 .env("NO_COLOR", "1")
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())
@@ -693,7 +717,7 @@ impl ObjectStore for RcloneObjectStore {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        if items.len() == 1 {
+        if items.len() == 1 && items[0].1.len() < RCLONE_RCAT_MAX_BYTES {
             let (key, bytes, opts) = items.into_iter().next().expect("items has 1 element");
             let receipt = self.put(&key, bytes, opts).await?;
             return Ok(vec![receipt]);
@@ -1196,6 +1220,203 @@ exit 1
             std::fs::read_to_string(&counter_file).unwrap(),
             "1",
             "permanent Auth error on put_many MUST fail immediately on attempt 1 without retrying"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn put_many_routes_large_single_packfile_to_rclone_copy_and_tiny_to_rcat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-rclone-single-wave");
+        let invocations_log = dir.path().join("invocations.log");
+        let staged_sizes_log = dir.path().join("staged_sizes.log");
+
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{invocations}'
+subcmd="$1"
+case "$subcmd" in
+  copy)
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+      shift
+    done
+    shift # consume '--'
+    src_dir="$1"
+    (
+      cd "$src_dir"
+      find . -type f | sort | while IFS= read -r rel; do
+        clean="${{rel#./}}"
+        sz="$(wc -c < "$rel" | tr -d '[:space:]')"
+        printf '%s=%s\n' "$clean" "$sz" >> '{staged_sizes}'
+      done
+    )
+    exit 0
+    ;;
+  rcat)
+    cat >/dev/null
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"#,
+            invocations = invocations_log.display(),
+            staged_sizes = staged_sizes_log.display(),
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let store = RcloneObjectStore::new(RcloneConfig {
+            remote_name: "huma-gdrive".to_string(),
+            remote_path: "HumaSync".to_string(),
+            rclone_bin: Some(fake_bin.to_string_lossy().into_owned()),
+        })
+        .unwrap();
+
+        // 1. Single large packfile (>= 256 KiB) MUST use staged `rclone copy` (NOT `rcat`)
+        let large_key = "v2/packfiles/yskj0849-9927/text-0001.hpak";
+        let large_payload = vec![0x5Au8; RCLONE_RCAT_MAX_BYTES];
+        let large_receipts = store
+            .put_many(
+                vec![(
+                    large_key.to_string(),
+                    large_payload,
+                    PutOptions::default(),
+                )],
+                4,
+            )
+            .await
+            .expect("single large packfile wave should succeed via rclone copy");
+        assert_eq!(large_receipts.len(), 1);
+        assert_eq!(large_receipts[0].key, large_key);
+        assert_eq!(large_receipts[0].bytes_written, RCLONE_RCAT_MAX_BYTES as u64);
+
+        // 2. Single tiny object (< 256 KiB) still short-circuits to `rclone rcat`
+        let tiny_key = "v2/writers/yskj0849-9927/0001.hwal";
+        let tiny_payload = b"tiny-wal-entry".to_vec();
+        let tiny_receipts = store
+            .put_many(
+                vec![(
+                    tiny_key.to_string(),
+                    tiny_payload.clone(),
+                    PutOptions::default(),
+                )],
+                4,
+            )
+            .await
+            .expect("single tiny item should succeed via rclone rcat");
+        assert_eq!(tiny_receipts.len(), 1);
+        assert_eq!(tiny_receipts[0].bytes_written, tiny_payload.len() as u64);
+
+        let lines: Vec<String> = std::fs::read_to_string(&invocations_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2, "expected 2 invocations, got: {lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "copy --transfers 4 --checkers 4 --no-traverse --fast-list --retries 5 --retries-sleep 3s --low-level-retries 10 --drive-pacer-min-sleep 100ms --drive-chunk-size 8M --log-level ERROR -- "
+            ),
+            "single large item (>= 256 KiB) MUST use staged rclone copy with chunk/retry flags, got: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].ends_with(" huma-gdrive:HumaSync"),
+            "unexpected rclone copy destination: {}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1],
+            format!("rcat --log-level ERROR -- huma-gdrive:HumaSync/{tiny_key}"),
+            "single tiny item (< 256 KiB) should still use rclone rcat"
+        );
+
+        let staged = std::fs::read_to_string(&staged_sizes_log).unwrap();
+        assert_eq!(
+            staged.trim(),
+            format!("{large_key}={RCLONE_RCAT_MAX_BYTES}"),
+            "large packfile must be staged with exact relative path and byte length"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_large_put_uses_drive_chunk_size_and_batch_copy_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-rclone-slow-rcat");
+        let invocations_log = dir.path().join("rcat_args.log");
+
+        // Drain stdin, record argv, then sleep 1s so `single_op_timeout` (150ms) would fail
+        // while `batch_copy_timeout` (5s) succeeds.
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> '{invocations}'
+cat >/dev/null
+sleep 1
+exit 0
+"#,
+            invocations = invocations_log.display(),
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bin, perms).unwrap();
+
+        let store = RcloneObjectStore::new(RcloneConfig {
+            remote_name: "huma-gdrive".to_string(),
+            remote_path: "HumaSync".to_string(),
+            rclone_bin: Some(fake_bin.to_string_lossy().into_owned()),
+        })
+        .unwrap()
+        .with_timeouts(Duration::from_millis(150), Duration::from_secs(5));
+
+        // Direct large put (>= 256 KiB) uses batch_copy_timeout (5s) + --drive-chunk-size 8M
+        let large_key = "v2/packfiles/dev/text-direct.hpak";
+        let receipt = store
+            .put(
+                large_key,
+                vec![0xABu8; RCLONE_RCAT_MAX_BYTES],
+                PutOptions::default(),
+            )
+            .await
+            .expect("direct large put must use batch_copy_timeout and succeed");
+        assert_eq!(receipt.bytes_written, RCLONE_RCAT_MAX_BYTES as u64);
+
+        // Direct small put (< 256 KiB) still enforces single_op_timeout (150ms) and omits --drive-chunk-size
+        let err = store
+            .put("v2/tiny.txt", b"tiny".to_vec(), PutOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::Transport(ref msg) if msg.contains("timed out")),
+            "small put should time out under single_op_timeout, got: {err:?}"
+        );
+
+        let lines: Vec<String> = std::fs::read_to_string(&invocations_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            format!(
+                "rcat --drive-chunk-size 8M --log-level ERROR -- huma-gdrive:HumaSync/{large_key}"
+            )
+        );
+        assert_eq!(
+            lines[1],
+            "rcat --log-level ERROR -- huma-gdrive:HumaSync/v2/tiny.txt"
         );
     }
 }

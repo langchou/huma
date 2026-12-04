@@ -21,6 +21,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +49,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "workspace-test"
+          cache-on-failure: true
       - name: Verify desktop frontend
         working-directory: apps/desktop
         run: |
@@ -66,89 +71,60 @@ jobs:
           sh -n scripts/install-desktop.sh
           sh -n scripts/uninstall.sh
 
-  build-server:
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact_suffix: linux-x64
-            rust_target: x86_64-unknown-linux-gnu
-            cross_arm64: false
-            native_smoke: true
-          - os: ubuntu-latest
-            artifact_suffix: linux-arm64
-            rust_target: aarch64-unknown-linux-gnu
-            cross_arm64: true
-            native_smoke: false
-          - os: macos-15
-            artifact_suffix: darwin-arm64
-            rust_target: aarch64-apple-darwin
-            cross_arm64: false
-            native_smoke: true
-          - os: macos-15
-            artifact_suffix: darwin-x64
-            rust_target: x86_64-apple-darwin
-            cross_arm64: false
-            native_smoke: false
-    runs-on: ${{ matrix.os }}
+  build-server-linux-arm64:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
       - name: Install ARM64 Linux cross-compilation toolchain
-        if: matrix.cross_arm64
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          key: server-${{ matrix.artifact_suffix }}
-      - name: Build huma-server (${{ matrix.artifact_suffix }})
-        env:
-          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
-          RUST_TARGET: ${{ matrix.rust_target }}
-          CROSS_ARM64: ${{ matrix.cross_arm64 }}
+          shared-key: server-linux-arm64
+          cache-on-failure: true
+      - name: Build huma-server (linux-arm64)
         run: |
           set -euo pipefail
-          if [ "$CROSS_ARM64" = "true" ]; then
-            export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-            export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-          fi
-          cargo build --release -p huma-server --bin huma-server --target "$RUST_TARGET"
+          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          cargo build --release -p huma-server --bin huma-server --target aarch64-unknown-linux-gnu
           mkdir -p dist-server
-          cp "target/${RUST_TARGET}/release/huma-server" "dist-server/huma-server-${ARTIFACT_SUFFIX}"
-          chmod +x "dist-server/huma-server-${ARTIFACT_SUFFIX}"
-          test -s "dist-server/huma-server-${ARTIFACT_SUFFIX}"
-          ls -lh "dist-server/huma-server-${ARTIFACT_SUFFIX}"
-      - name: Smoke test native huma-server binary
-        if: matrix.native_smoke
-        run: ./dist-server/huma-server-${{ matrix.artifact_suffix }} --version
-      - name: Upload huma-server artifact (${{ matrix.artifact_suffix }})
+          cp "target/aarch64-unknown-linux-gnu/release/huma-server" "dist-server/huma-server-linux-arm64"
+          chmod +x "dist-server/huma-server-linux-arm64"
+          test -s "dist-server/huma-server-linux-arm64"
+          ls -lh "dist-server/huma-server-linux-arm64"
+      - name: Upload huma-server artifact (linux-arm64)
         uses: actions/upload-artifact@v4
         with:
-          name: server-${{ matrix.artifact_suffix }}-assets
-          path: dist-server/huma-server-${{ matrix.artifact_suffix }}
+          name: server-linux-arm64-assets
+          path: dist-server/huma-server-linux-arm64
           if-no-files-found: error
           retention-days: 5
 
   build-desktop-macos:
-    needs: test
     runs-on: macos-15
+    env:
+      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
             rust_target: aarch64-apple-darwin
+            native_smoke: true
           - arch: x64
             rust_target: x86_64-apple-darwin
+            native_smoke: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -161,7 +137,8 @@ jobs:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-${{ matrix.arch }}
+          shared-key: macos-${{ matrix.arch }}
+          cache-on-failure: true
       - name: Determine release version
         id: meta
         env:
@@ -247,10 +224,33 @@ jobs:
           path: dist-macos-assets/*
           if-no-files-found: error
           retention-days: 5
+      - name: Build huma-server (darwin-${{ matrix.arch }})
+        env:
+          ARCH: ${{ matrix.arch }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p huma-server --bin huma-server --target "$RUST_TARGET"
+          mkdir -p dist-server
+          cp "target/${RUST_TARGET}/release/huma-server" "dist-server/huma-server-darwin-${ARCH}"
+          chmod +x "dist-server/huma-server-darwin-${ARCH}"
+          test -s "dist-server/huma-server-darwin-${ARCH}"
+          ls -lh "dist-server/huma-server-darwin-${ARCH}"
+      - name: Smoke test native huma-server binary
+        if: matrix.native_smoke
+        run: ./dist-server/huma-server-darwin-${{ matrix.arch }} --version
+      - name: Upload huma-server artifact (darwin-${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-darwin-${{ matrix.arch }}-assets
+          path: dist-server/huma-server-darwin-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 5
 
   build-desktop-windows:
-    needs: test
     runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -263,7 +263,8 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x64
+          shared-key: windows-x64
+          cache-on-failure: true
       - name: Determine release version
         id: meta
         shell: bash
@@ -306,8 +307,9 @@ jobs:
           retention-days: 5
 
   build-desktop-linux:
-    needs: test
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -336,7 +338,8 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x64
+          shared-key: linux-x64
+          cache-on-failure: true
       - name: Determine release version
         id: meta
         env:
@@ -379,9 +382,27 @@ jobs:
             dist-linux-assets/Huma-linux-x64.deb
           if-no-files-found: error
           retention-days: 5
+      - name: Build huma-server (linux-x64)
+        run: |
+          set -euo pipefail
+          cargo build --release -p huma-server --bin huma-server --target x86_64-unknown-linux-gnu
+          mkdir -p dist-server
+          cp "target/x86_64-unknown-linux-gnu/release/huma-server" "dist-server/huma-server-linux-x64"
+          chmod +x "dist-server/huma-server-linux-x64"
+          test -s "dist-server/huma-server-linux-x64"
+          ls -lh "dist-server/huma-server-linux-x64"
+      - name: Smoke test native huma-server binary
+        run: ./dist-server/huma-server-linux-x64 --version
+      - name: Upload huma-server artifact (linux-x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-x64-assets
+          path: dist-server/huma-server-linux-x64
+          if-no-files-found: error
+          retention-days: 5
 
   publish-release:
-    needs: [build-server, build-desktop-macos, build-desktop-windows, build-desktop-linux]
+    needs: [test, build-server-linux-arm64, build-desktop-macos, build-desktop-windows, build-desktop-linux]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:

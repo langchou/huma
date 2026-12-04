@@ -74,6 +74,7 @@ struct ProgressThrottleState {
     last_stage: String,
     last_wave_index: usize,
     last_completed_objects: usize,
+    last_completed_events: usize,
 }
 
 pub type StateChangeCallback = Arc<dyn Fn(DaemonStatusReport) + Send + Sync>;
@@ -319,9 +320,9 @@ impl SyncService {
         self
     }
 
-    /// Lightweight SQLite query returning `(tracked_sessions, pending_events, pending_sessions)`
+    /// Fallible lightweight SQLite query returning `(tracked_sessions, pending_events, pending_sessions)`
     /// for `remote_name` (or configured `defaultRemote`), without deserializing outbox payloads.
-    fn query_pending_counts(&self, remote_name: Option<&str>) -> (u64, u64, u64) {
+    fn try_query_pending_counts(&self, remote_name: Option<&str>) -> Option<(u64, u64, u64)> {
         let resolved = remote_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -337,17 +338,20 @@ impl SyncService {
                             .map(ToString::to_string)
                     })
             });
-        match self.engine.open_store() {
-            Ok((db, _, _)) => {
-                let tracked = db.count_sessions(None).unwrap_or(0);
-                let (pending_events, pending_sessions) = match resolved.as_deref() {
-                    Some(r) => db.count_pending_outbox(r).unwrap_or((0, 0)),
-                    None => (0, 0),
-                };
-                (tracked, pending_events, pending_sessions)
-            }
-            Err(_) => (0, 0, 0),
-        }
+        let (db, _, _) = self.engine.open_store().ok()?;
+        let tracked = db.count_sessions(None).ok()?;
+        let (pending_events, pending_sessions) = match resolved.as_deref() {
+            Some(r) => db.count_pending_outbox(r).ok()?,
+            None => (0, 0),
+        };
+        Some((tracked, pending_events, pending_sessions))
+    }
+
+    /// Lightweight SQLite query returning `(tracked_sessions, pending_events, pending_sessions)`
+    /// for `remote_name` (or configured `defaultRemote`), without deserializing outbox payloads.
+    fn query_pending_counts(&self, remote_name: Option<&str>) -> (u64, u64, u64) {
+        self.try_query_pending_counts(remote_name)
+            .unwrap_or((0, 0, 0))
     }
 
     /// Best-effort opportunistic background maintenance for Mode A remotes: runs at most once per
@@ -750,8 +754,33 @@ impl SyncService {
         self.notify_state_changed(report);
     }
 
+    fn apply_upload_progress_update(
+        &self,
+        st: &mut InnerState,
+        report_progress: UploadProgressReport,
+        refreshed_counts: Option<(u64, u64, u64)>,
+    ) -> (DaemonStatusReport, bool) {
+        let mut pending_decreased = false;
+        if let Some((tracked, pending_commits, pending_sessions)) = refreshed_counts {
+            if pending_commits < st.pending_upload_commits {
+                pending_decreased = true;
+                st.last_upload_at = Some(now_iso_string());
+            }
+            st.tracked_sessions_count = tracked;
+            st.pending_upload_commits = pending_commits;
+            st.pending_upload_sessions = pending_sessions;
+            st.pending_upload = pending_commits > 0;
+        }
+        st.phase = "uploading".to_string();
+        st.active_remote = Some(report_progress.remote_name.clone());
+        st.upload_progress = Some(report_progress);
+        (st.to_status_report(&self.paths), pending_decreased)
+    }
+
     /// Builds a throttled (~300ms + always on stage/wave boundaries) [`PushProgressCallback`]
-    /// that streams live `uploadProgress` updates into `DaemonState` and emits `daemon:state-changed`.
+    /// that streams live `uploadProgress` updates into `DaemonState`, refreshes pending SQLite
+    /// session/commit counts on stage/wave transitions, updates `lastUploadAt` and invalidates
+    /// `quota-cache.json` as waves commit, and emits `daemon:state-changed`.
     pub fn make_upload_progress_callback(
         self: &Arc<Self>,
         remote_name: String,
@@ -764,46 +793,70 @@ impl SyncService {
                 return;
             }
             let now = Instant::now();
-            let should_emit = {
+            let Some((should_refresh_counts, should_invalidate_quota)) = ({
                 let mut t = throttle
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let stage_changed = t.last_stage != progress.stage;
                 let wave_changed = t.last_wave_index != progress.wave_index;
                 let objects_changed = t.last_completed_objects != progress.completed_objects;
-                let finished =
-                    progress.total_objects > 0 && progress.completed_objects >= progress.total_objects;
+                let events_changed = t.last_completed_events != progress.completed_events;
+                let finished = (progress.total_objects > 0
+                    && progress.completed_objects >= progress.total_objects)
+                    || (progress.total_events > 0
+                        && progress.completed_events >= progress.total_events);
                 let interval_elapsed = t
                     .last_emit
                     .is_none_or(|prev| now.duration_since(prev) >= UPLOAD_PROGRESS_THROTTLE);
-                if stage_changed || wave_changed || objects_changed || finished || interval_elapsed {
+                if stage_changed
+                    || wave_changed
+                    || objects_changed
+                    || events_changed
+                    || finished
+                    || interval_elapsed
+                {
+                    let wave_advanced_past_first = wave_changed && progress.wave_index > 1;
+                    let refresh_counts = stage_changed
+                        || wave_changed
+                        || objects_changed
+                        || events_changed
+                        || finished
+                        || progress.stage == "committing";
                     t.last_emit = Some(now);
                     t.last_stage = progress.stage.clone();
                     t.last_wave_index = progress.wave_index;
                     t.last_completed_objects = progress.completed_objects;
-                    true
+                    t.last_completed_events = progress.completed_events;
+                    Some((refresh_counts, wave_advanced_past_first || finished))
                 } else {
-                    false
+                    None
                 }
-            };
-            if !should_emit {
+            }) else {
                 return;
-            }
+            };
 
             let mut report_progress = UploadProgressReport::from(progress);
             if report_progress.remote_name.trim().is_empty() {
                 report_progress.remote_name = remote_name.clone();
             }
+            let effective_remote = report_progress.remote_name.clone();
+
+            let refreshed_counts = if should_refresh_counts {
+                svc.try_query_pending_counts(Some(effective_remote.as_str()))
+            } else {
+                None
+            };
 
             if let Ok(mut st) = svc.state.try_write() {
                 if svc.progress_gen.load(AtomicOrdering::SeqCst) != generation {
                     return;
                 }
-                st.phase = "uploading".to_string();
-                st.active_remote = Some(report_progress.remote_name.clone());
-                st.upload_progress = Some(report_progress);
-                let status = st.to_status_report(&svc.paths);
+                let (status, pending_decreased) =
+                    svc.apply_upload_progress_update(&mut st, report_progress, refreshed_counts);
                 drop(st);
+                if should_invalidate_quota || pending_decreased {
+                    crate::remotes::invalidate_quota_cache(&svc.paths, &effective_remote);
+                }
                 svc.notify_state_changed(status);
             } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let svc_async = Arc::clone(&svc);
@@ -812,11 +865,18 @@ impl SyncService {
                     if svc_async.progress_gen.load(AtomicOrdering::SeqCst) != generation {
                         return;
                     }
-                    st.phase = "uploading".to_string();
-                    st.active_remote = Some(report_progress.remote_name.clone());
-                    st.upload_progress = Some(report_progress);
-                    let status = st.to_status_report(&svc_async.paths);
+                    let (status, pending_decreased) = svc_async.apply_upload_progress_update(
+                        &mut st,
+                        report_progress,
+                        refreshed_counts,
+                    );
                     drop(st);
+                    if should_invalidate_quota || pending_decreased {
+                        crate::remotes::invalidate_quota_cache(
+                            &svc_async.paths,
+                            &effective_remote,
+                        );
+                    }
                     svc_async.notify_state_changed(status);
                 });
             }
@@ -2101,5 +2161,314 @@ pub fn check_macos_daemon_launch_agent() -> (bool, bool, Option<bool>) {
     #[cfg(not(target_os = "macos"))]
     {
         (false, false, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remotes::{get_remote_quota_with_options, upsert_remote, UpsertRemoteParams};
+    use huma_adapters::AdapterEnv;
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn upload_progress_callback_refreshes_pending_counts_and_invalidates_quota_per_wave() {
+        let tmp = TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let remote_dir = tmp.path().join("remote-origin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&remote_dir).unwrap();
+
+        let paths = HumaPaths::from_home(home.join(".huma"));
+        let engine = Arc::new(V2Engine::with_adapter_env(
+            paths.clone(),
+            AdapterEnv::with_home(&home),
+        ));
+        engine
+            .init_huma(None, Some("dev-live-wave"), Some("Live Wave Mac"))
+            .await
+            .expect("init_huma");
+
+        upsert_remote(
+            &paths,
+            UpsertRemoteParams {
+                name: "origin".to_string(),
+                mode: "add".to_string(),
+                provider: "local-folder".to_string(),
+                url: remote_dir.to_string_lossy().into_owned(),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert local-folder remote");
+
+        // Warm quota-cache.json so we can verify per-wave invalidation
+        let initial_quota = get_remote_quota_with_options(&paths, Some("origin".to_string()), false)
+            .await
+            .expect("warm quota cache");
+        assert_eq!(initial_quota.from_cache, Some(false));
+        assert!(
+            read_json_object(&paths.v2_quota_cache_path)
+                .unwrap()
+                .contains_key("origin"),
+            "origin entry must exist in quota-cache.json before upload"
+        );
+
+        // Ingest 3 distinct sessions into SQLite -> creates pending outbox events across 3 sessions
+        let (db, cas, clock) = engine.open_store().expect("open_store");
+        let dlp = DefaultDlpScanner::new();
+        let policy = DlpPolicy::enterprise_default();
+        let proj = ProjectIdentity {
+            project_id: ProjectId::new("git-cafebabe12345678").unwrap(),
+            name: "live-wave-proj".to_string(),
+            kind: ProjectKind::Git,
+            root_path: None,
+            git_root_commit: Some("cafebabe12345678cafebabe12345678cafebabe".to_string()),
+            git_remote_url: Some("github.com/huma-test/live-wave-proj".to_string()),
+            raw_git_remote_url: None,
+            code_commit_sha: None,
+            code_branch: None,
+        };
+
+        let mut session_ids = Vec::new();
+        for idx in 1..=3usize {
+            let outcome = ingest_exported_session(
+                &IngestRequest {
+                    device_id: "dev-live-wave".to_string(),
+                    harness: HarnessId::ClaudeCode,
+                    conversation_id: Some(format!("conv-live-wave-{idx}")),
+                    title: format!("Live Wave Session #{idx}"),
+                    project_identity_override: Some(proj.clone()),
+                    created_at: format!("2026-12-04T07:0{idx}:00Z"),
+                    updated_at: format!("2026-12-04T07:0{idx}:10Z"),
+                    turns: vec![IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::User,
+                        turn_type: TurnType::Message,
+                        content: format!("Live wave turn content #{idx}"),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: format!("2026-12-04T07:0{idx}:05Z"),
+                        metadata: None,
+                    }],
+                    artifacts: Vec::new(),
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .expect("ingest session");
+            session_ids.push(outcome.session_id.to_string());
+        }
+
+        let all_pending = db
+            .list_pending_outbox_events("origin", false, 1000)
+            .expect("list pending outbox");
+        let total_events = all_pending.len() as u64;
+        assert!(total_events >= 6, "expected >= 6 pending outbox events");
+
+        let mut by_session: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+        let mut non_session_ids: Vec<Uuid> = Vec::new();
+        for ev in &all_pending {
+            if let Some(ref sid) = ev.session_id {
+                by_session
+                    .entry(sid.to_string())
+                    .or_default()
+                    .push(ev.event_id);
+            } else {
+                non_session_ids.push(ev.event_id);
+            }
+        }
+        let mut wave1_ids = non_session_ids;
+        wave1_ids.extend(by_session.remove(&session_ids[0]).unwrap_or_default());
+        let wave2_ids = by_session.remove(&session_ids[1]).unwrap_or_default();
+        let wave3_ids = by_session.remove(&session_ids[2]).unwrap_or_default();
+        assert!(!wave1_ids.is_empty() && !wave2_ids.is_empty() && !wave3_ids.is_empty());
+
+        let svc = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+        let emitted: Arc<Mutex<Vec<DaemonStatusReport>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        svc.set_state_change_callback(Arc::new(move |rep| {
+            emitted_cb.lock().unwrap().push(rep);
+        }));
+
+        let gen = svc.set_manual_remote_uploading("origin").await;
+        let cb = svc.make_upload_progress_callback("origin".to_string(), gen);
+
+        // Initial state seeded before wave 1: 3 tracked sessions, 3 pending sessions, no lastUploadAt
+        let init_state = svc.status().await.state.expect("init state");
+        assert_eq!(init_state["trackedSessionsCount"].as_u64(), Some(3));
+        assert_eq!(init_state["pendingUploadSessions"].as_u64(), Some(3));
+        assert_eq!(init_state["pendingUploadCommits"].as_u64(), Some(total_events));
+        assert_eq!(init_state["pendingUpload"], Value::Bool(true));
+        assert!(init_state["lastUploadAt"].is_null());
+
+        // Wave 1 uploading: pending counts still 3, quota cache still intact
+        cb(PushProgress {
+            remote_name: "origin".to_string(),
+            stage: "uploading".to_string(),
+            completed_objects: 0,
+            total_objects: 6,
+            completed_bytes: 0,
+            total_bytes: 6000,
+            completed_events: 0,
+            total_events: total_events as usize,
+            wave_index: 1,
+            total_waves: 3,
+            detail: Some("Uploading wave 1/3".to_string()),
+        });
+        assert!(
+            read_json_object(&paths.v2_quota_cache_path)
+                .unwrap()
+                .contains_key("origin"),
+            "wave 1 uploading must not prematurely invalidate quota cache"
+        );
+
+        // Simulate wave 1 committing its outbox events in SQLite, then emitting committing progress
+        db.mark_outbox_events_uploaded(&wave1_ids, "origin", &now_iso_string())
+            .expect("mark wave 1 uploaded");
+        cb(PushProgress {
+            remote_name: "origin".to_string(),
+            stage: "committing".to_string(),
+            completed_objects: 2,
+            total_objects: 6,
+            completed_bytes: 2000,
+            total_bytes: 6000,
+            completed_events: wave1_ids.len(),
+            total_events: total_events as usize,
+            wave_index: 1,
+            total_waves: 3,
+            detail: Some("Committed wave 1/3".to_string()),
+        });
+
+        let expected_after_w1 = (wave2_ids.len() + wave3_ids.len()) as u64;
+        let after_w1_event = emitted
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("wave 1 state-changed event")
+            .state
+            .expect("wave 1 state");
+        assert_eq!(after_w1_event["trackedSessionsCount"].as_u64(), Some(3));
+        assert_eq!(
+            after_w1_event["pendingUploadSessions"].as_u64(),
+            Some(2),
+            "pendingUploadSessions must drop from 3 -> 2 immediately when wave 1 commits"
+        );
+        assert_eq!(
+            after_w1_event["pendingUploadCommits"].as_u64(),
+            Some(expected_after_w1),
+            "pendingUploadCommits must reflect wave 1 commit immediately"
+        );
+        assert_eq!(after_w1_event["pendingUpload"], Value::Bool(true));
+        let w1_upload_at = after_w1_event["lastUploadAt"]
+            .as_str()
+            .expect("lastUploadAt must be populated once pending commits strictly decrease")
+            .to_string();
+
+        // Re-warm quota cache, then advance wave_index past wave 1 (wave 2 uploading) -> must invalidate quota cache!
+        let _ = get_remote_quota_with_options(&paths, Some("origin".to_string()), true)
+            .await
+            .expect("re-warm quota cache before wave 2");
+        assert!(read_json_object(&paths.v2_quota_cache_path)
+            .unwrap()
+            .contains_key("origin"));
+
+        cb(PushProgress {
+            remote_name: "origin".to_string(),
+            stage: "uploading".to_string(),
+            completed_objects: 2,
+            total_objects: 6,
+            completed_bytes: 2000,
+            total_bytes: 6000,
+            completed_events: wave1_ids.len(),
+            total_events: total_events as usize,
+            wave_index: 2,
+            total_waves: 3,
+            detail: Some("Uploading wave 2/3".to_string()),
+        });
+        assert!(
+            !read_json_object(&paths.v2_quota_cache_path)
+                .unwrap()
+                .contains_key("origin"),
+            "advancing wave_index past wave 1 must invalidate quota-cache.json for origin"
+        );
+
+        // Commit wave 2 in SQLite and emit committing progress -> pending sessions drop 2 -> 1
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        db.mark_outbox_events_uploaded(&wave2_ids, "origin", &now_iso_string())
+            .expect("mark wave 2 uploaded");
+        cb(PushProgress {
+            remote_name: "origin".to_string(),
+            stage: "committing".to_string(),
+            completed_objects: 4,
+            total_objects: 6,
+            completed_bytes: 4000,
+            total_bytes: 6000,
+            completed_events: wave1_ids.len() + wave2_ids.len(),
+            total_events: total_events as usize,
+            wave_index: 2,
+            total_waves: 3,
+            detail: Some("Committed wave 2/3".to_string()),
+        });
+        let after_w2_state = svc.status().await.state.expect("wave 2 state");
+        assert_eq!(after_w2_state["pendingUploadSessions"].as_u64(), Some(1));
+        assert_eq!(
+            after_w2_state["pendingUploadCommits"].as_u64(),
+            Some(wave3_ids.len() as u64)
+        );
+        assert_ne!(
+            after_w2_state["lastUploadAt"].as_str(),
+            Some(w1_upload_at.as_str()),
+            "lastUploadAt must advance when wave 2 strictly decreases pending commits"
+        );
+
+        // Re-warm quota cache, commit final wave 3, emit finished progress -> pending=0 & quota cache invalidated!
+        let _ = get_remote_quota_with_options(&paths, Some("origin".to_string()), true)
+            .await
+            .expect("re-warm quota cache before wave 3 finish");
+        db.mark_outbox_events_uploaded(&wave3_ids, "origin", &now_iso_string())
+            .expect("mark wave 3 uploaded");
+        cb(PushProgress {
+            remote_name: "origin".to_string(),
+            stage: "committing".to_string(),
+            completed_objects: 6,
+            total_objects: 6,
+            completed_bytes: 6000,
+            total_bytes: 6000,
+            completed_events: total_events as usize,
+            total_events: total_events as usize,
+            wave_index: 3,
+            total_waves: 3,
+            detail: Some("Committed wave 3/3".to_string()),
+        });
+        let after_w3_state = svc.status().await.state.expect("wave 3 state");
+        assert_eq!(after_w3_state["trackedSessionsCount"].as_u64(), Some(3));
+        assert_eq!(after_w3_state["pendingUploadSessions"].as_u64(), Some(0));
+        assert_eq!(after_w3_state["pendingUploadCommits"].as_u64(), Some(0));
+        assert_eq!(after_w3_state["pendingUpload"], Value::Bool(false));
+        assert!(
+            !read_json_object(&paths.v2_quota_cache_path)
+                .unwrap()
+                .contains_key("origin"),
+            "finishing final wave must invalidate quota-cache.json for origin"
+        );
     }
 }
