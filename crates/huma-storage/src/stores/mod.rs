@@ -17,7 +17,10 @@ pub use gdrive::{
 };
 pub use local::LocalObjectStore;
 pub use memory::{InMemoryObjectStore, MemoryStoreMetrics};
-pub use rclone::{find_rclone_binary, parse_rclone_about_json, RcloneConfig, RcloneObjectStore};
+pub use rclone::{
+    extract_rclone_error, find_rclone_binary, parse_rclone_about_json, RcloneConfig,
+    RcloneObjectStore,
+};
 pub use s3::{sign_aws_v4_request, S3Config, S3ObjectStore};
 pub use webdav::{WebdavConfig, WebdavObjectStore};
 

@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 pub use mode_a::{
     BidirectionalSyncReport, EpochDocument, HydrateHeadReport, HydrationMode, ModeACatalog,
-    ModeACatalogOptions, ModeASyncEngine, PullReport, PushOptions, PushReport,
-    VaultEncryptionConfig, VaultManifest, WriterCursor,
+    ModeACatalogOptions, ModeASyncEngine, PullReport, PushOptions, PushProgress,
+    PushProgressCallback, PushReport, VaultEncryptionConfig, VaultManifest, WriterCursor,
 };
 pub use mode_b::{
     mode_b_org_key_scope, mode_b_org_vault_scope_key, normalize_server_url, replay_events_into_db,
@@ -42,9 +42,9 @@ pub use quota::{
     GOOGLE_DRIVE_FREE_TIER_DETECT_MAX_BYTES, GOOGLE_DRIVE_SAFE_CAP_BYTES,
 };
 pub use stores::{
-    create_object_store, GoogleDriveConfig, GoogleDriveObjectStore, InMemoryObjectStore,
-    LocalObjectStore, MemoryStoreMetrics, RcloneConfig, RcloneObjectStore, S3Config, S3ObjectStore,
-    WebdavConfig, WebdavObjectStore,
+    create_object_store, extract_rclone_error, GoogleDriveConfig, GoogleDriveObjectStore,
+    InMemoryObjectStore, LocalObjectStore, MemoryStoreMetrics, RcloneConfig, RcloneObjectStore,
+    S3Config, S3ObjectStore, WebdavConfig, WebdavObjectStore,
 };
 pub use url::{
     parse_remote_url, GDriveCredentials, GdriveSpace, HumaServerCredentials, ParsedRemoteUrl,
@@ -268,6 +268,29 @@ pub trait ObjectStore: Send + Sync {
     async fn verify(&self) -> StorageResult<VerifyReport>;
     async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>>;
     async fn put(&self, key: &str, bytes: Vec<u8>, opts: PutOptions) -> StorageResult<PutReceipt>;
+
+    /// Uploads a batch of immutable objects with bounded concurrency.
+    ///
+    /// Backends that benefit from staging + bulk transfer (such as [`RcloneObjectStore`] via a
+    /// single `rclone copy`) override this method; all other backends inherit bounded concurrent
+    /// per-object [`ObjectStore::put`] calls.
+    async fn put_many(
+        &self,
+        items: Vec<(String, Vec<u8>, PutOptions)>,
+        concurrency: usize,
+    ) -> StorageResult<Vec<PutReceipt>> {
+        use futures_util::stream::{self, StreamExt, TryStreamExt};
+
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        stream::iter(items)
+            .map(|(key, bytes, opts)| async move { self.put(&key, bytes, opts).await })
+            .buffer_unordered(concurrency.max(1))
+            .try_collect()
+            .await
+    }
+
     async fn exists(&self, key: &str) -> StorageResult<bool>;
     async fn list_prefix(&self, prefix: &str) -> StorageResult<Vec<ObjectMeta>>;
     async fn delete(&self, key: &str) -> StorageResult<()>;

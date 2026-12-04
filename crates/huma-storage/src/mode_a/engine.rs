@@ -10,11 +10,22 @@ use huma_core::cas::{CasStore, LocalCasStore};
 use huma_core::db::{LocalChunkRecord, RemoteObjectRecord, SyncCursorRecord, V2Database};
 use huma_core::hlc::{HlcClock, HlcDriftWarning};
 use huma_core::ids::{ContentHash, HeadId, SessionId};
-use huma_core::model::{ArtifactKind, DlpStatus, HwalEventPayload, HwalSegment};
+use huma_core::model::{ArtifactKind, DlpStatus, HwalEvent, HwalEventPayload, HwalSegment};
 use huma_core::wal::{apply_hwal_segment_with_cas, drain_outbox_to_hwal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 use std::sync::Arc;
+use uuid::Uuid;
+
+/// Default maximum unique uncached CAS objects (packs + chunks) per committed upload wave.
+pub const DEFAULT_MAX_WAVE_OBJECTS: usize = 32;
+
+/// Default maximum aggregate CAS wire bytes per committed upload wave (16 MiB).
+pub const DEFAULT_MAX_WAVE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default maximum outbox events per committed upload wave.
+pub const DEFAULT_MAX_EVENTS_PER_WAVE: usize = 40;
 
 /// Controls whether large native binary mirror chunks (`.db` / `.pb`) are downloaded on pull
 /// (`ADR-6`).
@@ -29,23 +40,92 @@ pub enum HydrationMode {
     Eager,
 }
 
+/// Live upload progress snapshot emitted wave-by-wave during [`ModeASyncEngine::push_pending`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushProgress {
+    pub remote_name: String,
+    /// Current push stage: `"preparing"`, `"uploading"`, or `"committing"`.
+    pub stage: String,
+    pub completed_objects: usize,
+    pub total_objects: usize,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub completed_events: usize,
+    pub total_events: usize,
+    pub wave_index: usize,
+    pub total_waves: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Optional live progress listener invoked during [`ModeASyncEngine::push_pending`].
+pub type PushProgressCallback = Arc<dyn Fn(PushProgress) + Send + Sync>;
+
 /// Options for [`ModeASyncEngine::push_pending`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct PushOptions {
     pub writer_device_id: String,
+    /// Maximum total outbox events to push in one [`ModeASyncEngine::push_pending`] call.
+    /// `0` (default) drains all pending outbox events across durable committed waves.
     pub batch_limit: usize,
+    /// Soft cap on unique uncached CAS objects (packs + chunks) per committed wave (default: 32).
+    pub max_wave_objects: usize,
+    /// Soft cap on aggregate CAS wire bytes per committed wave (default: 16 MiB).
+    pub max_wave_bytes: u64,
+    /// Maximum outbox events per committed wave (default: 40).
+    pub max_events_per_wave: usize,
+    /// Optional callback receiving live wave-by-wave [`PushProgress`] updates.
+    pub on_progress: Option<PushProgressCallback>,
+}
+
+impl fmt::Debug for PushOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushOptions")
+            .field("writer_device_id", &self.writer_device_id)
+            .field("batch_limit", &self.batch_limit)
+            .field("max_wave_objects", &self.max_wave_objects)
+            .field("max_wave_bytes", &self.max_wave_bytes)
+            .field("max_events_per_wave", &self.max_events_per_wave)
+            .field("on_progress", &self.on_progress.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
 }
 
 impl PushOptions {
     pub fn new(writer_device_id: impl Into<String>) -> Self {
         Self {
             writer_device_id: writer_device_id.into(),
-            batch_limit: 500,
+            batch_limit: 0,
+            max_wave_objects: DEFAULT_MAX_WAVE_OBJECTS,
+            max_wave_bytes: DEFAULT_MAX_WAVE_BYTES,
+            max_events_per_wave: DEFAULT_MAX_EVENTS_PER_WAVE,
+            on_progress: None,
         }
     }
 
     pub fn with_batch_limit(mut self, batch_limit: usize) -> Self {
-        self.batch_limit = batch_limit.max(1);
+        self.batch_limit = batch_limit;
+        self
+    }
+
+    pub fn with_max_wave_objects(mut self, max_wave_objects: usize) -> Self {
+        self.max_wave_objects = max_wave_objects.max(1);
+        self
+    }
+
+    pub fn with_max_wave_bytes(mut self, max_wave_bytes: u64) -> Self {
+        self.max_wave_bytes = max_wave_bytes.max(1);
+        self
+    }
+
+    pub fn with_max_events_per_wave(mut self, max_events_per_wave: usize) -> Self {
+        self.max_events_per_wave = max_events_per_wave.max(1);
+        self
+    }
+
+    pub fn with_progress(mut self, cb: PushProgressCallback) -> Self {
+        self.on_progress = Some(cb);
         self
     }
 }
@@ -116,8 +196,10 @@ impl ModeASyncEngine {
     }
 
     /// Reads unuploaded `outbox_events`, filters out already-synced packs/chunks using the local
-    /// `db.remote_objects` cache (**ZERO remote `exists()` calls!**), uploads only delta packs &
-    /// chunks + one immutable writer-owned `.hwal` segment, and records completion atomically.
+    /// `db.remote_objects` cache (**ZERO remote `exists()` calls!**), partitions pending work into
+    /// bounded durable waves, uploads each wave via [`ModeACatalog::push_events_detailed`] (batch
+    /// `put_many` + `.hwal` + `cursor.json`), and **immediately commits** each wave to SQLite so
+    /// interrupted pushes resume from the next uncommitted wave with zero redundant uploads.
     pub async fn push_pending(
         &self,
         db: &V2Database,
@@ -125,18 +207,42 @@ impl ModeASyncEngine {
         remote_name: &str,
         opts: &PushOptions,
     ) -> StorageResult<PushReport> {
+        let fetch_limit = if opts.batch_limit == 0 {
+            usize::MAX
+        } else {
+            opts.batch_limit
+        };
         let Some(drained) =
-            drain_outbox_to_hwal(db, &opts.writer_device_id, remote_name, opts.batch_limit)?
+            drain_outbox_to_hwal(db, &opts.writer_device_id, remote_name, fetch_limit)?
         else {
             return Ok(PushReport::default());
         };
 
-        let mut needed_packs: Vec<ContentHash> = Vec::new();
-        let mut seen_packs: HashSet<ContentHash> = HashSet::new();
-        let mut needed_chunks: Vec<ContentHash> = Vec::new();
-        let mut seen_chunks: HashSet<ContentHash> = HashSet::new();
+        let max_events = opts.max_events_per_wave.max(1);
+        let max_objects = opts.max_wave_objects.max(1);
+        let max_bytes = opts.max_wave_bytes.max(1);
 
-        for ev in &drained.segment.events {
+        #[derive(Default)]
+        struct PlannedWave {
+            events: Vec<HwalEvent>,
+            outbox_event_ids: Vec<Uuid>,
+            packs: Vec<(ContentHash, u64)>,
+            chunks: Vec<(ContentHash, u64)>,
+            wave_bytes: u64,
+        }
+
+        let mut waves: Vec<PlannedWave> = Vec::new();
+        let mut current_wave = PlannedWave::default();
+        let mut seen_packs: HashSet<ContentHash> = HashSet::new();
+        let mut seen_chunks: HashSet<ContentHash> = HashSet::new();
+        let mut packs_skipped_cached = 0usize;
+        let mut chunks_skipped_cached = 0usize;
+
+        for ev in drained.segment.events {
+            let mut ev_packs: Vec<(ContentHash, u64)> = Vec::new();
+            let mut ev_chunks: Vec<(ContentHash, u64)> = Vec::new();
+            let mut ev_bytes: u64 = 0;
+
             if let HwalEventPayload::HeadAdvance {
                 pack_hash,
                 required_chunks,
@@ -144,121 +250,274 @@ impl ModeASyncEngine {
             } = &ev.payload
             {
                 if seen_packs.insert(pack_hash.clone()) {
-                    needed_packs.push(pack_hash.clone());
+                    if db.has_remote_object(remote_name, "pack", pack_hash.as_str())? {
+                        packs_skipped_cached += 1;
+                    } else {
+                        let path = cas.pack_path(pack_hash.as_str())?;
+                        let meta = std::fs::metadata(&path).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::NotFound {
+                                StorageError::NotFound {
+                                    key: layout::pack_key(pack_hash),
+                                }
+                            } else {
+                                StorageError::Io(e)
+                            }
+                        })?;
+                        if !meta.is_file() {
+                            return Err(StorageError::NotFound {
+                                key: layout::pack_key(pack_hash),
+                            });
+                        }
+                        let wire_len = meta.len();
+                        ev_packs.push((pack_hash.clone(), wire_len));
+                        ev_bytes = ev_bytes.saturating_add(wire_len);
+                    }
                 }
                 for ch in required_chunks {
                     if seen_chunks.insert(ch.clone()) {
-                        needed_chunks.push(ch.clone());
+                        if db.has_remote_object(remote_name, "chunk", ch.as_str())? {
+                            chunks_skipped_cached += 1;
+                        } else {
+                            // If a forked head carries forward a remote chunk not yet hydrated
+                            // locally, skip uploading it (it already exists on the remote).
+                            let path = cas.chunk_path(ch.as_str())?;
+                            if let Some(meta) = std::fs::metadata(&path).ok().filter(|m| m.is_file())
+                            {
+                                let wire_len = meta.len();
+                                ev_chunks.push((ch.clone(), wire_len));
+                                ev_bytes = ev_bytes.saturating_add(wire_len);
+                            }
+                        }
                     }
                 }
             }
+
+            let ev_objects = ev_packs.len() + ev_chunks.len();
+            let cur_objects = current_wave.packs.len() + current_wave.chunks.len();
+            let wave_at_object_or_byte_cap =
+                cur_objects >= max_objects || current_wave.wave_bytes >= max_bytes;
+            let starts_new_entity = matches!(
+                ev.payload,
+                HwalEventPayload::ProjectUpsert { .. } | HwalEventPayload::SessionUpsert { .. }
+            );
+            let would_exceed_events = current_wave.events.len() + 1 > max_events;
+            let would_exceed_objects = cur_objects > 0
+                && ev_objects > 0
+                && cur_objects.saturating_add(ev_objects) > max_objects;
+            let would_exceed_bytes = current_wave.wave_bytes > 0
+                && ev_bytes > 0
+                && current_wave.wave_bytes.saturating_add(ev_bytes) > max_bytes;
+
+            // Always allow at least one event per wave even if a single session exceeds the
+            // per-wave object or byte soft cap.
+            if !current_wave.events.is_empty()
+                && (would_exceed_events
+                    || would_exceed_objects
+                    || would_exceed_bytes
+                    || (wave_at_object_or_byte_cap && starts_new_entity))
+            {
+                waves.push(std::mem::take(&mut current_wave));
+            }
+
+            current_wave.outbox_event_ids.push(ev.event_id);
+            current_wave.events.push(ev);
+            current_wave.packs.extend(ev_packs);
+            current_wave.chunks.extend(ev_chunks);
+            current_wave.wave_bytes = current_wave.wave_bytes.saturating_add(ev_bytes);
         }
 
-        let mut packs_to_upload: Vec<(ContentHash, Vec<u8>)> = Vec::new();
-        let mut packs_skipped_cached = 0usize;
-        for pack_hash in needed_packs {
-            if db.has_remote_object(remote_name, "pack", pack_hash.as_str())? {
-                packs_skipped_cached += 1;
-                continue;
-            }
-            let Some(wire) = cas.read_pack_wire(pack_hash.as_str())? else {
-                return Err(StorageError::NotFound {
-                    key: layout::pack_key(&pack_hash),
-                });
-            };
-            packs_to_upload.push((pack_hash, wire));
+        if !current_wave.events.is_empty() {
+            waves.push(current_wave);
         }
 
-        let mut chunks_to_upload: Vec<(ContentHash, Vec<u8>)> = Vec::new();
-        let mut chunks_skipped_cached = 0usize;
-        for chunk_hash in needed_chunks {
-            if db.has_remote_object(remote_name, "chunk", chunk_hash.as_str())? {
-                chunks_skipped_cached += 1;
-                continue;
+        let total_waves = waves.len();
+        let total_events: usize = waves.iter().map(|w| w.events.len()).sum();
+        let total_objects: usize = waves.iter().map(|w| w.packs.len() + w.chunks.len()).sum();
+        let total_bytes: u64 = waves.iter().map(|w| w.wave_bytes).sum();
+
+        let emit_progress = |progress: PushProgress| {
+            if let Some(ref cb) = opts.on_progress {
+                cb(progress);
             }
-            // If a forked head carries forward a remote chunk not yet hydrated locally, skip
-            // uploading it (it already exists on the remote).
-            if let Some(wire) = cas.read_chunk_wire(chunk_hash.as_str())? {
-                chunks_to_upload.push((chunk_hash, wire));
+        };
+
+        emit_progress(PushProgress {
+            remote_name: remote_name.to_string(),
+            stage: "preparing".to_string(),
+            completed_objects: 0,
+            total_objects,
+            completed_bytes: 0,
+            total_bytes,
+            completed_events: 0,
+            total_events,
+            wave_index: 0,
+            total_waves,
+            detail: Some(format!(
+                "Prepared {total_waves} waves ({total_objects} objects, {total_events} events)"
+            )),
+        });
+
+        let mut completed_objects = 0usize;
+        let mut completed_bytes = 0u64;
+        let mut completed_events = 0usize;
+        let mut total_packs_uploaded = 0usize;
+        let mut total_chunks_uploaded = 0usize;
+        let mut total_wire_bytes_uploaded = 0u64;
+        let mut last_wal_cursor: Option<String> = None;
+
+        for (idx, wave) in waves.into_iter().enumerate() {
+            let wave_num = idx + 1;
+            let wave_obj_count = wave.packs.len() + wave.chunks.len();
+            let wave_event_count = wave.events.len();
+
+            let mut packs_to_upload: Vec<(ContentHash, Vec<u8>)> =
+                Vec::with_capacity(wave.packs.len());
+            let mut uploaded_pack_meta: Vec<(String, u64)> = Vec::with_capacity(wave.packs.len());
+            for (pack_hash, _) in &wave.packs {
+                let Some(wire) = cas.read_pack_wire(pack_hash.as_str())? else {
+                    return Err(StorageError::NotFound {
+                        key: layout::pack_key(pack_hash),
+                    });
+                };
+                uploaded_pack_meta.push((pack_hash.to_string(), wire.len() as u64));
+                packs_to_upload.push((pack_hash.clone(), wire));
             }
-        }
 
-        let uploaded_pack_meta: Vec<(String, u64)> = packs_to_upload
-            .iter()
-            .map(|(h, b)| (h.to_string(), b.len() as u64))
-            .collect();
-        let uploaded_chunk_meta: Vec<(String, u64)> = chunks_to_upload
-            .iter()
-            .map(|(h, b)| (h.to_string(), b.len() as u64))
-            .collect();
-
-        let events_pushed = drained.segment.events.len();
-        let detailed_ack = self
-            .catalog
-            .push_events_detailed(PushBatch {
-                writer_device_id: opts.writer_device_id.clone(),
-                events: drained.segment.events,
-                packs: packs_to_upload,
-                chunks: chunks_to_upload,
-            })
-            .await?;
-
-        let now_iso = Utc::now().to_rfc3339();
-        let wal_cursor = (!detailed_ack.ack.cursor_value.is_empty())
-            .then(|| detailed_ack.ack.cursor_value.clone());
-
-        db.with_immediate_tx(|tx| {
-            for (hash, wire_len) in &uploaded_pack_meta {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: remote_name.to_string(),
-                    object_kind: "pack".to_string(),
-                    object_hash: hash.clone(),
-                    wire_bytes: *wire_len,
-                    synced_at: now_iso.clone(),
-                })?;
-            }
-            for (hash, wire_len) in &uploaded_chunk_meta {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: remote_name.to_string(),
-                    object_kind: "chunk".to_string(),
-                    object_hash: hash.clone(),
-                    wire_bytes: *wire_len,
-                    synced_at: now_iso.clone(),
-                })?;
-            }
-            if let Some(ref wal_name) = wal_cursor {
-                tx.upsert_remote_object(&RemoteObjectRecord {
-                    remote_name: remote_name.to_string(),
-                    object_kind: "wal".to_string(),
-                    object_hash: wal_name.clone(),
-                    wire_bytes: 0,
-                    synced_at: now_iso.clone(),
-                })?;
-
-                // Advance our own writer cursor so we don't re-pull our own WAL on next pull.
-                let prev = tx.get_sync_cursor(remote_name, "writer_wal", &opts.writer_device_id)?;
-                if prev.as_ref().is_none_or(|c| wal_name > &c.cursor_value) {
-                    tx.upsert_sync_cursor(&SyncCursorRecord {
-                        remote_name: remote_name.to_string(),
-                        scope_type: "writer_wal".to_string(),
-                        scope_key: opts.writer_device_id.clone(),
-                        cursor_value: wal_name.clone(),
-                        updated_at: now_iso.clone(),
-                    })?;
+            let mut chunks_to_upload: Vec<(ContentHash, Vec<u8>)> =
+                Vec::with_capacity(wave.chunks.len());
+            let mut uploaded_chunk_meta: Vec<(String, u64)> = Vec::with_capacity(wave.chunks.len());
+            for (chunk_hash, _) in &wave.chunks {
+                if let Some(wire) = cas.read_chunk_wire(chunk_hash.as_str())? {
+                    uploaded_chunk_meta.push((chunk_hash.to_string(), wire.len() as u64));
+                    chunks_to_upload.push((chunk_hash.clone(), wire));
                 }
             }
-            tx.mark_outbox_events_uploaded(&drained.outbox_event_ids, remote_name, &now_iso)?;
-            Ok(())
-        })?;
+
+            emit_progress(PushProgress {
+                remote_name: remote_name.to_string(),
+                stage: "uploading".to_string(),
+                completed_objects,
+                total_objects,
+                completed_bytes,
+                total_bytes,
+                completed_events,
+                total_events,
+                wave_index: wave_num,
+                total_waves,
+                detail: Some(format!(
+                    "Uploading wave {wave_num}/{total_waves} ({wave_obj_count} objects)"
+                )),
+            });
+
+            let detailed_ack = self
+                .catalog
+                .push_events_detailed(PushBatch {
+                    writer_device_id: opts.writer_device_id.clone(),
+                    events: wave.events,
+                    packs: packs_to_upload,
+                    chunks: chunks_to_upload,
+                })
+                .await?;
+
+            emit_progress(PushProgress {
+                remote_name: remote_name.to_string(),
+                stage: "committing".to_string(),
+                completed_objects,
+                total_objects,
+                completed_bytes,
+                total_bytes,
+                completed_events,
+                total_events,
+                wave_index: wave_num,
+                total_waves,
+                detail: Some(format!("Committing wave {wave_num}/{total_waves}")),
+            });
+
+            let now_iso = Utc::now().to_rfc3339();
+            let wal_cursor = (!detailed_ack.ack.cursor_value.is_empty())
+                .then(|| detailed_ack.ack.cursor_value.clone());
+
+            db.with_immediate_tx(|tx| {
+                for (hash, wire_len) in &uploaded_pack_meta {
+                    tx.upsert_remote_object(&RemoteObjectRecord {
+                        remote_name: remote_name.to_string(),
+                        object_kind: "pack".to_string(),
+                        object_hash: hash.clone(),
+                        wire_bytes: *wire_len,
+                        synced_at: now_iso.clone(),
+                    })?;
+                }
+                for (hash, wire_len) in &uploaded_chunk_meta {
+                    tx.upsert_remote_object(&RemoteObjectRecord {
+                        remote_name: remote_name.to_string(),
+                        object_kind: "chunk".to_string(),
+                        object_hash: hash.clone(),
+                        wire_bytes: *wire_len,
+                        synced_at: now_iso.clone(),
+                    })?;
+                }
+                if let Some(ref wal_name) = wal_cursor {
+                    tx.upsert_remote_object(&RemoteObjectRecord {
+                        remote_name: remote_name.to_string(),
+                        object_kind: "wal".to_string(),
+                        object_hash: wal_name.clone(),
+                        wire_bytes: 0,
+                        synced_at: now_iso.clone(),
+                    })?;
+
+                    // Advance our own writer cursor so we don't re-pull our own WAL on next pull.
+                    let prev =
+                        tx.get_sync_cursor(remote_name, "writer_wal", &opts.writer_device_id)?;
+                    if prev.as_ref().is_none_or(|c| wal_name > &c.cursor_value) {
+                        tx.upsert_sync_cursor(&SyncCursorRecord {
+                            remote_name: remote_name.to_string(),
+                            scope_type: "writer_wal".to_string(),
+                            scope_key: opts.writer_device_id.clone(),
+                            cursor_value: wal_name.clone(),
+                            updated_at: now_iso.clone(),
+                        })?;
+                    }
+                }
+                tx.mark_outbox_events_uploaded(&wave.outbox_event_ids, remote_name, &now_iso)?;
+                Ok(())
+            })?;
+
+            completed_objects += wave_obj_count;
+            completed_bytes = completed_bytes.saturating_add(wave.wave_bytes);
+            completed_events += wave_event_count;
+            total_packs_uploaded += uploaded_pack_meta.len();
+            total_chunks_uploaded += uploaded_chunk_meta.len();
+            total_wire_bytes_uploaded =
+                total_wire_bytes_uploaded.saturating_add(detailed_ack.wire_bytes_uploaded);
+            if wal_cursor.is_some() {
+                last_wal_cursor = wal_cursor;
+            }
+
+            emit_progress(PushProgress {
+                remote_name: remote_name.to_string(),
+                stage: "committing".to_string(),
+                completed_objects,
+                total_objects,
+                completed_bytes,
+                total_bytes,
+                completed_events,
+                total_events,
+                wave_index: wave_num,
+                total_waves,
+                detail: Some(format!(
+                    "Committed wave {wave_num}/{total_waves} ({completed_objects}/{total_objects} objects)"
+                )),
+            });
+        }
 
         Ok(PushReport {
-            events_pushed,
-            packs_uploaded: uploaded_pack_meta.len(),
+            events_pushed: completed_events,
+            packs_uploaded: total_packs_uploaded,
             packs_skipped_cached,
-            chunks_uploaded: uploaded_chunk_meta.len(),
+            chunks_uploaded: total_chunks_uploaded,
             chunks_skipped_cached,
-            wire_bytes_uploaded: detailed_ack.wire_bytes_uploaded,
-            wal_cursor,
+            wire_bytes_uploaded: total_wire_bytes_uploaded,
+            wal_cursor: last_wal_cursor,
         })
     }
 

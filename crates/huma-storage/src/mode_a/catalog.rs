@@ -16,7 +16,8 @@ use crate::mode_a::layout::{
 };
 use crate::{
     CompactOptions, CompactReport, GcOptions, GcReport, ObjectMeta, ObjectStore, PullBatch,
-    PushAck, PushBatch, PutOptions, StorageError, StorageResult, SyncCatalog, SyncCursorSet,
+    PushAck, PushBatch, PutOptions, RemoteKind, StorageError, StorageResult, SyncCatalog,
+    SyncCursorSet,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -136,6 +137,16 @@ impl ModeACatalog {
         self.options.concurrency
     }
 
+    /// Returns the effective upload concurrency for this store, applying a conservative cap (`<= 4`)
+    /// for rate-limited backends such as `rclone://` and Google Drive.
+    fn effective_upload_concurrency(&self) -> usize {
+        let base = self.options.concurrency.max(1);
+        match self.store.kind() {
+            RemoteKind::Rclone | RemoteKind::GDrive => base.min(4),
+            _ => base,
+        }
+    }
+
     /// Seeds keys already known to exist on the remote (e.g. from local SQLite `remote_objects`).
     pub async fn seed_known_remote_keys<I>(&self, keys: I)
     where
@@ -224,9 +235,10 @@ impl ModeACatalog {
             }
         }
 
-        // Bounded concurrent append-only uploads of immutable .hchk and .hpack objects
-        // (0 locks, 0 conditional puts, 0 exists() calls).
-        let uploaded_results: Vec<(String, u64)> = stream::iter(upload_tasks)
+        // Bounded concurrent encoding + batch append-only upload of immutable .hchk and .hpack
+        // objects via `ObjectStore::put_many` (0 locks, 0 conditional puts, 0 exists() calls).
+        let effective_concurrency = self.effective_upload_concurrency();
+        let encoded_items: Vec<(String, Vec<u8>, PutOptions)> = stream::iter(upload_tasks)
             .map(|(key, cas_wire)| async move {
                 let encoded = self.encryption.encode_cas_object(&cas_wire).await?;
                 let opts = PutOptions {
@@ -235,20 +247,27 @@ impl ModeACatalog {
                     if_match: None,
                     metadata: BTreeMap::new(),
                 };
-                let receipt = self.store.put(&key, encoded, opts).await?;
-                Ok::<(String, u64), StorageError>((key, receipt.bytes_written))
+                Ok::<(String, Vec<u8>, PutOptions), StorageError>((key, encoded, opts))
             })
-            .buffer_unordered(self.options.concurrency)
+            .buffer_unordered(effective_concurrency)
             .try_collect()
             .await?;
 
-        let mut wire_bytes_uploaded: u64 = uploaded_results.iter().map(|(_, w)| *w).sum();
+        let uploaded_receipts = if encoded_items.is_empty() {
+            Vec::new()
+        } else {
+            self.store
+                .put_many(encoded_items, effective_concurrency)
+                .await?
+        };
+
+        let mut wire_bytes_uploaded: u64 = uploaded_receipts.iter().map(|r| r.bytes_written).sum();
 
         if batch.events.is_empty() {
-            if !uploaded_results.is_empty() {
+            if !uploaded_receipts.is_empty() {
                 let mut known = self.known_remote_keys.write().await;
-                for (key, _) in uploaded_results {
-                    known.insert(key);
+                for receipt in uploaded_receipts {
+                    known.insert(receipt.key);
                 }
             }
             return Ok(DetailedPushAck {
@@ -296,10 +315,10 @@ impl ModeACatalog {
         // segment referencing them is durably stored. If `.hwal` PUT fails, those objects
         // remain unreferenced orphans eligible for remote GC, so a later retry must re-upload
         // them instead of committing dangling chunk/pack references.
-        if !uploaded_results.is_empty() {
+        if !uploaded_receipts.is_empty() {
             let mut known = self.known_remote_keys.write().await;
-            for (key, _) in uploaded_results {
-                known.insert(key);
+            for receipt in uploaded_receipts {
+                known.insert(receipt.key);
             }
         }
 
