@@ -612,6 +612,11 @@ impl LocalCasStore {
         })
     }
 
+    /// Stores a blob via FastCDC content-addressed chunking, deduplicating identical bytes globally.
+    pub fn store_blob(&self, raw: &[u8]) -> CoreResult<ChunkedBlobReceipt> {
+        Ok(self.put_blob_chunked_detailed(raw)?.receipt)
+    }
+
     /// Returns `true` if the pack file exists locally.
     pub fn has_pack(&self, pack_hash: &str) -> bool {
         self.pack_path(pack_hash)

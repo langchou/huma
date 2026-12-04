@@ -1,6 +1,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::hlc::{Hlc, HlcDriftWarning};
 use crate::ids::{ContentHash, HarnessId, HeadId, OrgId, ProjectId, SessionId};
+use crate::packfile::PackObjectLoc;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -1013,6 +1014,10 @@ pub enum HwalEventPayload {
         tip_turn_hash: Option<ContentHash>,
         pack_hash: ContentHash,
         required_chunks: Vec<ContentHash>,
+        /// Lightweight disaggregated text-blob chunks required for instant FTS5 rehydration
+        /// (separate from heavy `native_mirror` chunks fetched lazily on demand).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        turn_blob_chunks: Vec<ContentHash>,
         forked_from: Option<HeadForkOrigin>,
     },
     #[serde(rename_all = "camelCase")]
@@ -1051,6 +1056,9 @@ pub struct HwalSegment {
     pub hlc_min: Hlc,
     pub hlc_max: Hlc,
     pub events: Vec<HwalEvent>,
+    /// Optional Plan C (`HPAK1`) packfile location records for objects uploaded alongside this WAL.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub object_locations: Vec<PackObjectLoc>,
 }
 
 impl HwalSegment {
@@ -1078,7 +1086,14 @@ impl HwalSegment {
             hlc_min,
             hlc_max,
             events,
+            object_locations: Vec::new(),
         })
+    }
+
+    /// Attaches Plan C (`HPAK1`) object location records to this `HWAL1` segment.
+    pub fn with_object_locations(mut self, locations: Vec<PackObjectLoc>) -> Self {
+        self.object_locations = locations;
+        self
     }
 }
 
@@ -1149,6 +1164,7 @@ mod tests {
                         tip_turn_hash: Some(turn_hash),
                         pack_hash,
                         required_chunks: vec![chunk_hash],
+                        turn_blob_chunks: vec![],
                         forked_from: None,
                     },
                 },

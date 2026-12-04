@@ -240,6 +240,10 @@ pub struct PackReceipt {
 /// Content-addressed local storage abstraction (`PHASE1_SPEC.md` §5.1).
 pub trait CasStore: Send + Sync {
     fn put_blob_chunked(&self, raw: &[u8]) -> CoreResult<ChunkedBlobReceipt>;
+    /// Convenience alias for [`CasStore::put_blob_chunked`] (content-deduplicated blob store).
+    fn store_blob(&self, raw: &[u8]) -> CoreResult<ChunkedBlobReceipt> {
+        self.put_blob_chunked(raw)
+    }
     fn read_blob_from_chunks(&self, chunk_hashes: &[String]) -> CoreResult<Option<Vec<u8>>>;
     fn has_chunk(&self, chunk_hash: &str) -> bool;
     fn write_pack(&self, entries: &[PackEntry]) -> CoreResult<PackReceipt>;

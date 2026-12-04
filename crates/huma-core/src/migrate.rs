@@ -1525,6 +1525,7 @@ fn migrate_single_v1_session(
                 tip_turn_hash: tip_turn_hash.clone(),
                 pack_hash: pack_hash.clone(),
                 required_chunks: all_required_chunks.into_iter().collect(),
+                turn_blob_chunks: Vec::new(),
                 forked_from: None,
             },
         };
