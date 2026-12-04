@@ -272,9 +272,10 @@ pub fn run() {
                 eprintln!("warning: failed to initialize system tray: {err}");
             }
 
-            // 3. One-time safe v2.1.0 boot auto-heal (strips duplicate phantom Auto snapshots &
-            //    stale outbox events guarded by ~/.huma/v2/.coalesced-v210), then auto-start the
-            //    in-process Tokio SyncService after onboarding is completed and Huma v2 is initialized.
+            // 3. One-time safe v2.1.1 boot auto-heal (strips duplicate phantom Auto snapshots,
+            //    dangling/superseded outbox events & orphan packs guarded by
+            //    ~/.huma/v2/.coalesced-v211), then auto-start the in-process Tokio SyncService
+            //    after onboarding is completed and Huma v2 is initialized.
             let app_for_sync = app.handle().clone();
             let paths_for_sync = paths.clone();
             let prefs_for_sync = prefs.clone();
@@ -292,13 +293,13 @@ pub fn run() {
                         crate::sync_service::append_sync_log(
                             &paths_for_sync.v2_sync_log_path,
                             &format!(
-                                "[auto-heal v2.1.0] warning: local coalescing failed: {}",
+                                "[auto-heal v2.1.1] warning: local coalescing failed: {}",
                                 err.message
                             ),
                         );
                     }
                     Err(join_err) => {
-                        eprintln!("warning: v2.1.0 boot auto-heal task failed: {join_err}");
+                        eprintln!("warning: v2.1.1 boot auto-heal task failed: {join_err}");
                     }
                 }
 

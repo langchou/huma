@@ -2,6 +2,44 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.1] - 2026-12-04
+
+<!-- lang:en -->
+### Native macOS Translucent Glass Popover
+
+- **Real Behind-Window macOS Vibrancy & Concave Retina Mask**: Upgraded the macOS menubar popover from an opaque CSS dark backplate to native `NSVisualEffectView` (`BehindWindow`, `Popover`, `Active`) clipped with a 4×4 supersampled Retina concave-ear silhouette mask (`generate_concave_mask_png`) and automatic appearance synchronization (`set_popover_appearance`) so the panel harmonizes naturally with colored translucent macOS menu bars and wallpapers.
+- **Clean Downward-Only Glass Shadow**: Replaced outer SVG drop-shadow filters with a masked downward-only shadow strictly below the top concave shoulders (`y >= shoulder + 2`) and punched out over the glass interior, completely eliminating dark smudging around the top ears while preserving crisp WCAG-compliant typography over light and dark backdrops.
+
+### Cloud Sync Speed, Rate-Limit Resilience & Honest Progress
+
+- **Purge Superseded & Dangling Outbox Dead Packs (`v2.1.1` Auto-Heal)**: Fixed `coalesce_local_storage` to prune zero-turn pending `head_advance` outbox rows referencing deleted snapshots, overwritten `pack_hash`es, or duplicate `(snapshot_hash, pack_hash)` rows and reclaim their orphaned `.hpack` files automatically on first launch (`~/.huma/v2/.coalesced-v211`), eliminating hundreds of megabytes of wasted legacy uploads with zero loss of conversation turns.
+- **Google Drive 403 Rate-Limit Backoff & Proxy-Safe Wave Sizing**: Added bounded exponential retry (`2s → 5s → 10s`) on transient `StorageError::QuotaOrRateLimit` responses in `RcloneObjectStore` (reusing staged temp directories across retries while failing permanent auth errors immediately), tuned `rclone copy` with `--drive-pacer-min-sleep 100ms --drive-chunk-size 8M --retries 5 --retries-sleep 3s --low-level-retries 10` and a 600s batch timeout, and calibrated Plan C `HPAK1` waves to proxy-friendly `12 MiB` / `1024` objects.
+- **Accurate Startup Backlog, 5s Catch-Up Push & Live Quota Refresh**: Seeded `pendingUploadCommits` and `pendingUploadSessions` from SQLite immediately on startup via fast SQL (`count_pending_outbox`), scheduled an automatic 5-second startup catch-up push when pending cloud backlog exists, invalidated `quota-cache.json` and emitted `quota:invalidated` on every completed or partial upload wave, and updated the Popover and Overview views so cloud sync coverage never falsely reports `100%` while uploads remain pending.
+
+### Simplified Plain-Language Cloud Storage Controls
+
+- **Zero-Jargon Storage Quota Drawer & Automatic Background Optimization**: Replaced the technical `Explicit Storage Maintenance (Compact & 7-Day GC)` controls (`.hwal`, `.hepoch`, `FastCDC`, `Dry-Run`, grace-day inputs) with automatic best-effort background storage consolidation (at most once per 24 hours, respecting the 7-day safety window) plus a clean **Storage Quota** drawer with a single **Optimize Now** button and human-readable storage breakdown.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### macOS 原生通透毛玻璃菜单栏下拉面板
+
+- **真实窗口后方磨砂（`NSVisualEffectView`）与 Retina 凹角遮罩**：将 macOS 菜单栏下拉面板由高不透明 CSS 黑底升级为原生 `NSVisualEffectView`（`BehindWindow` + `Popover` 材质 + 4×4 超采样 Retina 凹角轮廓遮罩 `generate_concave_mask_png`），并与应用深浅主题联动（`set_popover_appearance`），让面板与彩色半透明 macOS 菜单栏及桌面壁纸自然融合。
+- **零脏边向下投影与通透烟熏玻璃层**：用严格裁切在顶部凹角下方（`y >= shoulder + 2`）且镂空内部区域的独立柔和阴影层替代外溢的 SVG 滤镜，彻底消除顶部左右凹角周围的阴影晕染，同时在深浅背景下均保持高对比度清晰可读。
+
+### 云端同步提速、403 限流自愈与真实进度展示
+
+- **清理失效/被覆盖的僵尸出站大包（`v2.1.1` 启动自动清理）**：修复 `coalesce_local_storage` 遗漏已删除快照、已被覆盖 `pack_hash` 及重复 `(snapshot_hash, pack_hash)` 待上传出站事件的问题，并在升级至 `v2.1.1` 首次启动时自动触发一次性安全清理（`~/.huma/v2/.coalesced-v211`），无损清除旧版遗留的数百 MB 无效重复包并完整保留所有对话轮次。
+- **Google Drive 403 限流指数退避重试与代理友好分波**：在 `RcloneObjectStore` 全操作加入针对瞬时 `QuotaOrRateLimit`（如共享 `client_id` 403 每分钟查询限流）的指数退避重试（`2s → 5s → 10s`，复用暂存目录不重打包、永久鉴权错误立即失败），优化 `rclone copy` 参数（`--drive-pacer-min-sleep 100ms --drive-chunk-size 8M --retries 5 --retries-sleep 3s --low-level-retries 10`）并将批上传超时提升至 `600s`，同时将 `HPAK1` 单波上限校准为对代理带宽更稳健的 `12 MiB` / `1024` 对象。
+- **启动即时统计待传队列、5 秒自动续传与配额缓存自动刷新**：启动 `SyncService` 时通过轻量 SQL（`count_pending_outbox`）立即初始化 `pendingUploadCommits` 与 `pendingUploadSessions`，存在积压时 5 秒后自动启动续传而不再静默空等 3–5 分钟；每完成完整或部分上传波次立即失效 `quota-cache.json` 并推送 `quota:invalidated` 事件刷新用量；同步修复浮窗与总览页在仍有云端待传数据时误显示 `100% 已同步` 的问题。
+
+### 极简化云端存储控制体验
+
+- **移除晦涩底层维护术语并内置后台自动整理**：下线面向普通用户的 `显式存储维护（Compact / WAL / Epoch / FastCDC / Dry-Run / GC 宽限期）` 复杂表单，改为后台安全自动整理（每 24 小时最多执行一次，严格遵守 7 天安全宽限期）；远端抽屉精简为 **容量设置**，仅保留容量预设与通俗的 **一键整理空间** 按钮，并隐藏底层的 WAL / Epoch 零值明细。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.0] - 2026-12-04
 
 <!-- lang:en -->
