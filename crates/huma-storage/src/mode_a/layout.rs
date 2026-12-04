@@ -204,10 +204,9 @@ pub fn parse_packfile_key(key: &str) -> Option<ParsedPackfileKey> {
         (PackClass::Mirror, true, t)
     } else if let Some(t) = stem.strip_prefix("text-") {
         (PackClass::Text, false, t)
-    } else if let Some(t) = stem.strip_prefix("mirror-") {
-        (PackClass::Mirror, false, t)
     } else {
-        return None;
+        let t = stem.strip_prefix("mirror-")?;
+        (PackClass::Mirror, false, t)
     };
 
     if tail.len() != HLC_ENCODED_LEN + 1 + 16 || tail.as_bytes()[HLC_ENCODED_LEN] != b'-' {
