@@ -13,6 +13,7 @@ use crate::model::{
     Project, ProjectKind, Session, SessionHead, SessionVisibility, SnapshotKind, SnapshotObject,
     TokenUsage, TurnObject, TurnRole, TurnStatus, TurnType, VaultKeyMeta, VaultKeyStatus,
 };
+use crate::packfile::{PackClass, PackObjectLoc};
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -27,8 +28,18 @@ use uuid::Uuid;
 /// Initial v2 schema migration version (`0001_initial_v2.sql`).
 pub const INITIAL_SCHEMA_VERSION: u32 = 1;
 
+/// Migration version adding `HPAK1` packfile location columns on `remote_objects` (`0002_packfile_locations.sql`).
+pub const PACKFILE_LOCATIONS_SCHEMA_VERSION: u32 = 2;
+
+/// Latest active v2 SQLite schema version.
+pub const CURRENT_SCHEMA_VERSION: u32 = PACKFILE_LOCATIONS_SCHEMA_VERSION;
+
 /// Embedded initial v2 SQLite DDL (`PHASE1_SPEC.md` §3.2).
 pub const MIGRATION_0001_INITIAL_V2: &str = include_str!("migrations/0001_initial_v2.sql");
+
+/// Embedded Plan C packfile-location migration DDL (`0002_packfile_locations.sql`).
+pub const MIGRATION_0002_PACKFILE_LOCATIONS: &str =
+    include_str!("migrations/0002_packfile_locations.sql");
 
 // ---------------------------------------------------------------------------
 // Query, Filter & Auxiliary Record DTOs
@@ -94,7 +105,7 @@ pub struct LocalChunkRecord {
     pub created_at: String,
 }
 
-/// Row representation for the `remote_objects` existence cache table.
+/// Row representation for the `remote_objects` existence & packfile-location cache table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteObjectRecord {
@@ -104,6 +115,72 @@ pub struct RemoteObjectRecord {
     pub object_hash: String,
     pub wire_bytes: u64,
     pub synced_at: String,
+    /// Optional `HPAK1` container key (e.g. `v2/packfiles/text/<id>.hpak`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packfile_key: Option<String>,
+    /// Byte offset inside the packfile (`>= 16` file offset for Mirror; uncompressed offset for Text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_offset: Option<u64>,
+    /// Byte length of the entry inside the packfile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_length: Option<u32>,
+    /// Packfile class (`"text"` or `"mirror"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_class: Option<PackClass>,
+}
+
+impl RemoteObjectRecord {
+    /// Builds a standalone (non-packfile) remote object existence record.
+    pub fn standalone(
+        remote_name: impl Into<String>,
+        object_kind: impl Into<String>,
+        object_hash: impl Into<String>,
+        wire_bytes: u64,
+        synced_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            remote_name: remote_name.into(),
+            object_kind: object_kind.into(),
+            object_hash: object_hash.into(),
+            wire_bytes,
+            synced_at: synced_at.into(),
+            packfile_key: None,
+            pack_offset: None,
+            pack_length: None,
+            pack_class: None,
+        }
+    }
+
+    /// Builds a packfile-backed remote object record from a [`PackObjectLoc`].
+    pub fn from_pack_loc(
+        remote_name: impl Into<String>,
+        loc: &PackObjectLoc,
+        synced_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            remote_name: remote_name.into(),
+            object_kind: loc.object_kind.clone(),
+            object_hash: loc.object_hash.clone(),
+            wire_bytes: loc.wire_bytes,
+            synced_at: synced_at.into(),
+            packfile_key: Some(loc.packfile_key.clone()),
+            pack_offset: Some(loc.offset),
+            pack_length: Some(loc.length),
+            pack_class: Some(loc.pack_class),
+        }
+    }
+}
+
+/// Aggregated packfile container record returned by [`V2Database::list_remote_packfiles`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePackfileSummary {
+    pub remote_name: String,
+    pub packfile_key: String,
+    pub pack_class: Option<PackClass>,
+    pub object_count: u64,
+    pub total_wire_bytes: u64,
+    pub latest_synced_at: String,
 }
 
 /// Row representation for the `sync_cursors` table.
@@ -291,6 +368,35 @@ impl V2Database {
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
                 params![INITIAL_SCHEMA_VERSION, now],
+            )?;
+            tx.commit()?;
+        }
+
+        if current < PACKFILE_LOCATIONS_SCHEMA_VERSION {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let existing_cols = table_columns(&tx, "remote_objects")?;
+            for (col_name, col_type) in [
+                ("packfile_key", "TEXT"),
+                ("pack_offset", "INTEGER"),
+                ("pack_length", "INTEGER"),
+                ("pack_class", "TEXT"),
+            ] {
+                if !existing_cols.contains(col_name) {
+                    tx.execute(
+                        &format!("ALTER TABLE remote_objects ADD COLUMN {col_name} {col_type}"),
+                        [],
+                    )?;
+                }
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_remote_objects_packfile
+                 ON remote_objects(remote_name, packfile_key)
+                 WHERE packfile_key IS NOT NULL;",
+            )?;
+            let now = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
+                params![PACKFILE_LOCATIONS_SCHEMA_VERSION, now],
             )?;
             tx.commit()?;
         }
@@ -506,6 +612,33 @@ impl V2Database {
     ) -> CoreResult<bool> {
         let conn = self.lock_conn();
         DbTx::new(&conn).has_remote_object(remote_name, object_kind, object_hash)
+    }
+
+    pub fn get_remote_object(
+        &self,
+        remote_name: &str,
+        object_kind: &str,
+        object_hash: &str,
+    ) -> CoreResult<Option<RemoteObjectRecord>> {
+        let conn = self.lock_conn();
+        DbTx::new(&conn).get_remote_object(remote_name, object_kind, object_hash)
+    }
+
+    pub fn list_remote_packfiles(
+        &self,
+        remote_name: &str,
+    ) -> CoreResult<Vec<RemotePackfileSummary>> {
+        let conn = self.lock_conn();
+        DbTx::new(&conn).list_remote_packfiles(remote_name)
+    }
+
+    pub fn list_remote_objects_in_packfile(
+        &self,
+        remote_name: &str,
+        packfile_key: &str,
+    ) -> CoreResult<Vec<RemoteObjectRecord>> {
+        let conn = self.lock_conn();
+        DbTx::new(&conn).list_remote_objects_in_packfile(remote_name, packfile_key)
     }
 
     // -- Session Tags (OR-Set) --
@@ -1639,12 +1772,50 @@ impl<'a> DbTx<'a> {
                     fts_content,
                 ],
             )?;
-        } else if let Some(ref pack_hash) = turn.pack_hash {
-            // Backfill pack_hash if turn previously existed unpacked.
-            self.conn.execute(
-                "UPDATE turns SET pack_hash = ?2 WHERE turn_hash = ?1 AND pack_hash IS NULL",
-                params![turn.turn_hash.as_str(), pack_hash.as_str()],
-            )?;
+        } else {
+            if let Some(ref pack_hash) = turn.pack_hash {
+                // Backfill pack_hash if turn previously existed unpacked.
+                self.conn.execute(
+                    "UPDATE turns SET pack_hash = ?2 WHERE turn_hash = ?1 AND pack_hash IS NULL",
+                    params![turn.turn_hash.as_str(), pack_hash.as_str()],
+                )?;
+            }
+
+            // Upgrade previously unhydrated turn content (containing `<<HUMA_BLOB:` placeholders)
+            // when a subsequent replay supplies rehydrated full UTF-8 text.
+            if !turn.content.contains(crate::disagg::TURN_BLOB_TOKEN_PREFIX) {
+                let existing_meta: Option<(i64, Option<String>)> = self
+                    .conn
+                    .query_row(
+                        "SELECT rowid, content_text FROM turns WHERE turn_hash = ?1",
+                        params![turn.turn_hash.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((rowid, Some(existing_text))) = existing_meta {
+                    if existing_text.contains(crate::disagg::TURN_BLOB_TOKEN_PREFIX) {
+                        self.conn.execute(
+                            "UPDATE turns SET content_preview = ?2, content_text = ?3 WHERE turn_hash = ?1",
+                            params![turn.turn_hash.as_str(), preview, turn.content],
+                        )?;
+                        let fts_content = format!("{}  ", turn.content);
+                        self.conn.execute(
+                            "DELETE FROM fts_turns WHERE rowid = ?1",
+                            params![rowid],
+                        )?;
+                        self.conn.execute(
+                            "INSERT INTO fts_turns(rowid, turn_hash, session_id, content_text)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![
+                                rowid,
+                                turn.turn_hash.as_str(),
+                                turn.session_id.to_string(),
+                                fts_content,
+                            ],
+                        )?;
+                    }
+                }
+            }
         }
 
         // Always ensure parent edges exist idempotently.
@@ -1916,17 +2087,26 @@ impl<'a> DbTx<'a> {
     pub fn upsert_remote_object(&self, obj: &RemoteObjectRecord) -> CoreResult<()> {
         self.conn.execute(
             "INSERT INTO remote_objects (
-                remote_name, object_kind, object_hash, wire_bytes, synced_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5)
+                remote_name, object_kind, object_hash, wire_bytes, synced_at,
+                packfile_key, pack_offset, pack_length, pack_class
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(remote_name, object_kind, object_hash) DO UPDATE SET
                 wire_bytes = excluded.wire_bytes,
-                synced_at = excluded.synced_at",
+                synced_at = excluded.synced_at,
+                packfile_key = COALESCE(excluded.packfile_key, remote_objects.packfile_key),
+                pack_offset = COALESCE(excluded.pack_offset, remote_objects.pack_offset),
+                pack_length = COALESCE(excluded.pack_length, remote_objects.pack_length),
+                pack_class = COALESCE(excluded.pack_class, remote_objects.pack_class)",
             params![
                 obj.remote_name,
                 obj.object_kind,
                 obj.object_hash,
                 obj.wire_bytes as i64,
                 obj.synced_at,
+                obj.packfile_key,
+                obj.pack_offset.map(|v| v as i64),
+                obj.pack_length.map(i64::from),
+                obj.pack_class.map(PackClass::as_str),
             ],
         )?;
         Ok(())
@@ -1948,6 +2128,79 @@ impl<'a> DbTx<'a> {
             )
             .optional()?;
         Ok(found.is_some())
+    }
+
+    pub fn get_remote_object(
+        &self,
+        remote_name: &str,
+        object_kind: &str,
+        object_hash: &str,
+    ) -> CoreResult<Option<RemoteObjectRecord>> {
+        self.conn
+            .query_row(
+                "SELECT remote_name, object_kind, object_hash, wire_bytes, synced_at,
+                        packfile_key, pack_offset, pack_length, pack_class
+                 FROM remote_objects
+                 WHERE remote_name = ?1 AND object_kind = ?2 AND object_hash = ?3",
+                params![remote_name, object_kind, object_hash],
+                row_to_remote_object,
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_remote_packfiles(
+        &self,
+        remote_name: &str,
+    ) -> CoreResult<Vec<RemotePackfileSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_name, packfile_key, MAX(pack_class), COUNT(*),
+                    COALESCE(SUM(wire_bytes), 0), MAX(synced_at)
+             FROM remote_objects
+             WHERE remote_name = ?1 AND packfile_key IS NOT NULL
+             GROUP BY remote_name, packfile_key
+             ORDER BY MAX(synced_at) DESC, packfile_key ASC",
+        )?;
+        let rows = stmt.query_map(params![remote_name], |row| {
+            let class_opt: Option<String> = row.get(2)?;
+            let pack_class = class_opt
+                .as_deref()
+                .map(|s| PackClass::from_str(s).map_err(|e| col_err(2, e)))
+                .transpose()?;
+            Ok(RemotePackfileSummary {
+                remote_name: row.get(0)?,
+                packfile_key: row.get(1)?,
+                pack_class,
+                object_count: row.get::<_, i64>(3)?.max(0) as u64,
+                total_wire_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+                latest_synced_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_remote_objects_in_packfile(
+        &self,
+        remote_name: &str,
+        packfile_key: &str,
+    ) -> CoreResult<Vec<RemoteObjectRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_name, object_kind, object_hash, wire_bytes, synced_at,
+                    packfile_key, pack_offset, pack_length, pack_class
+             FROM remote_objects
+             WHERE remote_name = ?1 AND packfile_key = ?2
+             ORDER BY COALESCE(pack_offset, 0) ASC, object_kind ASC, object_hash ASC",
+        )?;
+        let rows = stmt.query_map(params![remote_name, packfile_key], row_to_remote_object)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -2663,6 +2916,45 @@ fn next_utf8_prefix(s: &str) -> Option<String> {
     None
 }
 
+fn table_columns(conn: &Connection, table: &str) -> CoreResult<HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
+    for r in rows {
+        cols.insert(r?);
+    }
+    Ok(cols)
+}
+
+fn row_to_remote_object(row: &Row<'_>) -> rusqlite::Result<RemoteObjectRecord> {
+    let remote_name: String = row.get(0)?;
+    let object_kind: String = row.get(1)?;
+    let object_hash: String = row.get(2)?;
+    let wire_bytes: i64 = row.get(3)?;
+    let synced_at: String = row.get(4)?;
+    let packfile_key: Option<String> = row.get(5)?;
+    let pack_offset: Option<i64> = row.get(6)?;
+    let pack_length: Option<i64> = row.get(7)?;
+    let pack_class_opt: Option<String> = row.get(8)?;
+
+    let pack_class = pack_class_opt
+        .as_deref()
+        .map(|s| PackClass::from_str(s).map_err(|e| col_err(8, e)))
+        .transpose()?;
+
+    Ok(RemoteObjectRecord {
+        remote_name,
+        object_kind,
+        object_hash,
+        wire_bytes: wire_bytes.max(0) as u64,
+        synced_at,
+        packfile_key,
+        pack_offset: pack_offset.map(|v| v.max(0) as u64),
+        pack_length: pack_length.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+        pack_class,
+    })
+}
+
 fn apply_rw_pragmas(conn: &Connection) -> CoreResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -3178,9 +3470,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("index.db");
         let db = V2Database::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), INITIAL_SCHEMA_VERSION);
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
         // Re-running migrations is idempotent
-        assert_eq!(db.run_migrations().unwrap(), INITIAL_SCHEMA_VERSION);
+        assert_eq!(db.run_migrations().unwrap(), CURRENT_SCHEMA_VERSION);
 
         db.with_raw_connection(|conn| {
             let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;

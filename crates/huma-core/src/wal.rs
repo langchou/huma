@@ -10,6 +10,7 @@
 //! Local-only `pack_ready` outbox entries never leave the device in `HWAL1` segments.
 
 use crate::db::{LocalChunkRecord, OutboxEventRecord, V2Database};
+use crate::disagg::{rehydrate_turn_content, TURN_BLOB_TOKEN_PREFIX};
 use crate::error::{CoreError, CoreResult};
 use crate::hlc::{current_wall_ms, Hlc, HlcClock, HlcDriftWarning};
 use crate::ingest::summarize_native_mirror_state;
@@ -132,6 +133,18 @@ pub fn validate_hwal_segment(segment: &HwalSegment) -> CoreResult<()> {
             "HWAL1 header HLC bounds [{}, {}] do not match event bounds [{:?}, {:?}]",
             segment.hlc_min, segment.hlc_max, actual_min, actual_max
         )));
+    }
+
+    for loc in &segment.object_locations {
+        if loc.object_kind.trim().is_empty()
+            || loc.object_hash.trim().is_empty()
+            || loc.packfile_key.trim().is_empty()
+        {
+            return Err(CoreError::Serialization(
+                "HWAL1 objectLocations entries must have non-empty objectKind, objectHash, and packfileKey"
+                    .to_string(),
+            ));
+        }
     }
 
     Ok(())
@@ -329,6 +342,11 @@ pub fn apply_hwal_segment_with_cas_at(
                                 if turn.pack_hash.is_none() {
                                     turn.pack_hash = Some(pack_hash.clone());
                                 }
+                                if turn.content.contains(TURN_BLOB_TOKEN_PREFIX) {
+                                    let (restored, _all_present) =
+                                        rehydrate_turn_content(&turn.content, store)?;
+                                    turn.content = restored;
+                                }
                                 turns.push(turn);
                             }
                             PackEntryKind::SnapshotObject => {
@@ -467,6 +485,7 @@ pub fn apply_hwal_segment_with_cas_at(
                     tip_turn_hash,
                     pack_hash,
                     required_chunks,
+                    turn_blob_chunks,
                     forked_from,
                 } => {
                     let mut last_turn_at_from_pack: Option<String> = None;
@@ -491,8 +510,15 @@ pub fn apply_hwal_segment_with_cas_at(
                         }
                     }
 
-                    // Track chunk presence in `local_chunks` without downgrading already-cached chunks.
-                    for chunk_hash in required_chunks {
+                    // Track chunk presence in `local_chunks` without downgrading already-cached chunks
+                    // (covering both `required_chunks` and disaggregated `turn_blob_chunks`).
+                    let mut seen_chunks = HashSet::with_capacity(
+                        required_chunks.len() + turn_blob_chunks.len(),
+                    );
+                    for chunk_hash in required_chunks.iter().chain(turn_blob_chunks.iter()) {
+                        if !seen_chunks.insert(chunk_hash) {
+                            continue;
+                        }
                         let cached_locally = cas
                             .map(|store| store.has_chunk(chunk_hash.as_str()))
                             .unwrap_or(false);
@@ -699,6 +725,7 @@ mod tests {
                         tip_turn_hash: None,
                         pack_hash: ContentHash::from_bytes(sha256_bytes(b"pack")),
                         required_chunks: vec![],
+                        turn_blob_chunks: vec![],
                         forked_from: None,
                     },
                 },

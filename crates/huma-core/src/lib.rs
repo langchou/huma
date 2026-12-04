@@ -31,14 +31,25 @@ pub mod traits;
 
 // Wave 2 module boundaries (disjoint ownership per worker, zero merge conflicts)
 pub mod cas;
+pub mod compact_local;
 pub mod crypto;
 pub mod db;
+pub mod disagg;
 pub mod dlp;
 pub mod export;
 pub mod ingest;
 pub mod migrate;
+pub mod packfile;
 pub mod wal;
 
+pub use compact_local::{
+    coalesce_local_storage, coalesce_local_storage_at, LocalCoalesceOptions, LocalCoalesceReport,
+    DEFAULT_KEEP_RECENT_HOURS,
+};
+pub use disagg::{
+    disaggregate_turn_content, extract_turn_blob_hashes, rehydrate_turn_content, DisaggBlobRef,
+    DisaggResult, TURN_BLOB_THRESHOLD_BYTES, TURN_BLOB_TOKEN_PREFIX, TURN_BLOB_TOKEN_SUFFIX,
+};
 pub use error::{CoreError, CoreResult};
 pub use fingerprint::{
     compute_project_id, compute_v1_project_fingerprint, extract_project_name, inspect_git_project,
@@ -65,6 +76,13 @@ pub use model::{
     HwalEventPayload, HwalSegment, KeyScope, LocalHeadBinding, Project, ProjectKind, Session,
     SessionHead, SessionVisibility, SnapshotKind, SnapshotObject, TagOp, TokenUsage, ToolCall,
     TurnObject, TurnRole, TurnStatus, TurnType, VaultKeyMeta, VaultKeyStatus, HWAL_FORMAT_V1,
+};
+pub use packfile::{
+    decode_packfile_index, decode_text_packfile, encode_mirror_packfile, encode_text_packfile,
+    extract_mirror_entry_slice, read_packfile_trailer, EncodedPackfile, PackClass, PackObjectKind,
+    PackObjectLoc, PackfileEntryInput, PackfileEntryOutput, PackfileEntrySpan, PackfileIndex,
+    HPAK1_DEFAULT_ZSTD_LEVEL, HPAK1_FLAG_MIRROR, HPAK1_HEADER_LEN, HPAK1_MAGIC, HPAK1_TRAILER_LEN,
+    HPAK1_TRAILER_MAGIC,
 };
 pub use tcc::{
     is_macos_tcc_protected_path, is_macos_tcc_protected_path_for,

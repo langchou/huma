@@ -6,6 +6,7 @@ use crate::cas::{
     pack_entry_for_turn,
 };
 use crate::db::{LocalChunkRecord, OutboxEventRecord, V2Database};
+use crate::disagg::{disaggregate_turn_content, rehydrate_turn_content, TURN_BLOB_TOKEN_PREFIX};
 use crate::error::{CoreError, CoreResult};
 use crate::fingerprint::{
     resolve_project_identity_with_options, ProjectIdentity, ResolveProjectOptions,
@@ -38,6 +39,31 @@ use uuid::Uuid;
 /// SHA-256 of the empty byte slice `b""`.
 const EMPTY_CONTENT_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Canonical artifact state signature used for Zero-Noop ingest comparison and identical-snapshot
+/// coalescing (`(relative_path, artifact_kind, content_sha256, dlp_status)`).
+pub(crate) type ArtifactSignature = (String, ArtifactKind, ContentHash, DlpStatus);
+
+pub(crate) fn canonical_artifact_signatures(artifacts: &[ArtifactEntry]) -> Vec<ArtifactSignature> {
+    let mut sigs: Vec<ArtifactSignature> = artifacts
+        .iter()
+        .map(|a| {
+            (
+                a.relative_path.clone(),
+                a.artifact_kind,
+                a.content_sha256.clone(),
+                a.dlp_status,
+            )
+        })
+        .collect();
+    sigs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.as_str().cmp(b.1.as_str()))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.as_str().cmp(b.3.as_str()))
+    });
+    sigs
+}
 
 /// Aggregated native-mirror status derived consistently across `ingest.rs` and `wal.rs`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -199,6 +225,8 @@ pub struct IngestOutcome {
     pub created_new_head: bool,
     pub forked_from_head_id: Option<HeadId>,
     pub dlp_findings_count: usize,
+    /// Number of new `outbox_events` rows enqueued (`0` on a Zero-Noop short-circuit).
+    pub outbox_events_added: usize,
     pub events: Vec<HumaEvent>,
 }
 
@@ -1127,8 +1155,99 @@ pub fn ingest_exported_session(
     snapshot_artifacts.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     let mirror_summary = summarize_native_mirror_state(&snapshot_artifacts, Some(cas));
 
+    let existing_active_tags: BTreeSet<String> = if !created_new_session {
+        db.list_active_session_tags(session_id)?
+            .into_iter()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let tags_unchanged = req
+        .tags
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .all(|t| existing_active_tags.contains(t));
+
     // -----------------------------------------------------------------------
-    // Step 5: Package HPACK1 & Commit atomically in ONE SQLite IMMEDIATE tx
+    // Zero-Noop Short-Circuit (Huma v2.1.0 Plan C):
+    // If an existing head has zero new turns, unchanged session/head/tag metadata,
+    // no checkpoint/fork/synthesize semantics, no DLP audit events, and identical
+    // context + canonical artifact signatures compared to its prior snapshot, return
+    // immediately with ZERO new .hpack, ZERO new snapshots row, and ZERO outbox events!
+    // -----------------------------------------------------------------------
+    if let Some(ref existing_head) = route.existing_head {
+        let can_short_circuit_meta = new_turns.is_empty()
+            && matches!(req.snapshot_kind, SnapshotKind::Auto | SnapshotKind::HeadLatest)
+            && pending_audit_events.is_empty()
+            && req.checkpoint_name.is_none()
+            && !project_needs_outbox
+            && !session_needs_outbox
+            && existing_head.harness == req.harness
+            && existing_head.source_conversation_id.as_deref() == conv_id
+            && tags_unchanged;
+
+        if can_short_circuit_meta {
+            if let Some(ref prior_snap_hash) = existing_head.head_snapshot_hash {
+                if let Some(prior_snap) = db.get_snapshot(prior_snap_hash)? {
+                    if let Some(prior_pack_hash) = prior_snap.pack_hash.clone() {
+                        let same_state = prior_snap.tip_turn_hash == current_tip
+                            && prior_snap.context_blob_sha256 == context_blob_sha256
+                            && canonical_artifact_signatures(&prior_snap.artifacts)
+                                == canonical_artifact_signatures(&snapshot_artifacts);
+
+                        if same_state {
+                            // Refresh only the local-only mtime watermark when needed so subsequent
+                            // daemon scans can skip unchanged conversations without touching CAS/outbox.
+                            if let Some(cid) = conv_id {
+                                let existing_binding = db.find_binding(req.harness, cid)?;
+                                let needs_binding_refresh = existing_binding.is_none_or(|b| {
+                                    req.source_mtime_ms.is_some()
+                                        && b.last_ingested_mtime_ms != req.source_mtime_ms
+                                });
+                                if needs_binding_refresh {
+                                    db.upsert_binding(&LocalHeadBinding {
+                                        harness: req.harness,
+                                        source_conversation_id: cid.to_string(),
+                                        session_id,
+                                        head_id: head_id.clone(),
+                                        bound_project_id: project_id.clone(),
+                                        last_ingested_mtime_ms: req.source_mtime_ms,
+                                        last_ingested_turn_cnt: existing_chain.len() as u64,
+                                        bound_at: now_iso.clone(),
+                                    })?;
+                                }
+                            }
+
+                            return Ok(IngestOutcome {
+                                project_id,
+                                session_id,
+                                head_id,
+                                snapshot_hash: prior_snap.snapshot_hash,
+                                tip_turn_hash: current_tip,
+                                pack_hash: prior_pack_hash,
+                                turns_added: 0,
+                                turns_deduplicated,
+                                artifacts_stored: 0,
+                                native_mirror_captured: false,
+                                native_mirror_redacted: mirror_summary.native_mirror_redacted,
+                                created_new_session: false,
+                                created_new_head: false,
+                                forked_from_head_id: None,
+                                dlp_findings_count: 0,
+                                outbox_events_added: 0,
+                                events: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 5: Package HPACK1 (with Semantic Turn Disaggregation) & Commit
+    //         atomically in ONE SQLite IMMEDIATE tx
     // -----------------------------------------------------------------------
     let parent_snapshot_hash = route
         .existing_head
@@ -1164,10 +1283,24 @@ pub fn ingest_exported_session(
         hlc: snap_hlc,
     };
 
-    // Pack new turns + snapshot into an immutable HPACK1 batch.
+    // Pack new turns (disaggregating >= 4 KiB blocks ONLY in the wire copy!) + snapshot into HPACK1.
+    // Local SQLite `turns.content_text` and `fts_turns` retain the full original sanitized text.
     let mut pack_entries: Vec<PackEntry> = Vec::with_capacity(new_turns.len() + 1);
+    let mut turn_blob_chunks: BTreeSet<ContentHash> = BTreeSet::new();
     for turn in &new_turns {
-        pack_entries.push(pack_entry_for_turn(turn)?);
+        let disagg = disaggregate_turn_content(&turn.content, cas, &now_iso)?;
+        if disagg.blobs_extracted > 0 {
+            for ch in disagg.turn_blob_chunks {
+                turn_blob_chunks.insert(ch.clone());
+                all_required_chunks.insert(ch);
+            }
+            chunk_records.extend(disagg.chunk_records);
+            let mut wire_turn = turn.clone();
+            wire_turn.content = disagg.wire_text;
+            pack_entries.push(pack_entry_for_turn(&wire_turn)?);
+        } else {
+            pack_entries.push(pack_entry_for_turn(turn)?);
+        }
     }
     pack_entries.push(pack_entry_for_snapshot(&snapshot_obj)?);
 
@@ -1232,16 +1365,18 @@ pub fn ingest_exported_session(
             tip_turn_hash: current_tip.clone(),
             pack_hash: pack_hash.clone(),
             required_chunks: all_required_chunks.into_iter().collect(),
+            turn_blob_chunks: turn_blob_chunks.into_iter().collect(),
             forked_from: updated_head.forked_from.clone(),
         },
     };
     pending_outbox_events.push(hwal_event_to_outbox_record(&head_advance_event, &now_iso)?);
 
-    // Prepare tag deltas
+    // Prepare tag deltas (skip tags already active on the session or duplicated in `req.tags`)
     let mut tag_events = Vec::new();
+    let mut seen_new_tags: BTreeSet<String> = existing_active_tags;
     for tag in &req.tags {
         let trimmed = tag.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !seen_new_tags.insert(trimmed.to_string()) {
             continue;
         }
         let tag_hlc = clock.tick();
@@ -1257,6 +1392,8 @@ pub fn ingest_exported_session(
         pending_outbox_events.push(hwal_event_to_outbox_record(&ev, &now_iso)?);
         tag_events.push((trimmed.to_string(), tag_hlc));
     }
+
+    let outbox_events_added = pending_outbox_events.len();
 
     // Single atomic SQLite IMMEDIATE transaction
     db.with_immediate_tx(|tx| {
@@ -1325,6 +1462,7 @@ pub fn ingest_exported_session(
         created_new_head,
         forked_from_head_id: forked_from.map(|f| f.head_id),
         dlp_findings_count,
+        outbox_events_added,
         events: emitted_events,
     })
 }
@@ -1511,6 +1649,7 @@ pub fn create_explicit_fork(
             tip_turn_hash: source_head.tip_turn_hash.clone(),
             pack_hash: pack_receipt.pack_hash.clone(),
             required_chunks,
+            turn_blob_chunks: Vec::new(),
             forked_from: Some(fork_origin),
         },
     };
@@ -1757,8 +1896,19 @@ pub fn synthesize_heads(
         created_at: now_iso.clone(),
     };
 
+    let synth_disagg = disaggregate_turn_content(&synthesize_turn.content, cas, &now_iso)?;
+    let synth_turn_blob_chunks = synth_disagg.turn_blob_chunks;
+    let synth_chunk_records = synth_disagg.chunk_records;
+    let wire_synth_turn = if synth_disagg.blobs_extracted > 0 {
+        let mut wt = synthesize_turn.clone();
+        wt.content = synth_disagg.wire_text;
+        wt
+    } else {
+        synthesize_turn.clone()
+    };
+
     let pack_receipt = cas.write_pack(&[
-        pack_entry_for_turn(&synthesize_turn)?,
+        pack_entry_for_turn(&wire_synth_turn)?,
         pack_entry_for_snapshot(&snapshot)?,
         pack_entry_for_synthesize_note(&note)?,
     ])?;
@@ -1805,7 +1955,8 @@ pub fn synthesize_heads(
             snapshot_hash,
             tip_turn_hash: Some(turn_hash),
             pack_hash: pack_receipt.pack_hash.clone(),
-            required_chunks: Vec::new(),
+            required_chunks: synth_turn_blob_chunks.clone(),
+            turn_blob_chunks: synth_turn_blob_chunks,
             forked_from: Some(fork_origin),
         },
     };
@@ -1813,6 +1964,9 @@ pub fn synthesize_heads(
 
     db.with_immediate_tx(|tx| {
         tx.insert_turn(&synthesize_turn)?;
+        for chunk in &synth_chunk_records {
+            tx.upsert_local_chunk(chunk)?;
+        }
         tx.upsert_head(&new_head)?;
         let ancestors = tx.get_head_ancestor_step_set(req.session_id, &target_head_id)?;
         new_head.turn_count = ancestors.chain_len;
@@ -1991,6 +2145,14 @@ pub fn hydrate_head_snapshot_with_options(
         })?;
 
     let mut turns = db.get_head_turn_chain(session_id, head_id)?;
+
+    // Rehydrate any unhydrated disaggregated Turn blob tokens when backing chunks exist in CAS.
+    for turn in &mut turns {
+        if turn.content.contains(TURN_BLOB_TOKEN_PREFIX) {
+            let (restored, _all_present) = rehydrate_turn_content(&turn.content, cas)?;
+            turn.content = restored;
+        }
+    }
 
     // Enrich turns with full thinking/tool_calls/metadata from local .hpack batches when available.
     let mut pack_cache: HashMap<ContentHash, HashMap<ContentHash, TurnObject>> = HashMap::new();
