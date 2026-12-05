@@ -1261,7 +1261,7 @@ export function SessionsView({
                   gap: 10,
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ minWidth: "min(240px, 100%)", maxWidth: "100%", flex: "1 1 260px" }}>
                   <div
                     style={{
                       display: "flex",
@@ -1577,7 +1577,7 @@ export function SessionsView({
                   {tr.sessions.loadingDetail}
                 </div>
               ) : currentRow.isUntrackedLive ? (
-                <div className="list" style={{ background: "var(--bg)" }}>
+                <div className="list">
                   <div className="empty-state">
                     <div className="empty-state-desc">{tr.sessions.untrackedHint}</div>
                     <button
@@ -1599,7 +1599,7 @@ export function SessionsView({
                   </div>
 
                   {timelineEntries.length === 0 ? (
-                    <div className="list" style={{ background: "var(--bg)" }}>
+                    <div className="list">
                       <div className="empty-state">
                         <div className="empty-state-desc">{tr.sessions.noHistory}</div>
                         <button
@@ -1614,7 +1614,7 @@ export function SessionsView({
                       </div>
                     </div>
                   ) : (
-                    <div className="list" style={{ background: "var(--bg)" }}>
+                    <div className="list">
                       {timelineEntries.map((item) => (
                         <div
                           key={item.id}
@@ -1715,7 +1715,6 @@ export function SessionsView({
                     <div
                       className="list selectable"
                       style={{
-                        background: "var(--bg)",
                         padding: "11px 14px",
                         fontSize: 13,
                         lineHeight: 1.55,
@@ -1739,7 +1738,7 @@ export function SessionsView({
                         {tr.sessions.noTurns}
                       </div>
                     ) : (
-                      <div className="list" style={{ background: "var(--bg)" }}>
+                      <div className="list">
                         {detail.turns.slice(-20).map((turn) => (
                           <div
                             key={turn.id}
@@ -1812,7 +1811,7 @@ export function SessionsView({
                         {tr.sessions.noArtifacts}
                       </div>
                     ) : (
-                      <div className="list" style={{ background: "var(--bg)" }}>
+                      <div className="list">
                         {detail.artifacts.map((art) => {
                           const isDlpRedacted =
                             Boolean(art.dlpRedacted) ||
@@ -1867,7 +1866,7 @@ export function SessionsView({
                 </div>
               ) : (
                 /* Tab 3: Pure-Rust In-Process Restore & Handoff (Zero CLI chrome) */
-                <div className="list" style={{ background: "var(--bg)", padding: "14px 16px" }}>
+                <div className="list" style={{ padding: "14px 16px" }}>
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                     <div
                       style={{
@@ -1894,7 +1893,6 @@ export function SessionsView({
                         <span className="field-label">{tr.sessions.targetMode}</span>
                         <select
                           className="select"
-                          style={{ background: "var(--card)" }}
                           value={restoreMode}
                           onChange={(e) => setRestoreMode(e.target.value as RestoreMode)}
                         >
@@ -1909,7 +1907,6 @@ export function SessionsView({
                           <span className="field-label">{tr.sessions.targetAgent}</span>
                           <select
                             className="select"
-                            style={{ background: "var(--card)" }}
                             value={crossTarget}
                             onChange={(e) => setCrossTarget(e.target.value as HarnessType)}
                           >

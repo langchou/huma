@@ -163,6 +163,19 @@ fn apply_macos_runtime_dock_icon(resource_dir: Option<&std::path::Path>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn apply_macos_main_vibrancy(main_win: &tauri::WebviewWindow) {
+    use tauri::window::{Color, Effect, EffectState, EffectsBuilder};
+
+    let _ = main_win.set_background_color(Some(Color(0, 0, 0, 0)));
+    let _ = main_win.set_effects(
+        EffectsBuilder::new()
+            .effect(Effect::UnderWindowBackground)
+            .state(EffectState::Active)
+            .build(),
+    );
+}
+
 pub(crate) async fn cancel_in_flight_oauth_on_quit() -> bool {
     crate::remotes::cancel_google_drive_oauth().await
 }
@@ -196,6 +209,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 apply_macos_runtime_dock_icon(resource_dir.as_deref());
+                if let Some(main_win) = app.get_webview_window("main") {
+                    apply_macos_main_vibrancy(&main_win);
+                }
                 if let Some(popover) = app.get_webview_window(POPOVER_WINDOW_LABEL) {
                     crate::tray::apply_macos_popover_vibrancy(&popover);
                 }

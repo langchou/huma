@@ -204,10 +204,11 @@ export function App() {
     [notify, refreshPermissions],
   );
 
-  // Apply theme attribute to document root
+  // Apply theme attribute to document root & sync native macOS vibrancy appearance
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     persistThemePreference(theme);
+    void humaApi.setPopoverAppearance(theme).catch(() => {});
   }, [theme]);
 
   useEffect(() => {

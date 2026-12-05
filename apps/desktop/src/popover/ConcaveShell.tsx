@@ -68,12 +68,23 @@ export function ConcaveShell({
 
   const bgGradId = `pop-bg-${uid}`;
   const glowGradId = `pop-glow-${uid}`;
+  const sheenGradId = `pop-sheen-${uid}`;
   const strokeGradId = `pop-stroke-${uid}`;
+  const innerSheenGradId = `pop-inner-sheen-${uid}`;
   const shadowBlurId = `pop-shadow-blur-${uid}`;
   const shadowMaskId = `pop-shadow-mask-${uid}`;
   const shadowApron = 16;
   const shadowCanvasHeight = geom.height + shadowApron;
   const shadowClipTop = geom.shoulder + 2;
+  const ir = Math.max(1, geom.bottomRadius - 1.5);
+  const innerSheenPath = [
+    `M ${geom.shoulder + 1.5},${geom.shoulder + 2}`,
+    `L ${geom.shoulder + 1.5},${geom.height - geom.bottomRadius}`,
+    `A ${ir},${ir} 0 0 0 ${geom.shoulder + geom.bottomRadius},${geom.height - 1.5}`,
+    `L ${geom.width - geom.shoulder - geom.bottomRadius},${geom.height - 1.5}`,
+    `A ${ir},${ir} 0 0 0 ${geom.width - geom.shoulder - 1.5},${geom.height - geom.bottomRadius}`,
+    `L ${geom.width - geom.shoulder - 1.5},${geom.shoulder + 2}`,
+  ].join(" ");
 
   if (!docked) {
     return (
@@ -153,10 +164,15 @@ export function ConcaveShell({
               <stop offset="0%" stopColor="var(--pop-shell-ambient)" />
               <stop offset="68%" stopColor="transparent" />
             </radialGradient>
+            <linearGradient id={sheenGradId} x1="0" y1="0" x2="0.85" y2="0.65">
+              <stop offset="0%" stopColor="var(--pop-shell-sheen)" />
+              <stop offset="46%" stopColor="transparent" />
+            </linearGradient>
           </defs>
 
           <path d={geom.fillPath} fill={`url(#${bgGradId})`} />
           <path d={geom.fillPath} fill={`url(#${glowGradId})`} />
+          <path d={geom.fillPath} fill={`url(#${sheenGradId})`} />
         </svg>
 
         {/* Subtle inner clip layer (fallback frosted surface outside macOS native vibrancy) */}
@@ -169,7 +185,7 @@ export function ConcaveShell({
         {/* Interactive content layer */}
         <div className="pop-shell-content">{children}</div>
 
-        {/* Crisp 1px specular rim overlay (sides + bottom ONLY — zero top border) */}
+        {/* Crisp 1px outer contact rim + inner specular catchlight (sides + bottom ONLY — ZERO top seam) */}
         <svg
           className="pop-shell-rim"
           width={geom.width}
@@ -181,14 +197,27 @@ export function ConcaveShell({
           <defs>
             <linearGradient id={strokeGradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="var(--pop-shell-rim-top)" stopOpacity="0" />
-              <stop offset="3.5%" stopColor="var(--pop-shell-rim-side)" stopOpacity="1" />
-              <stop offset="86%" stopColor="var(--pop-shell-rim-side)" stopOpacity="0.88" />
+              <stop offset="3.5%" stopColor="var(--pop-shell-rim-outer)" stopOpacity="0.92" />
+              <stop offset="86%" stopColor="var(--pop-shell-rim-outer)" stopOpacity="0.85" />
+              <stop offset="100%" stopColor="var(--pop-shell-rim-outer)" stopOpacity="0.95" />
+            </linearGradient>
+            <linearGradient id={innerSheenGradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--pop-shell-rim-side)" stopOpacity="0" />
+              <stop offset="10%" stopColor="var(--pop-shell-rim-side)" stopOpacity="0.88" />
+              <stop offset="82%" stopColor="var(--pop-shell-rim-side)" stopOpacity="0.62" />
               <stop offset="100%" stopColor="var(--pop-shell-rim-bottom)" stopOpacity="0.92" />
             </linearGradient>
           </defs>
           <path
             d={geom.strokePath}
             stroke={`url(#${strokeGradId})`}
+            strokeWidth="1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+          <path
+            d={innerSheenPath}
+            stroke={`url(#${innerSheenGradId})`}
             strokeWidth="1"
             strokeLinecap="round"
             strokeLinejoin="round"

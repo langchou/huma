@@ -494,20 +494,20 @@ pub fn apply_macos_popover_vibrancy(popover: &tauri::WebviewWindow) {
 }
 
 #[cfg(target_os = "macos")]
-fn set_macos_popover_appearance_on_main(popover: &tauri::WebviewWindow, theme: &str) {
+fn set_macos_window_appearance_on_main(window: &tauri::WebviewWindow, theme: &str) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
         NSWindow,
     };
 
-    let Ok(raw_win) = popover.ns_window() else {
+    let Ok(raw_win) = window.ns_window() else {
         return;
     };
     if raw_win.is_null() {
         return;
     }
 
-    // SAFETY: `popover.ns_window()` yields Tauri's live `NSWindow` pointer on the main thread,
+    // SAFETY: `window.ns_window()` yields Tauri's live `NSWindow` pointer on the main thread,
     // and AppKit's static `NSAppearanceName*` constants are valid immutable `NSString` globals.
     let ns_win: &NSWindow = unsafe { &*raw_win.cast::<NSWindow>() };
     let appearance = match theme.trim().to_ascii_lowercase().as_str() {
@@ -518,19 +518,29 @@ fn set_macos_popover_appearance_on_main(popover: &tauri::WebviewWindow, theme: &
     ns_win.setAppearance(appearance.as_deref());
 }
 
-/// Synchronizes the popover `NSWindow` (and its behind-window `NSVisualEffectView`) to dark,
-/// light, or live macOS system appearance.
+/// Synchronizes a macOS `NSWindow` (and its behind-window `NSVisualEffectView`) to dark,
+/// light, or live macOS system appearance. Safe to call from any thread.
 #[cfg(target_os = "macos")]
-pub fn set_macos_popover_appearance(popover: &tauri::WebviewWindow, theme: &str) {
+pub fn set_macos_window_appearance(window: &tauri::WebviewWindow, theme: &str) {
     if objc2::MainThreadMarker::new().is_some() {
-        set_macos_popover_appearance_on_main(popover, theme);
+        set_macos_window_appearance_on_main(window, theme);
         return;
     }
-    let popover_clone = popover.clone();
+    let window_clone = window.clone();
     let theme_owned = theme.to_string();
-    let _ = popover.run_on_main_thread(move || {
-        set_macos_popover_appearance_on_main(&popover_clone, &theme_owned);
+    let _ = window.run_on_main_thread(move || {
+        set_macos_window_appearance_on_main(&window_clone, &theme_owned);
     });
+}
+
+/// Synchronizes both the `popover` and `main` `NSWindow`s (and their behind-window
+/// `NSVisualEffectView`s) to dark, light, or live macOS system appearance.
+#[cfg(target_os = "macos")]
+pub fn set_macos_popover_appearance(popover: &tauri::WebviewWindow, theme: &str) {
+    set_macos_window_appearance(popover, theme);
+    if let Some(main_win) = popover.app_handle().get_webview_window("main") {
+        set_macos_window_appearance(&main_win, theme);
+    }
 }
 
 pub(crate) fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> String {

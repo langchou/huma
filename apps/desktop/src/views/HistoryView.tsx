@@ -160,7 +160,7 @@ function DagCellSvg({ row }: { row: DagRowLayout }) {
         cx={cx}
         cy={cy}
         r={row.isMerge ? 4.6 : 3.6}
-        fill={row.isMerge ? "var(--card)" : nodeColor}
+        fill={row.isMerge ? "var(--dag-node-hollow)" : nodeColor}
         stroke={nodeColor}
         strokeWidth={row.isMerge ? 2.2 : 1.6}
       />
