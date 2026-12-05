@@ -11,7 +11,7 @@ use huma_core::db::{LocalChunkRecord, RemoteObjectRecord, SyncCursorRecord, V2Da
 use huma_core::hlc::{HlcClock, HlcDriftWarning};
 use huma_core::ids::{ContentHash, HeadId, SessionId};
 use huma_core::model::{ArtifactKind, DlpStatus, HwalEvent, HwalEventPayload, HwalSegment};
-use huma_core::packfile::{PackClass, PackObjectKind, PackObjectLoc, PackfileEntryOutput};
+use huma_core::packfile::{PackClass, PackObjectKind, PackObjectLoc};
 use huma_core::wal::{apply_hwal_segment_with_cas, drain_outbox_to_hwal};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,6 +34,13 @@ pub const LEGACY_MAX_WAVE_OBJECTS: usize = 32;
 
 /// Legacy (`v2.0.x`) per-wave outbox event cap used when `use_packfiles == false`.
 pub const LEGACY_MAX_EVENTS_PER_WAVE: usize = 40;
+
+/// Maximum number of `.hpak` packfiles fetched in a single `ObjectStore::get_many` wave during
+/// pull / hydration to keep peak RAM bounded while minimizing `rclone copy` invocations.
+pub const DEFAULT_PULL_PACKFILE_WAVE_COUNT: usize = 64;
+
+/// Soft aggregate byte cap (64 MiB) for a single `ObjectStore::get_many` packfile download wave.
+pub const DEFAULT_PULL_PACKFILE_WAVE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Controls whether large native binary mirror chunks (`.db` / `.pb`) are downloaded on pull
 /// (`ADR-6`).
@@ -648,7 +655,7 @@ impl ModeASyncEngine {
             .map(ToString::to_string)
             .collect();
 
-        let mut text_packfiles_needed: BTreeSet<String> = BTreeSet::new();
+        let mut text_packfiles_needed: BTreeMap<String, u64> = BTreeMap::new();
         let mut loose_packs: Vec<String> = Vec::new();
         let mut loose_turn_blobs: Vec<String> = Vec::new();
         let mut mirror_turn_blobs: Vec<PackObjectLoc> = Vec::new();
@@ -656,7 +663,9 @@ impl ModeASyncEngine {
         for pack_hash in &missing_packs {
             match resolve_pack_loc(db, remote_name, &pulled_loc_map, "pack", pack_hash)? {
                 Some(loc) if loc.pack_class == PackClass::Text => {
-                    text_packfiles_needed.insert(loc.packfile_key);
+                    text_packfiles_needed
+                        .entry(loc.packfile_key)
+                        .or_insert_with(|| u64::from(loc.length));
                 }
                 _ => loose_packs.push(pack_hash.clone()),
             }
@@ -664,7 +673,9 @@ impl ModeASyncEngine {
         for chunk_hash in &missing_turn_blobs {
             match resolve_pack_loc(db, remote_name, &pulled_loc_map, "chunk", chunk_hash)? {
                 Some(loc) if loc.pack_class == PackClass::Text => {
-                    text_packfiles_needed.insert(loc.packfile_key);
+                    text_packfiles_needed
+                        .entry(loc.packfile_key)
+                        .or_insert_with(|| u64::from(loc.length));
                 }
                 Some(loc) if loc.pack_class == PackClass::Mirror => {
                     mirror_turn_blobs.push(loc);
@@ -674,36 +685,35 @@ impl ModeASyncEngine {
         }
 
         if !text_packfiles_needed.is_empty() {
-            let keys: Vec<String> = text_packfiles_needed.into_iter().collect();
-            let unpacked_batches: Vec<(String, Vec<PackfileEntryOutput>)> = stream::iter(keys)
-                .map(|pf_key| async move {
-                    let entries = self.catalog.fetch_text_packfile(&pf_key).await?;
-                    Ok::<(String, Vec<PackfileEntryOutput>), StorageError>((pf_key, entries))
-                })
-                .buffer_unordered(self.catalog.concurrency())
-                .try_collect()
-                .await?;
+            let waves = partition_packfile_waves(
+                text_packfiles_needed.into_iter().collect(),
+                DEFAULT_PULL_PACKFILE_WAVE_COUNT,
+                DEFAULT_PULL_PACKFILE_WAVE_BYTES,
+            );
+            for wave_keys in waves {
+                let unpacked_batches = self.catalog.fetch_text_packfiles(&wave_keys).await?;
 
-            for (pf_key, entries) in unpacked_batches {
-                fetched_text_packfiles.insert(pf_key);
-                for entry in entries {
-                    match entry.kind {
-                        PackObjectKind::Pack => {
-                            if !cas.has_pack(&entry.hash) {
-                                let receipt = cas.put_pack_wire(&entry.hash, &entry.bytes)?;
-                                downloaded_pack_records.push((entry.hash, receipt.wire_bytes));
-                                report.packs_downloaded += 1;
+                for (pf_key, entries) in unpacked_batches {
+                    fetched_text_packfiles.insert(pf_key);
+                    for entry in entries {
+                        match entry.kind {
+                            PackObjectKind::Pack => {
+                                if !cas.has_pack(&entry.hash) {
+                                    let receipt = cas.put_pack_wire(&entry.hash, &entry.bytes)?;
+                                    downloaded_pack_records.push((entry.hash, receipt.wire_bytes));
+                                    report.packs_downloaded += 1;
+                                }
                             }
-                        }
-                        PackObjectKind::TurnBlob | PackObjectKind::Chunk => {
-                            if !cas.has_chunk(&entry.hash) {
-                                let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
-                                downloaded_chunk_records.push((
-                                    rec.chunk_hash,
-                                    rec.raw_bytes,
-                                    rec.wire_bytes,
-                                ));
-                                report.chunks_downloaded += 1;
+                            PackObjectKind::TurnBlob | PackObjectKind::Chunk => {
+                                if !cas.has_chunk(&entry.hash) {
+                                    let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                                    downloaded_chunk_records.push((
+                                        rec.chunk_hash,
+                                        rec.raw_bytes,
+                                        rec.wire_bytes,
+                                    ));
+                                    report.chunks_downloaded += 1;
+                                }
                             }
                         }
                     }
@@ -727,28 +737,32 @@ impl ModeASyncEngine {
         }
 
         if !loose_packs.is_empty() {
-            let fetched_packs: Vec<(String, Vec<u8>)> = stream::iter(loose_packs)
-                .map(|pack_hash| async move {
-                    let wire = self.catalog.fetch_pack(&pack_hash).await?;
-                    Ok::<(String, Vec<u8>), StorageError>((pack_hash, wire))
-                })
-                .buffer_unordered(self.catalog.concurrency())
-                .try_collect()
-                .await?;
-
-            for (pack_hash, wire) in fetched_packs {
-                let receipt = cas.put_pack_wire(&pack_hash, &wire)?;
-                downloaded_pack_records.push((pack_hash, receipt.wire_bytes));
-                report.packs_downloaded += 1;
+            for wave in loose_packs.chunks(DEFAULT_PULL_PACKFILE_WAVE_COUNT) {
+                let fetched_packs = self.catalog.fetch_packs(wave).await?;
+                for (pack_hash, wire) in fetched_packs {
+                    if !cas.has_pack(&pack_hash) {
+                        let receipt = cas.put_pack_wire(&pack_hash, &wire)?;
+                        downloaded_pack_records.push((pack_hash, receipt.wire_bytes));
+                        report.packs_downloaded += 1;
+                    }
+                }
             }
         }
 
         if !loose_turn_blobs.is_empty() {
-            let fetched = self.catalog.fetch_chunks(&loose_turn_blobs).await?;
-            for (chunk_hash, wire) in fetched {
-                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
-                downloaded_chunk_records.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
-                report.chunks_downloaded += 1;
+            for wave in loose_turn_blobs.chunks(DEFAULT_PULL_PACKFILE_WAVE_COUNT) {
+                let fetched = self.catalog.fetch_chunks(wave).await?;
+                for (chunk_hash, wire) in fetched {
+                    if !cas.has_chunk(&chunk_hash) {
+                        let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                        downloaded_chunk_records.push((
+                            rec.chunk_hash,
+                            rec.raw_bytes,
+                            rec.wire_bytes,
+                        ));
+                        report.chunks_downloaded += 1;
+                    }
+                }
             }
         }
 
@@ -766,7 +780,7 @@ impl ModeASyncEngine {
                         .await?;
                     Ok::<(String, Vec<u8>), StorageError>((loc.object_hash, wire))
                 })
-                .buffer_unordered(self.catalog.concurrency())
+                .buffer_unordered(self.catalog.effective_download_concurrency())
                 .try_collect()
                 .await?;
             for (chunk_hash, wire) in fetched {
@@ -787,7 +801,7 @@ impl ModeASyncEngine {
                 .collect();
 
             if !missing_chunks.is_empty() {
-                let mut eager_text_packfiles: BTreeSet<String> = BTreeSet::new();
+                let mut eager_text_packfiles: BTreeMap<String, u64> = BTreeMap::new();
                 let mut eager_mirror_groups: BTreeMap<String, Vec<PackObjectLoc>> = BTreeMap::new();
                 let mut eager_loose_chunks: Vec<String> = Vec::new();
 
@@ -795,7 +809,9 @@ impl ModeASyncEngine {
                     match resolve_pack_loc(db, remote_name, &pulled_loc_map, "chunk", chunk_hash)? {
                         Some(loc) if loc.pack_class == PackClass::Text => {
                             if !fetched_text_packfiles.contains(&loc.packfile_key) {
-                                eager_text_packfiles.insert(loc.packfile_key);
+                                eager_text_packfiles
+                                    .entry(loc.packfile_key)
+                                    .or_insert_with(|| u64::from(loc.length));
                             }
                         }
                         Some(loc) => {
@@ -809,20 +825,66 @@ impl ModeASyncEngine {
                 }
 
                 if !eager_text_packfiles.is_empty() {
-                    let keys: Vec<String> = eager_text_packfiles.into_iter().collect();
-                    let unpacked: Vec<Vec<PackfileEntryOutput>> = stream::iter(keys)
-                        .map(|pf_key| async move { self.catalog.fetch_text_packfile(&pf_key).await })
-                        .buffer_unordered(self.catalog.concurrency())
-                        .try_collect()
-                        .await?;
-                    for entries in unpacked {
-                        for entry in entries {
-                            if matches!(
-                                entry.kind,
-                                PackObjectKind::Chunk | PackObjectKind::TurnBlob
-                            ) && !cas.has_chunk(&entry.hash)
-                            {
-                                let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                    let waves = partition_packfile_waves(
+                        eager_text_packfiles.into_iter().collect(),
+                        DEFAULT_PULL_PACKFILE_WAVE_COUNT,
+                        DEFAULT_PULL_PACKFILE_WAVE_BYTES,
+                    );
+                    for wave_keys in waves {
+                        let unpacked = self.catalog.fetch_text_packfiles(&wave_keys).await?;
+                        for (_pf_key, entries) in unpacked {
+                            for entry in entries {
+                                if matches!(
+                                    entry.kind,
+                                    PackObjectKind::Chunk | PackObjectKind::TurnBlob
+                                ) && !cas.has_chunk(&entry.hash)
+                                {
+                                    let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                                    downloaded_chunk_records.push((
+                                        rec.chunk_hash,
+                                        rec.raw_bytes,
+                                        rec.wire_bytes,
+                                    ));
+                                    report.chunks_downloaded += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !eager_mirror_groups.is_empty() {
+                    let mut single_chunk_locs: Vec<PackObjectLoc> = Vec::new();
+                    let mut multi_chunk_groups: Vec<(String, Vec<PackObjectLoc>)> = Vec::new();
+                    for (pf_key, locs) in eager_mirror_groups {
+                        if locs.len() == 1 {
+                            single_chunk_locs.extend(locs);
+                        } else if !locs.is_empty() {
+                            multi_chunk_groups.push((pf_key, locs));
+                        }
+                    }
+
+                    if !single_chunk_locs.is_empty() {
+                        let fetched_ranges: Vec<(String, Vec<u8>)> =
+                            stream::iter(single_chunk_locs)
+                                .map(|loc| async move {
+                                    let wire = self
+                                        .catalog
+                                        .fetch_mirror_chunk_range(
+                                            &loc.packfile_key,
+                                            loc.offset,
+                                            loc.length,
+                                            &loc.object_hash,
+                                        )
+                                        .await?;
+                                    Ok::<(String, Vec<u8>), StorageError>((loc.object_hash, wire))
+                                })
+                                .buffer_unordered(self.catalog.effective_download_concurrency())
+                                .try_collect()
+                                .await?;
+
+                        for (chunk_hash, wire) in fetched_ranges {
+                            if !cas.has_chunk(&chunk_hash) {
+                                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
                                 downloaded_chunk_records.push((
                                     rec.chunk_hash,
                                     rec.raw_bytes,
@@ -832,30 +894,28 @@ impl ModeASyncEngine {
                             }
                         }
                     }
-                }
 
-                if !eager_mirror_groups.is_empty() {
-                    let mirror_batches: Vec<Vec<(String, Vec<u8>)>> =
-                        stream::iter(eager_mirror_groups)
-                            .map(|(pf_key, locs)| async move {
-                                self.catalog
-                                    .fetch_mirror_packfile_chunks(&pf_key, &locs)
-                                    .await
-                            })
-                            .buffer_unordered(self.catalog.concurrency())
-                            .try_collect()
-                            .await?;
-
-                    for batch in mirror_batches {
-                        for (chunk_hash, wire) in batch {
-                            if !cas.has_chunk(&chunk_hash) {
-                                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
-                                downloaded_chunk_records.push((
-                                    rec.chunk_hash,
-                                    rec.raw_bytes,
-                                    rec.wire_bytes,
-                                ));
-                                report.chunks_downloaded += 1;
+                    if !multi_chunk_groups.is_empty() {
+                        let mirror_waves = partition_mirror_group_waves(
+                            multi_chunk_groups,
+                            DEFAULT_PULL_PACKFILE_WAVE_COUNT,
+                            DEFAULT_PULL_PACKFILE_WAVE_BYTES,
+                        );
+                        for wave in mirror_waves {
+                            let batch = self
+                                .catalog
+                                .fetch_mirror_packfiles_chunks(&wave)
+                                .await?;
+                            for (chunk_hash, wire) in batch {
+                                if !cas.has_chunk(&chunk_hash) {
+                                    let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                                    downloaded_chunk_records.push((
+                                        rec.chunk_hash,
+                                        rec.raw_bytes,
+                                        rec.wire_bytes,
+                                    ));
+                                    report.chunks_downloaded += 1;
+                                }
                             }
                         }
                     }
@@ -868,15 +928,19 @@ impl ModeASyncEngine {
                 }
 
                 if !eager_loose_chunks.is_empty() {
-                    let fetched_chunks = self.catalog.fetch_chunks(&eager_loose_chunks).await?;
-                    for (chunk_hash, wire) in fetched_chunks {
-                        let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
-                        downloaded_chunk_records.push((
-                            rec.chunk_hash,
-                            rec.raw_bytes,
-                            rec.wire_bytes,
-                        ));
-                        report.chunks_downloaded += 1;
+                    for wave in eager_loose_chunks.chunks(DEFAULT_PULL_PACKFILE_WAVE_COUNT) {
+                        let fetched_chunks = self.catalog.fetch_chunks(wave).await?;
+                        for (chunk_hash, wire) in fetched_chunks {
+                            if !cas.has_chunk(&chunk_hash) {
+                                let rec = cas.put_chunk_wire(&chunk_hash, &wire)?;
+                                downloaded_chunk_records.push((
+                                    rec.chunk_hash,
+                                    rec.raw_bytes,
+                                    rec.wire_bytes,
+                                ));
+                                report.chunks_downloaded += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -1068,7 +1132,8 @@ impl ModeASyncEngine {
         let mut bytes_fetched = 0u64;
         let mut persisted_chunks: Vec<(ContentHash, u64, u64)> = Vec::new();
         if !missing.is_empty() {
-            let mut text_packfile_targets: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+            let mut text_packfile_targets: BTreeMap<String, (u64, HashSet<String>)> =
+                BTreeMap::new();
             let mut mirror_range_targets: Vec<(String, u64, u32, String)> = Vec::new();
             let mut loose_targets: Vec<String> = Vec::new();
 
@@ -1082,7 +1147,8 @@ impl ModeASyncEngine {
                         if rec.pack_class == Some(PackClass::Text) {
                             text_packfile_targets
                                 .entry(key)
-                                .or_default()
+                                .or_insert_with(|| (u64::from(len), HashSet::new()))
+                                .1
                                 .insert(hash_str);
                         } else {
                             mirror_range_targets.push((key, off, len, hash_str));
@@ -1093,32 +1159,39 @@ impl ModeASyncEngine {
                 loose_targets.push(hash_str);
             }
 
-            // 1. Fetch each distinct `Text` `.hpak` ONCE per call (cached in memory for all
-            //    requested chunks inside that packfile).
+            // 1. Fetch each distinct `Text` `.hpak` ONCE per call in bounded batch waves via
+            //    `ObjectStore::get_many`.
             if !text_packfile_targets.is_empty() {
-                let pf_keys: Vec<String> = text_packfile_targets.keys().cloned().collect();
-                let unpacked: Vec<(String, Vec<PackfileEntryOutput>)> = stream::iter(pf_keys)
-                    .map(|pf_key| async move {
-                        let entries = self.catalog.fetch_text_packfile(&pf_key).await?;
-                        Ok::<(String, Vec<PackfileEntryOutput>), StorageError>((pf_key, entries))
-                    })
-                    .buffer_unordered(self.catalog.concurrency())
-                    .try_collect()
-                    .await?;
-
-                for (pf_key, entries) in unpacked {
-                    let wanted = text_packfile_targets
-                        .get(&pf_key)
-                        .cloned()
-                        .unwrap_or_default();
-                    for entry in entries {
-                        if matches!(entry.kind, PackObjectKind::Chunk | PackObjectKind::TurnBlob)
-                            && wanted.contains(&entry.hash)
-                            && !cas.has_chunk(&entry.hash)
-                        {
-                            let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
-                            bytes_fetched += rec.wire_bytes;
-                            persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                let sized_keys: Vec<(String, u64)> = text_packfile_targets
+                    .iter()
+                    .map(|(k, (sz, _))| (k.clone(), *sz))
+                    .collect();
+                let waves = partition_packfile_waves(
+                    sized_keys,
+                    DEFAULT_PULL_PACKFILE_WAVE_COUNT,
+                    DEFAULT_PULL_PACKFILE_WAVE_BYTES,
+                );
+                for wave_keys in waves {
+                    let unpacked = self.catalog.fetch_text_packfiles(&wave_keys).await?;
+                    for (pf_key, entries) in unpacked {
+                        let Some((_, wanted)) = text_packfile_targets.get(&pf_key) else {
+                            continue;
+                        };
+                        for entry in entries {
+                            if matches!(
+                                entry.kind,
+                                PackObjectKind::Chunk | PackObjectKind::TurnBlob
+                            ) && wanted.contains(&entry.hash)
+                                && !cas.has_chunk(&entry.hash)
+                            {
+                                let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
+                                bytes_fetched += rec.wire_bytes;
+                                persisted_chunks.push((
+                                    rec.chunk_hash,
+                                    rec.raw_bytes,
+                                    rec.wire_bytes,
+                                ));
+                            }
                         }
                     }
                 }
@@ -1134,7 +1207,7 @@ impl ModeASyncEngine {
                             .await?;
                         Ok::<(String, Vec<u8>), StorageError>((hash_str, wire))
                     })
-                    .buffer_unordered(self.catalog.concurrency())
+                    .buffer_unordered(self.catalog.effective_download_concurrency())
                     .try_collect()
                     .await?;
 
@@ -1153,11 +1226,15 @@ impl ModeASyncEngine {
                 }
             }
             if !loose_targets.is_empty() {
-                let fetched = self.catalog.fetch_chunks(&loose_targets).await?;
-                for (chunk_hash_str, wire_bytes) in fetched {
-                    let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
-                    bytes_fetched += rec.wire_bytes;
-                    persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                for wave in loose_targets.chunks(DEFAULT_PULL_PACKFILE_WAVE_COUNT) {
+                    let fetched = self.catalog.fetch_chunks(wave).await?;
+                    for (chunk_hash_str, wire_bytes) in fetched {
+                        if !cas.has_chunk(&chunk_hash_str) {
+                            let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
+                            bytes_fetched += rec.wire_bytes;
+                            persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                        }
+                    }
                 }
             }
         }
@@ -1228,6 +1305,71 @@ impl ModeASyncEngine {
         let push = self.push_pending(db, cas, remote_name, push_opts).await?;
         Ok(BidirectionalSyncReport { pull, push })
     }
+}
+
+fn partition_packfile_waves(
+    items: Vec<(String, u64)>,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<Vec<String>> {
+    let max_count = max_count.max(1);
+    let max_bytes = max_bytes.max(1);
+    let mut waves: Vec<Vec<String>> = Vec::new();
+    let mut cur_wave: Vec<String> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+
+    for (key, est_bytes) in items {
+        if !cur_wave.is_empty()
+            && (cur_wave.len() >= max_count
+                || (cur_bytes > 0
+                    && est_bytes > 0
+                    && cur_bytes.saturating_add(est_bytes) > max_bytes))
+        {
+            waves.push(std::mem::take(&mut cur_wave));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(est_bytes);
+        cur_wave.push(key);
+    }
+    if !cur_wave.is_empty() {
+        waves.push(cur_wave);
+    }
+    waves
+}
+
+fn partition_mirror_group_waves(
+    groups: Vec<(String, Vec<PackObjectLoc>)>,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<Vec<(String, Vec<PackObjectLoc>)>> {
+    let max_count = max_count.max(1);
+    let max_bytes = max_bytes.max(1);
+    let mut waves: Vec<Vec<(String, Vec<PackObjectLoc>)>> = Vec::new();
+    let mut cur_wave: Vec<(String, Vec<PackObjectLoc>)> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+
+    for (pf_key, locs) in groups {
+        let est_bytes = locs
+            .iter()
+            .map(|l| l.offset.saturating_add(u64::from(l.length)))
+            .max()
+            .unwrap_or(0);
+        if !cur_wave.is_empty()
+            && (cur_wave.len() >= max_count
+                || (cur_bytes > 0
+                    && est_bytes > 0
+                    && cur_bytes.saturating_add(est_bytes) > max_bytes))
+        {
+            waves.push(std::mem::take(&mut cur_wave));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(est_bytes);
+        cur_wave.push((pf_key, locs));
+    }
+    if !cur_wave.is_empty() {
+        waves.push(cur_wave);
+    }
+    waves
 }
 
 fn resolve_pack_loc(

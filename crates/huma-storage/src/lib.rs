@@ -13,7 +13,7 @@ use huma_core::error::CoreError;
 use huma_core::ids::ContentHash;
 use huma_core::model::HwalEvent;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
@@ -277,6 +277,43 @@ pub trait ObjectStore: Send + Sync {
 
     async fn verify(&self) -> StorageResult<VerifyReport>;
     async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>>;
+
+    /// Downloads a batch of objects with bounded concurrency, returning a map keyed by each
+    /// requested key (`None` when the key does not exist on the remote).
+    ///
+    /// Backends that benefit from single-process bulk transfer (such as [`RcloneObjectStore`] via
+    /// `rclone copy --files-from-raw`) override this method; all other backends inherit bounded
+    /// concurrent per-object [`ObjectStore::get`] calls.
+    async fn get_many(
+        &self,
+        keys: &[String],
+        concurrency: usize,
+    ) -> StorageResult<HashMap<String, Option<ObjectPayload>>> {
+        use futures_util::stream::{self, StreamExt, TryStreamExt};
+
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut unique_keys: Vec<String> = Vec::with_capacity(keys.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(keys.len());
+        for key in keys {
+            if seen.insert(key.as_str()) {
+                unique_keys.push(key.clone());
+            }
+        }
+
+        let pairs: Vec<(String, Option<ObjectPayload>)> = stream::iter(unique_keys)
+            .map(|key| async move {
+                let payload = self.get(&key).await?;
+                Ok::<(String, Option<ObjectPayload>), StorageError>((key, payload))
+            })
+            .buffer_unordered(concurrency.max(1))
+            .try_collect()
+            .await?;
+
+        Ok(pairs.into_iter().collect())
+    }
 
     /// Reads an exact byte slice `[offset .. offset + length)` of an object without downloading
     /// the entire payload whenever the backend supports native byte-range reads.
