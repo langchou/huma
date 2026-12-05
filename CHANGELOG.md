@@ -2,6 +2,34 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.9] - 2026-12-05
+
+<!-- lang:en -->
+### Minimalist Bidirectional Popover & Streaming Cold Pull
+
+- **Minimalist 2-Section Menubar Popover**: Redesigned the Menubar Popover around two focused sections — a unified **Upload ↑ + Download ↓ Local ↔ Cloud** sync card paired with the **182-day Activity Heatmap** — removing redundant labels, duplicate histograms, and text truncation for an at-a-glance bidirectional sync view.
+- **Streaming Wave-Checkpointed Mode A Cold Pull**: Replaced monolithic cold pulls with bounded **32-packfile / 32 MiB** streaming waves that commit imported sessions and `sync_cursors` live after every wave, keeping memory usage flat and supporting automatic resume after interruption. Exposed a dedicated `"pulling"` sync phase, live `PullProgressReport` telemetry, and `sync:pulled` events so the Desktop UI and Popover refresh continuously as sessions arrive.
+
+### Cross-Device Session Visibility & Inline Remotes Edit
+
+- **Cross-Device Session Visibility & Explicit Pull Controls**: Surfaced `originDeviceId` across the desktop app with **All Devices / This Device / Other Devices** filters and per-session device badges in **Sessions**, a clickable cross-device session count in **Overview**, and an explicit per-remote **Pull** button in **Remotes**.
+- **Inline Remotes Edit Drawer & Direct Google Drive Config Save**: Moved remote editing into an inline drawer directly inside each remote card — eliminating the duplicate top editor box and 8-provider picker during edits — and allowed already-authorized Google Drive remotes to save configuration updates directly without forcing OAuth unless re-authorization is explicitly checked.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 极简双向同步浮窗与流式分波冷拉取
+
+- **极简两段式菜单栏浮窗（Popover）**：将菜单栏浮窗重构为清晰的两段式布局——统一展示 **上传 ↑ + 下载 ↓ 本地 ↔ 云端** 状态的双向同步卡片与 **182 天活跃热力图**，移除冗余标签、重复柱状图与文字截断，让双向同步进度一目了然。
+- **流式分波 Checkpoint Mode A 冷拉取与实时进度推送**：将整批冷拉取升级为有界 **32 个 Packfile / 32 MiB** 流式波次拉取，每一波实时提交会话与 `sync_cursors` 检查点，保持低内存占用并在中断后自动断点续拉；同时新增独立的 `"pulling"` 同步阶段、`PullProgressReport` 实时进度上报以及 `sync:pulled` 事件，让桌面端与菜单栏浮窗随波次即时刷新。
+
+### 跨设备会话可见性与远端卡片内联编辑
+
+- **跨设备会话可见性与单远端手动拉取**：全链路透出 `originDeviceId`，在 **会话（Sessions）** 中新增 **全部设备 / 本机 / 其他设备** 筛选与设备来源徽章，在 **总览（Overview）** 中提供可点击的跨设备会话计数，并在 **远端（Remotes）** 的每个远端卡片上增加独立的 **拉取（Pull）** 按钮。
+- **远端卡片内联编辑抽屉与 Google Drive 免重复授权保存**：将远端配置编辑收归至各个远端卡片内部的内联抽屉（不再弹出顶部重复编辑框与 8 提供商选择器）；对于已完成授权的 Google Drive 远端，除非显式勾选重新授权，否则可直接保存配置而无需再次走 OAuth 流程。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.8] - 2026-12-05
 
 <!-- lang:en -->
