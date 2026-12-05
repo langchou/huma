@@ -14,6 +14,7 @@ export interface ActivityHeatmapProps {
   onModeChange: (mode: HeatmapMode) => void;
   locale: Locale;
   tr: TranslationBundle;
+  className?: string;
 }
 
 const HEATMAP_MODES: ReadonlyArray<HeatmapMode> = ["daily", "weekly", "cumulative"];
@@ -28,6 +29,7 @@ export function ActivityHeatmap({
   onModeChange,
   locale,
   tr,
+  className,
 }: ActivityHeatmapProps) {
   const grid = useMemo(
     () => buildHeatmapGrid(days, mode, locale, { columns: 26 }),
@@ -62,7 +64,10 @@ export function ActivityHeatmap({
     : 50;
 
   return (
-    <section className="pop-heatmap-section" aria-label={tr.popover.heatmapTitle}>
+    <section
+      className={`pop-heatmap-section${className ? ` ${className}` : ""}`}
+      aria-label={tr.popover.heatmapTitle}
+    >
       <div className="pop-heatmap-head">
         <span className="pop-heatmap-title">{tr.popover.heatmapTitle}</span>
         <div className="pop-heatmap-modes" role="tablist" aria-label={tr.popover.heatmapTitle}>

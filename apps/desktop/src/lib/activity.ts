@@ -1,5 +1,11 @@
 import type { TranslationBundle } from "./i18n.ts";
-import type { ActivityHeatmapDay, GitLogEntry, HarnessType, Locale } from "./types.ts";
+import type {
+  ActivityHeatmapDay,
+  ActivityHeatmapReport,
+  GitLogEntry,
+  HarnessType,
+  Locale,
+} from "./types.ts";
 
 export type ActivityMode = "day" | "week";
 
@@ -811,5 +817,91 @@ export function buildConcaveShellPaths(
     fillPath,
     strokePath,
     clipPath: `path("${fillPath}")`,
+  };
+}
+
+export interface HeatmapSessionLike {
+  harness: HarnessType;
+  updatedAt: string;
+  updatedAtMs?: number;
+  turnsCount: number;
+}
+
+function toLocalYmd(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Fallback heatmap synthesizer when `get_activity_heatmap` is unavailable or still loading.
+ * Derives per-day session & turn totals directly from loaded local sessions.
+ */
+export function synthesizeFallbackHeatmap(
+  sessions: ReadonlyArray<HeatmapSessionLike>,
+  harness: HarnessType | "all",
+  windowDays = 182,
+  nowMs: number = Date.now(),
+): ActivityHeatmapReport {
+  const safeWindow = Math.max(1, Math.min(366, Math.round(windowDays)));
+  const scoped = harness === "all" ? sessions : sessions.filter((s) => s.harness === harness);
+  const byDate = new Map<string, ActivityHeatmapDay>();
+  const now = new Date(nowMs);
+  const todayKey = toLocalYmd(now);
+
+  for (const s of scoped) {
+    const parsed =
+      typeof s.updatedAtMs === "number" && s.updatedAtMs > 0
+        ? s.updatedAtMs
+        : Date.parse(s.updatedAt);
+    if (!parsed || Number.isNaN(parsed)) continue;
+    const key = toLocalYmd(new Date(parsed));
+    const existing = byDate.get(key) ?? { date: key, sessions: 0, turns: 0, bytes: 0 };
+    existing.sessions += 1;
+    existing.turns += Math.max(0, Number.isFinite(s.turnsCount) ? s.turnsCount : 0);
+    byDate.set(key, existing);
+  }
+
+  const days: ActivityHeatmapDay[] = [];
+  for (let offset = safeWindow - 1; offset >= 0; offset -= 1) {
+    const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset, 12, 0, 0, 0);
+    const key = toLocalYmd(dt);
+    days.push(byDate.get(key) ?? { date: key, sessions: 0, turns: 0, bytes: 0 });
+  }
+
+  const todayEntry = byDate.get(todayKey);
+  const last30 = days.slice(-30);
+  let last30dSessions = 0;
+  let last30dTurns = 0;
+  let activeDays30d = 0;
+  for (const d of last30) {
+    last30dSessions += d.sessions;
+    last30dTurns += d.turns;
+    if (d.turns > 0 || d.sessions > 0) activeDays30d += 1;
+  }
+
+  let totalSessions = 0;
+  let totalTurns = 0;
+  let peakDailyTurns = 0;
+  for (const s of scoped) {
+    totalSessions += 1;
+    totalTurns += Math.max(0, Number.isFinite(s.turnsCount) ? s.turnsCount : 0);
+  }
+  for (const d of days) {
+    if (d.turns > peakDailyTurns) peakDailyTurns = d.turns;
+  }
+
+  return {
+    harness: harness === "all" ? null : harness,
+    days,
+    todaySessions: todayEntry?.sessions ?? 0,
+    todayTurns: todayEntry?.turns ?? 0,
+    last30dSessions,
+    last30dTurns,
+    totalSessions,
+    totalTurns,
+    activeDays30d,
+    peakDailyTurns,
   };
 }

@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
+import { QuotaDonutRing } from "../components/EditorialVisuals.tsx";
 import {
-  ActivityTrendChart,
-  HumaIsometricIllustration,
-  QuotaDonutRing,
-} from "../components/EditorialVisuals.tsx";
-import {
+  HumaBirdMark,
   IconArrowUpRight,
   IconBranch,
   IconCamera,
@@ -23,9 +20,15 @@ import {
   IconSync,
   IconWebDavNas,
 } from "../components/Icons.tsx";
-import { buildActivitySeries, type ActivityMode } from "../lib/activity.ts";
+import {
+  filterCommitsByHarness,
+  formatCompactCount,
+  synthesizeFallbackHeatmap,
+  type HeatmapMode,
+} from "../lib/activity.ts";
 import {
   filterConnectedAgents,
+  filterDetectedAgents,
   shortenHomePath,
   splitOverviewAgents,
 } from "../lib/agent-icons-data.ts";
@@ -43,9 +46,11 @@ import {
   invalidateCachedRemoteQuota,
   isQuotaSupportedRemote,
   resolveOverviewQuotaDisplay,
+  resolvePopoverHeroMetric,
   type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
 import type {
+  ActivityHeatmapReport,
   AppBootstrap,
   ConfiguredRemote,
   DaemonStatusReport,
@@ -57,6 +62,11 @@ import type {
   RemoteQuotaReport,
   StatusReport,
 } from "../lib/types.ts";
+import { ActivityHeatmap } from "../popover/ActivityHeatmap.tsx";
+import { ActivityHistogram } from "../popover/ActivityHistogram.tsx";
+import type { UnifiedSessionRow } from "./SessionsView.tsx";
+
+const HEATMAP_WINDOW_DAYS = 182;
 
 interface OverviewViewProps {
   bootstrap: AppBootstrap | null;
@@ -67,9 +77,11 @@ interface OverviewViewProps {
   remotes: ConfiguredRemote[];
   defaultRemoteQuota: RemoteQuotaReport | null;
   commits: GitLogEntry[];
+  sessions?: ReadonlyArray<UnifiedSessionRow>;
   sessionCountsByHarness: Record<string, number>;
   totalSessionsCount: number;
   syncedSessionsCount?: number;
+  refreshToken?: number;
   locale: Locale;
   tr: TranslationBundle;
   busy: {
@@ -122,9 +134,11 @@ export function OverviewView({
   remotes,
   defaultRemoteQuota,
   commits,
+  sessions = [],
   sessionCountsByHarness,
   totalSessionsCount,
   syncedSessionsCount,
+  refreshToken = 0,
   locale,
   tr,
   busy,
@@ -139,18 +153,31 @@ export function OverviewView({
   onOpenAgentSessions,
   onJumpToCommit,
 }: OverviewViewProps) {
-  const [activityMode, setActivityMode] = useState<ActivityMode>("day");
+  const [selectedHarness, setSelectedHarness] = useState<HarnessType | "all">("all");
+  const [heatmapMode, setHeatmapMode] = useState<HeatmapMode>("daily");
+  const [heatmapReport, setHeatmapReport] = useState<ActivityHeatmapReport | null>(null);
+  const [filterExpanded, setFilterExpanded] = useState(false);
   const [agentsExpanded, setAgentsExpanded] = useState(false);
   const [liveQuotaOverride, setLiveQuotaOverride] = useState<RemoteQuotaReport | null>(null);
+
   const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
+  const heatmapSeqRef = useRef(0);
+  const heatmapCacheRef = useRef<Map<string, ActivityHeatmapReport>>(new Map());
+  const selectedHarnessRef = useRef<HarnessType | "all">("all");
+  selectedHarnessRef.current = selectedHarness;
 
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
   const isRunning = Boolean(daemon?.running);
-  const isError = Boolean(daemon?.state?.phase === "error" || daemon?.state?.lastError);
+  const cleanDaemonError = daemon?.state?.lastError
+    ? stripAnsi(daemon.state.lastError).trim()
+    : "";
+  const isError = Boolean(daemon?.state?.phase === "error" || cleanDaemonError);
+  const uploadProgress = daemon?.state?.uploadProgress ?? null;
   const isUploading =
     busy.syncing ||
     daemon?.state?.phase === "uploading" ||
-    daemon?.state?.phase === "snapshotting";
+    daemon?.state?.phase === "snapshotting" ||
+    Boolean(uploadProgress && uploadProgress.totalObjects > 0);
   const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
   const pendingCommits = daemon?.state?.pendingUploadCommits ?? 0;
   const pendingUploadSessions = daemon?.state?.pendingUploadSessions ?? 0;
@@ -164,22 +191,109 @@ export function OverviewView({
     remotes[0] ??
     null;
 
-  const syncCoverage = useMemo(
-    () =>
-      computeHonestSyncCoverage({
-        scopedTotal: totalSessionsCount,
-        scopedLocallySynced: syncedSessionsCount ?? totalSessionsCount,
-        isAllScope: true,
-        hasCloudRemote: Boolean(defaultRemote),
-        pendingUploadCommits: pendingCommits,
-        pendingUploadSessions,
-      }),
-    [totalSessionsCount, syncedSessionsCount, defaultRemote, pendingCommits, pendingUploadSessions],
-  );
-  const syncedCount = syncCoverage.syncedCount;
-  const syncedPct = totalSessionsCount > 0 ? syncCoverage.percent : 0;
+  // Connected / detected agents pool (same priority order as menubar Tray Popover)
+  const connectedAgents = useMemo(() => {
+    const active = filterConnectedAgents(harnesses, sessionCountsByHarness);
+    return [...active].sort(
+      (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
+    );
+  }, [harnesses, sessionCountsByHarness]);
 
-  // Clear local override whenever the parent supplies a fresh report for the default remote
+  const filterAgents = useMemo(() => {
+    if (connectedAgents.length > 0) return connectedAgents;
+    const detected = filterDetectedAgents(harnesses, sessionCountsByHarness);
+    return [...detected].sort(
+      (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
+    );
+  }, [connectedAgents, harnesses, sessionCountsByHarness]);
+
+  const { visibleAgents: visibleFilterAgents, collapsedAgents: collapsedFilterAgents } = useMemo(
+    () => splitOverviewAgents(filterAgents, sessionCountsByHarness, 6),
+    [filterAgents, sessionCountsByHarness],
+  );
+
+  const displayedFilterAgents = useMemo(() => {
+    if (filterExpanded) return filterAgents;
+    if (
+      selectedHarness !== "all" &&
+      !visibleFilterAgents.some((a) => a.harness === selectedHarness)
+    ) {
+      const activeExtra = collapsedFilterAgents.find((a) => a.harness === selectedHarness);
+      if (activeExtra) return [...visibleFilterAgents, activeExtra];
+    }
+    return visibleFilterAgents;
+  }, [filterExpanded, filterAgents, visibleFilterAgents, collapsedFilterAgents, selectedHarness]);
+
+  const hiddenFilterCount = Math.max(0, filterAgents.length - displayedFilterAgents.length);
+
+  // Per-harness SWR heatmap loader (matches TrayPopoverApp 0ms instant switching)
+  const fetchHeatmap = useCallback(async (harness: HarnessType | "all") => {
+    const seq = ++heatmapSeqRef.current;
+    try {
+      const report = await humaApi.getActivityHeatmap({
+        harness: harness === "all" ? null : harness,
+        days: HEATMAP_WINDOW_DAYS,
+      });
+      heatmapCacheRef.current.set(harness, report);
+      if (heatmapSeqRef.current === seq) {
+        setHeatmapReport(report);
+      }
+    } catch {
+      if (heatmapSeqRef.current === seq && !heatmapCacheRef.current.has(harness)) {
+        setHeatmapReport(null);
+      }
+    }
+  }, []);
+
+  // Revalidate active harness heatmap on mount and whenever underlying data refreshes
+  useEffect(() => {
+    void fetchHeatmap(selectedHarnessRef.current);
+  }, [fetchHeatmap, refreshToken, daemon?.state?.lastUploadAt, commits.length]);
+
+  const handleSelectHarness = useCallback(
+    (next: HarnessType | "all") => {
+      if (next === selectedHarnessRef.current) return;
+      setSelectedHarness(next);
+      const cached = heatmapCacheRef.current.get(next);
+      if (cached) {
+        setHeatmapReport(cached);
+      }
+      void fetchHeatmap(next);
+    },
+    [fetchHeatmap],
+  );
+
+  // Reset selectedHarness back to "all" if agent is disconnected & removed from pool
+  useEffect(() => {
+    if (
+      selectedHarness !== "all" &&
+      filterAgents.length > 0 &&
+      !filterAgents.some((agent) => agent.harness === selectedHarness)
+    ) {
+      setSelectedHarness("all");
+      const cachedAll = heatmapCacheRef.current.get("all");
+      if (cachedAll) {
+        setHeatmapReport(cachedAll);
+      }
+      void fetchHeatmap("all");
+    }
+  }, [selectedHarness, filterAgents, fetchHeatmap]);
+
+  const effectiveHeatmap = useMemo(() => {
+    if (
+      heatmapReport &&
+      (heatmapReport.harness ?? "all") === (selectedHarness === "all" ? "all" : selectedHarness)
+    ) {
+      return heatmapReport;
+    }
+    const cached = heatmapCacheRef.current.get(selectedHarness);
+    if (cached) {
+      return cached;
+    }
+    return synthesizeFallbackHeatmap(sessions, selectedHarness, HEATMAP_WINDOW_DAYS);
+  }, [heatmapReport, sessions, selectedHarness]);
+
+  // Clear local quota override whenever parent supplies a fresh report for the default remote
   useEffect(() => {
     setLiveQuotaOverride(null);
   }, [defaultRemote?.name, defaultRemoteQuota?.measuredAt]);
@@ -253,6 +367,99 @@ export function OverviewView({
     tr,
   );
 
+  // Scoped sessions & honest monotonic hero sync coverage (shared with TrayPopoverApp)
+  const scopedSessions = useMemo(
+    () =>
+      selectedHarness === "all"
+        ? sessions
+        : sessions.filter((s) => s.harness === selectedHarness),
+    [sessions, selectedHarness],
+  );
+
+  const scopedTotal =
+    selectedHarness === "all"
+      ? totalSessionsCount
+      : sessions.length > 0
+        ? scopedSessions.length
+        : (sessionCountsByHarness[selectedHarness] ?? 0);
+
+  const scopedLocallySynced = useMemo(() => {
+    if (selectedHarness === "all") {
+      return syncedSessionsCount ?? totalSessionsCount;
+    }
+    if (sessions.length > 0) {
+      return scopedSessions.filter((s) => s.state === "synced").length;
+    }
+    return sessionCountsByHarness[selectedHarness] ?? 0;
+  }, [
+    selectedHarness,
+    syncedSessionsCount,
+    totalSessionsCount,
+    sessions.length,
+    scopedSessions,
+    sessionCountsByHarness,
+  ]);
+
+  const syncCoverage = useMemo(
+    () =>
+      computeHonestSyncCoverage({
+        scopedTotal,
+        scopedLocallySynced,
+        isAllScope: selectedHarness === "all",
+        hasCloudRemote: Boolean(defaultRemote),
+        pendingUploadCommits: pendingCommits,
+        pendingUploadSessions,
+      }),
+    [
+      scopedTotal,
+      scopedLocallySynced,
+      selectedHarness,
+      defaultRemote,
+      pendingCommits,
+      pendingUploadSessions,
+    ],
+  );
+
+  const selectedAgentInfo =
+    selectedHarness === "all"
+      ? null
+      : filterAgents.find((a) => a.harness === selectedHarness) ?? null;
+
+  const scopeTitle =
+    selectedHarness === "all"
+      ? tr.popover.allAgentsTitle
+      : selectedAgentInfo?.displayName || getHarnessMeta(selectedHarness).displayName;
+
+  const heroMetric = useMemo(
+    () =>
+      resolvePopoverHeroMetric(
+        {
+          syncCoverage,
+          scopedTotal,
+          isAllScope: selectedHarness === "all",
+          isUploading,
+          isError,
+          uploadProgress,
+          pendingUploadSessions,
+          quotaSummary: activeQuotaSummary,
+          quotaSubtitle: quotaDisplay.subtitle,
+        },
+        tr,
+      ),
+    [
+      syncCoverage,
+      scopedTotal,
+      selectedHarness,
+      isUploading,
+      isError,
+      uploadProgress,
+      pendingUploadSessions,
+      activeQuotaSummary,
+      quotaDisplay.subtitle,
+      tr,
+    ],
+  );
+
   const quotaHeadline = (() => {
     if (!defaultRemote) return tr.popover.quotaLocal;
     if (!activeQuotaSummary) {
@@ -269,7 +476,7 @@ export function OverviewView({
     ? "muted"
     : isError
       ? "error"
-      : isPaused
+      : isPaused || syncCoverage.hasCloudPending || isUploading
         ? "amber"
         : "green";
   const syncLiveLabel = !isRunning
@@ -287,12 +494,11 @@ export function OverviewView({
         ? tr.popover.statePaused
         : tr.popover.stateAuto;
 
-  const connectedAgents = useMemo(() => {
-    const active = filterConnectedAgents(harnesses, sessionCountsByHarness);
-    return [...active].sort(
-      (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
-    );
-  }, [harnesses, sessionCountsByHarness]);
+  const daemonSubLine = cleanDaemonError
+    ? cleanDaemonError
+    : isUploading && uploadProgress && uploadProgress.totalObjects > 0
+      ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
+      : `${lastUploadText} · ${idleSeconds}s`;
 
   const { visibleAgents, collapsedAgents } = useMemo(
     () => splitOverviewAgents(connectedAgents, sessionCountsByHarness, 6),
@@ -303,19 +509,25 @@ export function OverviewView({
     ? [...visibleAgents, ...collapsedAgents]
     : visibleAgents;
 
-  const activitySeries = useMemo(
-    () => buildActivitySeries(commits, activityMode, Date.now(), locale),
-    [commits, activityMode, locale],
+  const slugToHarness = useMemo(() => {
+    const map = new Map<string, HarnessType>();
+    for (const s of sessions) {
+      map.set(s.slug, s.harness);
+      map.set(s.key, s.harness);
+    }
+    return map;
+  }, [sessions]);
+
+  const scopedCommits = useMemo(
+    () => filterCommitsByHarness(commits, selectedHarness, slugToHarness),
+    [commits, selectedHarness, slugToHarness],
   );
 
-  const cleanDaemonError = daemon?.state?.lastError
-    ? stripAnsi(daemon.state.lastError).trim()
-    : "";
-
   const currentBranch = status?.branch ?? config?.defaultBranch ?? "main";
+  const projectsCount = status?.totalProjects ?? 0;
 
   return (
-    <div className="page-scroll">
+    <div className="page-scroll overview-surface">
       <div className="page-wrap">
         {bootstrap && !bootstrap.initialized && (
           <div className="onboarding-banner">
@@ -357,34 +569,167 @@ export function OverviewView({
           </div>
         </div>
 
-        {/* Row 1: Editorial Bento Hero + Paired Cloud Quota & Daemon Sync Cards */}
-        <div className="overview-hero-grid">
-          <div className="bento-hero-card">
-            <div className="bento-hero-copy">
-              <div className="bento-hero-label">{tr.popover.syncedSessions}</div>
-              <div className="bento-hero-num tabular">{syncedCount}</div>
-              <div className="bento-hero-meta tabular">
-                <span className="bento-ratio-pill">
-                  <span
-                    className="bento-ratio-fill"
-                    style={{ width: `${Math.min(100, Math.max(0, syncedPct))}%` }}
-                  />
-                  <span className="bento-ratio-text">{syncedPct}%</span>
+        {/* Agent Scope Filter Pills (unified with Menubar Popover Row 2) */}
+        {filterAgents.length > 0 && (
+          <div className="ov-agent-bar">
+            <nav
+              className="ov-agent-strip chrome"
+              role="tablist"
+              aria-label={tr.sessions.filterByAgent}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedHarness === "all"}
+                className={`ov-agent-pill ${selectedHarness === "all" ? "active" : ""}`}
+                title={tr.sessions.allAgents}
+                onClick={() => handleSelectHarness("all")}
+              >
+                <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                  <HumaBirdMark size={12} />
                 </span>
-                <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
-                  {totalSessionsCount === 0
-                    ? tr.popover.noSessionsYet
-                    : syncCoverage.hasCloudPending
-                      ? pendingUploadSessions > 0
-                        ? tr.popover.pendingUploadSessionsCount(syncCoverage.cloudPendingSessions)
-                        : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
-                      : syncCoverage.localPendingSessions > 0
-                        ? tr.popover.pendingSuffix(syncCoverage.localPendingSessions)
-                        : tr.popover.allSyncedNote}
+                <span className="truncate">{tr.popover.overviewTab}</span>
+              </button>
+
+              {displayedFilterAgents.map((agent) => {
+                const active = selectedHarness === agent.harness;
+                const label = agent.displayName || getHarnessMeta(agent.harness).displayName;
+                const count = sessionCountsByHarness[agent.harness] ?? 0;
+                return (
+                  <button
+                    key={agent.harness}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`ov-agent-pill ${active ? "active" : ""}`}
+                    title={label}
+                    onClick={() => handleSelectHarness(agent.harness)}
+                  >
+                    <AgentIcon harness={agent.harness} variant="bare" size={14} inheritColor />
+                    <span className="truncate">{label}</span>
+                    {count > 0 && (
+                      <span className="ov-agent-pill-count tabular">{count}</span>
+                    )}
+                  </button>
+                );
+              })}
+
+              {(hiddenFilterCount > 0 || filterExpanded) && collapsedFilterAgents.length > 0 && (
+                <button
+                  type="button"
+                  className="ov-agent-pill ov-agent-more-pill"
+                  aria-expanded={filterExpanded}
+                  onClick={() => setFilterExpanded((prev) => !prev)}
+                >
+                  {filterExpanded ? (
+                    <>
+                      <span>{tr.agents.collapseDisconnected}</span>
+                      <IconChevronUp size={11} />
+                    </>
+                  ) : (
+                    <>
+                      <span className="tabular">+{hiddenFilterCount}</span>
+                      <IconChevronDown size={11} />
+                    </>
+                  )}
+                </button>
+              )}
+            </nav>
+
+            {selectedHarness !== "all" && (
+              <button
+                type="button"
+                className="btn-link ov-scope-sessions-link chrome"
+                onClick={() => onOpenAgentSessions(selectedHarness)}
+              >
+                <span>{tr.agents.viewSessions}</span>
+                <IconArrowUpRight size={12} />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Row 1: Unified Hero Sync Coverage + Paired Cloud Quota & Auto-Sync Cards */}
+        <div className="overview-hero-grid">
+          <div className="bento-hero-card ov-hero-card">
+            <div className="ov-hero-head">
+              <div className="ov-scope-ident">
+                <span className="ov-scope-icon" aria-hidden="true">
+                  {selectedHarness === "all" ? (
+                    <HumaBirdMark size={14} />
+                  ) : (
+                    <AgentIcon harness={selectedHarness} variant="bare" size={15} />
+                  )}
+                </span>
+                <span className="ov-scope-title truncate" title={scopeTitle}>
+                  {scopeTitle}
                 </span>
                 <span className="tag-chip mono">{currentBranch}</span>
               </div>
-              <div className="bento-hero-actions">
+
+              <div className="ov-hero-head-meta tabular">
+                <span>
+                  {projectsCount} {tr.overview.statsProjects}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {scopedCommits.length} {tr.overview.statsCommits}
+                </span>
+              </div>
+            </div>
+
+            <div className="ov-metric-block">
+              <div className="ov-metric-meta-row">
+                <span className="ov-metric-label truncate">{heroMetric.label}</span>
+                <span
+                  className="ov-metric-meta tabular truncate"
+                  title={quotaDisplay.subtitleTooltip || heroMetric.rightMeta}
+                >
+                  {heroMetric.rightMeta}
+                </span>
+              </div>
+
+              <div className="ov-metric-value-row">
+                <div className="ov-metric-pct-group">
+                  <span className="ov-metric-pct tabular">{heroMetric.percentText}</span>
+                  <span className="ov-metric-status">{heroMetric.statusText}</span>
+                </div>
+                <span className="ov-metric-baseline tabular truncate">
+                  {heroMetric.baselineNote}
+                </span>
+              </div>
+
+              <div className="ov-progress-track" aria-hidden="true">
+                <span
+                  className={`ov-progress-fill tone-${heroMetric.tone}`}
+                  style={{ width: `${Math.min(100, Math.max(0, heroMetric.barPercent))}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="ov-hero-footer">
+              <div className="ov-kpi-strip tabular">
+                <div className="ov-kpi-cell">
+                  <span className="ov-kpi-label truncate">{tr.popover.kpiTurns1d}</span>
+                  <span className="ov-kpi-value">
+                    {formatCompactCount(effectiveHeatmap.todayTurns)}
+                  </span>
+                </div>
+                <div className="ov-kpi-cell">
+                  <span className="ov-kpi-label truncate">{tr.popover.kpiSessions30d}</span>
+                  <span className="ov-kpi-value">
+                    {formatCompactCount(effectiveHeatmap.last30dSessions)}
+                  </span>
+                </div>
+                <div className="ov-kpi-cell">
+                  <span className="ov-kpi-label truncate">{tr.popover.kpiTotalTurns}</span>
+                  <span className="ov-kpi-value">
+                    {formatCompactCount(effectiveHeatmap.totalTurns)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="ov-hero-actions">
                 <button
                   type="button"
                   className="btn btn-sm btn-primary chrome"
@@ -405,7 +750,6 @@ export function OverviewView({
                 </button>
               </div>
             </div>
-            <HumaIsometricIllustration width={144} height={102} />
           </div>
 
           <div className="bento-side-pair">
@@ -467,7 +811,7 @@ export function OverviewView({
               </div>
             </button>
 
-            {/* Daemon Sync Bento Card */}
+            {/* Daemon Auto-Sync Bento Card */}
             <div className="bento-kpi-card" style={{ cursor: "default" }}>
               <div className="bento-kpi-head">
                 <span className="bento-kpi-label truncate">{tr.popover.syncTitle}</span>
@@ -485,12 +829,10 @@ export function OverviewView({
               <div className="bento-kpi-foot">
                 <div
                   className="bento-kpi-sub tabular truncate"
-                  title={cleanDaemonError || undefined}
+                  title={cleanDaemonError || daemonSubLine}
                   style={cleanDaemonError ? { color: "var(--red)" } : undefined}
                 >
-                  {cleanDaemonError
-                    ? cleanDaemonError
-                    : `${lastUploadText} · ${idleSeconds}s`}
+                  {daemonSubLine}
                 </div>
                 <div className="bento-kpi-pills">
                   <button
@@ -508,55 +850,37 @@ export function OverviewView({
           </div>
         </div>
 
-        {/* Row 2: Activity Trend Bento Card (Real Commit Timestamps) */}
-        <div className="bento-chart-card">
-          <div className="bento-chart-header">
-            <span className="bento-chart-title">
-              {activityMode === "day" ? tr.popover.todaySoFar : tr.popover.thisWeek}
-            </span>
-            <div className="segmented chrome" role="group" aria-label="Activity range">
-              <button
-                type="button"
-                className={`seg-btn ${activityMode === "day" ? "active" : ""}`}
-                onClick={() => setActivityMode("day")}
-              >
-                {tr.popover.day}
-              </button>
-              <button
-                type="button"
-                className={`seg-btn ${activityMode === "week" ? "active" : ""}`}
-                onClick={() => setActivityMode("week")}
-              >
-                {tr.popover.week}
-              </button>
+        {/* Row 2: Unified Activity Insights — 30d/24h Histogram + 182-Day 7x26 Heatmap */}
+        <div className="bento-chart-card ov-activity-card">
+          <div className="ov-activity-grid">
+            <div className="ov-activity-pane-bars">
+              <ActivityHistogram
+                className="ov-histogram"
+                days={effectiveHeatmap.days}
+                last30dTurns={effectiveHeatmap.last30dTurns}
+                todayTurns={effectiveHeatmap.todayTurns}
+                tr={tr}
+                barCount={24}
+                barMaxHeight={96}
+                minBarHeight={8}
+                zeroBarHeight={4}
+              />
             </div>
-          </div>
-          <ActivityTrendChart series={activitySeries} tr={tr} />
-        </div>
 
-        {/* Row 3: 4-Column Metric Strip Card */}
-        <div className="bento-card">
-          <div className="stats-strip">
-            <div className="stat-cell">
-              <div className="stat-label">{tr.overview.statsProjects}</div>
-              <div className="stat-value tabular">{status?.totalProjects ?? 0}</div>
-            </div>
-            <div className="stat-cell">
-              <div className="stat-label">{tr.overview.statsSessions}</div>
-              <div className="stat-value tabular">{totalSessionsCount}</div>
-            </div>
-            <div className="stat-cell">
-              <div className="stat-label">{tr.overview.statsCommits}</div>
-              <div className="stat-value tabular">{commits.length}</div>
-            </div>
-            <div className="stat-cell">
-              <div className="stat-label">{tr.overview.statsBranch}</div>
-              <div className="stat-value branch mono truncate">{currentBranch}</div>
+            <div className="ov-activity-pane-heatmap">
+              <ActivityHeatmap
+                className="ov-heatmap"
+                days={effectiveHeatmap.days}
+                mode={heatmapMode}
+                onModeChange={setHeatmapMode}
+                locale={locale}
+                tr={tr}
+              />
             </div>
           </div>
         </div>
 
-        {/* Row 4: Two-Column Detected Agents & Recent Activity Bento Lists */}
+        {/* Row 3: Two-Column Connected Agents & Recent Snapshots Bento Lists */}
         <div className="overview-grid">
           <section>
             <div className="section-bar">
@@ -587,6 +911,7 @@ export function OverviewView({
                   {displayedAgents.map((agent) => {
                     const vis = getHarnessMeta(agent.harness);
                     const count = sessionCountsByHarness[agent.harness] ?? 0;
+                    const isScoped = selectedHarness === agent.harness;
                     const pathTip = agent.dataDir
                       ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
                       : undefined;
@@ -594,7 +919,7 @@ export function OverviewView({
                       <button
                         key={agent.harness}
                         type="button"
-                        className="list-row list-row-btn agent-row-compact"
+                        className={`list-row list-row-btn agent-row-compact${isScoped ? " is-scoped" : ""}`}
                         title={pathTip}
                         onClick={() => onOpenAgentSessions(agent.harness)}
                       >
@@ -659,18 +984,27 @@ export function OverviewView({
 
           <section>
             <div className="section-bar">
-              <h2 className="section-label">{tr.overview.recentHeading}</h2>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                <h2 className="section-label truncate">{tr.overview.recentHeading}</h2>
+                {selectedHarness !== "all" && (
+                  <span className="tag-chip truncate" style={{ fontSize: 11, padding: "1px 7px" }}>
+                    {scopeTitle}
+                  </span>
+                )}
+              </div>
               <button type="button" className="btn-link chrome" onClick={onNavigateHistory}>
                 {tr.overview.viewAllHistory}
               </button>
             </div>
             <div className="list">
-              {commits.length === 0 ? (
+              {scopedCommits.length === 0 ? (
                 <div className="empty-state">
-                  <div className="empty-state-desc">{tr.overview.noCommits}</div>
+                  <div className="empty-state-desc">
+                    {selectedHarness === "all" ? tr.overview.noCommits : tr.history.noCommits}
+                  </div>
                 </div>
               ) : (
-                commits.slice(0, 6).map((c) => {
+                scopedCommits.slice(0, 6).map((c) => {
                   const isMerge = c.parents.length > 1;
                   const device = c.trailers["Huma-Device"] || c.authorName;
                   return (

@@ -1150,9 +1150,11 @@ export function App() {
               remotes={remotes}
               defaultRemoteQuota={defaultRemoteQuota}
               commits={commits}
+              sessions={unifiedSessions}
               sessionCountsByHarness={sessionCountsByHarness}
               totalSessionsCount={unifiedSessions.length}
               syncedSessionsCount={syncedSessionsCount}
+              refreshToken={refreshToken}
               locale={locale}
               tr={tr}
               busy={{ initializing, syncing, snapshotting, daemonOp }}

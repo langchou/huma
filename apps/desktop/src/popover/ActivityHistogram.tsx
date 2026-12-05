@@ -9,6 +9,10 @@ export interface ActivityHistogramProps {
   todayTurns: number;
   tr: TranslationBundle;
   barCount?: number;
+  className?: string;
+  barMaxHeight?: number;
+  minBarHeight?: number;
+  zeroBarHeight?: number;
 }
 
 /**
@@ -21,6 +25,10 @@ export function ActivityHistogram({
   todayTurns,
   tr,
   barCount = 24,
+  className,
+  barMaxHeight = 52,
+  minBarHeight = 7,
+  zeroBarHeight = 4,
 }: ActivityHistogramProps) {
   const bars = useMemo(() => buildRecentBars(days, barCount), [days, barCount]);
   const [hovered, setHovered] = useState<RecentActivityBar | null>(null);
@@ -30,15 +38,18 @@ export function ActivityHistogram({
     : 50;
 
   return (
-    <section className="pop-bar-strip" aria-label={tr.popover.bar30dLabel}>
+    <section
+      className={`pop-bar-strip${className ? ` ${className}` : ""}`}
+      aria-label={tr.popover.bar30dLabel}
+    >
       {/* Left 30d KPI Block */}
-      <div className="pop-bar-kpi">
+      <div className="pop-bar-kpi pop-bar-kpi-start">
         <span className="pop-bar-kpi-label">{tr.popover.bar30dLabel}</span>
         <span className="pop-bar-kpi-value tabular">{formatCompactCount(last30dTurns)}</span>
         <span className="pop-bar-kpi-sub">{tr.popover.bar30dSub}</span>
       </div>
 
-      {/* Center 24-Bar Monochrome Histogram */}
+      {/* Center Monochrome Histogram */}
       <div
         className="pop-bars-stage"
         onMouseLeave={() => setHovered(null)}
@@ -59,13 +70,20 @@ export function ActivityHistogram({
           </div>
         )}
 
-        <div className="pop-bars-track">
+        <div
+          className="pop-bars-track"
+          style={
+            bars.length !== 24
+              ? { gridTemplateColumns: `repeat(${bars.length}, minmax(0, 1fr))` }
+              : undefined
+          }
+        >
           {bars.map((bar) => {
             const isActive = hovered?.index === bar.index;
             const barHeightPx =
               bar.heightPercent > 0
-                ? Math.max(7, Math.round((bar.heightPercent / 100) * 52))
-                : 4;
+                ? Math.max(minBarHeight, Math.round((bar.heightPercent / 100) * barMaxHeight))
+                : zeroBarHeight;
             return (
               <button
                 key={bar.date}
@@ -91,7 +109,7 @@ export function ActivityHistogram({
       </div>
 
       {/* Right 24h KPI Block */}
-      <div className="pop-bar-kpi align-right">
+      <div className="pop-bar-kpi align-right pop-bar-kpi-end">
         <span className="pop-bar-kpi-label">{tr.popover.bar1dLabel}</span>
         <span className="pop-bar-kpi-value tabular">{formatCompactCount(todayTurns)}</span>
         <span className="pop-bar-kpi-sub">{tr.popover.bar1dSub}</span>
