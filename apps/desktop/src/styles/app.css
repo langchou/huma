@@ -2893,6 +2893,23 @@ a:focus-visible {
   color: var(--fg);
 }
 
+strong .inline-code-pill {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.inline-md-link {
+  color: var(--fg);
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 2px;
+  transition: text-decoration-color 0.14s ease;
+}
+
+.inline-md-link:hover {
+  text-decoration-color: var(--fg);
+}
+
 .update-modal-footer {
   padding: 13px 20px;
   border-top: 1px solid var(--line-2);
