@@ -115,8 +115,9 @@ pub fn normalize_git_remote_url(raw_url: Option<&str>) -> Option<String> {
 }
 
 fn strip_git_suffix_ci(s: &str) -> &str {
-    if s.len() >= 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
-        &s[..s.len() - 4]
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".git") {
+        &s[..bytes.len() - 4]
     } else {
         s
     }
@@ -715,5 +716,27 @@ mod tests {
         );
         assert!(v1_fp.starts_with("huma-"));
         assert_eq!(v1_fp.len(), 5 + 12);
+    }
+
+    #[test]
+    fn strip_git_suffix_handles_multibyte_utf8_paths_without_panicking() {
+        // `s.len() - 4` lands mid-character inside 3-byte CJK `'项'` / 4-byte emoji `'🦀'`.
+        assert_eq!(strip_git_suffix_ci("/Users/jonty/项目"), "/Users/jonty/项目");
+        assert_eq!(strip_git_suffix_ci("a中文"), "a中文");
+        assert_eq!(strip_git_suffix_ci("a🦀"), "a🦀");
+        assert_eq!(strip_git_suffix_ci("/Users/jonty/项目.git"), "/Users/jonty/项目");
+        assert_eq!(strip_git_suffix_ci("/Users/jonty/项目.GIT"), "/Users/jonty/项目");
+        assert_eq!(
+            normalize_git_remote_url(Some("/Users/jonty/项目")),
+            Some("local:/Users/jonty/项目".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url(Some("file:///Users/jonty/项目.GIT")),
+            Some("file:///Users/jonty/项目".to_string())
+        );
+        assert_eq!(
+            normalize_git_remote_url(Some("git@github.com:org/项目")),
+            Some("github.com/org/项目".to_string())
+        );
     }
 }

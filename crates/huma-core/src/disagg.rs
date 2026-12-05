@@ -384,15 +384,24 @@ fn split_utf8_single_chunk_slices(s: &str, max_bytes: usize) -> Vec<&str> {
         while cut > start && !s.is_char_boundary(cut) {
             cut -= 1;
         }
-        // Prefer breaking immediately after a newline within the second half of the window.
-        let search_floor = start + (max_bytes / 2);
-        if let Some(rel_nl) = s[search_floor..cut].rfind('\n') {
-            cut = search_floor + rel_nl + 1;
-        }
         if cut == start {
-            // Defensive fallback for pathological tiny max_bytes with multi-byte UTF-8 char.
+            // Defensive fallback for pathological tiny max_bytes smaller than one UTF-8 char
+            // (e.g. 0..=3 bytes on a 4-byte emoji) so forward progress is always guaranteed.
             let ch_len = s[start..].chars().next().map(char::len_utf8).unwrap_or(1);
             cut = start + ch_len;
+        } else {
+            // Prefer breaking immediately after a newline within the second half of the window.
+            let mut search_floor = start + (max_bytes / 2);
+            while search_floor < cut && !s.is_char_boundary(search_floor) {
+                search_floor += 1;
+            }
+            if search_floor < cut {
+                if let Some(rel_nl) = s[search_floor..cut].rfind('\n') {
+                    let nl_cut = search_floor + rel_nl + 1;
+                    debug_assert!(nl_cut <= cut && s.is_char_boundary(nl_cut));
+                    cut = nl_cut;
+                }
+            }
         }
         out.push(&s[start..cut]);
         start = cut;
@@ -506,5 +515,165 @@ mod tests {
         let (restored, all_present) = rehydrate_turn_content(&res.wire_text, &cas).unwrap();
         assert!(all_present);
         assert_eq!(restored, huge_text);
+    }
+
+    #[test]
+    fn split_utf8_aligns_search_floor_inside_multibyte_cjk_and_emoji() {
+        let max_bytes = MAX_SINGLE_CHUNK_SLICE_BYTES; // 65536 -> half = 32768
+        let half = max_bytes / 2;
+
+        // 1. > 64 KiB pure 3-byte CJK ('是' and '）') with padding so `start + max_bytes / 2`
+        //    deterministically lands at byte offsets +0, +1, and +2 inside 3-byte UTF-8 chars,
+        //    both with and without newlines in the second half.
+        for ch in ['是', '）'] {
+            for pad in 0..3usize {
+                for with_newline in [false, true] {
+                    let mut s = "x".repeat(pad);
+                    // Fill > 80 KiB of 3-byte CJK characters.
+                    while s.len() < 80 * 1024 {
+                        s.push(ch);
+                    }
+                    if with_newline {
+                        // Insert a newline in the second half of the first 64 KiB window.
+                        let mut nl_idx = half + 1024;
+                        while !s.is_char_boundary(nl_idx) {
+                            nl_idx += 1;
+                        }
+                        s.insert(nl_idx, '\n');
+                    }
+
+                    // Verify `half` genuinely hits mid-character for the two misaligned phases.
+                    // 32768 % 3 == 2, so pad == 0 -> offset +2, pad == 1 -> offset +1, pad == 2 -> boundary.
+                    if pad != 2 {
+                        assert!(
+                            !s.is_char_boundary(half),
+                            "expected half={half} to be mid-char for pad={pad}, ch={ch}"
+                        );
+                    }
+
+                    let slices = split_utf8_single_chunk_slices(&s, max_bytes);
+                    assert!(slices.len() >= 2);
+                    assert_eq!(slices.concat(), s);
+                    for slice in &slices {
+                        assert!(!slice.is_empty());
+                        assert!(
+                            slice.len() <= max_bytes,
+                            "slice len {} exceeded max_bytes {}",
+                            slice.len(),
+                            max_bytes
+                        );
+                    }
+                    if with_newline {
+                        assert!(
+                            slices[0].ends_with('\n'),
+                            "expected first slice to break on second-half newline (pad={pad}, ch={ch})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. > 64 KiB 4-byte emoji ('🦀') hitting all 4 intra-character byte phases (+0..+3).
+        for pad in 0..4usize {
+            let mut s = "a".repeat(pad);
+            while s.len() < 80 * 1024 {
+                s.push('🦀');
+            }
+            if pad != 0 {
+                assert!(!s.is_char_boundary(half));
+            }
+            let slices = split_utf8_single_chunk_slices(&s, max_bytes);
+            assert!(slices.len() >= 2);
+            assert_eq!(slices.concat(), s);
+            for slice in &slices {
+                assert!(!slice.is_empty());
+                assert!(slice.len() <= max_bytes);
+            }
+        }
+
+        // 3. > 240 KiB mixed CJK ('是'/'）') + 4-byte emoji with periodic newlines (reproducing
+        //    the 240 KiB multi-chunk WorkBuddy turn pattern where later chunks' `start + half`
+        //    also lands mid-character) + full disaggregate/rehydrate CAS round-trip.
+        let mut huge_240k = String::with_capacity(256 * 1024);
+        let mut i = 0usize;
+        while huge_240k.len() < 245 * 1024 {
+            huge_240k.push_str(&format!(
+                "第{i:04}段：这是一个超长中文推理段落（包含括号）与表情🦀🔥测试"
+            ));
+            if i % 40 == 39 {
+                huge_240k.push('\n');
+            }
+            i += 1;
+        }
+        assert!(huge_240k.len() > 240 * 1024);
+
+        let slices = split_utf8_single_chunk_slices(&huge_240k, max_bytes);
+        assert!(slices.len() >= 4);
+        assert_eq!(slices.concat(), huge_240k);
+        let mut hit_unaligned_midpoint = false;
+        let mut offset = 0usize;
+        for slice in &slices {
+            assert!(!slice.is_empty());
+            assert!(slice.len() <= max_bytes);
+            if huge_240k.len() - offset > max_bytes && !huge_240k.is_char_boundary(offset + half) {
+                hit_unaligned_midpoint = true;
+            }
+            offset += slice.len();
+        }
+        assert!(
+            hit_unaligned_midpoint,
+            "expected at least one 64 KiB chunk midpoint in huge_240k to land mid-character"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = LocalCasStore::open(tmp.path()).unwrap();
+        let res = disaggregate_turn_content(&huge_240k, &cas, "2026-12-05T00:00:00Z").unwrap();
+        assert_eq!(res.blobs_extracted, 1);
+        assert_eq!(res.blobs[0].chunk_hashes.len(), slices.len());
+        assert!(res.turn_blob_chunks.len() >= 4);
+        let (restored, all_present) = rehydrate_turn_content(&res.wire_text, &cas).unwrap();
+        assert!(all_present);
+        assert_eq!(restored, huge_240k);
+    }
+
+    #[test]
+    fn split_utf8_tiny_max_bytes_on_multibyte_chars_never_panics_or_loops() {
+        let samples = [
+            "",
+            "🦀",
+            "🦀🔥🎉🚀",
+            "是）中文测试",
+            "a🦀b是）\nc🦀\n🔥",
+            "\n🦀\n",
+            "éñü",
+        ];
+
+        for sample in samples {
+            for max_bytes in 0..=8usize {
+                let slices = split_utf8_single_chunk_slices(sample, max_bytes);
+                assert_eq!(
+                    slices.concat(),
+                    sample,
+                    "round-trip mismatch for sample={sample:?}, max_bytes={max_bytes}"
+                );
+                if !sample.is_empty() {
+                    for slice in &slices {
+                        assert!(!slice.is_empty());
+                        if max_bytes >= 4 {
+                            assert!(
+                                slice.len() <= max_bytes,
+                                "slice {slice:?} ({} bytes) exceeded max_bytes={max_bytes}",
+                                slice.len()
+                            );
+                        } else {
+                            assert!(
+                                slice.len() <= max_bytes || slice.chars().count() == 1,
+                                "tiny max_bytes={max_bytes} produced multi-char oversized slice {slice:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
