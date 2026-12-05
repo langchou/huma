@@ -15,9 +15,9 @@ use crate::tier1::antigravity::proto_wire::{
     extract_trajectory_metadata_workspaces_and_project, list_summaries_state_conversation_ids,
     list_summaries_state_mod_time_ids, parse_proto_fields, patch_cascade_trajectory_summary,
     patch_trajectory_metadata_blob, read_bytes_field, read_string_field,
-    synthesize_cascade_trajectory_summary, upsert_summaries_state_proto,
-    PatchCascadeSummaryOptions, PatchTrajectoryMetadataOptions, SynthesizeCascadeSummaryInput,
-    UpsertSummariesStateEntry,
+    remove_summaries_state_entries, synthesize_cascade_trajectory_summary,
+    upsert_summaries_state_proto, PatchCascadeSummaryOptions, PatchTrajectoryMetadataOptions,
+    SynthesizeCascadeSummaryInput, UpsertSummariesStateEntry,
 };
 use crate::tier1::antigravity::summary_db::{
     parse_workspace_uris, read_conversation_raw_summary_blob, AntigravitySummaryRow,
@@ -711,6 +711,8 @@ pub struct AntigravityProtoReconcileReport {
     pub reinjected: usize,
     pub project_ids_repaired: usize,
     pub cli_clobbers_healed: usize,
+    #[serde(default)]
+    pub empty_stubs_quarantined: usize,
     pub language_server_running: bool,
 }
 
@@ -720,6 +722,7 @@ pub struct AntigravityReconcileInput<'a> {
     pub conversation_ids: &'a [String],
     pub title_hints: &'a HashMap<String, String>,
     pub huma_mirrored_cli_ids: &'a [String],
+    pub empty_stub_ids: &'a [String],
     pub skip_if_ls_running: bool,
 }
 
@@ -883,6 +886,266 @@ fn read_desktop_conv_db_metadata(conv_db_path: &Path) -> (Vec<String>, Option<St
     (Vec::new(), None)
 }
 
+/// Defensively reads `SELECT count(*) FROM steps` from raw SQLite `.db` bytes.
+///
+/// Returns `Some(0)` ONLY when `raw_db_bytes` is a valid SQLite database whose `steps` table
+/// explicitly exists and contains 0 rows. Returns `None` on encrypted `.pb` bytes, corrupt/invalid
+/// data, unknown schemas (no `steps` table), or any SQLite/IO error.
+pub fn read_antigravity_sqlite_step_count_from_bytes(raw_db_bytes: &[u8]) -> Option<usize> {
+    if !is_valid_sqlite_bytes(raw_db_bytes) {
+        return None;
+    }
+    let tmp_dir = TempDir::new().ok()?;
+    let staged = tmp_dir.path().join("steps-probe.db");
+    fs::write(&staged, raw_db_bytes).ok()?;
+    let conn = Connection::open_with_flags(
+        &staged,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(3000));
+    if !list_sqlite_tables(&conn).contains("steps") {
+        return None;
+    }
+    let cnt = conn
+        .query_row::<i64, _, _>("SELECT count(*) FROM steps", [], |r| r.get(0))
+        .ok()?;
+    usize::try_from(cnt).ok()
+}
+
+/// Defensively reads `SELECT count(*) FROM steps` from an Antigravity SQLite `.db` conversation
+/// file (taking a WAL-aware read-only snapshot).
+///
+/// Returns `None` for non-`.db` files (such as encrypted `.pb`), missing files, unknown schemas,
+/// or any read/SQLite error. Returns `Some(0)` ONLY when the `steps` table explicitly exists and
+/// `COUNT(*) == 0`.
+pub fn read_antigravity_sqlite_step_count(db_path: &Path) -> Option<usize> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let is_db_ext = db_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
+    if !is_db_ext {
+        return None;
+    }
+    let raw_db_bytes =
+        try_snapshot_sqlite_db_bytes(db_path).or_else(|| fs::read(db_path).ok())?;
+    read_antigravity_sqlite_step_count_from_bytes(&raw_db_bytes)
+}
+
+/// Deletes matching `conversation_id` rows from `<base_dir>/conversation_summaries.db` and prunes
+/// their `f1` (`summaries`) and `f2` (`file_mod_times`) entries from `<base_dir>/<proto_filename>`.
+///
+/// Preserves all sibling non-matching rows and unknown protobuf fields verbatim. Performs
+/// rate-limited backups only when at least one row or proto entry actually changes.
+pub fn prune_antigravity_summary_entries(
+    base_dir: &Path,
+    proto_filename: &str,
+    conversation_ids: &[String],
+) -> AdapterResult<usize> {
+    let mut id_set: HashSet<String> = HashSet::with_capacity(conversation_ids.len());
+    let mut ordered_ids: Vec<String> = Vec::with_capacity(conversation_ids.len());
+    for raw_id in conversation_ids {
+        let Ok(safe_id) = sanitize_safe_id(raw_id) else {
+            continue;
+        };
+        if id_set.insert(safe_id.clone()) {
+            ordered_ids.push(safe_id);
+        }
+    }
+    if ordered_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let mut deleted_rows = 0usize;
+    let summaries_db_path = base_dir.join("conversation_summaries.db");
+    if summaries_db_path.is_file() {
+        let mut present_ids: Vec<&str> = Vec::new();
+        {
+            let ro_conn = Connection::open_with_flags(
+                &summaries_db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let _ = ro_conn.busy_timeout(Duration::from_millis(3000));
+            if list_sqlite_columns(&ro_conn, "conversation_summaries").contains("conversation_id") {
+                let mut check_stmt = ro_conn.prepare(
+                    "SELECT 1 FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
+                )?;
+                for cid in &ordered_ids {
+                    let mut rows = check_stmt.query([cid.as_str()])?;
+                    if rows.next()?.is_some() {
+                        present_ids.push(cid.as_str());
+                    }
+                }
+            }
+        }
+        if !present_ids.is_empty() {
+            let _ = backup_existing_file_rate_limited(
+                base_dir,
+                &summaries_db_path,
+                "conversation_summaries",
+                ".db",
+                Duration::from_secs(BACKUP_RATE_LIMIT_SECS),
+            )?;
+            let rw_conn = Connection::open(&summaries_db_path)?;
+            let _ = rw_conn.busy_timeout(Duration::from_millis(3000));
+            let mut del_stmt = rw_conn
+                .prepare("DELETE FROM conversation_summaries WHERE conversation_id = ?1")?;
+            for cid in present_ids {
+                deleted_rows += del_stmt.execute([cid])?;
+            }
+        }
+    }
+
+    let proto_path = base_dir.join(proto_filename);
+    if proto_path.is_file() {
+        let existing_bytes = fs::read(&proto_path)?;
+        if !existing_bytes.is_empty() {
+            let (next_bytes, changed) = remove_summaries_state_entries(&existing_bytes, &id_set)?;
+            if changed {
+                let stem = proto_filename
+                    .strip_suffix(".pb")
+                    .unwrap_or(proto_filename);
+                let _ = backup_existing_file_rate_limited(
+                    base_dir,
+                    &proto_path,
+                    stem,
+                    ".pb",
+                    Duration::from_secs(BACKUP_RATE_LIMIT_SECS),
+                )?;
+                atomic_write_file(&proto_path, &next_bytes)?;
+            }
+        }
+    }
+
+    Ok(deleted_rows)
+}
+
+fn collision_safe_quarantine_path(quarantine_dir: &Path, safe_id: &str, ext: &str) -> PathBuf {
+    let dst = quarantine_dir.join(format!("{safe_id}{ext}"));
+    if !dst.exists() {
+        return dst;
+    }
+    let stamp = now_iso().replace([':', '.'], "-");
+    let nonce = &Uuid::new_v4().simple().to_string()[..8];
+    quarantine_dir.join(format!("{safe_id}.{stamp}-{nonce}{ext}"))
+}
+
+fn is_non_symlink_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn quarantine_empty_desktop_stubs(
+    base_dir: &Path,
+    desktop_conv_id_set: &HashSet<&str>,
+    empty_stub_ids: &[String],
+) -> AdapterResult<Vec<String>> {
+    if empty_stub_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conversations_dir = base_dir.join("conversations");
+    if !fs::symlink_metadata(&conversations_dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return Ok(Vec::new());
+    }
+    let annotations_dir = base_dir.join("annotations");
+    let quarantine_dir = base_dir
+        .join(".huma-backups")
+        .join("empty-stub-quarantine");
+    let mut seen: HashSet<String> = HashSet::with_capacity(empty_stub_ids.len());
+    let mut quarantined: Vec<String> = Vec::new();
+
+    for raw_id in empty_stub_ids {
+        let Ok(safe_id) = sanitize_safe_id(raw_id) else {
+            continue;
+        };
+        // Double-intersection safety: only consider IDs explicitly present in BOTH
+        // `input.empty_stub_ids` AND `input.conversation_ids`.
+        if !desktop_conv_id_set.contains(safe_id.as_str()) || !seen.insert(safe_id.clone()) {
+            continue;
+        }
+        let conv_db = conversations_dir.join(format!("{safe_id}.db"));
+        let conv_pb = conversations_dir.join(format!("{safe_id}.pb"));
+        // Strictly target non-symlink SQLite `.db` mirrors with explicitly verified 0 steps;
+        // never follow symlinks and never touch `.pb`.
+        if !is_non_symlink_regular_file(&conv_db) || fs::symlink_metadata(&conv_pb).is_ok() {
+            continue;
+        }
+        if read_antigravity_sqlite_step_count(&conv_db) != Some(0) {
+            continue;
+        }
+        if fs::create_dir_all(&quarantine_dir).is_err() {
+            continue;
+        }
+        let dst_db = collision_safe_quarantine_path(&quarantine_dir, &safe_id, ".db");
+        if move_file_preserving_data(&conv_db, &dst_db).is_err() {
+            // Skip locked or in-use files cleanly.
+            continue;
+        }
+        for suffix in ["-wal", "-shm"] {
+            let src_sidecar = append_path_suffix(&conv_db, suffix);
+            if is_non_symlink_regular_file(&src_sidecar) {
+                let dst_sidecar = append_path_suffix(&dst_db, suffix);
+                let _ = move_file_preserving_data(&src_sidecar, &dst_sidecar);
+            }
+        }
+        let ann_src = annotations_dir.join(format!("{safe_id}.pbtxt"));
+        if is_non_symlink_regular_file(&ann_src) {
+            let ann_dst = collision_safe_quarantine_path(&quarantine_dir, &safe_id, ".pbtxt");
+            let _ = move_file_preserving_data(&ann_src, &ann_dst);
+        }
+        quarantined.push(safe_id);
+    }
+
+    if !quarantined.is_empty() {
+        prune_antigravity_summary_entries(base_dir, DESKTOP_SUMMARIES_PROTO_FILENAME, &quarantined)?;
+    }
+
+    Ok(quarantined)
+}
+
+/// Returns `true` when `pbtxt` bytes contain solely a single `title:"<placeholder>"` line
+/// (such as `"Antigravity CLI Session <8hex>"`) with no other annotation fields.
+pub(crate) fn is_placeholder_only_annotations_pbtxt(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return false;
+    }
+    let Some(rest) = lines[0].strip_prefix("title:") else {
+        return false;
+    };
+    let Ok(parsed_title) = serde_json::from_str::<String>(rest.trim()) else {
+        return false;
+    };
+    is_generic_placeholder_title(&parsed_title)
+}
+
+/// Resolves a non-placeholder Antigravity native title from `saved_summary` or
+/// `fallback_session_title`, returning an empty string when only blank or generic placeholder
+/// titles (e.g. `"Antigravity CLI Session <8hex>"`, `"Antigravity Session <8hex>"`) exist.
+pub(crate) fn resolve_non_placeholder_native_title(
+    saved_summary_title: Option<&str>,
+    fallback_session_title: &str,
+) -> String {
+    saved_summary_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_generic_placeholder_title(s))
+        .or_else(|| {
+            let fallback = fallback_session_title.trim();
+            (!fallback.is_empty() && !is_generic_placeholder_title(fallback)).then_some(fallback)
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
 fn move_file_preserving_data(src: &Path, dst: &Path) -> AdapterResult<()> {
     match fs::rename(src, dst) {
         Ok(()) => Ok(()),
@@ -965,6 +1228,7 @@ pub fn reconcile_antigravity_mirrored_summaries(
         conversation_ids,
         title_hints: &empty_hints,
         huma_mirrored_cli_ids: &[],
+        empty_stub_ids: &[],
         skip_if_ls_running,
     })
 }
@@ -1009,6 +1273,7 @@ pub fn reconcile_antigravity_mirrored_summaries_in_dir(
             conversation_ids,
             title_hints: &empty_hints,
             huma_mirrored_cli_ids: &[],
+            empty_stub_ids: &[],
             skip_if_ls_running,
         },
     )
@@ -1060,6 +1325,7 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
             conversation_ids,
             title_hints: &empty_hints,
             huma_mirrored_cli_ids: &[],
+            empty_stub_ids: &[],
             skip_if_ls_running,
         },
         language_server_running_override,
@@ -1101,6 +1367,7 @@ pub fn reconcile_antigravity_mirrored_summaries_full_with_options(
         reinjected: 0,
         project_ids_repaired: 0,
         cli_clobbers_healed: 0,
+        empty_stubs_quarantined: 0,
         language_server_running,
     };
 
@@ -1118,6 +1385,23 @@ pub fn reconcile_antigravity_mirrored_summaries_full_with_options(
         &desktop_id_set,
         input.huma_mirrored_cli_ids,
     )?;
+
+    // 1b. When `language_server` is not running (or caller opted out of skipping), safely
+    //     quarantine verified 0-step empty SQLite `.db` Huma-mirrored stubs and prune them from
+    //     `conversation_summaries.db` + `agyhub_summaries_proto.pb` `f1`/`f2` (leaving
+    //     `auto_mirror_records` intact so they are never re-mirrored).
+    if !input.skip_if_ls_running || !language_server_running {
+        let quarantined =
+            quarantine_empty_desktop_stubs(base_dir, &desktop_id_set, input.empty_stub_ids)?;
+        if !quarantined.is_empty() {
+            report.empty_stubs_quarantined = quarantined.len();
+            let quarantined_set: HashSet<String> = quarantined.into_iter().collect();
+            unique_ids.retain(|id| !quarantined_set.contains(id));
+            if unique_ids.is_empty() {
+                return Ok(report);
+            }
+        }
+    }
 
     let summaries_db_path = base_dir.join("conversation_summaries.db");
     if !summaries_db_path.is_file() {
@@ -2342,21 +2626,21 @@ pub fn restore_antigravity_native_mirror(
         atomic_write_file(&dst, &art.bytes)?;
     }
 
-    // 4. Restore annotations/<id>.pbtxt
-    let resolved_title = saved_summary
-        .as_ref()
-        .map(|s| s.title.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(snapshot.session.title.as_str())
-        .to_string();
+    // 4. Restore annotations/<id>.pbtxt (never persist generic placeholder titles)
+    let resolved_title = resolve_non_placeholder_native_title(
+        saved_summary.as_ref().map(|s| s.title.as_str()),
+        &snapshot.session.title,
+    );
 
     let annotations_target = antigravity_dir
         .join("annotations")
         .join(format!("{conversation_id}.pbtxt"));
-    if let Some(ann) = annotations_artifact.filter(|a| !a.bytes.is_empty()) {
+    if let Some(ann) = annotations_artifact
+        .filter(|a| !a.bytes.is_empty() && !is_placeholder_only_annotations_pbtxt(&a.bytes))
+    {
         atomic_write_file(&annotations_target, &ann.bytes)?;
-    } else if !annotations_target.is_file() && !resolved_title.trim().is_empty() {
-        let title_json = serde_json::to_string(resolved_title.trim())?;
+    } else if !annotations_target.is_file() && !resolved_title.is_empty() {
+        let title_json = serde_json::to_string(&resolved_title)?;
         atomic_write_file(&annotations_target, format!("title:{title_json}\n").as_bytes())?;
     }
 
@@ -3339,6 +3623,7 @@ mod tests {
                 conversation_ids: &[clobbered_id.to_string()],
                 title_hints: &title_hints,
                 huma_mirrored_cli_ids: &[clobbered_id.to_string()],
+                empty_stub_ids: &[],
                 skip_if_ls_running: true,
             },
         )
@@ -3460,6 +3745,7 @@ mod tests {
                 conversation_ids: &[clobbered_id.to_string()],
                 title_hints: &title_hints,
                 huma_mirrored_cli_ids: &[clobbered_id.to_string()],
+                empty_stub_ids: &[],
                 skip_if_ls_running: true,
             },
         )
@@ -3480,5 +3766,394 @@ mod tests {
             resolve_default_antigravity_cli_dir(&win_env),
             resolve_path_lexical(&win_env, tmp.path().join("custom-cli"))
         );
+    }
+
+    fn build_zero_step_conversation_db_bytes(conv_id: &str) -> Vec<u8> {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("empty.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?1, ?1)",
+                [conv_id],
+            )
+            .unwrap();
+        }
+        fs::read(&db_path).unwrap()
+    }
+
+    #[test]
+    fn v233_placeholder_title_never_persisted_into_annotations_db_or_proto() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let agy_dir = home.join(".gemini").join("antigravity");
+        let ws = home.join("code").join("huma");
+        fs::create_dir_all(&agy_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let env = AdapterEnv::with_home(&home);
+
+        let conv_id = "43947660-1111-4222-8333-444455556666";
+        let placeholder = "Antigravity CLI Session 43947660";
+        let mut snap = build_test_snapshot(
+            conv_id,
+            placeholder,
+            vec![ws.to_string_lossy().into_owned()],
+            "old-pid",
+        );
+        // Strip captured annotations & raw_summary so we verify synthesized fallback omits
+        // placeholder titles from annotations/<id>.pbtxt, SQLite `title`, and proto `f1`/`f15`.
+        snap.artifacts.retain(|a| {
+            a.relative_path != ANTIGRAVITY_NATIVE_ANNOTATIONS_KEY
+                && a.relative_path != ANTIGRAVITY_NATIVE_RAW_SUMMARY_KEY
+        });
+
+        restore_antigravity_native_mirror(
+            &env,
+            &agy_dir,
+            &snap,
+            &RestoreOptions {
+                env: Some(env.clone()),
+                target_project_path: Some(ws.clone()),
+                target_conversation_id: Some(conv_id.to_string()),
+                mode: RestoreMode::Native,
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ann_path = agy_dir.join("annotations").join(format!("{conv_id}.pbtxt"));
+        assert!(
+            !ann_path.exists(),
+            "placeholder title must NOT create annotations/<id>.pbtxt"
+        );
+
+        let conn = Connection::open(agy_dir.join("conversation_summaries.db")).unwrap();
+        let (db_title, raw_summary): (String, Vec<u8>) = conn
+            .query_row(
+                "SELECT title, raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+                [conv_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(db_title, "");
+        let fields = parse_proto_fields(&raw_summary).unwrap();
+        assert_eq!(read_string_field(&fields, 1), None);
+        assert_eq!(read_bytes_field(&fields, 15), None);
+
+        // Cached single-line placeholder-only annotations.pbtxt artifact must also be omitted.
+        let conv_id_2 = "482f233f-1111-4222-8333-444455556666";
+        let mut snap2 = build_test_snapshot(
+            conv_id_2,
+            "Antigravity Session 482f233f",
+            vec![ws.to_string_lossy().into_owned()],
+            "old-pid",
+        );
+        snap2.artifacts.push(HydratedArtifact {
+            relative_path: ANTIGRAVITY_NATIVE_ANNOTATIONS_KEY.to_string(),
+            artifact_kind: ArtifactKind::NativeMirror,
+            content_sha256: ContentHash::parse("b".repeat(64)).unwrap(),
+            bytes: b"title:\"Antigravity CLI Session 482f233f\"\n".to_vec(),
+            mime_type: Some("text/plain".to_string()),
+            dlp_status: DlpStatus::Clean,
+        });
+        restore_antigravity_native_mirror(
+            &env,
+            &agy_dir,
+            &snap2,
+            &RestoreOptions {
+                env: Some(env.clone()),
+                target_project_path: Some(ws.clone()),
+                target_conversation_id: Some(conv_id_2.to_string()),
+                mode: RestoreMode::Native,
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!agy_dir
+            .join("annotations")
+            .join(format!("{conv_id_2}.pbtxt"))
+            .exists());
+
+        // A real non-placeholder title MUST still be persisted normally.
+        let conv_id_3 = "582784f7-1111-4222-8333-444455556666";
+        let mut snap3 = build_test_snapshot(
+            conv_id_3,
+            "Antigravity CLI Session 582784f7",
+            vec![ws.to_string_lossy().into_owned()],
+            "old-pid",
+        );
+        snap3.session.title = "Real Architecture Review".to_string();
+        restore_antigravity_native_mirror(
+            &env,
+            &agy_dir,
+            &snap3,
+            &RestoreOptions {
+                env: Some(env.clone()),
+                target_project_path: Some(ws),
+                target_conversation_id: Some(conv_id_3.to_string()),
+                mode: RestoreMode::Native,
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ann3 =
+            fs::read_to_string(agy_dir.join("annotations").join(format!("{conv_id_3}.pbtxt")))
+                .unwrap();
+        assert_eq!(ann3, "title:\"Real Architecture Review\"\n");
+        let db_title_3: String = conn
+            .query_row(
+                "SELECT title FROM conversation_summaries WHERE conversation_id = ?1",
+                [conv_id_3],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_title_3, "Real Architecture Review");
+    }
+
+    #[test]
+    fn v233_reconciler_quarantines_zero_step_db_stubs_and_preserves_real_and_pb() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let agy_dir = home.join(".gemini").join("antigravity");
+        let cli_dir = home.join(".gemini").join("antigravity-cli");
+        let projects_dir = home.join(".gemini").join("config").join("projects");
+        fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+        fs::create_dir_all(agy_dir.join("annotations")).unwrap();
+        fs::create_dir_all(&cli_dir).unwrap();
+        fs::create_dir_all(&projects_dir).unwrap();
+        let env = AdapterEnv::with_home(&home);
+
+        let empty_stub_id = "aaaa1111-1111-4111-8111-111111111111";
+        let real_db_id = "bbbb2222-2222-4222-8222-222222222222";
+        let encrypted_pb_id = "cccc3333-3333-4333-8333-333333333333";
+        let unlisted_empty_id = "dddd4444-4444-4444-8444-444444444444";
+        let unknown_schema_id = "eeee5555-5555-4555-8555-555555555555";
+
+        // Write conversation files
+        let empty_db_path = agy_dir.join("conversations").join(format!("{empty_stub_id}.db"));
+        fs::write(&empty_db_path, build_zero_step_conversation_db_bytes(empty_stub_id)).unwrap();
+        fs::write(append_path_suffix(&empty_db_path, "-wal"), b"wal-bytes").unwrap();
+        fs::write(append_path_suffix(&empty_db_path, "-shm"), b"shm-bytes").unwrap();
+        fs::write(
+            agy_dir.join("annotations").join(format!("{empty_stub_id}.pbtxt")),
+            b"title:\"Antigravity CLI Session aaaa1111\"\n",
+        )
+        .unwrap();
+
+        let real_db_path = agy_dir.join("conversations").join(format!("{real_db_id}.db"));
+        fs::write(&real_db_path, build_minimal_conversation_db_bytes(real_db_id, "outside-of-project")).unwrap();
+
+        let enc_pb_path = agy_dir.join("conversations").join(format!("{encrypted_pb_id}.pb"));
+        fs::write(&enc_pb_path, b"encrypted-protobuf-opaque-bytes").unwrap();
+
+        let unlisted_db_path = agy_dir.join("conversations").join(format!("{unlisted_empty_id}.db"));
+        fs::write(&unlisted_db_path, build_zero_step_conversation_db_bytes(unlisted_empty_id)).unwrap();
+
+        let unknown_db_path = agy_dir.join("conversations").join(format!("{unknown_schema_id}.db"));
+        {
+            let conn = Connection::open(&unknown_db_path).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+
+        // Verify defensive step-count helper semantics
+        assert_eq!(read_antigravity_sqlite_step_count(&empty_db_path), Some(0));
+        assert_eq!(read_antigravity_sqlite_step_count(&real_db_path), Some(1));
+        assert_eq!(read_antigravity_sqlite_step_count(&enc_pb_path), None);
+        assert_eq!(read_antigravity_sqlite_step_count(&unknown_db_path), None);
+
+        // Seed `conversation_summaries.db` + `agyhub_summaries_proto.pb` (both f1 & f2)
+        let summaries_db = agy_dir.join("conversation_summaries.db");
+        let mut proto_bytes = Vec::new();
+        for (cid, title, steps) in [
+            (empty_stub_id, "", 0u64),
+            (real_db_id, "Real 1-step", 1u64),
+            (encrypted_pb_id, "Encrypted PB", 0u64),
+            (unlisted_empty_id, "Unlisted Stub", 0u64),
+            (unknown_schema_id, "Unknown Schema", 0u64),
+        ] {
+            let raw = synthesize_cascade_trajectory_summary(&SynthesizeCascadeSummaryInput {
+                title,
+                step_count: steps,
+                trajectory_id: cid,
+                cascade_id: cid,
+                created_at_iso: "2026-12-05T10:00:00Z",
+                last_modified_iso: "2026-12-05T10:00:00Z",
+                last_user_input_iso: None,
+                last_user_input_step_index: None,
+                status: Some("CASCADE_RUN_STATUS_IDLE"),
+                workspace_uris: &[],
+                project_id: "outside-of-project",
+                patched_trajectory_metadata: None,
+            })
+            .unwrap();
+            upsert_conversation_summary_row(
+                &summaries_db,
+                &UpsertConversationSummaryRowInput {
+                    conversation_id: cid,
+                    title,
+                    preview: "",
+                    step_count: steps,
+                    last_modified_time: "2026-12-05T10:00:00Z",
+                    last_user_input_time: None,
+                    last_user_input_step_index: None,
+                    workspace_uris: "[]",
+                    status: "CASCADE_RUN_STATUS_IDLE",
+                    source: "",
+                    project_id: "outside-of-project",
+                    agent_name: "",
+                    parent_conversation_id: "",
+                    nesting_depth: 0,
+                    app_data_dir: "antigravity",
+                    raw_summary: &raw,
+                    group_id: "",
+                },
+            )
+            .unwrap();
+            proto_bytes = upsert_summaries_state_proto(
+                (!proto_bytes.is_empty()).then_some(proto_bytes.as_slice()),
+                &UpsertSummariesStateEntry {
+                    conversation_id: cid,
+                    raw_summary: &raw,
+                    mod_time_unix_sec: Some(1_764_928_800),
+                    include_mod_time_map: true,
+                },
+            )
+            .unwrap();
+        }
+        let proto_path = agy_dir.join(DESKTOP_SUMMARIES_PROTO_FILENAME);
+        fs::write(&proto_path, &proto_bytes).unwrap();
+
+        let conv_ids = vec![
+            empty_stub_id.to_string(),
+            real_db_id.to_string(),
+            encrypted_pb_id.to_string(),
+            unknown_schema_id.to_string(),
+        ];
+        let empty_stub_ids = vec![
+            empty_stub_id.to_string(),
+            real_db_id.to_string(),
+            encrypted_pb_id.to_string(),
+            unlisted_empty_id.to_string(),
+            unknown_schema_id.to_string(),
+        ];
+        let empty_hints = HashMap::new();
+        let input = AntigravityReconcileInput {
+            conversation_ids: &conv_ids,
+            title_hints: &empty_hints,
+            huma_mirrored_cli_ids: &[],
+            empty_stub_ids: &empty_stub_ids,
+            skip_if_ls_running: true,
+        };
+
+        // 1. While `language_server` is running -> ZERO stubs quarantined!
+        let rep_ls = reconcile_antigravity_mirrored_summaries_full_with_options(
+            &env,
+            &agy_dir,
+            &cli_dir,
+            &projects_dir,
+            &input,
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(rep_ls.empty_stubs_quarantined, 0);
+        assert!(empty_db_path.is_file());
+
+        // 2. When `language_server` is stopped -> ONLY `empty_stub_id` quarantined & pruned!
+        let rep = reconcile_antigravity_mirrored_summaries_full_with_options(
+            &env,
+            &agy_dir,
+            &cli_dir,
+            &projects_dir,
+            &input,
+            Some(false),
+        )
+        .unwrap();
+        assert_eq!(rep.empty_stubs_quarantined, 1);
+        assert!(!empty_db_path.exists());
+        assert!(!append_path_suffix(&empty_db_path, "-wal").exists());
+        assert!(!append_path_suffix(&empty_db_path, "-shm").exists());
+        assert!(!agy_dir
+            .join("annotations")
+            .join(format!("{empty_stub_id}.pbtxt"))
+            .exists());
+
+        let qdir = agy_dir.join(".huma-backups").join("empty-stub-quarantine");
+        assert!(qdir.join(format!("{empty_stub_id}.db")).is_file());
+        assert!(qdir.join(format!("{empty_stub_id}.db-wal")).is_file());
+        assert!(qdir.join(format!("{empty_stub_id}.db-shm")).is_file());
+        assert!(qdir.join(format!("{empty_stub_id}.pbtxt")).is_file());
+
+        // All real / encrypted / unlisted / unknown-schema files remain untouched!
+        assert!(real_db_path.is_file());
+        assert!(enc_pb_path.is_file());
+        assert!(unlisted_db_path.is_file());
+        assert!(unknown_db_path.is_file());
+
+        // `empty_stub_id` removed from SQLite and BOTH proto f1 & f2!
+        let conn = Connection::open(&summaries_db).unwrap();
+        let remaining_db_ids: Vec<String> = {
+            let mut st = conn
+                .prepare("SELECT conversation_id FROM conversation_summaries ORDER BY conversation_id")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert!(!remaining_db_ids.contains(&empty_stub_id.to_string()));
+        assert!(remaining_db_ids.contains(&real_db_id.to_string()));
+        assert!(remaining_db_ids.contains(&encrypted_pb_id.to_string()));
+        assert!(remaining_db_ids.contains(&unlisted_empty_id.to_string()));
+        assert!(remaining_db_ids.contains(&unknown_schema_id.to_string()));
+
+        let proto_after = fs::read(&proto_path).unwrap();
+        let f1_ids = list_summaries_state_conversation_ids(&proto_after).unwrap();
+        let f2_ids = list_summaries_state_mod_time_ids(&proto_after).unwrap();
+        assert!(!f1_ids.contains(&empty_stub_id.to_string()));
+        assert!(!f2_ids.contains(&empty_stub_id.to_string()));
+        assert!(f1_ids.contains(&real_db_id.to_string()));
+        assert!(f1_ids.contains(&encrypted_pb_id.to_string()));
+        assert!(f1_ids.contains(&unlisted_empty_id.to_string()));
+        assert!(f2_ids.contains(&unlisted_empty_id.to_string()));
+        assert!(f1_ids.contains(&unknown_schema_id.to_string()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_db = tmp.path().join("outside-empty.db");
+            let sym_id = "ffff6666-6666-4666-8666-666666666666";
+            fs::write(&outside_db, build_zero_step_conversation_db_bytes(sym_id)).unwrap();
+            let sym_path = agy_dir.join("conversations").join(format!("{sym_id}.db"));
+            symlink(&outside_db, &sym_path).unwrap();
+            let sym_ids = vec![sym_id.to_string()];
+            let sym_rep = reconcile_antigravity_mirrored_summaries_full_with_options(
+                &env,
+                &agy_dir,
+                &cli_dir,
+                &projects_dir,
+                &AntigravityReconcileInput {
+                    conversation_ids: &sym_ids,
+                    title_hints: &empty_hints,
+                    huma_mirrored_cli_ids: &[],
+                    empty_stub_ids: &sym_ids,
+                    skip_if_ls_running: true,
+                },
+                Some(false),
+            )
+            .unwrap();
+            assert_eq!(sym_rep.empty_stubs_quarantined, 0);
+            assert!(fs::symlink_metadata(&sym_path).is_ok());
+            assert!(outside_db.is_file());
+        }
     }
 }

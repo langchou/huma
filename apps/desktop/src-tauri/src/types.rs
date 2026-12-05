@@ -136,6 +136,16 @@ pub struct AutoMirrorRunReport {
     pub by_harness: HashMap<String, usize>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearAutoMirrorReport {
+    pub harness: String,
+    pub removed_count: usize,
+    pub kept_modified_count: usize,
+    pub freed_bytes: u64,
+    pub antigravity_running: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetectHarnessesResponse {

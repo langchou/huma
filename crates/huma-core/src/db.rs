@@ -990,6 +990,52 @@ impl V2Database {
         })
     }
 
+    pub fn list_zero_user_turn_auto_mirror_conv_ids(
+        &self,
+        target_harness: &str,
+    ) -> CoreResult<Vec<String>> {
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_zero_user_turn_auto_mirror_conv_ids(target_harness)
+        })
+    }
+
+    pub fn list_auto_mirror_records_for_harness(
+        &self,
+        target_harness: &str,
+    ) -> CoreResult<Vec<AutoMirrorRecord>> {
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_auto_mirror_records_for_harness(target_harness)
+        })
+    }
+
+    pub fn delete_auto_mirror_record(
+        &self,
+        target_harness: &str,
+        source_session_id: &str,
+        source_head_id: &str,
+    ) -> CoreResult<()> {
+        self.with_immediate_tx(|tx| {
+            tx.delete_auto_mirror_record(target_harness, source_session_id, source_head_id)
+        })
+    }
+
+    pub fn delete_local_head_binding_for_conv(
+        &self,
+        harness: &str,
+        source_conversation_id: &str,
+        expected_session_id: &str,
+        expected_head_id: &str,
+    ) -> CoreResult<bool> {
+        self.with_immediate_tx(|tx| {
+            tx.delete_local_head_binding_for_conv(
+                harness,
+                source_conversation_id,
+                expected_session_id,
+                expected_head_id,
+            )
+        })
+    }
+
     pub fn list_unmirrored_heads_for_target(
         &self,
         target_harness: &str,
@@ -2013,6 +2059,36 @@ impl<'a> DbTx<'a> {
         let deleted = self.conn.execute(
             "DELETE FROM local_head_bindings WHERE harness = ?1 AND source_conversation_id = ?2",
             params![harness.as_str(), source_conversation_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn delete_local_head_binding_for_conv(
+        &self,
+        harness: &str,
+        source_conversation_id: &str,
+        expected_session_id: &str,
+        expected_head_id: &str,
+    ) -> CoreResult<bool> {
+        let harness_trimmed = harness.trim();
+        let conv_trimmed = source_conversation_id.trim();
+        let session_trimmed = expected_session_id.trim();
+        let head_trimmed = expected_head_id.trim();
+        if harness_trimmed.is_empty()
+            || conv_trimmed.is_empty()
+            || session_trimmed.is_empty()
+            || head_trimmed.is_empty()
+        {
+            return Ok(false);
+        }
+        let deleted = self.conn.execute(
+            "DELETE FROM local_head_bindings
+             WHERE harness = ?1
+               AND source_conversation_id = ?2
+               AND session_id = ?3
+               AND head_id = ?4
+               AND head_id NOT LIKE 'fork-%'",
+            params![harness_trimmed, conv_trimmed, session_trimmed, head_trimmed],
         )?;
         Ok(deleted > 0)
     }
@@ -3477,16 +3553,24 @@ impl<'a> DbTx<'a> {
 
     pub fn list_cli_mirrors_from_desktop_antigravity(&self) -> CoreResult<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT amr.target_conversation_id
-             FROM auto_mirror_records amr
-             JOIN session_heads sh
-               ON sh.session_id = amr.source_session_id
-              AND sh.head_id = amr.source_head_id
-             WHERE amr.target_harness = 'agy-cli'
-               AND sh.harness = 'antigravity'
-               AND amr.target_conversation_id IS NOT NULL
-               AND TRIM(amr.target_conversation_id) != ''
-             ORDER BY amr.target_conversation_id ASC",
+            "SELECT DISTINCT amr_cli.target_conversation_id
+             FROM auto_mirror_records amr_cli
+             LEFT JOIN session_heads sh
+               ON sh.session_id = amr_cli.source_session_id
+              AND sh.head_id = amr_cli.source_head_id
+             WHERE amr_cli.target_harness = 'agy-cli'
+               AND amr_cli.target_conversation_id IS NOT NULL
+               AND TRIM(amr_cli.target_conversation_id) != ''
+               AND (
+                   sh.harness = 'antigravity'
+                   OR EXISTS (
+                       SELECT 1
+                       FROM auto_mirror_records amr_ag
+                       WHERE amr_ag.target_harness = 'antigravity'
+                         AND amr_ag.target_conversation_id = amr_cli.target_conversation_id
+                   )
+               )
+             ORDER BY amr_cli.target_conversation_id ASC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
@@ -3494,6 +3578,107 @@ impl<'a> DbTx<'a> {
             ids.push(row?);
         }
         Ok(ids)
+    }
+
+    pub fn list_zero_user_turn_auto_mirror_conv_ids(
+        &self,
+        target_harness: &str,
+    ) -> CoreResult<Vec<String>> {
+        let target_trimmed = target_harness.trim();
+        if target_trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT amr.target_conversation_id
+             FROM auto_mirror_records amr
+             WHERE amr.target_harness = ?1
+               AND amr.target_conversation_id IS NOT NULL
+               AND TRIM(amr.target_conversation_id) != ''
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM turns ut
+                   WHERE ut.session_id = amr.source_session_id
+                     AND ut.role = 'user'
+                     AND TRIM(
+                         REPLACE(
+                             REPLACE(
+                                 REPLACE(COALESCE(ut.content_text, ut.content_preview, ''), char(9), ''),
+                                 char(10), ''
+                             ),
+                             char(13), ''
+                         )
+                     ) != ''
+               )
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM local_head_bindings lhb
+                   WHERE lhb.harness = ?1
+                     AND lhb.source_conversation_id = amr.target_conversation_id
+                     AND (
+                         lhb.head_id LIKE 'fork-%'
+                         OR lhb.head_id LIKE '%:fork-%'
+                         OR NOT EXISTS (
+                             SELECT 1
+                             FROM auto_mirror_records amr2
+                             WHERE amr2.target_harness = ?1
+                               AND amr2.target_conversation_id = amr.target_conversation_id
+                               AND amr2.source_head_id = lhb.head_id
+                         )
+                     )
+               )
+             ORDER BY amr.target_conversation_id ASC",
+        )?;
+        let rows = stmt.query_map(params![target_trimmed], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    pub fn list_auto_mirror_records_for_harness(
+        &self,
+        target_harness: &str,
+    ) -> CoreResult<Vec<AutoMirrorRecord>> {
+        let target_trimmed = target_harness.trim();
+        if target_trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT target_harness, source_head_id, source_session_id, source_snapshot_hash,
+                    target_conversation_id, target_file_mtime_ms, target_turn_count, mirrored_at
+             FROM auto_mirror_records
+             WHERE target_harness = ?1
+             ORDER BY mirrored_at DESC, source_session_id ASC, source_head_id ASC",
+        )?;
+        let rows = stmt.query_map(params![target_trimmed], row_to_auto_mirror_record)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_auto_mirror_record(
+        &self,
+        target_harness: &str,
+        source_session_id: &str,
+        source_head_id: &str,
+    ) -> CoreResult<()> {
+        let target_trimmed = target_harness.trim();
+        let session_trimmed = source_session_id.trim();
+        let head_trimmed = source_head_id.trim();
+        if target_trimmed.is_empty() || session_trimmed.is_empty() || head_trimmed.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "DELETE FROM auto_mirror_records
+             WHERE target_harness = ?1
+               AND source_session_id = ?2
+               AND source_head_id = ?3",
+            params![target_trimmed, session_trimmed, head_trimmed],
+        )?;
+        Ok(())
     }
 
     pub fn list_unmirrored_heads_for_target(
@@ -3617,6 +3802,28 @@ impl<'a> DbTx<'a> {
                                   char(13), ''
                               )
                           ) != ''
+                    )"
+        } else if require_native_mirror {
+            // Encrypted Desktop `antigravity` `.pb` sessions can legitimately have 0 plaintext turns,
+            // but `agy-cli` 0-user-turn heads are empty `0001-01-01` stubs or swarm/subagent shells
+            // that must never consume `LIMIT` or be mirrored into `antigravity` / `agy-cli`.
+            "\n                    AND (
+                        h.harness != 'agy-cli'
+                        OR EXISTS (
+                            SELECT 1
+                            FROM turns ut
+                            WHERE ut.session_id = h.session_id
+                              AND ut.role = 'user'
+                              AND TRIM(
+                                  REPLACE(
+                                      REPLACE(
+                                          REPLACE(COALESCE(ut.content_text, ut.content_preview, ''), char(9), ''),
+                                          char(10), ''
+                                      ),
+                                      char(13), ''
+                                  )
+                              ) != ''
+                        )
                     )"
         } else {
             ""
@@ -6911,6 +7118,14 @@ mod tests {
             );
             h.has_native_mirror = true;
             db.upsert_head(&h).unwrap();
+            db.insert_turn(&make_turn(
+                s.session_id,
+                TurnRole::User,
+                &format!("Real CLI prompt #{i}"),
+                0xe0 + i,
+                clock.tick(),
+            ))
+            .unwrap();
             expected_cli_ids.push(s.session_id.to_string());
         }
         expected_cli_ids.reverse();
@@ -6964,5 +7179,421 @@ mod tests {
             .unwrap();
         let cli_ids: Vec<String> = cli_cands.into_iter().map(|c| c.session_id).collect();
         assert_eq!(cli_ids, expected_cli_ids);
+    }
+
+    #[test]
+    fn v233_dual_mirror_cli_quarantine_and_zero_user_turn_agy_cli_guards() {
+        let db = V2Database::open_in_memory().unwrap();
+        let clock = HlcClock::for_device("pc-local");
+        let proj = sample_project(
+            &clock,
+            "git-ffff000011112222",
+            "v233-agy-stubs",
+            vec![HarnessId::Antigravity, HarnessId::AgyCli],
+        );
+        db.upsert_project(&proj).unwrap();
+
+        let make_turn = |session_id: SessionId,
+                         role: TurnRole,
+                         content: &str,
+                         hash_byte: u8,
+                         step: u64,
+                         ts: &str| TurnObject {
+            turn_hash: test_hash(hash_byte),
+            session_id,
+            parent_turn_ids: Vec::new(),
+            seq_hint: step,
+            step_index: Some(step),
+            role,
+            turn_type: TurnType::Message,
+            source_harness: HarnessId::AgyCli,
+            source_device: "pc-remote".to_string(),
+            model: None,
+            status: TurnStatus::Completed,
+            code_provenance: None,
+            usage: None,
+            content: content.to_string(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            pack_hash: None,
+            dlp_redactions: 0,
+            created_at: ts.to_string(),
+            hlc: clock.tick(),
+            metadata: None,
+        };
+
+        // 1. `list_cli_mirrors_from_desktop_antigravity`:
+        //    - Case A: `sh.harness = 'antigravity'` mirrored into `agy-cli` -> INCLUDED
+        let s_desk = sample_session(&clock, &proj.project_id, "Desktop origin", HarnessId::Antigravity);
+        db.upsert_session(&s_desk).unwrap();
+        let h_desk = make_auto_mirror_head(
+            s_desk.session_id,
+            "pc-remote",
+            HarnessId::Antigravity,
+            "main",
+            Some("conv-desk-origin"),
+            Some(test_hash(0x11)),
+            4,
+            Some("2026-12-05T09:00:00Z"),
+            clock.tick(),
+        );
+        db.upsert_head(&h_desk).unwrap();
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "agy-cli".to_string(),
+            source_head_id: h_desk.head_id.as_str().to_string(),
+            source_session_id: s_desk.session_id.to_string(),
+            source_snapshot_hash: test_hash(0x11).to_string(),
+            target_conversation_id: "conv-desk-origin".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 4,
+            mirrored_at: "2026-12-05T09:01:00Z".to_string(),
+        })
+        .unwrap();
+
+        //    - Case B: `sh.harness = 'agy-cli'` dual-mirrored into BOTH `antigravity` AND `agy-cli` -> INCLUDED!
+        let s_dual = sample_session(&clock, &proj.project_id, "Dual CLI origin", HarnessId::AgyCli);
+        db.upsert_session(&s_dual).unwrap();
+        let h_dual = make_auto_mirror_head(
+            s_dual.session_id,
+            "pc-remote",
+            HarnessId::AgyCli,
+            "main",
+            Some("conv-dual-cli"),
+            Some(test_hash(0x12)),
+            10,
+            Some("2026-12-05T09:02:00Z"),
+            clock.tick(),
+        );
+        db.upsert_head(&h_dual).unwrap();
+        for target in ["antigravity", "agy-cli"] {
+            db.upsert_auto_mirror_record(&AutoMirrorRecord {
+                target_harness: target.to_string(),
+                source_head_id: h_dual.head_id.as_str().to_string(),
+                source_session_id: s_dual.session_id.to_string(),
+                source_snapshot_hash: test_hash(0x12).to_string(),
+                target_conversation_id: "conv-dual-cli".to_string(),
+                target_file_mtime_ms: None,
+                target_turn_count: 10,
+                mirrored_at: "2026-12-05T09:03:00Z".to_string(),
+            })
+            .unwrap();
+        }
+
+        //    - Case C: `sh.harness = 'agy-cli'` mirrored ONLY into `agy-cli` -> EXCLUDED
+        let s_cli_only = sample_session(&clock, &proj.project_id, "CLI only", HarnessId::AgyCli);
+        db.upsert_session(&s_cli_only).unwrap();
+        let h_cli_only = make_auto_mirror_head(
+            s_cli_only.session_id,
+            "pc-remote",
+            HarnessId::AgyCli,
+            "main",
+            Some("conv-cli-only"),
+            Some(test_hash(0x13)),
+            5,
+            Some("2026-12-05T09:04:00Z"),
+            clock.tick(),
+        );
+        db.upsert_head(&h_cli_only).unwrap();
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "agy-cli".to_string(),
+            source_head_id: h_cli_only.head_id.as_str().to_string(),
+            source_session_id: s_cli_only.session_id.to_string(),
+            source_snapshot_hash: test_hash(0x13).to_string(),
+            target_conversation_id: "conv-cli-only".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 5,
+            mirrored_at: "2026-12-05T09:05:00Z".to_string(),
+        })
+        .unwrap();
+
+        //    - Case D: Genuine local CLI session (NO `auto_mirror_records`) -> EXCLUDED
+        let s_local_cli = sample_session(&clock, &proj.project_id, "Local CLI", HarnessId::AgyCli);
+        db.upsert_session(&s_local_cli).unwrap();
+        let h_local_cli = make_auto_mirror_head(
+            s_local_cli.session_id,
+            "pc-local",
+            HarnessId::AgyCli,
+            "main",
+            Some("conv-local-cli"),
+            Some(test_hash(0x14)),
+            3,
+            Some("2026-12-05T09:06:00Z"),
+            clock.tick(),
+        );
+        db.upsert_head(&h_local_cli).unwrap();
+
+        assert_eq!(
+            db.list_cli_mirrors_from_desktop_antigravity().unwrap(),
+            vec![
+                "conv-desk-origin".to_string(),
+                "conv-dual-cli".to_string()
+            ]
+        );
+
+        // 2. `list_unmirrored_heads_for_target_with_options` with `require_native_mirror = true`:
+        //    - Excludes 0-user-turn `agy-cli` stubs (0 turns, whitespace user turn, assistant-only)
+        //    - Keeps real `user > 0` `agy-cli` heads AND 0-turn encrypted `antigravity` heads
+        let s_real_cli = sample_session(&clock, &proj.project_id, "Real CLI", HarnessId::AgyCli);
+        db.upsert_session(&s_real_cli).unwrap();
+        let mut h_real_cli = make_auto_mirror_head(
+            s_real_cli.session_id,
+            "pc-remote",
+            HarnessId::AgyCli,
+            "main",
+            Some("conv-real-cli"),
+            Some(test_hash(0x21)),
+            2,
+            Some("2026-12-05T10:00:00Z"),
+            clock.tick(),
+        );
+        h_real_cli.has_native_mirror = true;
+        db.upsert_head(&h_real_cli).unwrap();
+        db.insert_turn(&make_turn(
+            s_real_cli.session_id,
+            TurnRole::User,
+            "Explain WAL replay",
+            0x31,
+            0,
+            "2026-12-05T10:00:00Z",
+        ))
+        .unwrap();
+
+        let s_enc_desk = sample_session(
+            &clock,
+            &proj.project_id,
+            "Encrypted Desktop PB",
+            HarnessId::Antigravity,
+        );
+        db.upsert_session(&s_enc_desk).unwrap();
+        let mut h_enc_desk = make_auto_mirror_head(
+            s_enc_desk.session_id,
+            "pc-remote",
+            HarnessId::Antigravity,
+            "main",
+            Some("conv-enc-pb"),
+            Some(test_hash(0x22)),
+            0,
+            Some("2026-12-05T10:01:00Z"),
+            clock.tick(),
+        );
+        h_enc_desk.has_native_mirror = true;
+        db.upsert_head(&h_enc_desk).unwrap();
+
+        for (idx, kind) in ["empty", "whitespace", "assistant-only"].iter().enumerate() {
+            let s_stub = sample_session(
+                &clock,
+                &proj.project_id,
+                &format!("Antigravity CLI Session 4394760{idx}"),
+                HarnessId::AgyCli,
+            );
+            db.upsert_session(&s_stub).unwrap();
+            let mut h_stub = make_auto_mirror_head(
+                s_stub.session_id,
+                "pc-remote",
+                HarnessId::AgyCli,
+                "main",
+                Some(&format!("conv-stub-{idx}")),
+                Some(test_hash(0x23 + idx as u8)),
+                if *kind == "empty" { 0 } else { 1 },
+                Some(&format!("2026-12-05T11:0{idx}:00Z")),
+                clock.tick(),
+            );
+            h_stub.has_native_mirror = true;
+            db.upsert_head(&h_stub).unwrap();
+            match *kind {
+                "whitespace" => {
+                    db.insert_turn(&make_turn(
+                        s_stub.session_id,
+                        TurnRole::User,
+                        " \t\r\n ",
+                        0x40 + idx as u8 * 2,
+                        0,
+                        "2026-12-05T11:01:00Z",
+                    ))
+                    .unwrap();
+                }
+                "assistant-only" => {
+                    db.insert_turn(&make_turn(
+                        s_stub.session_id,
+                        TurnRole::Assistant,
+                        "swarm output only",
+                        0x40 + idx as u8 * 2,
+                        0,
+                        "2026-12-05T11:02:00Z",
+                    ))
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+
+        let agy_cands = db
+            .list_unmirrored_heads_for_target_with_options(
+                "antigravity",
+                &["antigravity", "agy-cli"],
+                "pc-local",
+                false,
+                true,
+                false,
+                25,
+            )
+            .unwrap();
+        let agy_cand_ids: Vec<String> = agy_cands.into_iter().map(|c| c.session_id).collect();
+        assert_eq!(
+            agy_cand_ids,
+            vec![
+                s_enc_desk.session_id.to_string(),
+                s_real_cli.session_id.to_string(),
+            ]
+        );
+
+        // 3. `list_zero_user_turn_auto_mirror_conv_ids` excludes `user > 0` and `fork-*` bindings.
+        let s_stub_mir = sample_session(&clock, &proj.project_id, "Zero Mir", HarnessId::AgyCli);
+        let s_fork_mir = sample_session(&clock, &proj.project_id, "Forked Zero Mir", HarnessId::AgyCli);
+        db.upsert_session(&s_stub_mir).unwrap();
+        db.upsert_session(&s_fork_mir).unwrap();
+        db.insert_turn(&make_turn(
+            s_dual.session_id,
+            TurnRole::User,
+            "Real dual prompt",
+            0x55,
+            0,
+            "2026-12-05T09:02:00Z",
+        ))
+        .unwrap();
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "antigravity".to_string(),
+            source_head_id: "pc-remote:agy-cli:main".to_string(),
+            source_session_id: s_stub_mir.session_id.to_string(),
+            source_snapshot_hash: test_hash(0x61).to_string(),
+            target_conversation_id: "conv-zero-stub".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 0,
+            mirrored_at: "2026-12-05T12:00:00Z".to_string(),
+        })
+        .unwrap();
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "antigravity".to_string(),
+            source_head_id: "pc-remote:agy-cli:main".to_string(),
+            source_session_id: s_fork_mir.session_id.to_string(),
+            source_snapshot_hash: test_hash(0x62).to_string(),
+            target_conversation_id: "conv-forked-stub".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 0,
+            mirrored_at: "2026-12-05T12:01:00Z".to_string(),
+        })
+        .unwrap();
+        let mut h_fork = make_auto_mirror_head(
+            s_fork_mir.session_id,
+            "pc-local",
+            HarnessId::Antigravity,
+            "fork-local-reply",
+            Some("conv-forked-stub"),
+            Some(test_hash(0x63)),
+            1,
+            Some("2026-12-05T12:02:00Z"),
+            clock.tick(),
+        );
+        h_fork.head_id = HeadId::parse("fork-local-reply").unwrap();
+        db.upsert_head(&h_fork).unwrap();
+        db.upsert_binding(&LocalHeadBinding {
+            harness: HarnessId::Antigravity,
+            source_conversation_id: "conv-forked-stub".to_string(),
+            session_id: s_fork_mir.session_id,
+            head_id: h_fork.head_id.clone(),
+            bound_project_id: proj.project_id.clone(),
+            last_ingested_mtime_ms: None,
+            last_ingested_turn_cnt: 1,
+            bound_at: "2026-12-05T12:02:00Z".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            db.list_zero_user_turn_auto_mirror_conv_ids("antigravity")
+                .unwrap(),
+            vec!["conv-zero-stub".to_string()]
+        );
+
+        // 4. Per-harness record listing & deletion helpers
+        let agy_recs = db.list_auto_mirror_records_for_harness("antigravity").unwrap();
+        assert_eq!(agy_recs.len(), 3);
+        db.delete_auto_mirror_record(
+            "antigravity",
+            &s_stub_mir.session_id.to_string(),
+            "pc-remote:agy-cli:main",
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_auto_mirror_records_for_harness("antigravity")
+                .unwrap()
+                .len(),
+            2
+        );
+        // Mismatched `expected_head_id` AND literal `fork-*` head must preserve `fork-local-reply`.
+        assert!(!db
+            .delete_local_head_binding_for_conv(
+                "antigravity",
+                "conv-forked-stub",
+                &s_fork_mir.session_id.to_string(),
+                "pc-remote:agy-cli:main",
+            )
+            .unwrap());
+        assert!(!db
+            .delete_local_head_binding_for_conv(
+                "antigravity",
+                "conv-forked-stub",
+                &s_fork_mir.session_id.to_string(),
+                "fork-local-reply",
+            )
+            .unwrap());
+        assert!(db
+            .find_binding(HarnessId::Antigravity, "conv-forked-stub")
+            .unwrap()
+            .is_some());
+
+        // Matching `(session_id, head_id)` deletes non-`fork-*` bindings, including unmodified
+        // mirrors of remote `<device>:<harness>:fork-<hex>` heads.
+        let h_remote_fork = make_auto_mirror_head(
+            s_stub_mir.session_id,
+            "pc-remote",
+            HarnessId::AgyCli,
+            "fork-a1b2c3",
+            Some("conv-remote-fork"),
+            Some(test_hash(0x64)),
+            2,
+            Some("2026-12-05T12:03:00Z"),
+            clock.tick(),
+        );
+        db.upsert_head(&h_remote_fork).unwrap();
+        db.upsert_binding(&LocalHeadBinding {
+            harness: HarnessId::Antigravity,
+            source_conversation_id: "conv-remote-fork".to_string(),
+            session_id: s_stub_mir.session_id,
+            head_id: h_remote_fork.head_id.clone(),
+            bound_project_id: proj.project_id.clone(),
+            last_ingested_mtime_ms: None,
+            last_ingested_turn_cnt: 2,
+            bound_at: "2026-12-05T12:03:00Z".to_string(),
+        })
+        .unwrap();
+        assert!(!db
+            .delete_local_head_binding_for_conv(
+                "antigravity",
+                "conv-remote-fork",
+                &s_stub_mir.session_id.to_string(),
+                "pc-remote:agy-cli:main",
+            )
+            .unwrap());
+        assert!(db
+            .delete_local_head_binding_for_conv(
+                "antigravity",
+                "conv-remote-fork",
+                &s_stub_mir.session_id.to_string(),
+                h_remote_fork.head_id.as_str(),
+            )
+            .unwrap());
+        assert!(db
+            .find_binding(HarnessId::Antigravity, "conv-remote-fork")
+            .unwrap()
+            .is_none());
     }
 }

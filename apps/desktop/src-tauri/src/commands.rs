@@ -20,7 +20,7 @@ use crate::tray::{
 };
 use crate::types::{
     ActivityHeatmapReport, AppBootstrap, AutoMirrorRunReport, AutostartStatusResponse,
-    ClearRemoteCredentialsResponse, CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch,
+    ClearAutoMirrorReport, ClearRemoteCredentialsResponse, CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch,
     ConfiguredRemote, DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport,
     DaemonStopResponse, DaemonSyncNowResponse, DeleteBranchResponse, DesktopUpdateState,
     DetectHarnessesResponse, DlpAuditEventItem, ExportGitLayoutResult, GcRemoteResult,
@@ -409,6 +409,20 @@ pub async fn run_auto_mirror_now(
         .map(|m| m.values().sum())
         .unwrap_or(0);
     if report.mirrored_count > 0 && emitted_total < report.mirrored_count {
+        let _ = app.emit("harnesses:changed", ());
+        let _ = app.emit("sessions:updated", ());
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn clear_harness_auto_mirrors(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    harness: String,
+) -> IpcResult<ClearAutoMirrorReport> {
+    let report = state.engine.clear_harness_auto_mirrors(&harness).await?;
+    if report.removed_count > 0 {
         let _ = app.emit("harnesses:changed", ());
         let _ = app.emit("sessions:updated", ());
     }

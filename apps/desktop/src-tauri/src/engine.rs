@@ -11,7 +11,8 @@ use crate::config::{
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{expand_tilde, HumaPaths};
 use crate::types::{
-    ActivityHeatmapDay, ActivityHeatmapReport, AutoMirrorRunReport, CheckpointRef, CommitFileStat,
+    ActivityHeatmapDay, ActivityHeatmapReport, AutoMirrorRunReport, CheckpointRef,
+    ClearAutoMirrorReport, CommitFileStat,
     ConfigPatch, DeleteBranchResponse, DetectHarnessesResponse, DlpAuditEventItem,
     ExportGitLayoutResult, GitCommitDetailResponse, GitLogEntry, GitLogResponse, GitRefsResponse,
     HarnessDetectionItem, HydrateHeadResult, InitHumaResponse, ListSessionsResponse,
@@ -2549,10 +2550,14 @@ impl V2Engine {
         let huma_mirrored_cli_ids = db
             .list_cli_mirrors_from_desktop_antigravity()
             .map_err(|e| e.to_string())?;
+        let empty_stub_ids = db
+            .list_zero_user_turn_auto_mirror_conv_ids("antigravity")
+            .map_err(|e| e.to_string())?;
         let reconcile_input = huma_adapters::AntigravityReconcileInput {
             conversation_ids: &conversation_ids,
             title_hints: &title_hints,
             huma_mirrored_cli_ids: &huma_mirrored_cli_ids,
+            empty_stub_ids: &empty_stub_ids,
             skip_if_ls_running,
         };
 
@@ -2608,22 +2613,459 @@ impl V2Engine {
                 .store(false, AtomicOrdering::SeqCst);
         }
 
-        if report.reinjected > 0 || report.project_ids_repaired > 0 || report.cli_clobbers_healed > 0
+        if report.reinjected > 0
+            || report.project_ids_repaired > 0
+            || report.cli_clobbers_healed > 0
+            || report.empty_stubs_quarantined > 0
         {
+            let empty_stubs_suffix = if report.empty_stubs_quarantined > 0 {
+                format!(" empty_stubs_quarantined={}", report.empty_stubs_quarantined)
+            } else {
+                String::new()
+            };
             crate::sync_service::append_sync_log(
                 &self.paths.v2_sync_log_path,
                 &format!(
-                    "[auto-mirror] reconciled Antigravity summaries: checked={} reinjected={} project_ids_repaired={} cli_clobbers_healed={} ls_running={}",
+                    "[auto-mirror] reconciled Antigravity summaries: checked={} reinjected={} project_ids_repaired={} cli_clobbers_healed={}{} ls_running={}",
                     report.checked,
                     report.reinjected,
                     report.project_ids_repaired,
                     report.cli_clobbers_healed,
+                    empty_stubs_suffix,
                     report.language_server_running
                 ),
             );
         }
 
         Ok(report)
+    }
+
+    /// Safely removes ONLY unmodified Huma-owned auto-mirrored conversations for `harness`.
+    ///
+    /// - Serialized against concurrent mirror passes via the per-harness `auto_mirror_locks` mutex.
+    /// - Refuses to modify Desktop `antigravity` files/SQLite/proto while `language_server` runs.
+    /// - Preserves any session whose `local_head_bindings` moved to another/`fork-*` head, any
+    ///   session where live `export_session` detects a new non-empty `TurnRole::User` turn beyond
+    ///   `rec.target_turn_count`, any probe error/panic, and all native non-mirrored user files.
+    /// - Strictly isolates `agy-cli` deletions inside `<cli_dir>/` (never `~/.gemini/antigravity/`).
+    /// - Never deletes shared multi-session SQLite DBs (`cursor`, `opencode`, `zcode`, `workbuddy`,
+    ///   `pi-desktop`).
+    pub async fn clear_harness_auto_mirrors(
+        &self,
+        harness: &str,
+    ) -> IpcResult<ClearAutoMirrorReport> {
+        let slug = harness.trim();
+        if !VALID_HARNESSES.contains(&slug) {
+            return Err(IpcError::invalid_input(format!(
+                "Unsupported harness \"{slug}\""
+            )));
+        }
+        let target_hid = HarnessId::from_str(slug)
+            .map_err(|_| IpcError::invalid_input(format!("Unsupported harness \"{slug}\"")))?;
+
+        let mut report = ClearAutoMirrorReport {
+            harness: slug.to_string(),
+            removed_count: 0,
+            kept_modified_count: 0,
+            freed_bytes: 0,
+            antigravity_running: false,
+        };
+
+        if !self.paths.is_initialized() {
+            return Ok(report);
+        }
+
+        let harness_lock = self.auto_mirror_lock_for_harness(slug);
+        let _harness_guard = harness_lock.lock().await;
+
+        let (db, _, _) = self.open_store()?;
+        let records = db
+            .list_auto_mirror_records_for_harness(slug)
+            .map_err(map_core_err)?;
+
+        if slug == "antigravity" && self.is_antigravity_language_server_running() {
+            report.antigravity_running = true;
+            report.kept_modified_count = records.len();
+            crate::sync_service::append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!(
+                    "[auto-mirror] clear harness=antigravity deferred: language_server running (records={})",
+                    records.len()
+                ),
+            );
+            return Ok(report);
+        }
+
+        if records.is_empty() {
+            return Ok(report);
+        }
+
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let Some(adapter) = registry.get(target_hid) else {
+            report.kept_modified_count = records.len();
+            return Ok(report);
+        };
+
+        let desktop_agy_dir = env.home_dir.join(".gemini").join("antigravity");
+        let desktop_agy_insiders_dir = env.home_dir.join(".gemini").join("antigravity-insiders");
+        let cli_dir = resolve_antigravity_cli_dir(&env);
+        if slug == "agy-cli"
+            && is_path_overlapping_desktop_antigravity(
+                &env,
+                &cli_dir,
+                &desktop_agy_dir,
+                &desktop_agy_insiders_dir,
+            )
+        {
+            report.kept_modified_count = records.len();
+            crate::sync_service::append_sync_log(
+                &self.paths.v2_sync_log_path,
+                "[auto-mirror] warning: refusing to clear harness=agy-cli because CLI dir overlaps Desktop antigravity dir",
+            );
+            return Ok(report);
+        }
+
+        let target_ids: HashSet<String> = records
+            .iter()
+            .map(|r| r.target_conversation_id.trim())
+            .filter(|id| is_safe_conv_id_segment(id))
+            .map(ToString::to_string)
+            .collect();
+
+        let single_file_index = if is_single_file_clear_harness(slug) {
+            Some(build_single_file_mirror_index(&env, slug, &target_ids))
+        } else {
+            None
+        };
+        let kimi_dir_index = if slug == "kimi" {
+            Some(build_kimi_session_dir_index(&env, &target_ids))
+        } else {
+            None
+        };
+
+        let probe_export_opts = ExportOptions {
+            env: Some(env.clone()),
+            include_tool_results: true,
+            include_system_messages: true,
+            include_native_mirror: false,
+            include_full_transcript: false,
+            since_step_index: None,
+        };
+
+        let mut kept_conv_ids: HashSet<String> = HashSet::new();
+        let mut removed_conv_ids: HashSet<String> = HashSet::new();
+        let mut desktop_pruned_by_root: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        let mut cli_pruned_ids: Vec<String> = Vec::new();
+
+        for rec in &records {
+            let conv_id = rec.target_conversation_id.trim();
+            if !is_safe_conv_id_segment(conv_id) {
+                report.kept_modified_count += 1;
+                continue;
+            }
+            if kept_conv_ids.contains(conv_id) {
+                report.kept_modified_count += 1;
+                continue;
+            }
+
+            // 1. Protect local continuations / forked heads in `local_head_bindings`.
+            match db.find_binding(target_hid, conv_id) {
+                Ok(Some(binding)) => {
+                    if binding.session_id.to_string() != rec.source_session_id
+                        || binding.head_id.as_str() != rec.source_head_id
+                        || binding.head_id.as_str().starts_with("fork-")
+                    {
+                        kept_conv_ids.insert(conv_id.to_string());
+                        report.kept_modified_count += 1;
+                        continue;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    kept_conv_ids.insert(conv_id.to_string());
+                    report.kept_modified_count += 1;
+                    continue;
+                }
+            }
+
+            // Duplicate record referencing a conversation already safely removed in this pass.
+            if removed_conv_ids.contains(conv_id) {
+                if self
+                    .remove_auto_mirror_db_entries(&db, slug, rec, conv_id)
+                    .is_ok()
+                {
+                    report.removed_count += 1;
+                } else {
+                    report.kept_modified_count += 1;
+                }
+                continue;
+            }
+
+            // 2. Probe live adapter storage to ensure the user did NOT reply locally.
+            let probe_result = std::panic::AssertUnwindSafe(async {
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .auto_mirror_probe_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .cloned()
+                {
+                    hook(target_hid, conv_id)?;
+                }
+                adapter.export_session(conv_id, &probe_export_opts).await
+            })
+            .catch_unwind()
+            .await;
+
+            match probe_result {
+                Ok(Err(huma_adapters::AdapterError::ConversationNotFound { .. })) => {
+                    // Already gone from primary store — for Antigravity / `agy-cli`, also clean up
+                    // any orphaned `brain/<conv_id>/` or `annotations/<conv_id>.pbtxt` so subsequent
+                    // captures cannot re-ingest leftover files once the DB guard is removed.
+                    let mut orphan_freed = 0u64;
+                    let mut orphan_failed = false;
+                    if slug == "antigravity" {
+                        for root in [&desktop_agy_dir, &desktop_agy_insiders_dir] {
+                            if env.is_tcc_protected(root) || !root.is_dir() {
+                                continue;
+                            }
+                            match remove_antigravity_conv_files_in_root(root, conv_id) {
+                                Ok((bytes, had_any)) => {
+                                    orphan_freed = orphan_freed.saturating_add(bytes);
+                                    if had_any {
+                                        desktop_pruned_by_root
+                                            .entry(root.clone())
+                                            .or_default()
+                                            .push(conv_id.to_string());
+                                    }
+                                }
+                                Err(()) => {
+                                    orphan_failed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else if slug == "agy-cli" && !env.is_tcc_protected(&cli_dir) && cli_dir.is_dir()
+                    {
+                        match remove_antigravity_conv_files_in_root(&cli_dir, conv_id) {
+                            Ok((bytes, had_any)) => {
+                                orphan_freed = orphan_freed.saturating_add(bytes);
+                                if had_any {
+                                    cli_pruned_ids.push(conv_id.to_string());
+                                }
+                            }
+                            Err(()) => {
+                                orphan_failed = true;
+                            }
+                        }
+                    }
+                    if orphan_failed {
+                        kept_conv_ids.insert(conv_id.to_string());
+                        report.kept_modified_count += 1;
+                        continue;
+                    }
+                    if self
+                        .remove_auto_mirror_db_entries(&db, slug, rec, conv_id)
+                        .is_ok()
+                    {
+                        removed_conv_ids.insert(conv_id.to_string());
+                        report.removed_count += 1;
+                        report.freed_bytes = report.freed_bytes.saturating_add(orphan_freed);
+                    } else {
+                        report.kept_modified_count += 1;
+                    }
+                    continue;
+                }
+                Ok(Ok(local_exp)) => {
+                    let has_new_user_turn = local_exp
+                        .turns
+                        .iter()
+                        .skip(rec.target_turn_count)
+                        .any(|t| matches!(t.role, TurnRole::User) && !t.content.trim().is_empty());
+                    if has_new_user_turn {
+                        kept_conv_ids.insert(conv_id.to_string());
+                        report.kept_modified_count += 1;
+                        continue;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Transient lock/IO/parse error or panic -> fail safely and keep.
+                    kept_conv_ids.insert(conv_id.to_string());
+                    report.kept_modified_count += 1;
+                    continue;
+                }
+            }
+
+            // 3. Remove strictly harness-owned target file(s).
+            let freed_opt: Option<u64> = if slug == "antigravity" {
+                let roots = [desktop_agy_dir.clone(), desktop_agy_insiders_dir.clone()];
+                if has_modified_encrypted_pb_only(&roots, conv_id, rec) {
+                    None
+                } else {
+                    let mut total_freed = 0u64;
+                    let mut failed = false;
+                    let mut touched_roots: Vec<PathBuf> = Vec::new();
+                    for root in &roots {
+                        if env.is_tcc_protected(root) || !root.is_dir() {
+                            continue;
+                        }
+                        match remove_antigravity_conv_files_in_root(root, conv_id) {
+                            Ok((bytes, had_any)) => {
+                                total_freed = total_freed.saturating_add(bytes);
+                                if had_any {
+                                    touched_roots.push(root.clone());
+                                }
+                            }
+                            Err(()) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        None
+                    } else {
+                        if touched_roots.is_empty() && desktop_agy_dir.is_dir() {
+                            touched_roots.push(desktop_agy_dir.clone());
+                        }
+                        for root in touched_roots {
+                            desktop_pruned_by_root
+                                .entry(root)
+                                .or_default()
+                                .push(conv_id.to_string());
+                        }
+                        Some(total_freed)
+                    }
+                }
+            } else if slug == "agy-cli" {
+                let roots = [cli_dir.clone()];
+                if env.is_tcc_protected(&cli_dir)
+                    || has_modified_encrypted_pb_only(&roots, conv_id, rec)
+                {
+                    None
+                } else if !cli_dir.is_dir() {
+                    Some(0)
+                } else {
+                    match remove_antigravity_conv_files_in_root(&cli_dir, conv_id) {
+                        Ok((bytes, _)) => {
+                            cli_pruned_ids.push(conv_id.to_string());
+                            Some(bytes)
+                        }
+                        Err(()) => None,
+                    }
+                }
+            } else if let Some(ref index) = single_file_index {
+                match index.get(conv_id).map(Vec::as_slice) {
+                    Some([(canon_root, target_path)]) => {
+                        remove_verified_regular_file(canon_root, target_path)
+                    }
+                    _ => None,
+                }
+            } else if let Some(ref index) = kimi_dir_index {
+                match index.get(conv_id).map(Vec::as_slice) {
+                    Some([(canon_root, session_dir)]) => {
+                        remove_verified_kimi_session_dir(canon_root, session_dir)
+                    }
+                    _ => None,
+                }
+            } else {
+                // Shared multi-session SQLite DB harnesses (`cursor`, `opencode`, `zcode`,
+                // `workbuddy`, `pi-desktop`) or handoff-only harnesses: never delete shared DBs.
+                None
+            };
+
+            let Some(freed) = freed_opt else {
+                kept_conv_ids.insert(conv_id.to_string());
+                report.kept_modified_count += 1;
+                continue;
+            };
+
+            // 4. Atomically clean up matching `local_head_bindings` and `auto_mirror_records`.
+            if self
+                .remove_auto_mirror_db_entries(&db, slug, rec, conv_id)
+                .is_ok()
+            {
+                removed_conv_ids.insert(conv_id.to_string());
+                report.removed_count += 1;
+                report.freed_bytes = report.freed_bytes.saturating_add(freed);
+            } else {
+                report.kept_modified_count += 1;
+            }
+        }
+
+        // Batch-prune removed summary rows & protobuf entries once per Antigravity root.
+        if !desktop_pruned_by_root.is_empty() {
+            let _reconcile_guard = self
+                .antigravity_reconcile_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (root, ids) in desktop_pruned_by_root {
+                if let Err(err) = huma_adapters::prune_antigravity_summary_entries(
+                    &root,
+                    huma_adapters::DESKTOP_SUMMARIES_PROTO_FILENAME,
+                    &ids,
+                ) {
+                    crate::sync_service::append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!(
+                            "[auto-mirror] warning: failed pruning Antigravity summaries in {}: {err}",
+                            root.display()
+                        ),
+                    );
+                }
+            }
+        }
+        if !cli_pruned_ids.is_empty() {
+            if let Err(err) = huma_adapters::prune_antigravity_summary_entries(
+                &cli_dir,
+                huma_adapters::CLI_SUMMARIES_PROTO_FILENAME,
+                &cli_pruned_ids,
+            ) {
+                crate::sync_service::append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!(
+                        "[auto-mirror] warning: failed pruning agy-cli summaries in {}: {err}",
+                        cli_dir.display()
+                    ),
+                );
+            }
+        }
+
+        crate::sync_service::append_sync_log(
+            &self.paths.v2_sync_log_path,
+            &format!(
+                "[auto-mirror] cleared harness={slug}: removed={} kept_modified={} freed_bytes={}",
+                report.removed_count, report.kept_modified_count, report.freed_bytes
+            ),
+        );
+
+        Ok(report)
+    }
+
+    fn remove_auto_mirror_db_entries(
+        &self,
+        db: &V2Database,
+        slug: &str,
+        rec: &AutoMirrorRecord,
+        conv_id: &str,
+    ) -> IpcResult<()> {
+        let _ingest_guard = self
+            .maintenance_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        db.with_immediate_tx(|tx| {
+            tx.delete_local_head_binding_for_conv(
+                slug,
+                conv_id,
+                &rec.source_session_id,
+                &rec.source_head_id,
+            )?;
+            tx.delete_auto_mirror_record(slug, &rec.source_session_id, &rec.source_head_id)?;
+            Ok(())
+        })
+        .map_err(map_core_err)
     }
 
     /// Loop-free, non-destructive per-agent auto-mirroring pass.
@@ -3120,13 +3562,56 @@ impl V2Engine {
         };
 
         if needs_binary_mirror {
-            let has_hydrated_binary = snapshot.artifacts.iter().any(|a| {
+            use huma_adapters::tier1::antigravity::native_mirror::{
+                AGY_CLI_NATIVE_DB_KEY, AGY_CLI_NATIVE_PB_KEY, ANTIGRAVITY_NATIVE_DB_KEY,
+                ANTIGRAVITY_NATIVE_PB_KEY,
+            };
+            let db_priority = if target_slug == "agy-cli" {
+                [AGY_CLI_NATIVE_DB_KEY, ANTIGRAVITY_NATIVE_DB_KEY]
+            } else {
+                [ANTIGRAVITY_NATIVE_DB_KEY, AGY_CLI_NATIVE_DB_KEY]
+            };
+            let db_artifact = db_priority
+                .iter()
+                .find_map(|key| {
+                    snapshot.artifacts.iter().find(|a| {
+                        a.artifact_kind == ArtifactKind::NativeMirror
+                            && !a.bytes.is_empty()
+                            && a.relative_path == *key
+                    })
+                })
+                .or_else(|| {
+                    snapshot.artifacts.iter().find(|a| {
+                        a.artifact_kind == ArtifactKind::NativeMirror
+                            && !a.bytes.is_empty()
+                            && a.relative_path.ends_with(".db")
+                    })
+                });
+            let has_pb_artifact = snapshot.artifacts.iter().any(|a| {
                 a.artifact_kind == ArtifactKind::NativeMirror
                     && !a.bytes.is_empty()
-                    && (a.relative_path.ends_with(".db") || a.relative_path.ends_with(".pb"))
+                    && (a.relative_path == ANTIGRAVITY_NATIVE_PB_KEY
+                        || a.relative_path == AGY_CLI_NATIVE_PB_KEY
+                        || (a.relative_path.ends_with(".pb")
+                            && !a.relative_path.ends_with("raw_summary.pb")))
             });
-            if !has_hydrated_binary {
+            if db_artifact.is_none() && !has_pb_artifact {
                 return AutoMirrorCandidateOutcome::Skipped;
+            }
+            // Skip writing empty 0-step SQLite `.db` stubs; encrypted `.pb` mirrors are NEVER skipped.
+            if let Some(db_art) = db_artifact {
+                if huma_adapters::read_antigravity_sqlite_step_count_from_bytes(&db_art.bytes)
+                    == Some(0)
+                {
+                    crate::sync_service::append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!(
+                            "[auto-mirror] skipping 0-step empty .db stub harness={target_slug} session={} head={}",
+                            cand.session_id, cand.head_id
+                        ),
+                    );
+                    return AutoMirrorCandidateOutcome::Skipped;
+                }
             }
         } else {
             // Text-to-native synthesis requires at least one non-empty `TurnRole::User` turn so
@@ -5415,10 +5900,606 @@ fn auto_mirror_harness_priority(slug: &str) -> u8 {
 
 fn resolve_antigravity_cli_dir(env: &AdapterEnv) -> PathBuf {
     if let Some(custom) = env.env_var("ANTIGRAVITY_CLI_HOME") {
-        expand_tilde(&custom)
+        huma_adapters::generic::utils::resolve_path_lexical(env, custom)
     } else {
         env.home_dir.join(".gemini").join("antigravity-cli")
     }
+}
+
+fn is_path_overlapping_desktop_antigravity(
+    env: &AdapterEnv,
+    cli_dir: &Path,
+    desktop_dir: &Path,
+    insiders_dir: &Path,
+) -> bool {
+    let cli_norm = huma_adapters::generic::utils::resolve_path_lexical(env, cli_dir);
+    let cli_canon = fs::canonicalize(&cli_norm).unwrap_or_else(|_| cli_norm.clone());
+    for protected in [desktop_dir, insiders_dir] {
+        let prot_norm = huma_adapters::generic::utils::resolve_path_lexical(env, protected);
+        let prot_canon = fs::canonicalize(&prot_norm).unwrap_or_else(|_| prot_norm.clone());
+        if cli_norm == prot_norm
+            || cli_canon == prot_canon
+            || cli_norm.starts_with(&prot_norm)
+            || cli_canon.starts_with(&prot_canon)
+            || prot_norm.starts_with(&cli_norm)
+            || prot_canon.starts_with(&cli_canon)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_modified_encrypted_pb_only(
+    roots: &[PathBuf],
+    conv_id: &str,
+    rec: &AutoMirrorRecord,
+) -> bool {
+    if rec.target_turn_count != 0 {
+        return false;
+    }
+    let Some(prev_ms) = rec.target_file_mtime_ms else {
+        return false;
+    };
+    let has_db = roots
+        .iter()
+        .any(|r| r.join("conversations").join(format!("{conv_id}.db")).is_file());
+    if has_db {
+        return false;
+    }
+    roots.iter().any(|r| {
+        let pb = r.join("conversations").join(format!("{conv_id}.pb"));
+        file_mtime_ms(&pb).is_some_and(|cur_ms| cur_ms > prev_ms)
+    })
+}
+
+struct VerifiedBrainRemovalPlan {
+    canon_conv: PathBuf,
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+/// Pre-validates `<root>/brain/<conv_id>/` strictly without following symlinks.
+///
+/// Returns:
+/// - `Ok(None)` when `<root>/brain/<conv_id>` does not exist.
+/// - `Ok(Some(plan))` when every descendant is a non-symlink regular file or directory whose
+///   canonical path stays strictly under `<canon_root>/brain/<conv_id>` (`!= <canon_root>/brain`).
+/// - `Err(())` if `brain/`, `brain/<conv_id>`, or any descendant is a symlink, special file,
+///   unreadable, deeper than `MAX_BRAIN_DEPTH`, or escapes `<canon_root>/brain`.
+fn collect_verified_brain_dir_entries(
+    canon_root: &Path,
+    root: &Path,
+    conv_id: &str,
+) -> Result<Option<VerifiedBrainRemovalPlan>, ()> {
+    const MAX_BRAIN_DEPTH: usize = 32;
+    let brain_root = root.join("brain");
+    let brain_conv_dir = brain_root.join(conv_id);
+    let conv_meta = match fs::symlink_metadata(&brain_conv_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let brain_root_meta = fs::symlink_metadata(&brain_root).map_err(|_| ())?;
+    if !brain_root_meta.file_type().is_dir() || !conv_meta.file_type().is_dir() {
+        return Err(());
+    }
+    let canon_brain = fs::canonicalize(&brain_root).map_err(|_| ())?;
+    if !canon_brain.starts_with(canon_root) || canon_brain == canon_root {
+        return Err(());
+    }
+    let canon_conv = fs::canonicalize(&brain_conv_dir).map_err(|_| ())?;
+    if !canon_conv.starts_with(&canon_brain) || canon_conv == canon_brain {
+        return Err(());
+    }
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(brain_conv_dir, 0)];
+
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_BRAIN_DEPTH {
+            return Err(());
+        }
+        dirs.push(dir.clone());
+        let rd = fs::read_dir(&dir).map_err(|_| ())?;
+        for entry in rd {
+            let entry = entry.map_err(|_| ())?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|_| ())?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(());
+            }
+            if ft.is_dir() {
+                let canon_sub = fs::canonicalize(&path).map_err(|_| ())?;
+                if !canon_sub.starts_with(&canon_conv) {
+                    return Err(());
+                }
+                stack.push((path, depth + 1));
+            } else if ft.is_file() {
+                let canon_file = fs::canonicalize(&path).map_err(|_| ())?;
+                if !canon_file.starts_with(&canon_conv) {
+                    return Err(());
+                }
+                files.push(path);
+            } else {
+                return Err(());
+            }
+        }
+    }
+
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    Ok(Some(VerifiedBrainRemovalPlan {
+        canon_conv,
+        files,
+        dirs,
+    }))
+}
+
+/// Removes regular conversation files strictly owned by `root` for `conv_id`:
+/// `conversations/<conv_id>.{db,pb}` (+ `.db-wal`/`.db-shm`), `annotations/<conv_id>.pbtxt`,
+/// and `brain/<conv_id>/` (preventing echo-loop re-ingestion of leftover `transcript.jsonl`).
+///
+/// Pre-validates ALL targets (including recursive non-symlink validation of `brain/<conv_id>/`)
+/// BEFORE unlinking any file. Returns `Ok((freed_bytes, had_any_file))` or `Err(())` on any
+/// symlink, traversal, unexpected entry, or removal failure.
+fn remove_antigravity_conv_files_in_root(root: &Path, conv_id: &str) -> Result<(u64, bool), ()> {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Ok((0, false));
+    };
+    let conv_dir = root.join("conversations");
+    let ann_dir = root.join("annotations");
+
+    // Phase 1: pre-validate every target before unlinking anything.
+    let mut primary_files: Vec<(PathBuf, bool, u64)> = Vec::new();
+    for ext in ["db", "pb"] {
+        let path = conv_dir.join(format!("{conv_id}.{ext}"));
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        if !meta.file_type().is_file() {
+            return Err(());
+        }
+        let canon_file = fs::canonicalize(&path).map_err(|_| ())?;
+        if !canon_file.starts_with(&canon_root) {
+            return Err(());
+        }
+        primary_files.push((path, ext == "db", meta.len()));
+    }
+
+    let ann_path = ann_dir.join(format!("{conv_id}.pbtxt"));
+    let ann_present = match fs::symlink_metadata(&ann_path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err(());
+            }
+            let canon_ann = fs::canonicalize(&ann_path).map_err(|_| ())?;
+            if !canon_ann.starts_with(&canon_root) {
+                return Err(());
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => return Err(()),
+    };
+
+    let brain_plan = collect_verified_brain_dir_entries(&canon_root, root, conv_id)?;
+
+    // Phase 2: remove validated files and empty brain directories bottom-up.
+    let mut freed = 0u64;
+    let had_any = !primary_files.is_empty() || ann_present || brain_plan.is_some();
+
+    for (path, is_db, len) in primary_files {
+        fs::remove_file(&path).map_err(|_| ())?;
+        freed = freed.saturating_add(len);
+
+        if is_db {
+            for suffix in ["-wal", "-shm"] {
+                let mut os = path.as_os_str().to_os_string();
+                os.push(suffix);
+                let sidecar = PathBuf::from(os);
+                if let Some(side_len) = remove_verified_regular_file(&canon_root, &sidecar) {
+                    freed = freed.saturating_add(side_len);
+                }
+            }
+        }
+    }
+
+    if ann_present {
+        if let Some(ann_len) = remove_verified_regular_file(&canon_root, &ann_path) {
+            freed = freed.saturating_add(ann_len);
+        }
+    }
+
+    if let Some(plan) = brain_plan {
+        for file_path in plan.files {
+            let file_len = remove_verified_regular_file(&plan.canon_conv, &file_path).ok_or(())?;
+            freed = freed.saturating_add(file_len);
+        }
+        for dir_path in plan.dirs {
+            let _ = fs::remove_dir(&dir_path);
+        }
+    }
+
+    Ok((freed, had_any))
+}
+
+fn remove_verified_regular_file(canon_root: &Path, path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let canon_file = fs::canonicalize(path).ok()?;
+    if !canon_file.starts_with(canon_root) {
+        return None;
+    }
+    let len = meta.len();
+    fs::remove_file(path).ok()?;
+    Some(len)
+}
+
+fn is_single_file_clear_harness(slug: &str) -> bool {
+    matches!(
+        slug,
+        "claude-code"
+            | "codex"
+            | "pi"
+            | "gemini-cli"
+            | "omp"
+            | "stepcode"
+            | "qoder"
+            | "qoder-cn"
+            | "codebuddy"
+            | "workbuddy-ai"
+    )
+}
+
+fn resolve_single_file_mirror_roots(env: &AdapterEnv, slug: &str) -> Vec<PathBuf> {
+    let resolve = |raw: String| huma_adapters::generic::utils::resolve_path_lexical(env, raw);
+    match slug {
+        "claude-code" => {
+            let base = env
+                .env_var("CLAUDE_CONFIG_DIR")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".claude"));
+            vec![base.join("projects")]
+        }
+        "qoder" => {
+            let base = env
+                .env_var("QODER_CONFIG_DIR")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".qoder"));
+            vec![base.join("projects")]
+        }
+        "qoder-cn" => {
+            let base = env
+                .env_var("QODERCN_CONFIG_DIR")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".qoder-cn"));
+            vec![base.join("projects")]
+        }
+        "codebuddy" => {
+            let base = env
+                .env_var("CODEBUDDY_CONFIG_DIR")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".codebuddy"));
+            vec![base.join("projects")]
+        }
+        "workbuddy-ai" => {
+            let base = env
+                .env_var("WORKBUDDY_AI_CONFIG_DIR")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".workbuddy-ai"));
+            vec![base.join("projects")]
+        }
+        "pi" => {
+            let agent_dir = env
+                .env_var("PI_CODING_AGENT_DIR")
+                .or_else(|| env.env_var("PI_AGENT_DIR"))
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".pi").join("agent"));
+            vec![agent_dir.join("sessions")]
+        }
+        "omp" => {
+            let omp_dir = env
+                .env_var("OMP_HOME")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".omp"));
+            let xdg_data = env
+                .env_var("XDG_DATA_HOME")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".local").join("share"));
+            let mut roots = vec![
+                omp_dir.join("agent").join("sessions"),
+                xdg_data.join("omp").join("sessions"),
+            ];
+            let profiles_dir = omp_dir.join("profiles");
+            if !env.is_tcc_protected(&profiles_dir) {
+                if let Ok(rd) = fs::read_dir(&profiles_dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path().join("agent").join("sessions");
+                        if p.is_dir() {
+                            roots.push(p);
+                        }
+                    }
+                }
+            }
+            roots
+        }
+        "stepcode" => {
+            let mut roots = Vec::new();
+            if let Some(custom) = env.env_var("STEP_CODING_AGENT_DIR").map(resolve) {
+                roots.push(custom.join("sessions"));
+            }
+            roots.push(env.home_dir.join(".stepcode").join("agent").join("sessions"));
+            roots
+        }
+        "codex" => {
+            let base = env
+                .env_var("CODEX_HOME")
+                .map(resolve)
+                .unwrap_or_else(|| env.home_dir.join(".codex"));
+            vec![base.join("sessions")]
+        }
+        // Strictly restrict `gemini-cli` to `.gemini/tmp/` (NEVER `.gemini/`, which hosts Antigravity!).
+        // Matches `GeminiCliAdapter::resolve_dirs`: `GEMINI_CLI_HOME` points to the home root
+        // containing `.gemini/tmp/`.
+        "gemini-cli" => {
+            let base = env
+                .env_var("GEMINI_CLI_HOME")
+                .map(|raw| resolve(raw).join(".gemini"))
+                .unwrap_or_else(|| env.home_dir.join(".gemini"));
+            vec![base.join("tmp")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn match_single_file_target_id(
+    slug: &str,
+    path: &Path,
+    target_ids: &HashSet<String>,
+) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    match slug {
+        "claude-code" | "qoder" | "qoder-cn" | "codebuddy" | "workbuddy-ai" => {
+            if ext.eq_ignore_ascii_case("jsonl") && target_ids.contains(stem) {
+                return Some(stem.to_string());
+            }
+            None
+        }
+        "pi" | "omp" | "stepcode" => {
+            if !ext.eq_ignore_ascii_case("jsonl") {
+                return None;
+            }
+            if target_ids.contains(stem) {
+                return Some(stem.to_string());
+            }
+            if let Some((_, suffix)) = stem.rsplit_once('_') {
+                if target_ids.contains(suffix) {
+                    return Some(suffix.to_string());
+                }
+            }
+            for id in target_ids {
+                if stem.len() > id.len()
+                    && stem.ends_with(id.as_str())
+                    && stem.as_bytes()[stem.len() - id.len() - 1] == b'_'
+                {
+                    return Some(id.clone());
+                }
+            }
+            None
+        }
+        "codex" => {
+            if !ext.eq_ignore_ascii_case("jsonl") {
+                return None;
+            }
+            if target_ids.contains(stem) {
+                return Some(stem.to_string());
+            }
+            if stem.starts_with("rollout-") {
+                for id in target_ids {
+                    if stem.len() > id.len()
+                        && stem.ends_with(id.as_str())
+                        && stem.as_bytes()[stem.len() - id.len() - 1] == b'-'
+                    {
+                        return Some(id.clone());
+                    }
+                }
+            }
+            None
+        }
+        "gemini-cli" => {
+            if !ext.eq_ignore_ascii_case("json") && !ext.eq_ignore_ascii_case("jsonl") {
+                return None;
+            }
+            let in_chats = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("chats");
+            if !in_chats {
+                return None;
+            }
+            let rest = stem.strip_prefix("session-")?;
+            if target_ids.contains(rest) {
+                return Some(rest.to_string());
+            }
+            for id in target_ids {
+                if rest.len() > id.len()
+                    && rest.ends_with(id.as_str())
+                    && rest.as_bytes()[rest.len() - id.len() - 1] == b'-'
+                {
+                    return Some(id.clone());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn build_single_file_mirror_index(
+    env: &AdapterEnv,
+    slug: &str,
+    target_ids: &HashSet<String>,
+) -> HashMap<String, Vec<(PathBuf, PathBuf)>> {
+    let mut index: HashMap<String, Vec<(PathBuf, PathBuf)>> = HashMap::new();
+    if target_ids.is_empty() {
+        return index;
+    }
+    let mut seen_canon_roots: HashSet<PathBuf> = HashSet::new();
+    let mut seen_canon_files: HashSet<PathBuf> = HashSet::new();
+    const MAX_WALK_DEPTH: usize = 6;
+
+    for root in resolve_single_file_mirror_roots(env, slug) {
+        if env.is_tcc_protected(&root) || !root.is_dir() {
+            continue;
+        }
+        let Ok(canon_root) = fs::canonicalize(&root) else {
+            continue;
+        };
+        if !seen_canon_roots.insert(canon_root.clone()) {
+            continue;
+        }
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root, 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > MAX_WALK_DEPTH || env.is_tcc_protected(&dir) {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.file_type().is_dir() {
+                    if depth < MAX_WALK_DEPTH {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                if let Some(matched_id) = match_single_file_target_id(slug, &path, target_ids) {
+                    if let Ok(canon_file) = fs::canonicalize(&path) {
+                        if canon_file.starts_with(&canon_root)
+                            && seen_canon_files.insert(canon_file)
+                        {
+                            index
+                                .entry(matched_id)
+                                .or_default()
+                                .push((canon_root.clone(), path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    index
+}
+
+fn build_kimi_session_dir_index(
+    env: &AdapterEnv,
+    target_ids: &HashSet<String>,
+) -> HashMap<String, Vec<(PathBuf, PathBuf)>> {
+    let mut index: HashMap<String, Vec<(PathBuf, PathBuf)>> = HashMap::new();
+    if target_ids.is_empty() {
+        return index;
+    }
+    let kimi_dir = env
+        .env_var("KIMI_SHARE_DIR")
+        .or_else(|| env.env_var("KIMI_HOME"))
+        .or_else(|| env.env_var("KIMI_CODE_HOME"))
+        .map(|s| huma_adapters::generic::utils::resolve_path_lexical(env, s))
+        .unwrap_or_else(|| env.home_dir.join(".kimi"));
+    let sessions_dir = kimi_dir.join("sessions");
+    if env.is_tcc_protected(&sessions_dir) || !sessions_dir.is_dir() {
+        return index;
+    }
+    let Ok(canon_root) = fs::canonicalize(&sessions_dir) else {
+        return index;
+    };
+    let Ok(work_dirs) = fs::read_dir(&sessions_dir) else {
+        return index;
+    };
+    for wd in work_dirs.flatten() {
+        let wd_path = wd.path();
+        let Ok(wd_meta) = fs::symlink_metadata(&wd_path) else {
+            continue;
+        };
+        if !wd_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(sess_dirs) = fs::read_dir(&wd_path) else {
+            continue;
+        };
+        for sd in sess_dirs.flatten() {
+            let sd_path = sd.path();
+            let Ok(sd_meta) = fs::symlink_metadata(&sd_path) else {
+                continue;
+            };
+            if !sd_meta.file_type().is_dir() {
+                continue;
+            }
+            let Some(name) = sd_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if target_ids.contains(name) {
+                if let Ok(canon_sd) = fs::canonicalize(&sd_path) {
+                    if canon_sd.starts_with(&canon_root) {
+                        index
+                            .entry(name.to_string())
+                            .or_default()
+                            .push((canon_root.clone(), sd_path));
+                    }
+                }
+            }
+        }
+    }
+    index
+}
+
+fn remove_verified_kimi_session_dir(canon_root: &Path, session_dir: &Path) -> Option<u64> {
+    let canon_dir = fs::canonicalize(session_dir).ok()?;
+    if !canon_dir.starts_with(canon_root) || canon_dir == canon_root {
+        return None;
+    }
+    let rd = fs::read_dir(session_dir).ok()?;
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if !meta.file_type().is_file() {
+            // Unexpected subdirectory or symlink inside session dir -> fail safely.
+            return None;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !matches!(ext, "jsonl" | "json" | "md") {
+            return None;
+        }
+        files_to_remove.push(path);
+    }
+    if files_to_remove.is_empty() {
+        return None;
+    }
+    let mut freed = 0u64;
+    for path in files_to_remove {
+        let len = remove_verified_regular_file(canon_root, &path)?;
+        freed = freed.saturating_add(len);
+    }
+    let _ = fs::remove_dir(session_dir);
+    Some(freed)
 }
 
 fn resolve_candidate_source_conv_id(head: &SessionHead, session: &Session) -> Option<String> {

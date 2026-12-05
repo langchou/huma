@@ -9,6 +9,7 @@ use crate::error::{AdapterError, AdapterResult};
 use crate::generic::utils::parse_timestamp_ms;
 use chrono::Utc;
 use huma_core::ids::HarnessId;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtoField {
@@ -1018,6 +1019,42 @@ pub fn upsert_summaries_state_proto(
     }
 
     encode_proto_fields(&retained)
+}
+
+/// Removes every `SummariesState` field-1 (`summaries`) and field-2 (`file_mod_times`) map entry
+/// whose key is in `conversation_ids`, preserving all sibling conversations and unknown fields
+/// verbatim. Returns `(bytes, changed)`.
+pub fn remove_summaries_state_entries(
+    existing_bytes: &[u8],
+    conversation_ids: &HashSet<String>,
+) -> AdapterResult<(Vec<u8>, bool)> {
+    if existing_bytes.is_empty() || conversation_ids.is_empty() {
+        return Ok((existing_bytes.to_vec(), false));
+    }
+    let existing_fields = parse_proto_fields(existing_bytes)?;
+    let mut retained: Vec<ProtoField> = Vec::with_capacity(existing_fields.len());
+    let mut changed = false;
+
+    for field in existing_fields {
+        if (field.field_number == 1 || field.field_number == 2) && field.wire_type == 2 {
+            if let Some(ref entry_bytes) = field.bytes {
+                if let Ok(map_entry_fields) = parse_proto_fields(entry_bytes) {
+                    if let Some(key) = read_string_field(&map_entry_fields, 1) {
+                        if conversation_ids.contains(key.as_str()) {
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        retained.push(field);
+    }
+
+    if !changed {
+        return Ok((existing_bytes.to_vec(), false));
+    }
+    Ok((encode_proto_fields(&retained)?, true))
 }
 
 #[cfg(test)]

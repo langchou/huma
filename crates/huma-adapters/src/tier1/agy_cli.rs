@@ -24,7 +24,8 @@ use crate::generic::utils::{
     resolve_path_lexical, safe_stat_mtime_ms, sanitize_safe_id, shell_quote_double,
 };
 use crate::tier1::antigravity::native_mirror::{
-    build_final_raw_summary_bytes, find_artifact_by_paths, prepare_patched_conversation_db_bytes,
+    build_final_raw_summary_bytes, find_artifact_by_paths, is_placeholder_only_annotations_pbtxt,
+    prepare_patched_conversation_db_bytes, resolve_non_placeholder_native_title,
     upsert_conversation_summary_row, upsert_summaries_state_proto_file, BuildFinalRawSummaryInput,
     PrepareConversationDbOptions, UpsertConversationSummaryRowInput, AGY_CLI_NATIVE_ANNOTATIONS_KEY,
     AGY_CLI_NATIVE_DB_KEY, AGY_CLI_NATIVE_PB_KEY, AGY_CLI_NATIVE_RAW_SUMMARY_KEY,
@@ -1036,20 +1037,20 @@ impl HarnessAdapter for AgyCliAdapter {
             atomic_write_file(&transcript_path, synthesized.as_bytes())?;
         }
 
-        let resolved_title = saved_summary
-            .as_ref()
-            .map(|s| s.title.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(snapshot.session.title.as_str())
-            .to_string();
+        let resolved_title = resolve_non_placeholder_native_title(
+            saved_summary.as_ref().map(|s| s.title.as_str()),
+            &snapshot.session.title,
+        );
 
         let annotations_target = agy_cli_dir
             .join("annotations")
             .join(format!("{conversation_id}.pbtxt"));
-        if let Some(ann) = annotations_artifact.filter(|a| !a.bytes.is_empty()) {
+        if let Some(ann) = annotations_artifact
+            .filter(|a| !a.bytes.is_empty() && !is_placeholder_only_annotations_pbtxt(&a.bytes))
+        {
             atomic_write_file(&annotations_target, &ann.bytes)?;
-        } else if !annotations_target.is_file() && !resolved_title.trim().is_empty() {
-            let title_json = serde_json::to_string(resolved_title.trim())?;
+        } else if !annotations_target.is_file() && !resolved_title.is_empty() {
+            let title_json = serde_json::to_string(&resolved_title)?;
             atomic_write_file(
                 &annotations_target,
                 format!("title:{title_json}\n").as_bytes(),
@@ -1309,5 +1310,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exported.title, "CLI preview recovered title");
+    }
+
+    #[tokio::test]
+    async fn v233_agy_cli_restore_omits_generic_placeholder_titles() {
+        use crate::tier1::antigravity::proto_wire::{
+            parse_proto_fields, read_bytes_field, read_string_field,
+        };
+        use crate::types::HydratedBranchHead;
+        use huma_core::hlc::Hlc;
+        use huma_core::ids::{ContentHash, HeadId, ProjectId, SessionId};
+        use huma_core::model::{
+            HeadStatus, Session, SessionHead, SessionVisibility, SnapshotKind, SnapshotObject,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let cli_dir = home.join(".gemini").join("antigravity-cli");
+        let ws = home.join("code").join("huma");
+        fs::create_dir_all(&cli_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let env = AdapterEnv::with_home(&home);
+
+        let conv_id = "fffd3476-1111-4222-8333-444455556666";
+        let session_id = SessionId::new_random_v7();
+        let head_id = HeadId::new("pc-a", HarnessId::AgyCli, "main");
+        let snap_hash = ContentHash::parse("c".repeat(64)).unwrap();
+        let created_at = "2026-12-05T10:00:00Z".to_string();
+        let zero_hlc = Hlc::zero([0u8; 8]);
+        let snapshot = HydratedHeadSnapshot {
+            session: Session {
+                session_id,
+                org_id: huma_core::ids::OrgId::local(),
+                project_id: ProjectId::new("git-1111222233334444").unwrap(),
+                origin_device_id: "pc-a".to_string(),
+                origin_harness: HarnessId::AgyCli,
+                origin_conversation_id: Some(conv_id.to_string()),
+                display_slug: "fffd3476".to_string(),
+                title: "Antigravity CLI Session fffd3476".to_string(),
+                title_hlc: zero_hlc,
+                visibility: SessionVisibility::Private,
+                visibility_hlc: zero_hlc,
+                archived: false,
+                archived_hlc: zero_hlc,
+                created_at: created_at.clone(),
+                updated_hlc: zero_hlc,
+            },
+            head: SessionHead {
+                session_id,
+                head_id: head_id.clone(),
+                owner_device_id: "pc-a".to_string(),
+                owner_actor_id: None,
+                harness: HarnessId::AgyCli,
+                source_conversation_id: Some(conv_id.to_string()),
+                head_snapshot_hash: Some(snap_hash.clone()),
+                tip_turn_hash: None,
+                forked_from: None,
+                status: HeadStatus::Active,
+                turn_count: 0,
+                artifact_count: 0,
+                has_native_mirror: false,
+                native_mirror_hydrated: false,
+                native_mirror_redacted: false,
+                last_turn_at: None,
+                updated_hlc: zero_hlc,
+            },
+            snapshot: SnapshotObject {
+                snapshot_hash: snap_hash,
+                session_id,
+                head_id,
+                parent_snapshot_hash: None,
+                tip_turn_hash: None,
+                snapshot_kind: SnapshotKind::HeadLatest,
+                checkpoint_name: None,
+                context_blob_sha256: None,
+                artifacts: Vec::new(),
+                pack_hash: None,
+                created_at,
+                hlc: zero_hlc,
+            },
+            turns: Vec::new(),
+            artifacts: Vec::new(),
+            context_markdown: None,
+            extra_heads: Vec::<HydratedBranchHead>::new(),
+        };
+
+        let adapter = AgyCliAdapter::new();
+        adapter
+            .restore_head(
+                &snapshot,
+                &RestoreOptions {
+                    env: Some(env),
+                    target_project_path: Some(ws),
+                    target_conversation_id: Some(conv_id.to_string()),
+                    mode: RestoreMode::Native,
+                    force: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(!cli_dir
+            .join("annotations")
+            .join(format!("{conv_id}.pbtxt"))
+            .exists());
+        let conn = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+        let (title, raw_summary): (String, Vec<u8>) = conn
+            .query_row(
+                "SELECT title, raw_summary FROM conversation_summaries WHERE conversation_id = ?1",
+                [conv_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "");
+        let fields = parse_proto_fields(&raw_summary).unwrap();
+        assert_eq!(read_string_field(&fields, 1), None);
+        assert_eq!(read_bytes_field(&fields, 15), None);
     }
 }

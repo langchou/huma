@@ -430,6 +430,7 @@ pub fn run() {
             commands::set_harness_enabled,
             commands::set_harness_auto_mirror,
             commands::run_auto_mirror_now,
+            commands::clear_harness_auto_mirrors,
             commands::setup_antigravity_skill,
             // In-Process Sync Service & Autostart
             commands::get_daemon_status,

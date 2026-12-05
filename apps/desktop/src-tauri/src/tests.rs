@@ -11148,6 +11148,24 @@ async fn v231_agy_cli_never_mirrors_desktop_antigravity_and_orders_after_antigra
         } else {
             ".huma-native/antigravity/conversation.pb"
         };
+        let turns = if harness == huma_core::ids::HarnessId::AgyCli {
+            vec![huma_core::ingest::IngestTurn {
+                step_index: Some(0),
+                role: huma_core::model::TurnRole::User,
+                turn_type: huma_core::model::TurnType::Message,
+                content: format!("Real CLI user prompt for {cid}"),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: huma_core::model::TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: ts.to_string(),
+                metadata: None,
+            }]
+        } else {
+            Vec::new()
+        };
         huma_core::ingest::ingest_exported_session(
             &huma_core::ingest::IngestRequest {
                 device_id: "remote-v231-mac".to_string(),
@@ -11156,7 +11174,7 @@ async fn v231_agy_cli_never_mirrors_desktop_antigravity_and_orders_after_antigra
                 title: format!("Remote {} {cid}", harness.as_str()),
                 created_at: ts.to_string(),
                 updated_at: ts.to_string(),
-                turns: Vec::new(),
+                turns,
                 artifacts: vec![huma_core::ingest::IngestArtifact {
                     relative_path: rel_path.to_string(),
                     artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
@@ -12170,4 +12188,883 @@ async fn v231_cross_agent_top25_not_starved_by_30_zero_user_turn_swarm_sessions(
     assert_eq!(rep2.mirrored_count, 0);
     assert_eq!(rep2.skipped_count, 0);
     assert_eq!(rep2.failed_count, 0);
+}
+
+#[tokio::test]
+async fn v233_mirror_skips_zero_step_db_but_mirrors_real_db_and_encrypted_pb() {
+    use huma_adapters::tier1::antigravity::native_mirror::{
+        ANTIGRAVITY_NATIVE_DB_KEY, ANTIGRAVITY_NATIVE_PB_KEY,
+    };
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn};
+    use huma_core::model::{ArtifactKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+
+    let build_conv_db = |conv_id: &str, with_step: bool| -> Vec<u8> {
+        let t = TempDir::new().unwrap();
+        let p = t.path().join("c.db");
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?1, ?1)",
+                [conv_id],
+            )
+            .unwrap();
+            if with_step {
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type) VALUES (0, 'USER_INPUT')",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        fs::read(&p).unwrap()
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let agy_dir = home.join(".gemini").join("antigravity");
+    fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v233-step"), Some("V233 Step Mac"))
+        .await
+        .expect("init_huma");
+
+    let empty_db_cid = "11111111-1111-4111-8111-111111111101";
+    let real_db_cid = "11111111-1111-4111-8111-111111111102";
+    let enc_pb_cid = "11111111-1111-4111-8111-111111111103";
+
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+
+        // 1. 0-step Desktop `.db` stub -> MUST be skipped without writing file!
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "remote-v233".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(empty_db_cid.to_string()),
+                title: "Antigravity Session 11111111".to_string(),
+                created_at: "2026-12-05T10:01:00Z".to_string(),
+                updated_at: "2026-12-05T10:01:00Z".to_string(),
+                turns: Vec::new(),
+                artifacts: vec![IngestArtifact {
+                    relative_path: ANTIGRAVITY_NATIVE_DB_KEY.to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: build_conv_db(empty_db_cid, false),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        // 2. 1-step Desktop `.db` -> MUST be mirrored!
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "remote-v233".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(real_db_cid.to_string()),
+                title: "Real Antigravity DB".to_string(),
+                created_at: "2026-12-05T10:02:00Z".to_string(),
+                updated_at: "2026-12-05T10:02:00Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Hello Antigravity".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-05T10:02:00Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: vec![IngestArtifact {
+                    relative_path: ANTIGRAVITY_NATIVE_DB_KEY.to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: build_conv_db(real_db_cid, true),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        // 3. Encrypted `.pb` with 0 plaintext turns -> MUST NEVER be skipped!
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "remote-v233".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(enc_pb_cid.to_string()),
+                title: "Encrypted Legacy Session".to_string(),
+                created_at: "2026-12-05T10:03:00Z".to_string(),
+                updated_at: "2026-12-05T10:03:00Z".to_string(),
+                turns: Vec::new(),
+                artifacts: vec![IngestArtifact {
+                    relative_path: ANTIGRAVITY_NATIVE_PB_KEY.to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: b"encrypted-antigravity-pb-payload".to_vec(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE harness = 'antigravity'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let rep = engine
+        .run_auto_mirror_pass(Some("antigravity"), 25)
+        .await
+        .expect("run antigravity mirror pass");
+    assert_eq!(rep.failed_count, 0);
+    assert_eq!(rep.skipped_count, 1);
+    assert_eq!(rep.mirrored_count, 2);
+
+    assert!(!agy_dir
+        .join("conversations")
+        .join(format!("{empty_db_cid}.db"))
+        .exists());
+    assert!(agy_dir
+        .join("conversations")
+        .join(format!("{real_db_cid}.db"))
+        .is_file());
+    assert!(agy_dir
+        .join("conversations")
+        .join(format!("{enc_pb_cid}.pb"))
+        .is_file());
+}
+
+#[tokio::test]
+async fn v233_clear_harness_auto_mirrors_safety_matrix() {
+    use huma_adapters::tier1::antigravity::native_mirror::{
+        AGY_CLI_NATIVE_DB_KEY, ANTIGRAVITY_NATIVE_DB_KEY,
+    };
+    use huma_adapters::tier1::antigravity::proto_wire::{
+        list_summaries_state_conversation_ids, list_summaries_state_mod_time_ids,
+    };
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn};
+    use huma_core::model::{ArtifactKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering as StdOrdering};
+    use std::sync::Arc;
+
+    let build_conv_db = |conv_id: &str| -> Vec<u8> {
+        let t = TempDir::new().unwrap();
+        let p = t.path().join("c.db");
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?1, ?1)",
+                [conv_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type) VALUES (0, 'USER_INPUT')",
+                [],
+            )
+            .unwrap();
+        }
+        fs::read(&p).unwrap()
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let claude_proj_dir = home.join(".claude").join("projects").join("-tmp-native");
+    let agy_dir = home.join(".gemini").join("antigravity");
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&claude_proj_dir).unwrap();
+    fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+    fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+
+    // Native unmirrored Claude Code session that MUST NEVER be deleted!
+    let native_claude_id = "99999999-9999-4999-8999-999999999999";
+    let native_claude_path = claude_proj_dir.join(format!("{native_claude_id}.jsonl"));
+    fs::write(
+        &native_claude_path,
+        format!(
+            "{{\"type\":\"user\",\"uuid\":\"u-nat\",\"sessionId\":\"{native_claude_id}\",\"cwd\":\"/tmp/native\",\"timestamp\":\"2026-12-05T08:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"Native local prompt\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v233-clear"), Some("V233 Clear Mac"))
+        .await
+        .expect("init_huma");
+
+    // Reject unknown harness slug cleanly
+    let bad = engine.clear_harness_auto_mirrors("not-a-real-harness").await;
+    assert!(bad.is_err());
+
+    let c1_orig = "22222222-2222-4222-8222-222222222201";
+    let c2_orig = "22222222-2222-4222-8222-222222222202";
+    let agy_cid = "33333333-3333-4333-8333-333333333301";
+    let cli_cid = "44444444-4444-4444-8444-444444444401";
+
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+
+        for (cid, title) in [(c1_orig, "Unmodified Mirror"), (c2_orig, "User Replied Mirror")] {
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "remote-clear".to_string(),
+                    harness: huma_core::ids::HarnessId::ClaudeCode,
+                    conversation_id: Some(cid.to_string()),
+                    title: title.to_string(),
+                    created_at: "2026-12-05T09:00:00Z".to_string(),
+                    updated_at: "2026-12-05T09:00:05Z".to_string(),
+                    turns: vec![
+                        IngestTurn {
+                            step_index: Some(0),
+                            role: TurnRole::User,
+                            turn_type: TurnType::Message,
+                            content: format!("Initial question for {title}"),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            model: None,
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            code_provenance: None,
+                            created_at: "2026-12-05T09:00:00Z".to_string(),
+                            metadata: None,
+                        },
+                        IngestTurn {
+                            step_index: Some(1),
+                            role: TurnRole::Assistant,
+                            turn_type: TurnType::Message,
+                            content: format!("Initial answer for {title}"),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            model: None,
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            code_provenance: None,
+                            created_at: "2026-12-05T09:00:05Z".to_string(),
+                            metadata: None,
+                        },
+                    ],
+                    artifacts: Vec::new(),
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+        }
+
+        // Antigravity Desktop binary mirror
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "remote-clear".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(agy_cid.to_string()),
+                title: "Desktop Mirrored Session".to_string(),
+                created_at: "2026-12-05T09:10:00Z".to_string(),
+                updated_at: "2026-12-05T09:10:05Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Desktop prompt".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-05T09:10:00Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: vec![IngestArtifact {
+                    relative_path: ANTIGRAVITY_NATIVE_DB_KEY.to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: build_conv_db(agy_cid),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        // Agy-CLI binary mirror
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "remote-clear".to_string(),
+                harness: huma_core::ids::HarnessId::AgyCli,
+                conversation_id: Some(cli_cid.to_string()),
+                title: "CLI Mirrored Session".to_string(),
+                created_at: "2026-12-05T09:20:00Z".to_string(),
+                updated_at: "2026-12-05T09:20:05Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "CLI prompt".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-05T09:20:00Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: vec![IngestArtifact {
+                    relative_path: AGY_CLI_NATIVE_DB_KEY.to_string(),
+                    artifact_kind: ArtifactKind::NativeMirror,
+                    bytes: build_conv_db(cli_cid),
+                    mime_type: Some("application/x-sqlite3".to_string()),
+                }],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+
+        db.with_raw_connection(|conn| {
+            conn.execute("DELETE FROM local_head_bindings", [])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    let claude_mirror = engine
+        .run_auto_mirror_pass(Some("claude-code"), 25)
+        .await
+        .expect("mirror claude-code");
+    assert_eq!(claude_mirror.mirrored_count, 4); // c1, c2, agy_cid, cli_cid (cross-agent!)
+
+    // Find the mirrored JSONL file for `c2_orig` and append a genuine new user reply!
+    let find_claude_jsonl = |cid: &str| -> std::path::PathBuf {
+        for entry in fs::read_dir(home.join(".claude").join("projects")).unwrap() {
+            let p = entry.unwrap().path().join(format!("{cid}.jsonl"));
+            if p.is_file() {
+                return p;
+            }
+        }
+        panic!("missing mirrored claude jsonl for {cid}");
+    };
+    let c1_path = find_claude_jsonl(c1_orig);
+    let c2_path = find_claude_jsonl(c2_orig);
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&c2_path).unwrap();
+        writeln!(
+            f,
+            "{{\"type\":\"user\",\"uuid\":\"u-followup\",\"parentUuid\":null,\"sessionId\":\"{c2_orig}\",\"cwd\":\"/tmp\",\"timestamp\":\"2026-12-05T12:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"User follow-up reply!\"}}}}"
+        )
+        .unwrap();
+    }
+
+    // Clear `claude-code` mirrors: 3 unmodified removed, 1 user-replied kept, native untouched!
+    let cleared_claude = engine
+        .clear_harness_auto_mirrors("claude-code")
+        .await
+        .expect("clear claude-code");
+    assert_eq!(cleared_claude.harness, "claude-code");
+    assert!(!cleared_claude.antigravity_running);
+    assert_eq!(cleared_claude.removed_count, 3);
+    assert_eq!(cleared_claude.kept_modified_count, 1);
+    assert!(cleared_claude.freed_bytes > 0);
+    assert!(!c1_path.exists(), "unmodified mirror must be removed");
+    assert!(c2_path.is_file(), "user-modified mirror must be kept");
+    assert!(
+        native_claude_path.is_file(),
+        "native unmirrored session must NEVER be deleted"
+    );
+
+    {
+        let (db, _, _) = engine.open_store().unwrap();
+        let rem = db.list_auto_mirror_records_for_harness("claude-code").unwrap();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].target_conversation_id, c2_orig);
+        assert!(db
+            .find_binding(huma_core::ids::HarnessId::ClaudeCode, c1_orig)
+            .unwrap()
+            .is_none());
+        assert!(db
+            .find_binding(huma_core::ids::HarnessId::ClaudeCode, c2_orig)
+            .unwrap()
+            .is_some());
+    }
+
+    // Mirror `agy-cli` first (before Desktop has `cli_cid`), then mirror a matching same-ID file
+    // in Desktop `~/.gemini/antigravity/conversations/<cli_cid>.db` to prove `clear_harness_auto_mirrors("agy-cli")`
+    // NEVER touches `~/.gemini/antigravity/`.
+    set_harness_auto_mirror(&paths, "agy-cli", true).unwrap();
+    let cli_mirror = engine
+        .run_auto_mirror_pass(Some("agy-cli"), 25)
+        .await
+        .expect("mirror agy-cli");
+    assert_eq!(cli_mirror.mirrored_count, 1);
+    let cli_db_file = cli_dir.join("conversations").join(format!("{cli_cid}.db"));
+    let desktop_same_id_file = agy_dir.join("conversations").join(format!("{cli_cid}.db"));
+    assert!(cli_db_file.is_file());
+    fs::write(&desktop_same_id_file, b"precious-desktop-copy").unwrap();
+
+    let cleared_cli = engine
+        .clear_harness_auto_mirrors("agy-cli")
+        .await
+        .expect("clear agy-cli");
+    assert_eq!(cleared_cli.removed_count, 1);
+    assert_eq!(cleared_cli.kept_modified_count, 0);
+    assert!(cleared_cli.freed_bytes > 0);
+    assert!(!cli_db_file.exists());
+    assert_eq!(
+        fs::read(&desktop_same_id_file).unwrap(),
+        b"precious-desktop-copy"
+    );
+    fs::remove_file(&desktop_same_id_file).unwrap();
+
+    // Mirror Desktop `antigravity`
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let agy_mirror = engine
+        .run_auto_mirror_pass(Some("antigravity"), 25)
+        .await
+        .expect("mirror antigravity");
+    assert_eq!(agy_mirror.mirrored_count, 2); // agy_cid + cli_cid
+
+    // When `language_server` is active -> refuses deletion and reports `antigravity_running: true`
+    let ls_active = Arc::new(AtomicBool::new(true));
+    let ls_flag = Arc::clone(&ls_active);
+    engine.set_antigravity_ls_running_hook(Some(Arc::new(move || {
+        ls_flag.load(StdOrdering::SeqCst)
+    })));
+
+    let blocked = engine
+        .clear_harness_auto_mirrors("antigravity")
+        .await
+        .expect("blocked clear when LS running");
+    assert!(blocked.antigravity_running);
+    assert_eq!(blocked.removed_count, 0);
+    assert_eq!(blocked.kept_modified_count, 2);
+    assert_eq!(blocked.freed_bytes, 0);
+    assert!(agy_dir
+        .join("conversations")
+        .join(format!("{agy_cid}.db"))
+        .is_file());
+
+    // Stop LS -> clears both Desktop mirrors & prunes `conversation_summaries.db` + proto `f1`/`f2`
+    ls_active.store(false, StdOrdering::SeqCst);
+    let cleared_agy = engine
+        .clear_harness_auto_mirrors("antigravity")
+        .await
+        .expect("clear antigravity when LS stopped");
+    assert!(!cleared_agy.antigravity_running);
+    assert_eq!(cleared_agy.removed_count, 2);
+    assert_eq!(cleared_agy.kept_modified_count, 0);
+    assert!(cleared_agy.freed_bytes > 0);
+    assert!(!agy_dir
+        .join("conversations")
+        .join(format!("{agy_cid}.db"))
+        .exists());
+    assert!(!agy_dir
+        .join("conversations")
+        .join(format!("{cli_cid}.db"))
+        .exists());
+
+    let proto_bytes = fs::read(agy_dir.join(huma_adapters::DESKTOP_SUMMARIES_PROTO_FILENAME)).unwrap();
+    assert!(list_summaries_state_conversation_ids(&proto_bytes)
+        .unwrap()
+        .is_empty());
+    assert!(list_summaries_state_mod_time_ids(&proto_bytes)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn v233_clear_antigravity_cleans_brain_prevents_echo_reingest_blocks_symlinks_and_supports_gemini_cli_home()
+{
+    use huma_adapters::tier1::antigravity::native_mirror::{
+        AGY_CLI_NATIVE_DB_KEY, ANTIGRAVITY_NATIVE_DB_KEY, ANTIGRAVITY_NATIVE_TRANSCRIPT_KEY,
+    };
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn};
+    use huma_core::model::{ArtifactKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+
+    let build_conv_db = |conv_id: &str| -> Vec<u8> {
+        let t = TempDir::new().unwrap();
+        let p = t.path().join("c.db");
+        {
+            let conn = rusqlite::Connection::open(&p).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?1, ?1)",
+                [conv_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type) VALUES (0, 'USER_INPUT')",
+                [],
+            )
+            .unwrap();
+        }
+        fs::read(&p).unwrap()
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let custom_gemini_home = tmp.path().join("custom-gemini-home");
+    let agy_dir = home.join(".gemini").join("antigravity");
+    let cli_dir = home.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+    fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+    fs::create_dir_all(custom_gemini_home.join(".gemini").join("tmp")).unwrap();
+
+    // Native unmirrored `brain/<native_id>/` dirs that MUST remain completely untouched.
+    let native_cli_brain = cli_dir.join("brain").join("native-cli-keep");
+    let native_agy_brain = agy_dir.join("brain").join("native-agy-keep");
+    fs::create_dir_all(&native_cli_brain).unwrap();
+    fs::create_dir_all(&native_agy_brain).unwrap();
+    fs::write(native_cli_brain.join("notes.md"), b"keep cli native").unwrap();
+    fs::write(native_agy_brain.join("notes.md"), b"keep agy native").unwrap();
+
+    let env = AdapterEnv::with_home(&home).with_env(
+        "GEMINI_CLI_HOME",
+        custom_gemini_home.to_string_lossy().as_ref(),
+    );
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), env);
+    engine
+        .init_huma(None, Some("dev-v233-brain"), Some("V233 Brain Mac"))
+        .await
+        .expect("init_huma");
+
+    let cli_with_db = "55555555-5555-4555-8555-555555555501";
+    let cli_brain_only = "55555555-5555-4555-8555-555555555502";
+    let agy_clean = "66666666-6666-4666-8666-666666666601";
+    let agy_symlink = "66666666-6666-4666-8666-666666666602";
+    let transcript_line =
+        "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"text\":\"Mirrored prompt\",\"timestamp\":\"2026-12-05T10:00:00Z\"}\n";
+
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+
+        for (cid, title) in [
+            (cli_with_db, "CLI With DB And Brain"),
+            (cli_brain_only, "CLI Quarantined DB Brain Only"),
+        ] {
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "remote-brain".to_string(),
+                    harness: huma_core::ids::HarnessId::AgyCli,
+                    conversation_id: Some(cid.to_string()),
+                    title: title.to_string(),
+                    created_at: "2026-12-05T10:00:00Z".to_string(),
+                    updated_at: "2026-12-05T10:00:05Z".to_string(),
+                    turns: vec![IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::User,
+                        turn_type: TurnType::Message,
+                        content: "Mirrored prompt".to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: "2026-12-05T10:00:00Z".to_string(),
+                        metadata: None,
+                    }],
+                    artifacts: vec![
+                        IngestArtifact {
+                            relative_path: AGY_CLI_NATIVE_DB_KEY.to_string(),
+                            artifact_kind: ArtifactKind::NativeMirror,
+                            bytes: build_conv_db(cid),
+                            mime_type: Some("application/x-sqlite3".to_string()),
+                        },
+                        IngestArtifact {
+                            relative_path: "plan.md".to_string(),
+                            artifact_kind: ArtifactKind::User,
+                            bytes: b"# Plan artifact bytes\n".to_vec(),
+                            mime_type: Some("text/markdown".to_string()),
+                        },
+                    ],
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+        }
+
+        for (cid, title) in [(agy_clean, "Desktop Clean"), (agy_symlink, "Desktop Symlink")] {
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "remote-brain".to_string(),
+                    harness: huma_core::ids::HarnessId::Antigravity,
+                    conversation_id: Some(cid.to_string()),
+                    title: title.to_string(),
+                    created_at: "2026-12-05T10:10:00Z".to_string(),
+                    updated_at: "2026-12-05T10:10:05Z".to_string(),
+                    turns: vec![IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::User,
+                        turn_type: TurnType::Message,
+                        content: "Mirrored prompt".to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: "2026-12-05T10:10:00Z".to_string(),
+                        metadata: None,
+                    }],
+                    artifacts: vec![
+                        IngestArtifact {
+                            relative_path: ANTIGRAVITY_NATIVE_DB_KEY.to_string(),
+                            artifact_kind: ArtifactKind::NativeMirror,
+                            bytes: build_conv_db(cid),
+                            mime_type: Some("application/x-sqlite3".to_string()),
+                        },
+                        IngestArtifact {
+                            relative_path: ANTIGRAVITY_NATIVE_TRANSCRIPT_KEY.to_string(),
+                            artifact_kind: ArtifactKind::NativeMirror,
+                            bytes: transcript_line.as_bytes().to_vec(),
+                            mime_type: Some("application/x-ndjson".to_string()),
+                        },
+                        IngestArtifact {
+                            relative_path: "walkthrough.md".to_string(),
+                            artifact_kind: ArtifactKind::User,
+                            bytes: b"# Walkthrough bytes\n".to_vec(),
+                            mime_type: Some("text/markdown".to_string()),
+                        },
+                    ],
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+        }
+
+        db.with_raw_connection(|conn| {
+            conn.execute("DELETE FROM local_head_bindings", [])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // 1. Mirror `agy-cli`, simulate 1 quarantined `.db` leaving only `brain/<id>/transcript.jsonl`.
+    set_harness_auto_mirror(&paths, "agy-cli", true).unwrap();
+    let cli_pass = engine
+        .run_auto_mirror_pass(Some("agy-cli"), 25)
+        .await
+        .expect("mirror agy-cli");
+    assert_eq!(cli_pass.mirrored_count, 2);
+    assert!(cli_dir
+        .join("brain")
+        .join(cli_with_db)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+        .is_file());
+    fs::remove_file(cli_dir.join("conversations").join(format!("{cli_brain_only}.db"))).unwrap();
+    let brain_only_size = fs::metadata(
+        cli_dir
+            .join("brain")
+            .join(cli_brain_only)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+    .unwrap()
+    .len();
+    assert!(brain_only_size > 0);
+
+    // Clear `agy-cli`: both `brain/<id>/` trees must be removed, `freed_bytes` includes brain data,
+    // native `brain/native-cli-keep/` stays intact, and subsequent capture does NOT re-ingest!
+    let cleared_cli = engine
+        .clear_harness_auto_mirrors("agy-cli")
+        .await
+        .expect("clear agy-cli");
+    assert_eq!(cleared_cli.removed_count, 2);
+    assert_eq!(cleared_cli.kept_modified_count, 0);
+    assert!(cleared_cli.freed_bytes > brain_only_size);
+    assert!(!cli_dir.join("brain").join(cli_with_db).exists());
+    assert!(!cli_dir.join("brain").join(cli_brain_only).exists());
+    assert!(native_cli_brain.join("notes.md").is_file());
+
+    let reingest_cli = engine
+        .ingest_sessions(IngestSessionsParams {
+            harness: Some("agy-cli".to_string()),
+            include_native_mirror: false,
+            snapshot_kind: Some(SnapshotKind::Auto),
+            ..Default::default()
+        })
+        .await
+        .expect("reingest agy-cli");
+    assert_eq!(reingest_cli.created, 0, "cleared agy-cli brain must not re-ingest");
+    assert_eq!(reingest_cli.updated, 0, "cleared agy-cli brain must not fork/update");
+
+    // 2. Mirror `antigravity`, inject a symlink inside `agy_symlink`'s brain dir (Unix), verify
+    //    `agy_symlink` aborts BEFORE unlinking its `.db`, while `agy_clean` is fully removed
+    //    (including `brain/<agy_clean>/`) and does NOT re-ingest!
+    set_harness_auto_mirror(&paths, "agy-cli", false).unwrap();
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let agy_pass = engine
+        .run_auto_mirror_pass(Some("antigravity"), 25)
+        .await
+        .expect("mirror antigravity");
+    assert_eq!(agy_pass.mirrored_count, 4); // 2 antigravity + 2 agy-cli heads
+
+    let outside_secret = tmp.path().join("outside-secret.txt");
+    fs::write(&outside_secret, b"must-not-delete").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &outside_secret,
+        agy_dir.join("brain").join(agy_symlink).join("escape_link"),
+    )
+    .unwrap();
+
+    let cleared_agy = engine
+        .clear_harness_auto_mirrors("antigravity")
+        .await
+        .expect("clear antigravity");
+    #[cfg(unix)]
+    {
+        assert_eq!(cleared_agy.removed_count, 3);
+        assert_eq!(cleared_agy.kept_modified_count, 1);
+        assert!(
+            agy_dir
+                .join("conversations")
+                .join(format!("{agy_symlink}.db"))
+                .is_file(),
+            "symlink inside brain/<id> must abort BEFORE unlinking conversations/<id>.db"
+        );
+        assert!(outside_secret.is_file());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(cleared_agy.removed_count, 4);
+        assert_eq!(cleared_agy.kept_modified_count, 0);
+    }
+    assert!(!agy_dir.join("brain").join(agy_clean).exists());
+    assert!(native_agy_brain.join("notes.md").is_file());
+
+    let reingest_agy = engine
+        .ingest_sessions(IngestSessionsParams {
+            harness: Some("antigravity".to_string()),
+            include_native_mirror: false,
+            snapshot_kind: Some(SnapshotKind::Auto),
+            ..Default::default()
+        })
+        .await
+        .expect("reingest antigravity");
+    assert_eq!(reingest_agy.created, 0, "cleared antigravity brain must not re-ingest");
+    assert_eq!(reingest_agy.updated, 0, "cleared antigravity brain must not fork/update");
+
+    // 3. `gemini-cli` with `GEMINI_CLI_HOME` resolves `<GEMINI_CLI_HOME>/.gemini/tmp/...`!
+    set_harness_auto_mirror(&paths, "antigravity", false).unwrap();
+    set_harness_auto_mirror(&paths, "gemini-cli", true).unwrap();
+    // Seed a tiny placeholder chats file so `GeminiCliAdapter::detect` recognizes `GEMINI_CLI_HOME`.
+    let seed_chats = custom_gemini_home
+        .join(".gemini")
+        .join("tmp")
+        .join("native-proj")
+        .join("chats");
+    fs::create_dir_all(&seed_chats).unwrap();
+    let native_gemini = seed_chats.join("session-2026-12-05T08-00-native01.json");
+    fs::write(
+        &native_gemini,
+        "{\"sessionId\":\"native01\",\"messages\":[{\"type\":\"user\",\"content\":\"hi\"}]}",
+    )
+    .unwrap();
+
+    let gem_pass = engine
+        .run_auto_mirror_pass(Some("gemini-cli"), 25)
+        .await
+        .expect("mirror gemini-cli");
+    assert_eq!(gem_pass.mirrored_count, 4);
+
+    let cleared_gem = engine
+        .clear_harness_auto_mirrors("gemini-cli")
+        .await
+        .expect("clear gemini-cli under GEMINI_CLI_HOME");
+    assert_eq!(cleared_gem.removed_count, 4);
+    assert_eq!(cleared_gem.kept_modified_count, 0);
+    assert!(cleared_gem.freed_bytes > 0);
+    assert!(
+        native_gemini.is_file(),
+        "native gemini-cli session under GEMINI_CLI_HOME must remain intact"
+    );
 }
