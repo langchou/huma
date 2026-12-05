@@ -2,6 +2,24 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.6] - 2026-12-05
+
+<!-- lang:en -->
+### Update Changelog Modal Rendering
+
+- **Nested Inline Markdown Support (`RichInlineText`)**: Upgraded `tokenizeInlineMarkdown` and `RichInlineText` from a flat single-pass tokenizer to a depth-bounded recursive inline parser so `code` pills render cleanly inside **bold**, *italic*, ~~strikethrough~~, and verified `http(s)` links (including bold changelog headings containing inline `code` spans) instead of leaking literal `**` delimiters in the update changelog modal.
+- **Zero-XSS Pure React Rendering & Safe Link Opening**: Kept every inline token strictly as pure React nodes with zero raw HTML or `dangerouslySetInnerHTML`, guarded *italic* parsing against math/glob/intra-word `*` false positives, added typography styling for nested bold `code` pills (`strong .inline-code-pill`) and links (`.inline-md-link`), and routed only verified `http://` / `https://` links through `humaApi.openExternalUrl` with `noopener,noreferrer`.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 更新日志弹窗排版修复
+
+- **支持嵌套行内 Markdown 渲染（`RichInlineText`）**：将 `tokenizeInlineMarkdown` 与 `RichInlineText` 升级为带深度限制的递归行内解析器，完整支持在 **加粗**、*斜体*、~~删除线~~ 以及经过校验的 `http(s)` 链接内部嵌套渲染 `code` 代码胶囊（含包含行内代码的加粗更新标题），彻底修复应用内更新弹窗中露出原始 `**` 星号的问题。
+- **零 XSS 纯 React 渲染与安全外链打开**：所有行内语法继续严格通过纯 React 节点渲染（零原生 HTML、零 `dangerouslySetInnerHTML`），针对 *斜体* 屏蔽数学表达式、通配符与词内 `*` 误判，补齐加粗内联代码（`strong .inline-code-pill`）与链接（`.inline-md-link`）样式，并仅放行经校验的 `http://` / `https://` 外链经由 `humaApi.openExternalUrl`（`noopener,noreferrer`）安全打开。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.5] - 2026-12-05
 
 <!-- lang:en -->
