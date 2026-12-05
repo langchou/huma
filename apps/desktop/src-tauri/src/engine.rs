@@ -18,6 +18,7 @@ use crate::types::{
     SynthesizeHeadsResult, V1MigrationReport, V1MigrationStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, SecondsFormat, TimeZone, Utc};
+use futures_util::FutureExt;
 use huma_adapters::{
     exported_session_to_ingest_request, hydrated_head_data_to_snapshot_with_options, AdapterEnv,
     AdapterRegistry, ExportOptions, HydrateBridgeOptions, IngestBridgeOptions, ListFilter,
@@ -76,6 +77,7 @@ pub struct IngestBatchSummary {
     pub created: usize,
     pub updated: usize,
     pub unchanged: usize,
+    pub failed: usize,
     pub total_turns_added: usize,
     pub total_artifacts_written: usize,
     pub artifacts_skipped: usize,
@@ -83,6 +85,12 @@ pub struct IngestBatchSummary {
     pub latest_snapshot_hash: Option<String>,
     pub latest_session_slug: Option<String>,
 }
+
+#[cfg(test)]
+pub type IngestSessionTestHook = Arc<dyn Fn(HarnessId, &str) -> Result<(), String> + Send + Sync>;
+
+#[cfg(test)]
+pub type IngestBatchTestHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 type HeatmapCacheKey = (Option<String>, usize, String);
 
@@ -100,6 +108,10 @@ pub struct V2Engine {
     /// with active session ingestion/forking/checkpointing.
     maintenance_lock: RwLock<()>,
     min_orphan_age_secs: u64,
+    #[cfg(test)]
+    ingest_session_hook: Mutex<Option<IngestSessionTestHook>>,
+    #[cfg(test)]
+    ingest_batch_fault_hook: Mutex<Option<IngestBatchTestHook>>,
 }
 
 impl V2Engine {
@@ -114,6 +126,10 @@ impl V2Engine {
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
+            #[cfg(test)]
+            ingest_session_hook: Mutex::new(None),
+            #[cfg(test)]
+            ingest_batch_fault_hook: Mutex::new(None),
         }
     }
 
@@ -128,6 +144,10 @@ impl V2Engine {
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
+            #[cfg(test)]
+            ingest_session_hook: Mutex::new(None),
+            #[cfg(test)]
+            ingest_batch_fault_hook: Mutex::new(None),
         }
     }
 
@@ -135,6 +155,22 @@ impl V2Engine {
     pub fn with_min_orphan_age_secs(mut self, secs: u64) -> Self {
         self.min_orphan_age_secs = secs;
         self
+    }
+
+    #[cfg(test)]
+    pub fn set_ingest_session_hook(&self, hook: Option<IngestSessionTestHook>) {
+        *self
+            .ingest_session_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub fn set_ingest_batch_fault_hook(&self, hook: Option<IngestBatchTestHook>) {
+        *self
+            .ingest_batch_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     pub fn paths(&self) -> &HumaPaths {
@@ -1124,7 +1160,18 @@ impl V2Engine {
         &self,
         params: IngestSessionsParams,
     ) -> IpcResult<IngestBatchSummary> {
-        let (db, cas, clock) = self.open_store()?;
+        #[cfg(test)]
+        if let Some(hook) = self
+            .ingest_batch_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            hook().map_err(IpcError::internal)?;
+        }
+
+        let (mut db, cas, clock) = self.open_store()?;
         let env = self.adapter_env();
         let registry = AdapterRegistry::with_all_defaults(env.clone());
         let device_id = self.resolve_device_id();
@@ -1159,6 +1206,9 @@ impl V2Engine {
         let mut device_paths_updates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for live in live_list {
+            let harness_name = live.harness.as_str();
+            let conv_id = live.conversation_id.clone();
+
             let identity = identity_cache
                 .entry(live.project_path.clone())
                 .or_insert_with(|| {
@@ -1180,7 +1230,7 @@ impl V2Engine {
                 }
             }
 
-            let existing_binding = bindings_map.get(&(live.harness, live.conversation_id.clone()));
+            let existing_binding = bindings_map.get(&(live.harness, conv_id.clone()));
 
             if let Some(want_slug) = params
                 .session_slug
@@ -1188,7 +1238,7 @@ impl V2Engine {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let matches_conv = live.conversation_id == want_slug;
+                let matches_conv = conv_id == want_slug;
                 let matches_bound_slug = existing_binding.is_some_and(|b| {
                     b.session_id.to_string() == want_slug
                         || db
@@ -1232,28 +1282,64 @@ impl V2Engine {
                 since_step_index: None,
             };
 
-            let exported = match adapter.export_session(&live.conversation_id, &export_opts).await {
-                Ok(exp) => exp,
-                Err(_) => continue,
+            let exported = match std::panic::AssertUnwindSafe(
+                adapter.export_session(&conv_id, &export_opts),
+            )
+            .catch_unwind()
+            .await
+            {
+                Ok(Ok(exp)) => exp,
+                Ok(Err(err)) => {
+                    summary.failed += 1;
+                    let msg = format!(
+                        "[ingest] warning: skipping session harness={harness_name} session={conv_id} (export failed: {err})"
+                    );
+                    eprintln!("{msg}");
+                    crate::sync_service::append_sync_log(&self.paths.v2_sync_log_path, &msg);
+                    continue;
+                }
+                Err(panic_payload) => {
+                    summary.failed += 1;
+                    let panic_msg =
+                        crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                    let msg = format!(
+                        "[ingest] warning: skipping session harness={harness_name} session={conv_id} (export panicked: {panic_msg})"
+                    );
+                    eprintln!("{msg}");
+                    crate::sync_service::append_sync_log(&self.paths.v2_sync_log_path, &msg);
+                    continue;
+                }
             };
 
-            let mut bridge_opts = IngestBridgeOptions::for_device(&device_id)
-                .with_adapter_env(&env)
-                .with_project_identity(identity.clone())
-                .with_snapshot_kind(params.snapshot_kind.unwrap_or(SnapshotKind::HeadLatest));
+            let ingest_step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut bridge_opts = IngestBridgeOptions::for_device(&device_id)
+                    .with_adapter_env(&env)
+                    .with_project_identity(identity.clone())
+                    .with_snapshot_kind(params.snapshot_kind.unwrap_or(SnapshotKind::HeadLatest));
 
-            if let Some(org_id) = crate::remotes::default_remote_org_id(&self.paths) {
-                bridge_opts = bridge_opts.with_org_id(org_id);
-            }
-            if let Some(mtime) = live.updated_mtime_ms {
-                bridge_opts = bridge_opts.with_source_mtime_ms(mtime);
-            }
-            if let Some(ref cp) = params.checkpoint_name {
-                bridge_opts = bridge_opts.with_checkpoint_name(cp.clone());
-            }
+                if let Some(org_id) = crate::remotes::default_remote_org_id(&self.paths) {
+                    bridge_opts = bridge_opts.with_org_id(org_id);
+                }
+                if let Some(mtime) = live.updated_mtime_ms {
+                    bridge_opts = bridge_opts.with_source_mtime_ms(mtime);
+                }
+                if let Some(ref cp) = params.checkpoint_name {
+                    bridge_opts = bridge_opts.with_checkpoint_name(cp.clone());
+                }
 
-            let ingest_req = exported_session_to_ingest_request(&exported, &bridge_opts);
-            let outcome = {
+                let ingest_req = exported_session_to_ingest_request(&exported, &bridge_opts);
+
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .ingest_session_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .cloned()
+                {
+                    hook(live.harness, &conv_id).map_err(IpcError::internal)?;
+                }
+
                 let _ingest_guard = self
                     .maintenance_lock
                     .read()
@@ -1266,7 +1352,46 @@ impl V2Engine {
                     self.dlp_scanner.as_ref(),
                     &dlp_policy,
                 )
-                .map_err(map_core_err)?
+                .map_err(map_core_err)
+            }));
+
+            let outcome = match ingest_step {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(err)) => {
+                    summary.failed += 1;
+                    let readable = crate::sync_service::format_ipc_error_readable(&err);
+                    let msg = format!(
+                        "[ingest] warning: skipping session harness={harness_name} session={conv_id} (ingest failed: {readable})"
+                    );
+                    eprintln!("{msg}");
+                    crate::sync_service::append_sync_log(&self.paths.v2_sync_log_path, &msg);
+                    continue;
+                }
+                Err(panic_payload) => {
+                    summary.failed += 1;
+                    let panic_msg =
+                        crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                    let msg = format!(
+                        "[ingest] warning: skipping session harness={harness_name} session={conv_id} (ingest panicked: {panic_msg})"
+                    );
+                    eprintln!("{msg}");
+                    crate::sync_service::append_sync_log(&self.paths.v2_sync_log_path, &msg);
+                    // Defensive recovery: if a panic unwound while holding either V2Database's
+                    // write (`conn`) or read (`read_conn`) mutex, clear `db_slot` and reopen a
+                    // fresh handle so subsequent sessions and cloud sync stay healthy.
+                    let db_healthy = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = db.with_raw_connection(|_| Ok(()));
+                        let _ = db.count_sessions(None);
+                    }))
+                    .is_ok();
+                    if !db_healthy {
+                        *self.db_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        if let Ok((fresh_db, _, _)) = self.open_store() {
+                            db = fresh_db;
+                        }
+                    }
+                    continue;
+                }
             };
 
             if outcome.created_new_session {
@@ -1340,6 +1465,7 @@ impl V2Engine {
                 "created": batch.created,
                 "updated": batch.updated,
                 "unchanged": batch.unchanged,
+                "failed": batch.failed,
                 "totalTurnsAdded": batch.total_turns_added,
                 "totalArtifactsWritten": batch.total_artifacts_written,
                 "artifactsSkipped": batch.artifacts_skipped,

@@ -8816,3 +8816,897 @@ async fn get_status_fast_sql_counts_projects_and_pending_outbox() {
     assert_eq!(status_clean.pending_files_count, 0);
     assert!(status_clean.is_clean);
 }
+
+// ---------------------------------------------------------------------------
+// 38. Sync Resilience — Panic-Proof run_loop, RAII Phase Reset, Per-Session
+//     Ingest Isolation, Remote Sync Continuation, & Cold-Pull Catch-Up
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sync_service_cycle_panic_keeps_run_loop_alive_resets_phase_and_records_last_error() {
+    use crate::remotes::is_remote_sync_in_flight;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-panic-test");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-panic-resilience"), Some("Panic Test Mac"))
+        .await
+        .expect("init_huma");
+
+    upsert_remote(
+        &paths,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert local remote");
+
+    let svc = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+    let state_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let events_cb = Arc::clone(&state_events);
+    svc.set_state_change_callback(Arc::new(move |rep| {
+        if let Some(st) = rep.state {
+            events_cb.lock().unwrap().push(st);
+        }
+    }));
+
+    svc.start(Some(3600.0), Some(300.0), Some("origin".to_string()), Some(false))
+        .await
+        .expect("start SyncService");
+
+    // 1. Inject a one-shot panic inside execute_sync_cycle after phase transitions to "snapshotting"
+    let panic_calls = Arc::new(AtomicUsize::new(0));
+    let panic_calls_cb = Arc::clone(&panic_calls);
+    svc.set_cycle_fault_hook(Some(Arc::new(move || {
+        if panic_calls_cb.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+            panic!("simulated disagg panic inside cycle");
+        }
+    })));
+
+    let first_res = svc.sync_now(Some("origin".to_string()), Some(true)).await;
+    let first_err = first_res.expect_err("panicking sync cycle must surface Err");
+    assert!(
+        first_err.message.contains("simulated disagg panic inside cycle"),
+        "error message should preserve panic reason: {}",
+        first_err.message
+    );
+
+    let after_panic = svc.status().await.state.expect("status after panic");
+    assert_ne!(after_panic["phase"], "snapshotting");
+    assert_ne!(after_panic["phase"], "uploading");
+    assert_eq!(after_panic["phase"], "error");
+    assert!(
+        after_panic["lastError"]
+            .as_str()
+            .is_some_and(|e| e.contains("simulated disagg panic inside cycle")),
+        "lastError must record panic details, got: {:?}",
+        after_panic["lastError"]
+    );
+    assert!(after_panic["activeRemote"].is_null());
+    assert!(after_panic["uploadProgress"].is_null());
+    assert!(
+        !is_remote_sync_in_flight(&paths, "origin"),
+        "single-flight remote guard MUST release on unwind"
+    );
+
+    let logs = svc.read_logs_sync(100);
+    assert!(
+        logs.lines.iter().any(|l| {
+            l.contains("[sync] cycle panicked")
+                && l.contains("simulated disagg panic inside cycle")
+        }),
+        "sync.log must record [sync] cycle panicked, got: {:?}",
+        logs.lines
+    );
+
+    // 2. run_loop MUST remain alive and process a subsequent sync_now in "daemon" mode cleanly!
+    let second_res = svc
+        .sync_now(Some("origin".to_string()), Some(true))
+        .await
+        .expect("second sync_now after panic must succeed");
+    assert_eq!(
+        second_res.mode, "daemon",
+        "run_loop must still be alive (daemon mode, not direct fallback)"
+    );
+    assert!(second_res.completed);
+    let after_recovery = svc.status().await.state.expect("status after recovery");
+    assert_eq!(after_recovery["phase"], "watching");
+    assert!(after_recovery["lastError"].is_null());
+
+    // 3. Direct SyncPhaseResetGuard unwind test for manual sync path (git_sync)
+    let _gen = svc.begin_manual_remote_sync("origin", "uploading").await;
+    assert_eq!(svc.status().await.state.unwrap()["phase"], "uploading");
+    let guard = svc.phase_reset_guard(Some("origin".to_string()));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = guard;
+        panic!("simulated manual git_sync panic");
+    }));
+    assert!(caught.is_err());
+    let after_guard_drop = svc.status().await.state.expect("status after guard drop");
+    assert_ne!(after_guard_drop["phase"], "uploading");
+    assert_ne!(after_guard_drop["phase"], "snapshotting");
+    assert_eq!(after_guard_drop["phase"], "error");
+    assert!(after_guard_drop["activeRemote"].is_null());
+    assert!(after_guard_drop["uploadProgress"].is_null());
+
+    // 4. reload_config_from_disk MUST heal stale phase AND respawn a finished run_loop task!
+    svc.force_stale_phase_for_test("snapshotting", Some("origin".to_string()))
+        .await;
+    svc.abort_run_loop_for_test().await;
+    svc.reload_config_from_disk().await;
+
+    let after_reload = svc.status().await.state.expect("status after reload");
+    assert_eq!(
+        after_reload["phase"], "idle",
+        "stale snapshotting phase with no sync in flight must reset to idle"
+    );
+    assert!(after_reload["activeRemote"].is_null());
+
+    let third_res = svc
+        .sync_now(Some("origin".to_string()), Some(true))
+        .await
+        .expect("sync_now after respawn must succeed");
+    assert_eq!(
+        third_res.mode, "daemon",
+        "reload_config_from_disk MUST respawn dead run_loop so daemon mode resumes"
+    );
+
+    svc.stop(false).await.expect("stop SyncService");
+}
+
+#[tokio::test]
+async fn sync_service_proceeds_to_remote_sync_when_ingest_fails_or_panics() {
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_a = tmp.path().join("home-a");
+    let home_b = tmp.path().join("home-b");
+    let remote_dir = tmp.path().join("shared-remote");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths_a = HumaPaths::from_home(home_a.join(".huma"));
+    let engine_a = Arc::new(V2Engine::with_adapter_env(
+        paths_a.clone(),
+        AdapterEnv::with_home(&home_a),
+    ));
+    engine_a
+        .init_huma(None, Some("dev-ingest-a"), Some("Device A"))
+        .await
+        .unwrap();
+    upsert_remote(
+        &paths_a,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let paths_b = HumaPaths::from_home(home_b.join(".huma"));
+    let engine_b = Arc::new(V2Engine::with_adapter_env(
+        paths_b.clone(),
+        AdapterEnv::with_home(&home_b),
+    ));
+    engine_b
+        .init_huma(None, Some("dev-ingest-b"), Some("Device B"))
+        .await
+        .unwrap();
+    upsert_remote(
+        &paths_b,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-deadbeef12345678").unwrap(),
+        name: "ingest-fallback-proj".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("deadbeef12345678deadbeef12345678deadbeef".to_string()),
+        git_remote_url: Some("github.com/huma-test/ingest-fallback".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+
+    // Device A ingests session A1 and pushes to shared remote
+    let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
+    let sess_a1 = ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-ingest-a".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-remote-a1".to_string()),
+            title: "Remote Session A1".to_string(),
+            project_identity_override: Some(proj.clone()),
+            created_at: "2026-12-05T01:00:00Z".to_string(),
+            updated_at: "2026-12-05T01:00:10Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Remote A1 content".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-05T01:00:05Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db_a,
+        cas_a.as_ref(),
+        &clock_a,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .unwrap();
+    push_remote(&paths_a, &engine_a, Some("origin"))
+        .await
+        .expect("Device A push A1");
+
+    // Device B already has a queued local session B1 in outbox
+    let (db_b, cas_b, clock_b) = engine_b.open_store().unwrap();
+    let _sess_b1 = ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-ingest-b".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-local-b1".to_string()),
+            title: "Local Queued Session B1".to_string(),
+            project_identity_override: Some(proj.clone()),
+            created_at: "2026-12-05T01:01:00Z".to_string(),
+            updated_at: "2026-12-05T01:01:10Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Queued local B1 content".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-05T01:01:05Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db_b,
+        cas_b.as_ref(),
+        &clock_b,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .unwrap();
+    assert!(db_b.count_pending_outbox("origin").unwrap().0 > 0);
+
+    // Fault hook on Device B's ingest_sessions: 1st call returns Err, 2nd call panics!
+    let fault_step = Arc::new(AtomicUsize::new(0));
+    let fault_step_cb = Arc::clone(&fault_step);
+    engine_b.set_ingest_batch_fault_hook(Some(Arc::new(move || {
+        match fault_step_cb.fetch_add(1, AtomicOrdering::SeqCst) {
+            0 => Err("simulated local ingest failure".to_string()),
+            _ => panic!("simulated local ingest panic"),
+        }
+    })));
+
+    let svc_b = Arc::new(SyncService::new(paths_b.clone(), Arc::clone(&engine_b)));
+    svc_b
+        .start(Some(3600.0), Some(300.0), Some("origin".to_string()), Some(false))
+        .await
+        .expect("start svc_b");
+
+    // 1st sync_now: ingest returns Err -> MUST STILL pull A1 and push queued B1!
+    let res1 = svc_b
+        .sync_now(Some("origin".to_string()), Some(true))
+        .await
+        .expect("remote sync must succeed despite local ingest Err");
+    assert!(res1.completed);
+    assert!(
+        db_b.get_session(sess_a1.session_id).unwrap().is_some(),
+        "Device B MUST pull remote session A1 even when local ingest returned Err"
+    );
+    assert_eq!(
+        db_b.count_pending_outbox("origin").unwrap().0,
+        0,
+        "Device B MUST push already-queued outbox events even when local ingest returned Err"
+    );
+
+    // Device A pushes A2; 2nd sync_now: ingest panics -> MUST STILL pull A2!
+    let sess_a2 = ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-ingest-a".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-remote-a2".to_string()),
+            title: "Remote Session A2".to_string(),
+            project_identity_override: Some(proj),
+            created_at: "2026-12-05T01:02:00Z".to_string(),
+            updated_at: "2026-12-05T01:02:10Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Remote A2 content".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-05T01:02:05Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db_a,
+        cas_a.as_ref(),
+        &clock_a,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .unwrap();
+    push_remote(&paths_a, &engine_a, Some("origin"))
+        .await
+        .expect("Device A push A2");
+
+    let res2 = svc_b
+        .sync_now(Some("origin".to_string()), Some(true))
+        .await
+        .expect("remote sync must succeed despite local ingest panic");
+    assert!(res2.completed);
+    assert!(
+        db_b.get_session(sess_a2.session_id).unwrap().is_some(),
+        "Device B MUST pull remote session A2 even when local ingest panicked"
+    );
+
+    let logs = svc_b.read_logs_sync(100);
+    assert!(logs
+        .lines
+        .iter()
+        .any(|l| l.contains("[sync] ingest warning (continuing remote sync)")));
+    assert!(logs
+        .lines
+        .iter()
+        .any(|l| l.contains("[sync] ingest panicked (continuing remote sync)")));
+
+    svc_b.stop(false).await.expect("stop svc_b");
+}
+
+#[tokio::test]
+async fn ingest_sessions_isolates_per_session_panic_and_error_and_ingests_remaining() {
+    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
+    use huma_adapters::tier1::claude_code::encode_claude_project_path;
+    use huma_core::ids::HarnessId;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let proj_dir = home.join("workspace").join("isolation-repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let env = AdapterEnv::with_home(&home).with_macos(true);
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), env.clone());
+    engine
+        .init_huma(None, Some("dev-iso"), Some("Isolation Mac"))
+        .await
+        .expect("init_huma");
+
+    let encoded_proj = encode_claude_project_path(&env, &proj_dir);
+    let claude_proj_dir = home.join(".claude").join("projects").join(&encoded_proj);
+
+    let write_live_claude = |conv_id: &str, title: &str, text: &str, ts: &str| {
+        let jsonl = claude_proj_dir.join(format!("{conv_id}.jsonl"));
+        write_jsonl_records(
+            &jsonl,
+            &[
+                json!({
+                    "type": "summary",
+                    "summary": title,
+                    "sessionId": conv_id,
+                    "cwd": proj_dir.to_string_lossy(),
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": format!("{conv_id}-u1"),
+                    "parentUuid": null,
+                    "sessionId": conv_id,
+                    "cwd": proj_dir.to_string_lossy(),
+                    "timestamp": ts,
+                    "message": { "role": "user", "content": text },
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": format!("{conv_id}-a1"),
+                    "parentUuid": format!("{conv_id}-u1"),
+                    "sessionId": conv_id,
+                    "cwd": proj_dir.to_string_lossy(),
+                    "timestamp": ts,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": "Done." }],
+                    },
+                }),
+            ],
+        )
+        .expect("write claude jsonl");
+    };
+
+    let conv_good_1 = "11111111-aaaa-4aaa-8aaa-111111111111";
+    let conv_panic = "22222222-bbbb-4bbb-8bbb-222222222222";
+    let conv_err = "33333333-cccc-4ccc-8ccc-333333333333";
+    let conv_good_2 = "44444444-dddd-4ddd-8ddd-444444444444";
+
+    write_live_claude(conv_good_1, "Valid Session 1", "Prompt 1", "2026-12-05T04:01:00.000Z");
+    write_live_claude(conv_panic, "Panicking Session", "Prompt panic", "2026-12-05T04:02:00.000Z");
+    write_live_claude(conv_err, "Erroring Session", "Prompt error", "2026-12-05T04:03:00.000Z");
+    write_live_claude(conv_good_2, "Valid Session 2", "Prompt 2", "2026-12-05T04:04:00.000Z");
+
+    engine.set_ingest_session_hook(Some(Arc::new(move |_harness, conv_id| {
+        if conv_id == conv_panic {
+            panic!("simulated utf8 char boundary panic");
+        }
+        if conv_id == conv_err {
+            return Err("simulated sqlite commit error".to_string());
+        }
+        Ok(())
+    })));
+
+    let summary = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest_sessions MUST isolate bad sessions and return Ok");
+
+    assert_eq!(summary.created, 2, "both valid sessions must be ingested");
+    assert_eq!(summary.failed, 2, "both bad sessions must be counted as failed");
+
+    let (db, _, _) = engine.open_store().expect("open_store");
+    assert!(
+        db.find_binding(HarnessId::ClaudeCode, conv_good_1)
+            .unwrap()
+            .is_some(),
+        "conv_good_1 must be committed in SQLite"
+    );
+    assert!(
+        db.find_binding(HarnessId::ClaudeCode, conv_good_2)
+            .unwrap()
+            .is_some(),
+        "conv_good_2 must be committed in SQLite even after prior panic/error"
+    );
+    assert!(
+        db.find_binding(HarnessId::ClaudeCode, conv_panic)
+            .unwrap()
+            .is_none(),
+        "panicking session must be skipped cleanly"
+    );
+    assert!(
+        db.find_binding(HarnessId::ClaudeCode, conv_err)
+            .unwrap()
+            .is_none(),
+        "erroring session must be skipped cleanly"
+    );
+
+    let logs = crate::sync_service::read_sync_logs_sync(&paths, 100);
+    assert!(
+        logs.lines.iter().any(|l| {
+            l.contains("harness=claude-code")
+                && l.contains(conv_panic)
+                && l.contains("simulated utf8 char boundary panic")
+        }),
+        "sync.log must log harness, session ID, and panic message: {:?}",
+        logs.lines
+    );
+    assert!(
+        logs.lines.iter().any(|l| {
+            l.contains("harness=claude-code")
+                && l.contains(conv_err)
+                && l.contains("simulated sqlite commit error")
+        }),
+        "sync.log must log harness, session ID, and error message: {:?}",
+        logs.lines
+    );
+}
+
+#[tokio::test]
+async fn ingest_sessions_recovers_from_poisoned_write_db_mutex() {
+    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
+    use huma_adapters::tier1::claude_code::encode_claude_project_path;
+    use huma_core::ids::HarnessId;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let proj_dir = home.join("workspace").join("poison-recovery-repo");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    let env = AdapterEnv::with_home(&home).with_macos(true);
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(paths.clone(), env.clone()));
+    engine
+        .init_huma(None, Some("dev-poison"), Some("Poison Recovery Mac"))
+        .await
+        .expect("init_huma");
+
+    let encoded_proj = encode_claude_project_path(&env, &proj_dir);
+    let claude_proj_dir = home.join(".claude").join("projects").join(&encoded_proj);
+
+    let write_live_claude = |conv_id: &str, title: &str, ts: &str| {
+        let jsonl = claude_proj_dir.join(format!("{conv_id}.jsonl"));
+        write_jsonl_records(
+            &jsonl,
+            &[
+                json!({
+                    "type": "summary",
+                    "summary": title,
+                    "sessionId": conv_id,
+                    "cwd": proj_dir.to_string_lossy(),
+                }),
+                json!({
+                    "type": "user",
+                    "uuid": format!("{conv_id}-u1"),
+                    "parentUuid": null,
+                    "sessionId": conv_id,
+                    "cwd": proj_dir.to_string_lossy(),
+                    "timestamp": ts,
+                    "message": { "role": "user", "content": title },
+                }),
+                json!({
+                    "type": "assistant",
+                    "uuid": format!("{conv_id}-a1"),
+                    "parentUuid": format!("{conv_id}-u1"),
+                    "sessionId": conv_id,
+                    "cwd": proj_dir.to_string_lossy(),
+                    "timestamp": ts,
+                    "message": {
+                        "role": "assistant",
+                        "content": [{ "type": "text", "text": "Ack." }],
+                    },
+                }),
+            ],
+        )
+        .expect("write claude jsonl");
+    };
+
+    // Newer timestamp is visited FIRST by `list_live_sessions` (sorted newest-first)
+    let conv_poison = "55555555-eeee-4eee-8eee-555555555555";
+    let conv_after = "66666666-ffff-4fff-8fff-666666666666";
+    write_live_claude(conv_poison, "Poisoning Write Mutex Session", "2026-12-05T04:10:00.000Z");
+    write_live_claude(conv_after, "Session After Poison Recovery", "2026-12-05T04:05:00.000Z");
+
+    let engine_hook = Arc::clone(&engine);
+    engine.set_ingest_session_hook(Some(Arc::new(move |_harness, conv_id| {
+        if conv_id == conv_poison {
+            let (db, _, _) = engine_hook.open_store().expect("open_store in hook");
+            // Panic while holding V2Database::conn (write mutex), leaving read_conn unpoisoned!
+            let _ = db.with_raw_connection(|_| -> huma_core::CoreResult<()> {
+                panic!("simulated panic holding write db mutex");
+            });
+        }
+        Ok(())
+    })));
+
+    let summary = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest_sessions MUST recover from poisoned write DB mutex");
+
+    assert_eq!(summary.failed, 1, "poisoning session must be skipped");
+    assert_eq!(
+        summary.created, 1,
+        "subsequent session MUST be ingested after write-mutex db_slot recovery"
+    );
+
+    let (fresh_db, _, _) = engine.open_store().expect("open fresh store");
+    fresh_db
+        .with_raw_connection(|_| Ok(()))
+        .expect("reopened write connection must be healthy");
+    assert_eq!(fresh_db.count_sessions(None).expect("count_sessions"), 1);
+    assert!(
+        fresh_db
+            .find_binding(HarnessId::ClaudeCode, conv_after)
+            .unwrap()
+            .is_some(),
+        "conv_after must be committed in SQLite after write-mutex recovery"
+    );
+}
+
+#[tokio::test]
+async fn sync_service_cold_pull_catchup_on_autosync_enable_and_remote_bind_with_empty_cursors() {
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let remote_dir = tmp.path().join("shared-cold-pull-remote");
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    // Seed remote from Device A
+    let home_a = tmp.path().join("home-a");
+    fs::create_dir_all(&home_a).unwrap();
+    let paths_a = HumaPaths::from_home(home_a.join(".huma"));
+    let engine_a = Arc::new(V2Engine::with_adapter_env(
+        paths_a.clone(),
+        AdapterEnv::with_home(&home_a),
+    ));
+    engine_a
+        .init_huma(None, Some("dev-cold-a"), Some("Seed Mac A"))
+        .await
+        .unwrap();
+    upsert_remote(
+        &paths_a,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
+    let remote_session = ingest_exported_session(
+        &IngestRequest {
+            device_id: "dev-cold-a".to_string(),
+            harness: HarnessId::ClaudeCode,
+            conversation_id: Some("conv-cold-pull-seed".to_string()),
+            title: "Other Machine Remote Session".to_string(),
+            project_identity_override: Some(ProjectIdentity {
+                project_id: ProjectId::new("git-c01d000012345678").unwrap(),
+                name: "cold-pull-proj".to_string(),
+                kind: ProjectKind::Git,
+                root_path: None,
+                git_root_commit: Some("c01d000012345678c01d000012345678c01d0000".to_string()),
+                git_remote_url: Some("github.com/huma-test/cold-pull-proj".to_string()),
+                raw_git_remote_url: None,
+                code_commit_sha: None,
+                code_branch: None,
+            }),
+            created_at: "2026-12-05T03:00:00Z".to_string(),
+            updated_at: "2026-12-05T03:00:10Z".to_string(),
+            turns: vec![IngestTurn {
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                content: "Cold pull session payload".to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-05T03:00:05Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db_a,
+        cas_a.as_ref(),
+        &clock_a,
+        &DefaultDlpScanner::new(),
+        &DlpPolicy::enterprise_default(),
+    )
+    .unwrap();
+    push_remote(&paths_a, &engine_a, Some("origin"))
+        .await
+        .expect("Device A push seed");
+
+    // Case 1: Device B has 0 local outbox events, empty sync_cursors, starts with autoSync=false,
+    // then enables autoSync=true via config update + reload_config_from_disk -> MUST cold-pull
+    // immediately without waiting for the 3600s poll interval!
+    let home_b = tmp.path().join("home-b");
+    fs::create_dir_all(&home_b).unwrap();
+    let paths_b = HumaPaths::from_home(home_b.join(".huma"));
+    let engine_b = Arc::new(V2Engine::with_adapter_env(
+        paths_b.clone(),
+        AdapterEnv::with_home(&home_b),
+    ));
+    engine_b
+        .init_huma(None, Some("dev-cold-b"), Some("Fresh Mac B"))
+        .await
+        .unwrap();
+    upsert_remote(
+        &paths_b,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    update_config(
+        &paths_b,
+        &ConfigPatch {
+            auto_sync: Some(false),
+            interval_seconds: Some(3600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (db_b, _, _) = engine_b.open_store().unwrap();
+    assert_eq!(db_b.count_pending_outbox("origin").unwrap(), (0, 0));
+    assert!(db_b.list_sync_cursors("origin").unwrap().is_empty());
+
+    let svc_b = Arc::new(
+        SyncService::new(paths_b.clone(), Arc::clone(&engine_b))
+            .with_startup_catchup_delay(Duration::from_millis(80)),
+    );
+    svc_b
+        .start(Some(3600.0), Some(300.0), Some("origin".to_string()), Some(false))
+        .await
+        .expect("start svc_b with auto_push=false");
+
+    // Verify no pull occurs while autoSync is disabled
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(db_b.get_session(remote_session.session_id).unwrap().is_none());
+
+    // Now enable autoSync=true and reload config -> fast cold-pull catch-up MUST run!
+    update_config(
+        &paths_b,
+        &ConfigPatch {
+            auto_sync: Some(true),
+            interval_seconds: Some(3600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    svc_b.reload_config_from_disk().await;
+
+    let deadline_b = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline_b {
+        if db_b.get_session(remote_session.session_id).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        db_b.get_session(remote_session.session_id).unwrap().is_some(),
+        "enabling autoSync with empty sync_cursors and 0 outbox events MUST trigger immediate cold pull"
+    );
+    assert!(
+        !db_b.list_sync_cursors("origin").unwrap().is_empty(),
+        "sync_cursors must be populated after cold pull"
+    );
+    let logs_b = svc_b.read_logs_sync(100);
+    assert!(
+        logs_b
+            .lines
+            .iter()
+            .any(|l| l.contains("[service] reloaded config") && l.contains("auto_push=true")),
+        "sync.log must log auto_push=true on reload: {:?}",
+        logs_b.lines
+    );
+    svc_b.stop(false).await.expect("stop svc_b");
+
+    // Case 2: Device C starts local-only with autoSync=true and 0 local outbox events, then binds
+    // a new remote + reload_config_from_disk -> MUST immediately cold-pull!
+    let home_c = tmp.path().join("home-c");
+    fs::create_dir_all(&home_c).unwrap();
+    let paths_c = HumaPaths::from_home(home_c.join(".huma"));
+    let engine_c = Arc::new(V2Engine::with_adapter_env(
+        paths_c.clone(),
+        AdapterEnv::with_home(&home_c),
+    ));
+    engine_c
+        .init_huma(None, Some("dev-cold-c"), Some("Fresh Mac C"))
+        .await
+        .unwrap();
+    update_config(
+        &paths_c,
+        &ConfigPatch {
+            auto_sync: Some(true),
+            interval_seconds: Some(3600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let svc_c = Arc::new(
+        SyncService::new(paths_c.clone(), Arc::clone(&engine_c))
+            .with_startup_catchup_delay(Duration::from_millis(80)),
+    );
+    svc_c
+        .start(Some(3600.0), Some(300.0), None, Some(true))
+        .await
+        .expect("start svc_c local-only");
+
+    upsert_remote(
+        &paths_c,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    svc_c.reload_config_from_disk().await;
+
+    let (db_c, _, _) = engine_c.open_store().unwrap();
+    let deadline_c = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline_c {
+        if db_c.get_session(remote_session.session_id).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        db_c.get_session(remote_session.session_id).unwrap().is_some(),
+        "binding a new default remote with empty sync_cursors MUST trigger immediate cold pull"
+    );
+    let logs_c = svc_c.read_logs_sync(100);
+    assert!(
+        logs_c
+            .lines
+            .iter()
+            .any(|l| l.contains("[service] started in-process") && l.contains("auto_push=true")),
+        "sync.log must log auto_push=true at startup: {:?}",
+        logs_c.lines
+    );
+    svc_c.stop(false).await.expect("stop svc_c");
+}

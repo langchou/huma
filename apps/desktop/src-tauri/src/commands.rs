@@ -32,6 +32,7 @@ use crate::types::{
 };
 use crate::uninstall;
 use crate::AppState;
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,6 +51,58 @@ fn emit_git_op(app: &AppHandle, op: &str, running: bool, message: Option<String>
             message,
         },
     );
+}
+
+/// RAII guard guaranteeing `git:operation-status(op, false, None)` is always emitted and
+/// any paired [`SyncPhaseResetGuard`] clears `"snapshotting"` / `"uploading"` state even if
+/// an awaited command future panics, returns early, or is cancelled.
+struct ManualSyncOpGuard {
+    app: AppHandle,
+    op: &'static str,
+    phase_guard: Option<crate::sync_service::SyncPhaseResetGuard>,
+    active: bool,
+}
+
+impl ManualSyncOpGuard {
+    fn start(
+        app: AppHandle,
+        op: &'static str,
+        phase_guard: Option<crate::sync_service::SyncPhaseResetGuard>,
+    ) -> Self {
+        emit_git_op(&app, op, true, None);
+        Self {
+            app,
+            op,
+            phase_guard,
+            active: true,
+        }
+    }
+
+    fn disarm_phase_guard(&mut self) {
+        if let Some(pg) = self.phase_guard.as_mut() {
+            pg.disarm();
+        }
+    }
+
+    fn finish(mut self) {
+        if self.active {
+            self.active = false;
+            emit_git_op(&self.app, self.op, false, None);
+            refresh_tray_menu(&self.app);
+        }
+    }
+}
+
+impl Drop for ManualSyncOpGuard {
+    fn drop(&mut self) {
+        // Drop phase_guard first so SyncService state is reset before refreshing UI/tray.
+        let _ = self.phase_guard.take();
+        if self.active {
+            self.active = false;
+            emit_git_op(&self.app, self.op, false, None);
+            refresh_tray_menu(&self.app);
+        }
+    }
 }
 
 fn emit_quota_invalidated(app: &AppHandle, remote_name: Option<&str>) {
@@ -302,12 +355,25 @@ pub async fn daemon_sync_now(
     remote_name: Option<String>,
     auto_push: Option<bool>,
 ) -> IpcResult<DaemonSyncNowResponse> {
-    emit_git_op(&app, "sync", true, None);
-    let res = state.sync_service.sync_now(remote_name, auto_push).await;
-    emit_git_op(&app, "sync", false, None);
+    let op_guard = ManualSyncOpGuard::start(app.clone(), "sync", None);
+    let res = match std::panic::AssertUnwindSafe(state.sync_service.sync_now(remote_name, auto_push))
+        .catch_unwind()
+        .await
+    {
+        Ok(res) => res,
+        Err(panic_payload) => {
+            let panic_msg = crate::sync_service::format_panic_payload(panic_payload.as_ref());
+            let msg = format!("[sync] daemon_sync_now panicked: {panic_msg}");
+            eprintln!("{msg}");
+            crate::sync_service::append_sync_log(&state.paths.v2_sync_log_path, &msg);
+            Err(IpcError::internal(format!(
+                "Daemon sync_now panicked: {panic_msg}"
+            )))
+        }
+    };
     let report = state.sync_service.status().await;
     let _ = app.emit("daemon:state-changed", &report);
-    refresh_tray_menu(&app);
+    op_guard.finish();
     res
 }
 
@@ -663,7 +729,15 @@ pub async fn git_sync(
         return Ok(remotes::already_in_progress_sync_json(&resolved_name));
     };
 
-    emit_git_op(&app, "sync", true, None);
+    let mut op_guard = ManualSyncOpGuard::start(
+        app.clone(),
+        "sync",
+        Some(
+            state
+                .sync_service
+                .phase_reset_guard(Some(resolved_name.clone())),
+        ),
+    );
     let do_commit_first = commit_first.unwrap_or(true);
     let _initial_gen = state
         .sync_service
@@ -679,17 +753,34 @@ pub async fn git_sync(
 
     let mut local_snapshot: Option<Value> = None;
     if do_commit_first {
-        if let Ok(snap) = state
-            .engine
-            .snapshot_now(IngestSessionsParams {
-                all: true,
-                include_native_mirror: true,
-                force: false,
-                ..Default::default()
-            })
-            .await
+        match std::panic::AssertUnwindSafe(state.engine.snapshot_now(IngestSessionsParams {
+            all: true,
+            include_native_mirror: true,
+            force: false,
+            ..Default::default()
+        }))
+        .catch_unwind()
+        .await
         {
-            local_snapshot = Some(snap);
+            Ok(Ok(snap)) => {
+                local_snapshot = Some(snap);
+            }
+            Ok(Err(err)) => {
+                let readable = crate::sync_service::format_ipc_error_readable(&err);
+                let msg = format!(
+                    "[sync] manual remote={resolved_name} local snapshot warning (continuing remote sync): {readable}"
+                );
+                eprintln!("{msg}");
+                crate::sync_service::append_sync_log(&state.paths.v2_sync_log_path, &msg);
+            }
+            Err(panic_payload) => {
+                let panic_msg = crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                let msg = format!(
+                    "[sync] manual remote={resolved_name} local snapshot panicked (continuing remote sync): {panic_msg}"
+                );
+                eprintln!("{msg}");
+                crate::sync_service::append_sync_log(&state.paths.v2_sync_log_path, &msg);
+            }
         }
     }
 
@@ -701,13 +792,28 @@ pub async fn git_sync(
         .sync_service
         .make_upload_progress_callback(resolved_name.clone(), upload_gen);
 
-    let sync_res = remotes::sync_remote_bidirectional_with_held_guard(
-        &state.paths,
-        &state.engine,
-        Some(&resolved_name),
-        Some(progress_cb),
+    let sync_res = match std::panic::AssertUnwindSafe(
+        remotes::sync_remote_bidirectional_with_held_guard(
+            &state.paths,
+            &state.engine,
+            Some(&resolved_name),
+            Some(progress_cb),
+        ),
     )
-    .await;
+    .catch_unwind()
+    .await
+    {
+        Ok(res) => res,
+        Err(panic_payload) => {
+            let panic_msg = crate::sync_service::format_panic_payload(panic_payload.as_ref());
+            let msg = format!("[sync] manual remote={resolved_name} panicked: {panic_msg}");
+            eprintln!("{msg}");
+            crate::sync_service::append_sync_log(&state.paths.v2_sync_log_path, &msg);
+            Err(IpcError::internal(format!(
+                "Manual remote sync panicked: {panic_msg}"
+            )))
+        }
+    };
 
     match &sync_res {
         Ok((_name, rep)) => {
@@ -715,6 +821,7 @@ pub async fn git_sync(
                 .sync_service
                 .finish_manual_remote_sync(&resolved_name, Ok(rep))
                 .await;
+            op_guard.disarm_phase_guard();
             if rep.push.events_pushed > 0 || rep.push.wire_bytes_uploaded > 0 {
                 emit_quota_invalidated(&app, Some(&resolved_name));
             }
@@ -724,11 +831,11 @@ pub async fn git_sync(
                 .sync_service
                 .finish_manual_remote_sync(&resolved_name, Err(err))
                 .await;
+            op_guard.disarm_phase_guard();
         }
     }
 
-    emit_git_op(&app, "sync", false, None);
-    refresh_tray_menu(&app);
+    op_guard.finish();
 
     sync_res.map(|(_name, rep)| {
         let mut val = remotes::bidirectional_report_to_json(&resolved_name, &rep);

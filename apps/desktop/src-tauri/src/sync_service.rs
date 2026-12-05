@@ -12,7 +12,7 @@ use crate::config::{
     load_desktop_prefs, now_iso_string, read_json_object, read_resource_profile,
     save_desktop_prefs,
 };
-use crate::engine::{IngestSessionsParams, V2Engine};
+use crate::engine::{IngestBatchSummary, IngestSessionsParams, V2Engine};
 use crate::error::{strip_ansi_escapes, IpcError, IpcResult};
 use crate::paths::{user_home_dir, HumaPaths};
 use crate::permissions::is_protected_or_symlink_to_protected;
@@ -23,11 +23,13 @@ use crate::types::{
     DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse,
     DaemonSyncNowResponse, UploadProgressReport,
 };
+use futures_util::FutureExt;
 use huma_core::model::SnapshotKind;
 use huma_storage::mode_a::{BidirectionalSyncReport, PushProgress, PushProgressCallback};
 use huma_storage::mode_b::{ModeBServerCatalog, ModeBSseEvent};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
+use std::any::Any;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -47,6 +49,116 @@ const STARTUP_CATCHUP_DELAY: Duration = Duration::from_secs(5);
 const AUTO_MAINT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_MAINT_MIN_WAL_SEGMENTS: usize = 16;
 const AUTO_MAINT_GC_GRACE_DAYS: u32 = 7;
+
+/// Extracts a readable diagnostic message from a caught panic payload.
+pub(crate) fn format_panic_payload(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn resting_phase(st: &InnerState, has_error: bool) -> String {
+    if has_error {
+        "error".to_string()
+    } else if st.paused {
+        "paused".to_string()
+    } else if st.running {
+        "watching".to_string()
+    } else {
+        "idle".to_string()
+    }
+}
+
+struct AbortHandleOnDrop(Option<tokio::task::AbortHandle>);
+
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// RAII guard guaranteeing `SyncService` never stays wedged in `"snapshotting"` / `"uploading"`
+/// with stale `active_remote` / `upload_progress` on early return, cancellation, or panic.
+pub struct SyncPhaseResetGuard {
+    svc: Arc<SyncService>,
+    remote_name: Option<String>,
+    armed: bool,
+}
+
+impl SyncPhaseResetGuard {
+    /// Disarms the guard after the caller has cleanly updated final sync state.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn apply_reset(
+        st: &mut InnerState,
+        remote_name: &Option<String>,
+        panicking: bool,
+        paths: &HumaPaths,
+    ) -> DaemonStatusReport {
+        if panicking && st.last_error.is_none() {
+            st.last_error = Some("Sync operation aborted unexpectedly".to_string());
+        }
+        if remote_name.is_none() || st.active_remote == *remote_name {
+            st.active_remote = None;
+            st.upload_progress = None;
+        } else if let Some(rname) = remote_name.as_deref() {
+            if st
+                .upload_progress
+                .as_ref()
+                .is_some_and(|p| p.remote_name == rname)
+            {
+                st.upload_progress = None;
+            }
+        }
+        if st.active_remote.is_none()
+            && (st.phase == "snapshotting" || st.phase == "uploading" || panicking)
+        {
+            st.phase = if st.last_error.is_some() || panicking {
+                "error".to_string()
+            } else if st.paused {
+                "paused".to_string()
+            } else {
+                "idle".to_string()
+            };
+        }
+        st.to_status_report(paths)
+    }
+}
+
+impl Drop for SyncPhaseResetGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        self.svc.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
+        let panicking = std::thread::panicking();
+
+        if let Ok(mut st) = self.svc.state.try_write() {
+            let report =
+                Self::apply_reset(&mut st, &self.remote_name, panicking, &self.svc.paths);
+            drop(st);
+            self.svc.notify_state_changed(report);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let svc = Arc::clone(&self.svc);
+            let remote_name = self.remote_name.clone();
+            handle.spawn(async move {
+                let mut st = svc.state.write().await;
+                let report = Self::apply_reset(&mut st, &remote_name, panicking, &svc.paths);
+                drop(st);
+                svc.notify_state_changed(report);
+            });
+        }
+    }
+}
 
 /// Formats an [`IpcError`] into a clean, ANSI-free, non-duplicated single-line message suitable
 /// for `DaemonState.lastError` and `sync.log`.
@@ -297,6 +409,8 @@ pub struct SyncService {
     progress_gen: Arc<AtomicU64>,
     last_auto_maint: Mutex<HashMap<String, Instant>>,
     startup_catchup_delay: Duration,
+    #[cfg(test)]
+    cycle_fault_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SyncService {
@@ -311,6 +425,8 @@ impl SyncService {
             progress_gen: Arc::new(AtomicU64::new(0)),
             last_auto_maint: Mutex::new(HashMap::new()),
             startup_catchup_delay: STARTUP_CATCHUP_DELAY,
+            #[cfg(test)]
+            cycle_fault_hook: Mutex::new(None),
         }
     }
 
@@ -318,6 +434,80 @@ impl SyncService {
     pub fn with_startup_catchup_delay(mut self, delay: Duration) -> Self {
         self.startup_catchup_delay = delay;
         self
+    }
+
+    #[cfg(test)]
+    pub fn set_cycle_fault_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .cycle_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub async fn abort_run_loop_for_test(&self) {
+        let mut guard = self.handle.lock().await;
+        if let Some(h) = guard.as_mut() {
+            h.task.abort();
+            let _ = (&mut h.task).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn force_stale_phase_for_test(&self, phase: &str, active_remote: Option<String>) {
+        let mut st = self.state.write().await;
+        st.phase = phase.to_string();
+        st.active_remote = active_remote;
+    }
+
+    /// Creates an RAII [`SyncPhaseResetGuard`] that automatically resets `"snapshotting"` /
+    /// `"uploading"` state if dropped before being disarmed (e.g., on panic, cancel, or early return).
+    pub fn phase_reset_guard(
+        self: &Arc<Self>,
+        remote_name: Option<String>,
+    ) -> SyncPhaseResetGuard {
+        SyncPhaseResetGuard {
+            svc: Arc::clone(self),
+            remote_name,
+            armed: true,
+        }
+    }
+
+    /// Returns `true` when `remote_name` has zero rows in `sync_cursors` (a newly-bound remote
+    /// that has never pulled on this device yet).
+    fn has_empty_sync_cursors(&self, remote_name: &str) -> bool {
+        let Ok((db, _, _)) = self.engine.open_store() else {
+            return false;
+        };
+        db.list_sync_cursors(remote_name)
+            .map(|cursors| cursors.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Determines whether startup or config-reload should schedule a fast catch-up sync
+    /// (pending local outbox events OR an unpulled remote with empty `sync_cursors`).
+    fn compute_catchup_reason(
+        &self,
+        paused: bool,
+        opts: &SyncServiceOptions,
+        pending_events: u64,
+        pending_sessions: u64,
+    ) -> Option<String> {
+        if paused || !opts.auto_push {
+            return None;
+        }
+        let rname = opts.remote_name.as_deref()?;
+        if pending_events > 0 {
+            return Some(format!(
+                "pending outbox ({pending_events} events, {pending_sessions} sessions) for remote={rname}"
+            ));
+        }
+        if self.has_empty_sync_cursors(rname) {
+            return Some(format!(
+                "no sync cursors recorded yet for remote={rname} (cold pull)"
+            ));
+        }
+        None
     }
 
     /// Fallible lightweight SQLite query returning `(tracked_sessions, pending_events, pending_sessions)`
@@ -553,7 +743,14 @@ impl SyncService {
                     let mut st = self.state.write().await;
                     st.options = opts.clone();
                     st.paused = false;
-                    st.phase = "watching".to_string();
+                    let in_flight = st
+                        .active_remote
+                        .as_deref()
+                        .or(opts.remote_name.as_deref())
+                        .is_some_and(|r| is_remote_sync_in_flight(&self.paths, r));
+                    if !in_flight {
+                        st.phase = "watching".to_string();
+                    }
                     st.tracked_sessions_count = tracked_count;
                     st.pending_upload_commits = pending_events;
                     st.pending_upload_sessions = pending_sessions;
@@ -591,10 +788,11 @@ impl SyncService {
         append_sync_log(
             &self.paths.v2_sync_log_path,
             &format!(
-                "[service] started in-process v2 sync service (profile={}, interval={}s, idle={}s, remote={}, pending_events={}, pending_sessions={})",
+                "[service] started in-process v2 sync service (profile={}, interval={}s, idle={}s, auto_push={}, remote={}, pending_events={}, pending_sessions={})",
                 opts.resource_profile,
                 opts.interval_seconds,
                 opts.idle_seconds,
+                opts.auto_push,
                 opts.remote_name.as_deref().unwrap_or("local-only"),
                 pending_events,
                 pending_sessions
@@ -733,11 +931,63 @@ impl SyncService {
         self.state.read().await.sse_active
     }
 
+    async fn respawn_run_loop_locked(
+        self: &Arc<Self>,
+        handle_guard: &mut Option<RunningHandle>,
+        opts: SyncServiceOptions,
+    ) {
+        if !self.paths.is_initialized() {
+            *handle_guard = None;
+            return;
+        }
+        let (tracked_count, pending_events, pending_sessions) =
+            self.query_pending_counts(opts.remote_name.as_deref());
+        {
+            let mut st = self.state.write().await;
+            st.running = true;
+            if st.phase == "snapshotting" || st.phase == "uploading" {
+                st.phase = "idle".to_string();
+                st.active_remote = None;
+                st.upload_progress = None;
+            } else if !st.paused && st.phase != "idle" {
+                st.phase = "watching".to_string();
+            }
+            st.options = opts.clone();
+            st.tracked_sessions_count = tracked_count;
+            st.pending_upload_commits = pending_events;
+            st.pending_upload_sessions = pending_sessions;
+            st.pending_upload = pending_events > 0;
+        }
+        append_sync_log(
+            &self.paths.v2_sync_log_path,
+            &format!(
+                "[service] respawned in-process v2 sync service (profile={}, interval={}s, idle={}s, auto_push={}, remote={}, pending_events={}, pending_sessions={})",
+                opts.resource_profile,
+                opts.interval_seconds,
+                opts.idle_seconds,
+                opts.auto_push,
+                opts.remote_name.as_deref().unwrap_or("local-only"),
+                pending_events,
+                pending_sessions
+            ),
+        );
+        let (tx, rx) = mpsc::channel::<ControlMsg>(64);
+        let svc = Arc::clone(self);
+        let tx_for_watcher = tx.clone();
+        let task = tokio::spawn(async move {
+            svc.run_loop(rx, tx_for_watcher, opts).await;
+        });
+        *handle_guard = Some(RunningHandle { tx, task });
+    }
+
     /// Reloads runtime options (`resourceProfile`, `idleSeconds`, `intervalSeconds`, `autoSync`, `defaultRemote`).
-    pub async fn reload_config_from_disk(&self) {
+    /// Self-heals stale `"snapshotting"` / `"uploading"` phases when no remote sync is in flight,
+    /// and respawns `run_loop` automatically if its stored task handle has unexpectedly finished.
+    pub async fn reload_config_from_disk(self: &Arc<Self>) {
         let opts = SyncServiceOptions::from_config(&self.paths);
         let (tracked_count, pending_events, pending_sessions) =
             self.query_pending_counts(opts.remote_name.as_deref());
+        let mut stale_phase_healed = false;
         {
             let mut st = self.state.write().await;
             st.options = opts.clone();
@@ -745,11 +995,53 @@ impl SyncService {
             st.pending_upload_commits = pending_events;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_events > 0;
+
+            let in_flight = st
+                .active_remote
+                .as_deref()
+                .or(opts.remote_name.as_deref())
+                .is_some_and(|r| is_remote_sync_in_flight(&self.paths, r));
+            if !in_flight && (st.phase == "snapshotting" || st.phase == "uploading") {
+                self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
+                st.phase = "idle".to_string();
+                st.active_remote = None;
+                st.upload_progress = None;
+                stale_phase_healed = true;
+            }
         }
-        let guard = self.handle.lock().await;
-        if let Some(h) = guard.as_ref() {
-            let _ = h.tx.send(ControlMsg::ReloadConfig(opts)).await;
+        if stale_phase_healed {
+            append_sync_log(
+                &self.paths.v2_sync_log_path,
+                "[service] cleared stale in-progress phase during config reload (no sync in flight)",
+            );
         }
+
+        let mut guard = self.handle.lock().await;
+        match guard.as_ref() {
+            Some(h) if !h.task.is_finished() => {
+                if h.tx
+                    .send(ControlMsg::ReloadConfig(opts.clone()))
+                    .await
+                    .is_err()
+                {
+                    append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        "[service] sync loop channel closed during config reload; respawning run_loop",
+                    );
+                    self.respawn_run_loop_locked(&mut guard, opts).await;
+                }
+            }
+            Some(_) => {
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    "[service] detected dead sync loop task during config reload; respawning run_loop",
+                );
+                self.respawn_run_loop_locked(&mut guard, opts).await;
+            }
+            None => {}
+        }
+        drop(guard);
+
         let report = self.status().await;
         self.notify_state_changed(report);
     }
@@ -1151,7 +1443,7 @@ impl SyncService {
         }
 
         // Direct in-process sync when background service is stopped
-        self.execute_sync_cycle(validated_remote, auto_push, "direct", true)
+        self.execute_sync_cycle_isolated(validated_remote, auto_push, "direct", true)
             .await
     }
 
@@ -1184,20 +1476,24 @@ impl SyncService {
         debounce_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty_since: Option<Instant> = None;
 
-        // One-shot startup catch-up push timer when pending outbox backlog exists at startup
+        // One-shot startup catch-up sync timer when pending outbox backlog exists OR the bound
+        // remote has never been pulled yet (empty sync_cursors -> fast cold pull).
         let mut startup_catchup_deadline: Option<Instant> = {
-            let st = self.state.read().await;
-            if !st.paused
-                && opts.auto_push
-                && opts.remote_name.is_some()
-                && st.pending_upload_commits > 0
+            let (paused, pending_events, pending_sessions) = {
+                let st = self.state.read().await;
+                (
+                    st.paused,
+                    st.pending_upload_commits,
+                    st.pending_upload_sessions,
+                )
+            };
+            if let Some(reason) =
+                self.compute_catchup_reason(paused, &opts, pending_events, pending_sessions)
             {
                 append_sync_log(
                     &self.paths.v2_sync_log_path,
                     &format!(
-                        "[service] detected {} pending events ({} sessions) at startup; scheduling {}s catch-up push",
-                        st.pending_upload_commits,
-                        st.pending_upload_sessions,
+                        "[service] scheduling {}s startup catch-up sync ({reason})",
                         self.startup_catchup_delay.as_secs()
                     ),
                 );
@@ -1212,23 +1508,55 @@ impl SyncService {
                 Some(msg) = rx.recv() => {
                     match msg {
                         ControlMsg::ReloadConfig(new_opts) => {
+                            let prev_auto_push = opts.auto_push;
+                            let prev_remote = opts.remote_name.clone();
                             opts = new_opts;
                             poll_interval = tokio::time::interval(opts.effective_interval());
                             poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             poll_interval.tick().await;
                             sse_pull_deadline = None;
                             sse_pending_remote = None;
-                            if !opts.auto_push || opts.remote_name.is_none() {
+
+                            let (paused, pending_events, pending_sessions) = {
+                                let st = self.state.read().await;
+                                (
+                                    st.paused,
+                                    st.pending_upload_commits,
+                                    st.pending_upload_sessions,
+                                )
+                            };
+                            if let Some(reason) = self.compute_catchup_reason(
+                                paused,
+                                &opts,
+                                pending_events,
+                                pending_sessions,
+                            ) {
+                                let config_activated = opts.auto_push != prev_auto_push
+                                    || opts.remote_name != prev_remote;
+                                if startup_catchup_deadline.is_none() || config_activated {
+                                    append_sync_log(
+                                        &self.paths.v2_sync_log_path,
+                                        &format!(
+                                            "[service] scheduling {}s reload catch-up sync ({reason})",
+                                            self.startup_catchup_delay.as_secs()
+                                        ),
+                                    );
+                                    startup_catchup_deadline =
+                                        Some(Instant::now() + self.startup_catchup_delay);
+                                }
+                            } else {
                                 startup_catchup_deadline = None;
                             }
+
                             self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener).await;
                             append_sync_log(
                                 &self.paths.v2_sync_log_path,
                                 &format!(
-                                    "[service] reloaded config (profile={}, interval={}s, idle={}s, remote={})",
+                                    "[service] reloaded config (profile={}, interval={}s, idle={}s, auto_push={}, remote={})",
                                     opts.resource_profile,
                                     opts.interval_seconds,
                                     opts.idle_seconds,
+                                    opts.auto_push,
                                     opts.remote_name.as_deref().unwrap_or("local-only")
                                 ),
                             );
@@ -1262,7 +1590,7 @@ impl SyncService {
                             sse_pull_deadline = None;
                             sse_pending_remote = None;
                             startup_catchup_deadline = None;
-                            let res = self.execute_sync_cycle(remote_name, auto_push, "daemon", true).await;
+                            let res = self.execute_sync_cycle_isolated(remote_name, auto_push, "daemon", true).await;
                             let _ = reply.send(res);
                         }
                         ControlMsg::Stop(ack) => {
@@ -1288,9 +1616,9 @@ impl SyncService {
                         dirty_since = None;
                         append_sync_log(
                             &self.paths.v2_sync_log_path,
-                            "[service] triggering startup catch-up push for pending outbox backlog",
+                            "[service] triggering catch-up sync (pending outbox or cold remote pull)",
                         );
-                        let _ = self.execute_sync_cycle(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
+                        let _ = self.execute_sync_cycle_isolated(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
                     }
                 }
                 _ = async {
@@ -1304,7 +1632,7 @@ impl SyncService {
                     let paused = self.state.read().await.paused;
                     if !paused && opts.auto_push {
                         if let Some(rname) = target_remote {
-                            self.execute_sse_pull(&rname).await;
+                            self.execute_sse_pull_isolated(&rname).await;
                         }
                     }
                 }
@@ -1321,7 +1649,7 @@ impl SyncService {
                         if effective_idle >= threshold {
                             dirty_since = None;
                             startup_catchup_deadline = None;
-                            let _ = self.execute_sync_cycle(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
+                            let _ = self.execute_sync_cycle_isolated(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
                         }
                     }
                 }
@@ -1332,7 +1660,7 @@ impl SyncService {
                     }
                     dirty_since = None;
                     startup_catchup_deadline = None;
-                    let _ = self.execute_sync_cycle(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
+                    let _ = self.execute_sync_cycle_isolated(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
                 }
             }
         }
@@ -1434,10 +1762,40 @@ impl SyncService {
         }
     }
 
-    async fn execute_sse_pull(&self, remote_name: &str) {
+    async fn execute_sse_pull_isolated(self: &Arc<Self>, remote_name: &str) {
+        let svc = Arc::clone(self);
+        let rname = remote_name.to_string();
+        let handle = tokio::spawn(async move {
+            svc.execute_sse_pull(&rname).await;
+        });
+        let mut abort_guard = AbortHandleOnDrop(Some(handle.abort_handle()));
+        let join_res = handle.await;
+        abort_guard.0 = None;
+        if let Err(join_err) = join_res {
+            let detail = if join_err.is_panic() {
+                format_panic_payload(join_err.into_panic().as_ref())
+            } else {
+                join_err.to_string()
+            };
+            let msg = format!("[sse] remote={remote_name} pull task panicked: {detail}");
+            eprintln!("{msg}");
+            append_sync_log(&self.paths.v2_sync_log_path, &msg);
+            self.record_cycle_panic(
+                &format!("SSE pull panicked: {detail}"),
+                "sse",
+                false,
+                Some(remote_name),
+            )
+            .await;
+        }
+    }
+
+    async fn execute_sse_pull(self: &Arc<Self>, remote_name: &str) {
+        let mut phase_guard = self.phase_reset_guard(Some(remote_name.to_string()));
         {
             let mut st = self.state.write().await;
             st.phase = "uploading".to_string();
+            st.active_remote = Some(remote_name.to_string());
             st.last_error = None;
         }
         self.notify_state_changed(self.status().await);
@@ -1502,17 +1860,16 @@ impl SyncService {
             st.pending_upload = pending_count > 0;
             st.last_sync = Some(summary_json);
             st.last_error = sync_error.clone();
-            st.phase = if sync_error.is_some() {
-                "error".to_string()
-            } else if st.paused {
-                "paused".to_string()
-            } else if st.running {
-                "watching".to_string()
-            } else {
-                "idle".to_string()
-            };
+            if st.active_remote.as_deref() == Some(remote_name) {
+                st.active_remote = None;
+                st.upload_progress = None;
+            }
+            if st.active_remote.is_none() {
+                st.phase = resting_phase(&st, sync_error.is_some());
+            }
             st.to_status_report(&self.paths)
         };
+        phase_guard.disarm();
 
         self.notify_state_changed(report);
     }
@@ -1561,6 +1918,98 @@ impl SyncService {
             Some(watcher)
         } else {
             None
+        }
+    }
+
+    async fn record_cycle_panic(
+        &self,
+        err_msg: &str,
+        trigger: &str,
+        manual_trigger: bool,
+        remote_name: Option<&str>,
+    ) {
+        self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
+        let now = now_iso_string();
+        let summary_json = json!({
+            "at": now,
+            "timestamp": now,
+            "ok": false,
+            "trigger": if manual_trigger { "manual" } else { trigger },
+            "ingestedCreated": 0,
+            "ingestedUpdated": 0,
+            "turnsAdded": 0,
+            "artifactsWritten": 0,
+            "committed": false,
+            "commitSha": Value::Null,
+            "remoteName": remote_name,
+            "pushed": false,
+            "pulled": false,
+            "diverged": false,
+            "error": err_msg,
+        });
+        let report = {
+            let mut st = self.state.write().await;
+            st.last_tick_at = Some(now);
+            st.last_sync = Some(summary_json);
+            st.last_error = Some(err_msg.to_string());
+            st.active_remote = None;
+            st.upload_progress = None;
+            st.phase = "error".to_string();
+            st.to_status_report(&self.paths)
+        };
+        self.notify_state_changed(report);
+    }
+
+    /// Runs `execute_sync_cycle` inside a dedicated `tokio::spawn` task so any unexpected panic
+    /// is isolated, logged to `sync.log`, reflected in `last_error` + reset out of
+    /// `"snapshotting"`/`"uploading"`, and NEVER kills `SyncService::run_loop`.
+    async fn execute_sync_cycle_isolated(
+        self: &Arc<Self>,
+        remote_override: Option<String>,
+        auto_push_override: Option<bool>,
+        mode: &str,
+        manual_trigger: bool,
+    ) -> IpcResult<DaemonSyncNowResponse> {
+        let svc = Arc::clone(self);
+        let mode_owned = mode.to_string();
+        let remote_for_log = remote_override.clone();
+        let handle = tokio::spawn(async move {
+            svc.execute_sync_cycle(
+                remote_override,
+                auto_push_override,
+                &mode_owned,
+                manual_trigger,
+            )
+            .await
+        });
+        let mut abort_guard = AbortHandleOnDrop(Some(handle.abort_handle()));
+        let join_res = handle.await;
+        abort_guard.0 = None;
+
+        match join_res {
+            Ok(res) => res,
+            Err(join_err) => {
+                let err_msg = if join_err.is_panic() {
+                    let panic_msg = format_panic_payload(join_err.into_panic().as_ref());
+                    let log_line = format!("[sync] cycle panicked ({mode}): {panic_msg}");
+                    eprintln!("{log_line}");
+                    append_sync_log(&self.paths.v2_sync_log_path, &log_line);
+                    format!("Sync cycle panicked: {panic_msg}")
+                } else {
+                    let log_line = format!("[sync] cycle cancelled ({mode}): {join_err}");
+                    eprintln!("{log_line}");
+                    append_sync_log(&self.paths.v2_sync_log_path, &log_line);
+                    format!("Sync cycle cancelled: {join_err}")
+                };
+                self.record_cycle_panic(
+                    &err_msg,
+                    if manual_trigger { "manual" } else { "auto" },
+                    manual_trigger,
+                    remote_for_log.as_deref(),
+                )
+                .await;
+                Err(IpcError::internal(err_msg))
+            }
         }
     }
 
@@ -1629,6 +2078,9 @@ impl SyncService {
             None
         };
 
+        let mut phase_guard =
+            self.phase_reset_guard(if should_push { resolved_remote.clone() } else { None });
+
         {
             let mut st = self.state.write().await;
             st.phase = "snapshotting".to_string();
@@ -1644,10 +2096,21 @@ impl SyncService {
         }
         self.notify_state_changed(self.status().await);
 
-        // 1. In-process live session ingestion
-        let ingest_res = self
-            .engine
-            .ingest_sessions(IngestSessionsParams {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .cycle_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            hook();
+        }
+
+        // 1. In-process live session ingestion (error- and panic-isolated so local ingest failures
+        //    NEVER block cloud pull/push of already-queued events or other machines' sessions!).
+        let (batch, ingest_error): (IngestBatchSummary, Option<(String, IpcError)>) =
+            match std::panic::AssertUnwindSafe(self.engine.ingest_sessions(IngestSessionsParams {
                 all: true,
                 include_native_mirror: manual_trigger,
                 snapshot_kind: Some(if manual_trigger {
@@ -1657,28 +2120,32 @@ impl SyncService {
                 }),
                 force: false,
                 ..Default::default()
-            })
-            .await;
-
-        let batch = match ingest_res {
-            Ok(b) => b,
-            Err(err) => {
-                let err_msg = format_ipc_error_readable(&err);
-                {
-                    let mut st = self.state.write().await;
-                    st.phase = "error".to_string();
-                    st.last_error = Some(err_msg.clone());
-                    st.upload_progress = None;
-                    st.active_remote = None;
+            }))
+            .catch_unwind()
+            .await
+            {
+                Ok(Ok(b)) => (b, None),
+                Ok(Err(err)) => {
+                    let err_msg = format_ipc_error_readable(&err);
+                    let log_line =
+                        format!("[sync] ingest warning (continuing remote sync): {err_msg}");
+                    eprintln!("{log_line}");
+                    append_sync_log(&self.paths.v2_sync_log_path, &log_line);
+                    (IngestBatchSummary::default(), Some((err_msg, err)))
                 }
-                append_sync_log(
-                    &self.paths.v2_sync_log_path,
-                    &format!("[sync] ingest error: {err_msg}"),
-                );
-                self.notify_state_changed(self.status().await);
-                return Err(err);
-            }
-        };
+                Err(panic_payload) => {
+                    let panic_msg = format_panic_payload(panic_payload.as_ref());
+                    let log_line =
+                        format!("[sync] ingest panicked (continuing remote sync): {panic_msg}");
+                    eprintln!("{log_line}");
+                    append_sync_log(&self.paths.v2_sync_log_path, &log_line);
+                    let formatted = format!("Ingest panicked: {panic_msg}");
+                    (
+                        IngestBatchSummary::default(),
+                        Some((formatted.clone(), IpcError::internal(formatted))),
+                    )
+                }
+            };
 
         let committed = batch.created > 0 || batch.updated > 0 || batch.total_turns_added > 0;
 
@@ -1699,9 +2166,11 @@ impl SyncService {
         let mut pulled = false;
         let mut sync_error: Option<String> = None;
         let mut sync_ipc_error: Option<IpcError> = None;
+        let mut did_remote_sync = false;
 
         if should_push {
             if let Some(ref rname) = resolved_remote {
+                did_remote_sync = true;
                 let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
                 {
                     let mut st = self.state.write().await;
@@ -1755,6 +2224,14 @@ impl SyncService {
             }
         }
 
+        // If no remote sync was attempted (local-only mode) and ingest failed, surface that error.
+        if !did_remote_sync {
+            if let Some((err_msg, ipc_err)) = ingest_error {
+                sync_error = Some(err_msg);
+                sync_ipc_error = Some(ipc_err);
+            }
+        }
+
         let now = now_iso_string();
         let (tracked_count, pending_count, pending_sessions) =
             self.query_pending_counts(resolved_remote.as_deref());
@@ -1804,25 +2281,19 @@ impl SyncService {
                 st.active_remote = None;
             }
             if st.active_remote.is_none() {
-                st.phase = if sync_error.is_some() {
-                    "error".to_string()
-                } else if st.paused {
-                    "paused".to_string()
-                } else if st.running {
-                    "watching".to_string()
-                } else {
-                    "idle".to_string()
-                };
+                st.phase = resting_phase(&st, sync_error.is_some());
             }
             st.to_status_report(&self.paths)
         };
+        phase_guard.disarm();
 
         append_sync_log(
             &self.paths.v2_sync_log_path,
             &format!(
-                "[sync] cycle complete ({mode}): created={}, updated={}, turns={}, remote={}, pending_events={}, pending_sessions={}",
+                "[sync] cycle complete ({mode}): created={}, updated={}, failed={}, turns={}, remote={}, pending_events={}, pending_sessions={}",
                 batch.created,
                 batch.updated,
+                batch.failed,
                 batch.total_turns_added,
                 resolved_remote.as_deref().unwrap_or("none"),
                 pending_count,
