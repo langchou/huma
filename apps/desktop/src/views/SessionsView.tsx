@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
@@ -131,9 +131,65 @@ function formatSessionProjectLabel(projectName: string): string {
 type DetailTab = "merges" | "overview" | "restore";
 type RestoreMode = "native" | "handoff" | "cross";
 
-const SESSION_ROW_ESTIMATED_HEIGHT = 100;
-const SESSION_LIST_OVERSCAN = 8;
+export const SESSION_ROW_GAP = 4;
+const SESSION_LIST_OVERSCAN = 16;
 const SESSION_LIST_INITIAL_FALLBACK_COUNT = 40;
+
+export interface SessionRowGeometry {
+  rowHeight: number;
+  rowPitch: number;
+  gap: number;
+}
+
+export function hasRowExtraBadges(
+  row: Pick<
+    UnifiedSessionRow,
+    | "isCrossDevice"
+    | "primaryRemoteDevice"
+    | "headCount"
+    | "dlpRedactionsCount"
+    | "hasUnhydratedMirror"
+  >,
+): boolean {
+  return (
+    (row.isCrossDevice && Boolean(row.primaryRemoteDevice)) ||
+    row.headCount > 1 ||
+    row.dlpRedactionsCount > 0 ||
+    row.hasUnhydratedMirror
+  );
+}
+
+export function computeSessionRowGeometry(params: {
+  hasAnyBadgeRow: boolean;
+  hasSearchQuery: boolean;
+}): SessionRowGeometry {
+  const { hasAnyBadgeRow, hasSearchQuery } = params;
+  const rowHeight =
+    hasAnyBadgeRow && hasSearchQuery
+      ? 140
+      : hasAnyBadgeRow || hasSearchQuery
+        ? 118
+        : 96;
+  return {
+    rowHeight,
+    rowPitch: rowHeight + SESSION_ROW_GAP,
+    gap: SESSION_ROW_GAP,
+  };
+}
+
+function lookupFtsSnippet(
+  row: Pick<UnifiedSessionRow, "key" | "sessionId" | "projectFingerprint" | "slug">,
+  ftsSnippetByKey: Map<string, string>,
+): string | null {
+  if (ftsSnippetByKey.size === 0) return null;
+  if (row.sessionId) {
+    const byId = ftsSnippetByKey.get(`id:${row.sessionId}`);
+    if (byId) return byId;
+  }
+  const bySlug = ftsSnippetByKey.get(`key:${row.projectFingerprint}/${row.slug}`);
+  if (bySlug) return bySlug;
+  return ftsSnippetByKey.get(`key:${row.key}`) ?? null;
+}
 
 function parseTimestampMs(raw: string | null | undefined): number {
   if (!raw) return 0;
@@ -167,6 +223,7 @@ const SessionListRow = React.memo(function SessionListRow({
   const vis = getHarnessMeta(row.harness);
   const projectLabel = formatSessionProjectLabel(row.projectName);
   const projectTip = shortenHomePath(row.projectName);
+  const showBadges = hasRowExtraBadges(row);
   const handleClick = useCallback(() => {
     onSelect(row.key);
   }, [onSelect, row.key]);
@@ -175,106 +232,358 @@ const SessionListRow = React.memo(function SessionListRow({
     <button
       type="button"
       className={`session-row ${selected ? "selected" : ""}`}
-      style={{ flexShrink: 0 }}
       onClick={handleClick}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          gap: 8,
-        }}
-      >
+      <div className="session-row-head">
         <div
           className="truncate"
-          style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
+          style={{ minWidth: 0, fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
         >
           {row.title}
         </div>
         <span
           className="tabular"
-          style={{ fontSize: 11.5, color: "var(--muted)", flexShrink: 0 }}
+          style={{ fontSize: 11.5, color: "var(--muted)", flexShrink: 0, whiteSpace: "nowrap" }}
         >
           {formatRelativeTime(row.updatedAt, locale)}
         </span>
       </div>
 
-      <div
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 6,
-          fontSize: 11.5,
-        }}
-      >
-        <span className="tag-chip">
+      <div className="session-row-meta">
+        <span className="tag-chip" style={{ flexShrink: 0 }}>
           <AgentIcon harness={row.harness} variant="bare" size={13} />
           <span>{vis.displayName}</span>
         </span>
         <span
           className="mono truncate"
           title={projectTip !== projectLabel ? projectTip : undefined}
-          style={{ color: "var(--muted)", maxWidth: 150 }}
+          style={{ color: "var(--muted)", minWidth: 0, flex: "0 1 auto" }}
         >
           {projectLabel}
         </span>
-        <span className="tabular" style={{ color: "var(--muted)" }}>
+        <span
+          className="tabular"
+          style={{ color: "var(--muted)", flexShrink: 0, whiteSpace: "nowrap" }}
+        >
           · {row.turnsCount} {sessionsTr.turnsUnit}
         </span>
-        {row.isCrossDevice && row.primaryRemoteDevice && (
-          <span
-            className="pill pill-remote-device"
-            title={sessionsTr.remoteDevicesTooltip(row.remoteDeviceIds.join(", "))}
-          >
-            <IconMonitor size={10} />
-            <span className="truncate">
-              {row.isFromRemoteOrigin
-                ? sessionsTr.fromDeviceBadge(formatRemoteDeviceLabel(row))
-                : sessionsTr.crossDeviceBadge(formatRemoteDeviceLabel(row))}
-            </span>
-          </span>
-        )}
-        {row.headCount > 1 && (
-          <span className="pill pill-accent tabular">
-            <IconBranch size={10} />
-            <span>{sessionsTr.headsCountBadge(row.headCount)}</span>
-          </span>
-        )}
-        {row.dlpRedactionsCount > 0 && (
-          <span className="pill pill-amber tabular">
-            <IconShieldCheck size={10} />
-            <span>{sessionsTr.dlpBadge(row.dlpRedactionsCount)}</span>
-          </span>
-        )}
-        {row.hasUnhydratedMirror && (
-          <span className="pill tabular" title={sessionsTr.headOnDemand}>
-            <IconCloudDownload size={10} />
-            <span>{sessionsTr.cloudLazyBadge}</span>
-          </span>
-        )}
       </div>
+
+      {showBadges && (
+        <div className="session-row-badges">
+          {row.isCrossDevice && row.primaryRemoteDevice && (
+            <span
+              className="pill pill-remote-device"
+              title={sessionsTr.remoteDevicesTooltip(row.remoteDeviceIds.join(", "))}
+              style={{ minWidth: 0, maxWidth: 150 }}
+            >
+              <IconMonitor size={10} />
+              <span className="truncate">
+                {row.isFromRemoteOrigin
+                  ? sessionsTr.fromDeviceBadge(formatRemoteDeviceLabel(row))
+                  : sessionsTr.crossDeviceBadge(formatRemoteDeviceLabel(row))}
+              </span>
+            </span>
+          )}
+          {row.headCount > 1 && (
+            <span className="pill pill-accent tabular">
+              <IconBranch size={10} />
+              <span>{sessionsTr.headsCountBadge(row.headCount)}</span>
+            </span>
+          )}
+          {row.dlpRedactionsCount > 0 && (
+            <span className="pill pill-amber tabular">
+              <IconShieldCheck size={10} />
+              <span>{sessionsTr.dlpBadge(row.dlpRedactionsCount)}</span>
+            </span>
+          )}
+          {row.hasUnhydratedMirror && (
+            <span className="pill tabular" title={sessionsTr.headOnDemand}>
+              <IconCloudDownload size={10} />
+              <span>{sessionsTr.cloudLazyBadge}</span>
+            </span>
+          )}
+        </div>
+      )}
 
       {ftsSnippet && <div className="session-fts-snippet truncate">{ftsSnippet}</div>}
 
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-        }}
-      >
+      <div className="session-row-foot">
         <span
           className="mono truncate"
-          style={{ fontSize: 11.5, color: "var(--muted)" }}
+          style={{ minWidth: 0, fontSize: 11.5, color: "var(--muted)" }}
         >
           {row.slug}
         </span>
         {renderSyncStatePill(row.state, sessionsTr)}
       </div>
     </button>
+  );
+});
+
+interface VirtualizedSessionListProps {
+  rows: UnifiedSessionRow[];
+  selectedKey: string | null;
+  filterKey: string;
+  hasAnyBadgeRow: boolean;
+  hasSearchQuery: boolean;
+  ftsSnippetByKey: Map<string, string>;
+  locale: Locale;
+  sessionsTr: TranslationBundle["sessions"];
+  onSelectSessionKey: (key: string | null) => void;
+}
+
+interface SessionWindowRange {
+  startIndex: number;
+  endIndex: number;
+}
+
+const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
+  rows,
+  selectedKey,
+  filterKey,
+  hasAnyBadgeRow,
+  hasSearchQuery,
+  ftsSnippetByKey,
+  locale,
+  sessionsTr,
+  onSelectSessionKey,
+}: VirtualizedSessionListProps) {
+  const { rowHeight, rowPitch } = computeSessionRowGeometry({
+    hasAnyBadgeRow,
+    hasSearchQuery,
+  });
+
+  const listPaneRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const lastUserClickedKeyRef = useRef<string | null>(null);
+  const lastAutoScrolledKeyRef = useRef<string | null>(null);
+  const prevFilterKeyRef = useRef<string | null>(null);
+
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const viewportHeightRef = useRef(0);
+  const rowsLengthRef = useRef(rows.length);
+  const rowPitchRef = useRef(rowPitch);
+  rowsLengthRef.current = rows.length;
+  rowPitchRef.current = rowPitch;
+
+  const [windowRange, setWindowRange] = useState<SessionWindowRange>(() => {
+    const initial = computeVisibleWindow({
+      totalCount: rows.length,
+      scrollTop: 0,
+      viewportHeight: 0,
+      itemHeight: rowPitch,
+      overscan: SESSION_LIST_OVERSCAN,
+      fallbackCount: SESSION_LIST_INITIAL_FALLBACK_COUNT,
+    });
+    return { startIndex: initial.startIndex, endIndex: initial.endIndex };
+  });
+  const windowRangeRef = useRef<SessionWindowRange>(windowRange);
+
+  const syncWindowFromDom = useCallback((scrollTopOverride?: number) => {
+    const el = listPaneRef.current;
+    const currentScrollTop =
+      scrollTopOverride !== undefined ? scrollTopOverride : (el?.scrollTop ?? 0);
+    const next = computeVisibleWindow({
+      totalCount: rowsLengthRef.current,
+      scrollTop: currentScrollTop,
+      viewportHeight: viewportHeightRef.current,
+      itemHeight: rowPitchRef.current,
+      overscan: SESSION_LIST_OVERSCAN,
+      fallbackCount: SESSION_LIST_INITIAL_FALLBACK_COUNT,
+    });
+    const prev = windowRangeRef.current;
+    if (prev.startIndex !== next.startIndex || prev.endIndex !== next.endIndex) {
+      const range = { startIndex: next.startIndex, endIndex: next.endIndex };
+      windowRangeRef.current = range;
+      setWindowRange((curr) =>
+        curr.startIndex === range.startIndex && curr.endIndex === range.endIndex ? curr : range,
+      );
+    }
+  }, []);
+
+  // Track visible list pane height for virtual windowing
+  useLayoutEffect(() => {
+    const el = listPaneRef.current;
+    if (!el) return;
+    const measure = () => {
+      const nextHeight = el.clientHeight;
+      viewportHeightRef.current = nextHeight;
+      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Clean up any pending rAF scroll tick on unmount
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+    };
+  }, []);
+
+  // Reset scrollTop to top whenever search/agent/device/state filters change
+  useLayoutEffect(() => {
+    if (prevFilterKeyRef.current === null) {
+      prevFilterKeyRef.current = filterKey;
+      return;
+    }
+    if (prevFilterKeyRef.current === filterKey) return;
+    prevFilterKeyRef.current = filterKey;
+    if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+    if (listPaneRef.current) {
+      listPaneRef.current.scrollTop = 0;
+    }
+    syncWindowFromDom(0);
+  }, [filterKey, syncWindowFromDom]);
+
+  // Recompute visible window immediately when list length, viewport height, or row pitch changes
+  useLayoutEffect(() => {
+    syncWindowFromDom();
+  }, [rows.length, viewportHeight, rowPitch, syncWindowFromDom]);
+
+  // Snap programmatically selected rows (e.g. jump from Overview/Popover/History) into view synchronously
+  useLayoutEffect(() => {
+    if (!selectedKey || viewportHeight <= 0) return;
+    if (lastUserClickedKeyRef.current === selectedKey) {
+      lastUserClickedKeyRef.current = null;
+      return;
+    }
+    if (lastAutoScrolledKeyRef.current === selectedKey) return;
+    const el = listPaneRef.current;
+    if (!el) return;
+    const idx = rows.findIndex((r) => r.key === selectedKey);
+    if (idx < 0) return;
+    lastAutoScrolledKeyRef.current = selectedKey;
+    const targetTop = computeScrollTopForIndex({
+      index: idx,
+      totalCount: rows.length,
+      scrollTop: el.scrollTop,
+      viewportHeight,
+      itemHeight: rowPitch,
+    });
+    if (targetTop === null) return;
+    if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+    el.scrollTop = targetTop;
+    syncWindowFromDom(el.scrollTop);
+  }, [selectedKey, rows, viewportHeight, rowPitch, syncWindowFromDom]);
+
+  const handleListScroll = useCallback(() => {
+    const el = listPaneRef.current;
+    if (el && rowsLengthRef.current > 0 && viewportHeightRef.current > 0) {
+      const pitch = rowPitchRef.current;
+      const range = windowRangeRef.current;
+      const renderedTop = range.startIndex * pitch;
+      const renderedBottom = range.endIndex * pitch;
+      const viewTop = el.scrollTop;
+      const viewBottom = viewTop + viewportHeightRef.current;
+      const clippedTop = range.startIndex > 0 && viewTop < renderedTop;
+      const clippedBottom = range.endIndex < rowsLengthRef.current && viewBottom > renderedBottom;
+      if (clippedTop || clippedBottom) {
+        if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(scrollRafRef.current);
+          scrollRafRef.current = null;
+        }
+        syncWindowFromDom(viewTop);
+        return;
+      }
+    }
+    if (scrollRafRef.current !== null) return;
+    const flush = () => {
+      scrollRafRef.current = null;
+      syncWindowFromDom();
+    };
+    if (typeof requestAnimationFrame === "function") {
+      scrollRafRef.current = requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }, [syncWindowFromDom]);
+
+  const handleSelectRow = useCallback(
+    (key: string) => {
+      lastUserClickedKeyRef.current = key;
+      lastAutoScrolledKeyRef.current = key;
+      onSelectSessionKey(key);
+    },
+    [onSelectSessionKey],
+  );
+
+  const effectiveRange = useMemo<SessionWindowRange>(() => {
+    if (rows.length === 0) {
+      return { startIndex: 0, endIndex: 0 };
+    }
+    if (
+      windowRange.startIndex >= rows.length ||
+      windowRange.endIndex <= windowRange.startIndex
+    ) {
+      const fallback = computeVisibleWindow({
+        totalCount: rows.length,
+        scrollTop: listPaneRef.current?.scrollTop ?? 0,
+        viewportHeight,
+        itemHeight: rowPitch,
+        overscan: SESSION_LIST_OVERSCAN,
+        fallbackCount: SESSION_LIST_INITIAL_FALLBACK_COUNT,
+      });
+      return { startIndex: fallback.startIndex, endIndex: fallback.endIndex };
+    }
+    return {
+      startIndex: windowRange.startIndex,
+      endIndex: Math.min(rows.length, windowRange.endIndex),
+    };
+  }, [rows.length, windowRange.startIndex, windowRange.endIndex, viewportHeight, rowPitch]);
+
+  const canvasHeight = Math.max(0, rows.length * rowPitch - SESSION_ROW_GAP);
+
+  const visibleItems: React.ReactNode[] = [];
+  for (let i = effectiveRange.startIndex; i < effectiveRange.endIndex; i += 1) {
+    const row = rows[i];
+    const ftsSnippet = hasSearchQuery ? lookupFtsSnippet(row, ftsSnippetByKey) : null;
+    visibleItems.push(
+      <div
+        key={row.key}
+        className="sessions-list-item"
+        style={{
+          height: rowHeight,
+          transform: `translate3d(0, ${i * rowPitch}px, 0)`,
+        }}
+      >
+        <SessionListRow
+          row={row}
+          selected={selectedKey === row.key}
+          locale={locale}
+          ftsSnippet={ftsSnippet}
+          sessionsTr={sessionsTr}
+          onSelect={handleSelectRow}
+        />
+      </div>,
+    );
+  }
+
+  return (
+    <div ref={listPaneRef} className="sessions-list-pane" onScroll={handleListScroll}>
+      {rows.length === 0 ? (
+        <div className="empty-state">
+          <div className="empty-state-title">{sessionsTr.emptyTitle}</div>
+          <div className="empty-state-desc">{sessionsTr.emptyDesc}</div>
+        </div>
+      ) : (
+        <div className="sessions-list-canvas" style={{ height: canvasHeight }}>
+          {visibleItems}
+        </div>
+      )}
+    </div>
   );
 });
 
@@ -300,18 +609,35 @@ export function buildUnifiedSessions(
     }
   }
 
+  const seenKeys = new Set<string>();
+  const allocateUniqueKey = (baseKey: string): string => {
+    if (!seenKeys.has(baseKey)) {
+      seenKeys.add(baseKey);
+      return baseKey;
+    }
+    let suffix = 2;
+    while (seenKeys.has(`${baseKey}#${suffix}`)) {
+      suffix += 1;
+    }
+    const uniqueKey = `${baseKey}#${suffix}`;
+    seenKeys.add(uniqueKey);
+    return uniqueKey;
+  };
+
   const rows: UnifiedSessionRow[] = data.sessions.map((s) => {
-    const key = `${s.projectFingerprint}/${s.meta.slug}`;
+    const slugKey = `${s.projectFingerprint}/${s.meta.slug}`;
+    const sessionId = s.sessionId || s.meta.id;
+    const key = allocateUniqueKey(sessionId ? `session:${sessionId}` : slugKey);
     const convKey = s.meta.sourceConversationId
       ? `${s.meta.sourceHarness}:${s.meta.sourceConversationId}`
       : "";
     const liveState =
-      liveBySlug.get(key) ?? (convKey ? liveByConvId.get(convKey) : undefined) ?? "synced";
+      liveBySlug.get(slugKey) ?? (convKey ? liveByConvId.get(convKey) : undefined) ?? "synced";
     const updatedAt = s.lastTurnAt || s.meta.updatedAt;
     const origin = resolveSessionDeviceOrigin(s, localDeviceSet);
     return {
       key,
-      sessionId: s.sessionId || s.meta.id,
+      sessionId,
       projectFingerprint: s.projectFingerprint,
       projectName: s.projectName || s.projectFingerprint,
       slug: s.meta.slug,
@@ -339,8 +665,11 @@ export function buildUnifiedSessions(
   for (const untracked of data.untrackedLiveSessions) {
     const slug = `${untracked.summary.harness}-${untracked.summary.conversationId.slice(0, 8)}`;
     const updatedAt = untracked.summary.updatedAt;
+    const key = allocateUniqueKey(
+      `live:${untracked.projectFingerprint}/${untracked.summary.conversationId}`,
+    );
     rows.push({
-      key: `live:${untracked.projectFingerprint}/${untracked.summary.conversationId}`,
+      key,
       projectFingerprint: untracked.projectFingerprint,
       projectName: untracked.projectName || untracked.projectFingerprint,
       slug,
@@ -427,14 +756,6 @@ export function SessionsView({
   const [synthesizing, setSynthesizing] = useState(false);
 
   const searchSeqRef = useRef(0);
-  const listPaneRef = useRef<HTMLDivElement | null>(null);
-  const scrollRafRef = useRef<number | null>(null);
-  const lastScrollBucketRef = useRef(0);
-  const lastUserClickedKeyRef = useRef<string | null>(null);
-  const lastAutoScrolledKeyRef = useRef<string | null>(null);
-  const prevFilterKeyRef = useRef<string | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(0);
 
   const allRows = useMemo(
     () => buildUnifiedSessions(sessionsData, localDeviceId, localDeviceName),
@@ -548,9 +869,7 @@ export function SessionsView({
           row.slug.toLowerCase().includes(q) ||
           (row.originDeviceId?.toLowerCase().includes(q) ?? false) ||
           row.remoteDeviceIds.some((dev) => dev.toLowerCase().includes(q));
-        const ftsMatch =
-          (row.sessionId && ftsSnippetByKey.has(`id:${row.sessionId}`)) ||
-          ftsSnippetByKey.has(`key:${row.key}`);
+        const ftsMatch = lookupFtsSnippet(row, ftsSnippetByKey) !== null;
         if (!localMatch && !ftsMatch) {
           return false;
         }
@@ -562,12 +881,14 @@ export function SessionsView({
   const currentRow = useMemo(() => {
     if (filtered.length === 0) return null;
     if (selectedSessionKey) {
-      const exact = filtered.find(
-        (r) =>
-          r.key === selectedSessionKey ||
-          r.slug === selectedSessionKey ||
-          (r.sessionId && r.sessionId === selectedSessionKey),
-      );
+      const exact =
+        filtered.find((r) => r.key === selectedSessionKey) ??
+        filtered.find(
+          (r) =>
+            (r.sessionId && r.sessionId === selectedSessionKey) ||
+            `${r.projectFingerprint}/${r.slug}` === selectedSessionKey ||
+            r.slug === selectedSessionKey,
+        );
       if (exact) return exact;
     }
     return filtered[0];
@@ -579,124 +900,9 @@ export function SessionsView({
     }
   }, [currentRow, selectedSessionKey, onSelectSessionKey]);
 
-  // Track visible list pane height for virtual windowing
-  useEffect(() => {
-    const el = listPaneRef.current;
-    if (!el) return;
-    const measure = () => {
-      const nextHeight = el.clientHeight;
-      setViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  // Clean up any pending rAF scroll tick on unmount
-  useEffect(() => {
-    return () => {
-      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(scrollRafRef.current);
-      }
-    };
-  }, []);
-
-  // Reset scrollTop to top whenever search/agent/device/state filters change
   const filterKey = `${search}\0${selectedAgent}\0${activeDeviceFilter}\0${stateFilter}`;
-  useEffect(() => {
-    if (prevFilterKeyRef.current === null) {
-      prevFilterKeyRef.current = filterKey;
-      return;
-    }
-    if (prevFilterKeyRef.current === filterKey) return;
-    prevFilterKeyRef.current = filterKey;
-    lastScrollBucketRef.current = 0;
-    setScrollTop(0);
-    if (listPaneRef.current) {
-      listPaneRef.current.scrollTop = 0;
-    }
-  }, [filterKey]);
-
-  // Smoothly scroll programmatically selected rows (e.g. jump from Overview/Popover/History) into view
-  useEffect(() => {
-    if (!currentRow || viewportHeight <= 0) return;
-    const key = currentRow.key;
-    if (lastUserClickedKeyRef.current === key) {
-      lastUserClickedKeyRef.current = null;
-      return;
-    }
-    if (lastAutoScrolledKeyRef.current === key) return;
-    const el = listPaneRef.current;
-    if (!el) return;
-    const idx = filtered.findIndex((r) => r.key === key);
-    if (idx < 0) return;
-    lastAutoScrolledKeyRef.current = key;
-    const targetTop = computeScrollTopForIndex({
-      index: idx,
-      totalCount: filtered.length,
-      scrollTop: el.scrollTop,
-      viewportHeight,
-      itemHeight: SESSION_ROW_ESTIMATED_HEIGHT,
-    });
-    if (targetTop === null) return;
-    if (typeof el.scrollTo === "function") {
-      el.scrollTo({ top: targetTop, behavior: "smooth" });
-    } else {
-      el.scrollTop = targetTop;
-    }
-    lastScrollBucketRef.current = Math.floor(targetTop / SESSION_ROW_ESTIMATED_HEIGHT);
-    setScrollTop(targetTop);
-  }, [currentRow, filtered, viewportHeight]);
-
-  const handleListScroll = useCallback(() => {
-    if (scrollRafRef.current !== null) return;
-    const flush = () => {
-      scrollRafRef.current = null;
-      const el = listPaneRef.current;
-      if (!el) return;
-      const nextTop = el.scrollTop;
-      const nextBucket = Math.floor(nextTop / SESSION_ROW_ESTIMATED_HEIGHT);
-      if (nextTop === 0 || nextBucket !== lastScrollBucketRef.current) {
-        lastScrollBucketRef.current = nextBucket;
-        setScrollTop((prev) => (prev === nextTop ? prev : nextTop));
-      }
-    };
-    if (typeof requestAnimationFrame === "function") {
-      scrollRafRef.current = requestAnimationFrame(flush);
-    } else {
-      flush();
-    }
-  }, []);
-
-  const handleSelectRow = useCallback(
-    (key: string) => {
-      lastUserClickedKeyRef.current = key;
-      lastAutoScrolledKeyRef.current = key;
-      onSelectSessionKey(key);
-    },
-    [onSelectSessionKey],
-  );
-
-  const visibleWindow = useMemo(
-    () =>
-      computeVisibleWindow({
-        totalCount: filtered.length,
-        scrollTop,
-        viewportHeight,
-        itemHeight: SESSION_ROW_ESTIMATED_HEIGHT,
-        overscan: SESSION_LIST_OVERSCAN,
-        fallbackCount: SESSION_LIST_INITIAL_FALLBACK_COUNT,
-      }),
-    [filtered.length, scrollTop, viewportHeight],
-  );
-
-  const visibleRows = useMemo(
-    () => filtered.slice(visibleWindow.startIndex, visibleWindow.endIndex),
-    [filtered, visibleWindow.startIndex, visibleWindow.endIndex],
-  );
   const hasSearchQuery = search.trim().length > 0;
+  const hasAnyBadgeRow = useMemo(() => filtered.some(hasRowExtraBadges), [filtered]);
 
   // Reset per-session head selection & DLP disclosure when switching sessions
   useEffect(() => {
@@ -1026,49 +1232,17 @@ export function SessionsView({
 
       {/* Master-Detail Split */}
       <div className="sessions-split">
-        <div ref={listPaneRef} className="sessions-list-pane" onScroll={handleListScroll}>
-          {filtered.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state-title">{tr.sessions.emptyTitle}</div>
-              <div className="empty-state-desc">{tr.sessions.emptyDesc}</div>
-            </div>
-          ) : (
-            <>
-              {visibleWindow.topSpacerHeight > 0 && (
-                <div
-                  className="sessions-list-spacer"
-                  style={{ height: visibleWindow.topSpacerHeight, flexShrink: 0 }}
-                  aria-hidden="true"
-                />
-              )}
-              {visibleRows.map((row) => {
-                const ftsSnippet = hasSearchQuery
-                  ? (row.sessionId && ftsSnippetByKey.get(`id:${row.sessionId}`)) ||
-                    ftsSnippetByKey.get(`key:${row.key}`) ||
-                    null
-                  : null;
-                return (
-                  <SessionListRow
-                    key={row.key}
-                    row={row}
-                    selected={currentRow?.key === row.key}
-                    locale={locale}
-                    ftsSnippet={ftsSnippet}
-                    sessionsTr={tr.sessions}
-                    onSelect={handleSelectRow}
-                  />
-                );
-              })}
-              {visibleWindow.bottomSpacerHeight > 0 && (
-                <div
-                  className="sessions-list-spacer"
-                  style={{ height: visibleWindow.bottomSpacerHeight, flexShrink: 0 }}
-                  aria-hidden="true"
-                />
-              )}
-            </>
-          )}
-        </div>
+        <VirtualizedSessionList
+          rows={filtered}
+          selectedKey={currentRow?.key ?? null}
+          filterKey={filterKey}
+          hasAnyBadgeRow={hasAnyBadgeRow}
+          hasSearchQuery={hasSearchQuery}
+          ftsSnippetByKey={ftsSnippetByKey}
+          locale={locale}
+          sessionsTr={tr.sessions}
+          onSelectSessionKey={onSelectSessionKey}
+        />
 
         {/* Detail Pane */}
         <div className="session-detail-pane">

@@ -2774,17 +2774,33 @@ a:focus-visible {
 .sessions-list-pane {
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
   border-right: 1px solid var(--line-2);
   background: var(--bg);
   padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+}
+
+.sessions-list-canvas {
+  position: relative;
+  width: 100%;
+  overflow-anchor: none;
+}
+
+.sessions-list-item {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  contain: layout style paint;
 }
 
 .session-row {
   width: 100%;
-  padding: 11px 13px;
+  height: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 10px 12px;
   border-radius: 13px;
   border: 1px solid transparent;
   background: transparent;
@@ -2792,8 +2808,86 @@ a:focus-visible {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   transition: background-color 120ms ease-out, border-color 120ms ease-out, box-shadow 120ms ease-out;
+}
+
+.session-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+  line-height: 18px;
+}
+
+.session-row-meta {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.session-row-meta .tag-chip {
+  height: 19px;
+  padding: 0 7px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.session-row-badges {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.session-row-badges .pill {
+  height: 19px;
+  padding: 0 7px;
+  line-height: 1.35;
+  flex-shrink: 0;
+}
+
+.session-row-badges .pill-remote-device {
+  min-width: 0;
+  max-width: 150px;
+  flex: 0 1 auto;
+}
+
+.session-row-badges svg {
+  flex-shrink: 0;
+}
+
+.session-row .session-fts-snippet {
+  height: 19px;
+  line-height: 17px;
+  padding: 0 7px;
+  flex-shrink: 0;
+}
+
+.session-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  margin-top: auto;
+  flex-shrink: 0;
+}
+
+.session-row-foot .pill {
+  height: 20px;
+  line-height: 1.35;
+  flex-shrink: 0;
 }
 
 .session-row:hover {
