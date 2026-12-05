@@ -18,6 +18,7 @@ import type {
   ActivityHeatmapDay,
   ActivityHeatmapReport,
   AppBootstrap,
+  AutoMirrorRunReport,
   AutostartStatus,
   BidirectionalSyncResult,
   BranchInfo,
@@ -174,6 +175,7 @@ type EventName =
   | "huma:navigate"
   | "popover:shown"
   | "harnesses:changed"
+  | "sessions:updated"
   | "quota:invalidated"
   | "sync:pulled";
 
@@ -190,6 +192,7 @@ type EventPayloadMap = {
   "huma:navigate": NavNavigateEvent;
   "popover:shown": unknown;
   "harnesses:changed": unknown;
+  "sessions:updated": unknown;
   "quota:invalidated": QuotaInvalidatedEvent | null | undefined;
   "sync:pulled": SyncPulledEvent;
 };
@@ -443,8 +446,107 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       if (s.config.harnesses[harness]) {
         s.config.harnesses[harness]!.enabled = enabled;
       }
+      if (s.status.detectedHarnesses[harness]) {
+        s.status.detectedHarnesses[harness].enabled = enabled;
+      }
       emitDemoEvent("harnesses:changed", null);
       return clone(s.config) as T;
+    }
+
+    case "set_harness_auto_mirror": {
+      const harness = args.harness as HarnessType;
+      const autoMirror = Boolean(args.autoMirror);
+      const found = s.harnesses.find((h) => h.harness === harness);
+      if (found) {
+        found.autoMirror = autoMirror;
+      }
+      if (s.config.harnesses[harness]) {
+        s.config.harnesses[harness]!.autoMirror = autoMirror;
+      } else if (found) {
+        s.config.harnesses[harness] = {
+          detected: found.detected,
+          enabled: found.enabled,
+          autoMirror,
+          dataDir: found.dataDir,
+        };
+      }
+      if (s.status.detectedHarnesses[harness]) {
+        s.status.detectedHarnesses[harness].autoMirror = autoMirror;
+      }
+      s.config.updatedAt = new Date().toISOString();
+      emitDemoEvent("harnesses:changed", null);
+      return clone(s.config) as T;
+    }
+
+    case "run_auto_mirror_now": {
+      const requestedHarness =
+        typeof args.harness === "string" && args.harness.trim()
+          ? (args.harness.trim() as HarnessType)
+          : null;
+      const targets = requestedHarness
+        ? s.harnesses.filter((h) => h.harness === requestedHarness && h.enabled)
+        : s.harnesses.filter((h) => h.enabled && Boolean(h.autoMirror));
+
+      let mirroredCount = 0;
+      let skippedCount = 0;
+      const byHarness: Record<string, number> = {};
+
+      for (const target of targets) {
+        if (!target.autoMirror) {
+          continue;
+        }
+        const currentMirrored = target.mirroredSessionsCount ?? 0;
+        const requiresNativeBinaryMirror =
+          target.harness === "antigravity" || target.harness === "agy-cli";
+        const supportsCrossAgent =
+          typeof target.supportsCrossAgentMirror === "boolean"
+            ? target.supportsCrossAgentMirror
+            : !requiresNativeBinaryMirror;
+
+        // Handoff-only harnesses (neither cross-agent synthesis nor native binary mirror)
+        // safely skip without writing stray handoffs, matching Rust supports_native_auto_mirror.
+        if (!supportsCrossAgent && !requiresNativeBinaryMirror) {
+          const sameHarnessCount = s.sessionsData.sessions.filter(
+            (sess) => sess.meta.sourceHarness === target.harness,
+          ).length;
+          skippedCount += sameHarnessCount;
+          continue;
+        }
+
+        const eligibleTotal = supportsCrossAgent
+          ? Math.max(
+              2,
+              s.sessionsData.sessions.filter(
+                (sess) => sess.meta.sourceHarness !== target.harness,
+              ).length,
+            )
+          : 2;
+
+        const newlyMirrored = Math.max(0, eligibleTotal - currentMirrored);
+        if (newlyMirrored > 0) {
+          target.mirroredSessionsCount = currentMirrored + newlyMirrored;
+          mirroredCount += newlyMirrored;
+          byHarness[target.harness] = newlyMirrored;
+        } else if (currentMirrored > 0) {
+          skippedCount += currentMirrored;
+        }
+      }
+
+      if (mirroredCount > 0) {
+        const nowIso = new Date().toISOString();
+        s.daemonLogs.push(
+          `${nowIso.slice(0, 19)}Z [auto-mirror] mirrored=${mirroredCount} skipped=${skippedCount} failed=0`,
+        );
+        emitDemoEvent("harnesses:changed", null);
+        emitDemoEvent("sessions:updated", null);
+      }
+
+      return clone({
+        mirroredCount,
+        skippedCount,
+        failedCount: 0,
+        byHarness,
+      } satisfies AutoMirrorRunReport) as T;
     }
 
     case "setup_antigravity_skill": {
@@ -2692,6 +2794,13 @@ export const humaApi = {
   detectHarnesses: () => invokeCommand<DetectHarnessesResult>("detect_harnesses"),
   setHarnessEnabled: (harness: HarnessType, enabled: boolean) =>
     invokeCommand<HumaConfig>("set_harness_enabled", { harness, enabled }),
+  setHarnessAutoMirror: (harness: HarnessType, autoMirror: boolean) =>
+    invokeCommand<HumaConfig>("set_harness_auto_mirror", { harness, autoMirror }),
+  runAutoMirrorNow: (harness?: HarnessType) =>
+    invokeCommand<AutoMirrorRunReport>(
+      "run_auto_mirror_now",
+      harness ? { harness } : {},
+    ),
   setupAntigravitySkill: (uninstall = false) =>
     invokeCommand<SetupAntigravitySkillResult>("setup_antigravity_skill", { uninstall }),
 

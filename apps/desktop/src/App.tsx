@@ -10,7 +10,7 @@ import { Toast, type ToastMessage } from "./components/Toast.tsx";
 import { UpdateModal } from "./components/UpdateModal.tsx";
 import { V1MigrationModal } from "./components/V1MigrationModal.tsx";
 import { filterConnectedAgents } from "./lib/agent-icons-data.ts";
-import { getTranslations } from "./lib/i18n.ts";
+import { getHarnessMeta, getTranslations } from "./lib/i18n.ts";
 import { formatIpcError, humaApi, subscribeEvent } from "./lib/ipc.ts";
 import {
   isPermissionDeniedError,
@@ -32,6 +32,7 @@ import type { SessionDeviceFilter } from "./lib/session-helpers.ts";
 import { persistThemePreference, readInitialTheme } from "./lib/tauri.ts";
 import type {
   AppBootstrap,
+  AutoMirrorRunReport,
   AutostartStatus,
   ConfigPatch,
   ConfiguredRemote,
@@ -576,6 +577,10 @@ export function App() {
           if (!active) return;
           schedulePulledRefresh();
         }),
+        subscribeEvent("sessions:updated", () => {
+          if (!active) return;
+          schedulePulledRefresh();
+        }),
       ]);
       if (!active) {
         for (const u of subs) u();
@@ -995,6 +1000,73 @@ export function App() {
     }
   };
 
+  const handleToggleAutoMirror = async (harness: HarnessType, autoMirror: boolean) => {
+    try {
+      const next = await humaApi.setHarnessAutoMirror(harness, autoMirror);
+      harnessesCacheRef.current = null;
+      setConfig(next);
+      setHarnesses((prev) =>
+        prev.map((h) => (h.harness === harness ? { ...h, autoMirror } : h)),
+      );
+      void fetchHarnesses({ force: true }).catch(() => {});
+      const target = harnesses.find((h) => h.harness === harness);
+      const displayName = target?.displayName || getHarnessMeta(harness).displayName;
+      if (autoMirror) {
+        notify(
+          harness === "antigravity"
+            ? tr.toasts.autoMirrorEnabledRestartHint(displayName)
+            : tr.toasts.autoMirrorEnabled(displayName),
+          "success",
+        );
+      } else {
+        notify(tr.toasts.autoMirrorDisabled(displayName), "info");
+      }
+    } catch (err) {
+      notifyError(err);
+    }
+  };
+
+  const handleRunAutoMirrorNow = async (
+    harness?: HarnessType,
+  ): Promise<AutoMirrorRunReport | null> => {
+    try {
+      const report = await humaApi.runAutoMirrorNow(harness);
+      harnessesCacheRef.current = null;
+      await fetchHarnesses({ force: true }).catch(() => {});
+      if (report.mirroredCount > 0) {
+        void refreshGitAndSessions({ includeLive: false });
+      }
+      const target = harness ? harnesses.find((h) => h.harness === harness) : undefined;
+      const displayName = harness
+        ? target?.displayName || getHarnessMeta(harness).displayName
+        : undefined;
+      if (report.mirroredCount > 0) {
+        if (report.failedCount > 0 && displayName) {
+          notify(
+            tr.toasts.autoMirrorRunPartialFail(
+              report.mirroredCount,
+              report.failedCount,
+              displayName,
+            ),
+            "info",
+          );
+        } else if (displayName) {
+          notify(tr.toasts.autoMirrorRunMirrored(report.mirroredCount, displayName), "success");
+        } else {
+          notify(tr.toasts.autoMirrorRunMirroredAll(report.mirroredCount), "success");
+        }
+      } else if (report.failedCount > 0 && displayName) {
+        notify(tr.toasts.autoMirrorRunFailed(report.failedCount, displayName), "error");
+      } else {
+        notify(tr.toasts.autoMirrorRunUpToDate(displayName), "info");
+      }
+      return report;
+    } catch (err) {
+      notifyError(err);
+      return null;
+    }
+  };
+
   const handleRescanHarnesses = async () => {
     try {
       await fetchHarnesses({ force: true });
@@ -1304,6 +1376,8 @@ export function App() {
               sessionCountsByHarness={sessionCountsByHarness}
               tr={tr}
               onToggleHarness={handleToggleHarness}
+              onToggleAutoMirror={handleToggleAutoMirror}
+              onRunAutoMirrorNow={handleRunAutoMirrorNow}
               onRescanHarnesses={handleRescanHarnesses}
               onOpenAgentSessions={(harness) => {
                 setSelectedAgent(harness);

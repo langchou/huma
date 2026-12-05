@@ -425,6 +425,17 @@ export const TRANSLATIONS = {
       noInstalledTitle: "暂未检测到已安装的本地 Agent",
       noInstalledDesc: "安装并运行支持的 AI 编程工具后，点击右上角「重新扫描」即可自动发现。",
       emptyConnectedHint: "当前暂无已接入的 Agent，开启下方任意开关即可接入同步。",
+      autoMirrorLabel: "自动镜像",
+      autoMirrorBanner:
+        "按 Agent 开启「自动镜像」后，拉取到的会话将自动以原生格式写入对应工具的本地目录。",
+      autoMirrorActiveBadge: "自动镜像中",
+      autoMirrorMirroredBadge: (count: number) => `已镜像 ${count}`,
+      autoMirrorNow: "立即镜像",
+      autoMirrorRunning: "镜像中…",
+      autoMirrorScopeCrossAgent: "自动镜像其他设备与跨 Agent 会话",
+      autoMirrorScopeSameFamily: "自动落盘其他设备的同源会话（重启生效）",
+      autoMirrorToggleAria: (name: string) => `${name} 自动镜像`,
+      autoMirrorNowAria: (name: string) => `立即镜像会话到 ${name}`,
     },
     sessions: {
       title: "会话浏览器",
@@ -1092,6 +1103,18 @@ export const TRANSLATIONS = {
       skipped: (v: string) => `已跳过版本 v${v}`,
       stagedOnQuit: "已保留更新包，退出 Huma 时将自动完成安装",
       initialized: "Huma 仓库初始化完成",
+      autoMirrorEnabled: (name: string) => `已为 ${name} 开启自动镜像，正在后台同步会话`,
+      autoMirrorEnabledRestartHint: (name: string) =>
+        `已为 ${name} 开启自动镜像，同步完成后重启 ${name} 即可查看会话`,
+      autoMirrorDisabled: (name: string) => `已关闭 ${name} 自动镜像`,
+      autoMirrorRunMirrored: (count: number, name: string) => `已镜像 ${count} 个会话到 ${name}`,
+      autoMirrorRunMirroredAll: (count: number) => `已完成自动镜像，共镜像 ${count} 个会话`,
+      autoMirrorRunUpToDate: (name?: string) =>
+        name ? `${name} 已是最新，无需镜像` : "已是最新，无需镜像",
+      autoMirrorRunPartialFail: (mirrored: number, failed: number, name: string) =>
+        `已镜像 ${mirrored} 个会话到 ${name}（${failed} 个跳过/失败，详见同步日志）`,
+      autoMirrorRunFailed: (failed: number, name: string) =>
+        `${name} 镜像完成但有 ${failed} 个会话失败，详见同步日志`,
     },
   },
   en: {
@@ -1496,6 +1519,18 @@ export const TRANSLATIONS = {
       noInstalledDesc:
         "Install a supported AI coding tool and click Re-scan above to detect it.",
       emptyConnectedHint: "No agents connected yet — toggle any installed agent ON below to start syncing.",
+      autoMirrorLabel: "Auto-Mirror",
+      autoMirrorBanner:
+        "Enable Auto-Mirror per agent to automatically restore pulled sessions natively into that tool's local directory.",
+      autoMirrorActiveBadge: "Auto-Mirroring",
+      autoMirrorMirroredBadge: (count: number) => `Mirrored ${count}`,
+      autoMirrorNow: "Mirror Now",
+      autoMirrorRunning: "Mirroring…",
+      autoMirrorScopeCrossAgent: "Auto-mirrors remote & cross-agent sessions",
+      autoMirrorScopeSameFamily:
+        "Auto-restores remote sessions from other devices (restart app to view)",
+      autoMirrorToggleAria: (name: string) => `Auto-mirror for ${name}`,
+      autoMirrorNowAria: (name: string) => `Mirror sessions now to ${name}`,
     },
     sessions: {
       title: "Sessions",
@@ -2179,6 +2214,23 @@ export const TRANSLATIONS = {
       skipped: (v: string) => `Skipped version v${v}`,
       stagedOnQuit: "Staged update will install quietly on quit",
       initialized: "Huma repository initialized",
+      autoMirrorEnabled: (name: string) =>
+        `Auto-mirror enabled for ${name} — syncing sessions in background`,
+      autoMirrorEnabledRestartHint: (name: string) =>
+        `Auto-mirror enabled for ${name} — restart ${name} after sync to view restored sessions`,
+      autoMirrorDisabled: (name: string) => `Auto-mirror disabled for ${name}`,
+      autoMirrorRunMirrored: (count: number, name: string) =>
+        `Mirrored ${count} ${count === 1 ? "session" : "sessions"} to ${name}`,
+      autoMirrorRunMirroredAll: (count: number) =>
+        `Auto-mirror complete — mirrored ${count} ${count === 1 ? "session" : "sessions"}`,
+      autoMirrorRunUpToDate: (name?: string) =>
+        name
+          ? `${name} is already up to date — nothing to mirror`
+          : "Already up to date — nothing to mirror",
+      autoMirrorRunPartialFail: (mirrored: number, failed: number, name: string) =>
+        `Mirrored ${mirrored} ${mirrored === 1 ? "session" : "sessions"} to ${name} (${failed} failed — see sync log)`,
+      autoMirrorRunFailed: (failed: number, name: string) =>
+        `${name} mirror finished with ${failed} ${failed === 1 ? "failure" : "failures"} — see sync log`,
     },
   },
 } as const;

@@ -163,6 +163,7 @@ export interface UninstallExecuteResponse {
 export interface HarnessConfigEntry {
   detected: boolean;
   enabled: boolean;
+  autoMirror?: boolean;
   dataDir: string | null;
   detectedAt?: string;
 }
@@ -359,6 +360,16 @@ export interface DetectedHarnessInfo {
   detected: boolean;
   enabled: boolean;
   dataDir: string | null;
+  autoMirror?: boolean;
+  supportsCrossAgentMirror?: boolean;
+  mirroredSessionsCount?: number;
+}
+
+export interface AutoMirrorRunReport {
+  mirroredCount: number;
+  skippedCount: number;
+  failedCount: number;
+  byHarness: Record<string, number>;
 }
 
 export interface DetectHarnessesResult {
