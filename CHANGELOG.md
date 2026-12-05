@@ -2,6 +2,26 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.2.1] - 2026-12-05
+
+<!-- lang:en -->
+### Sessions List Zero-Drift GPU Virtualization & Stability Fixes
+
+- **GPU-Composited `VirtualizedSessionList` Replacing Flow Spacers**: Replaced flow-spacer flex virtualization in `SessionsView` with an isolated `React.memo` `VirtualizedSessionList` using a fixed-height relative canvas and GPU-composited `translate3d` absolute rows, eliminating the macOS WKWebView `overflow-anchor` feedback loop that caused runaway upward scrolling and 60fps UI freezes with free-spin mouse wheels.
+- **Scroll Anchoring Lockout, Blank-Frame Elimination & Jump Sync**: Disabled CSS scroll anchoring (`overflow-anchor: none`) and contained overscroll (`overscroll-behavior: contain`) on `.sessions-list-pane`, raised overscan to 16 rows (~1,800px buffer), added synchronous window sync on extreme scrollbar-thumb jumps, and removed smooth-scroll state desync so fast wheel scrolling never flashes blank or re-renders the detail pane.
+- **Canonical `sessionId` React Row Keys**: Fixed duplicate React keys when multiple sessions share the same `(projectFingerprint, displaySlug)` by keying rows on canonical `sessionId` (with deterministic deduplication fallback) while preserving deep-link lookup compatibility.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 会话列表零漂移 GPU 虚拟化与稳定性修复
+
+- **以独立 `VirtualizedSessionList` 与 GPU `translate3d` 替换流式占位虚拟化**：将 `SessionsView` 中原有的流式 Spacer Flex 虚拟化重构为隔离的 `React.memo` `VirtualizedSessionList`，采用固定高度相对定位画布与 GPU 合成的 `translate3d` 绝对定位行渲染，彻底消除 macOS WKWebView 下 `overflow-anchor` 反馈循环引发的失控自动上滚以及高速自由滚轮下的 60fps 界面卡死。
+- **禁用滚动锚定、消除快速滚动白屏与拖拽同步**：在 `.sessions-list-pane` 上禁用 CSS 滚动锚定（`overflow-anchor: none`）并限制过滚动传播（`overscroll-behavior: contain`），将预渲染缓冲区（overscan）提升至 16 行（约 1,800px），为滚动条滑块大幅拖拽跳转补充同步窗口校准，并移除平滑滚动导致的状态不同步，确保极速滚动时不闪白、不触发右侧详情面板无效重绘。
+- **基于规范 `sessionId` 的唯一 React 列表键**：修复多个会话共享同一 `(projectFingerprint, displaySlug)` 时产生的 React 重复 Key 警告与复用错乱，改为以规范 `sessionId`（辅以确定性去重回退）作为行键，同时完整保留深链定位兼容性。
+<!-- /lang:zh-CN -->
+
 ## [v2.2.0] - 2026-12-05
 
 <!-- lang:en -->
