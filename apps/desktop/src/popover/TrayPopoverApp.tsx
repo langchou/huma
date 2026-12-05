@@ -1,5 +1,6 @@
-import { type WheelEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
+import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
   HumaBirdMark,
   IconAlert,
@@ -204,10 +205,6 @@ export function TrayPopoverApp() {
   const [syncing, setSyncing] = useState(false);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date>(() => new Date());
   const [ipcError, setIpcError] = useState<string | null>(null);
-  const [stripFade, setStripFade] = useState<{ left: boolean; right: boolean }>({
-    left: false,
-    right: false,
-  });
 
   const loadSeqRef = useRef(0);
   const heatmapSeqRef = useRef(0);
@@ -220,7 +217,6 @@ export function TrayPopoverApp() {
   const remotesRef = useRef<ConfiguredRemote[]>([]);
   const defaultRemoteNameRef = useRef<string | null>(null);
   const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
-  const pillStripRef = useRef<HTMLDivElement | null>(null);
 
   selectedHarnessRef.current = selectedHarness;
   remotesRef.current = remotes;
@@ -543,10 +539,10 @@ export function TrayPopoverApp() {
     }
   }, [daemon?.state?.lastUploadAt, refreshQuotaAsync]);
 
-  // Esc collapses popover cleanly
+  // Esc collapses popover cleanly (unless a nested dropdown already handled Escape)
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") {
+      if (ev.key === "Escape" && !ev.defaultPrevented) {
         ev.preventDefault();
         void hidePopover();
       }
@@ -805,32 +801,6 @@ export function TrayPopoverApp() {
     }
   };
 
-  const updateStripFade = useCallback(() => {
-    const el = pillStripRef.current;
-    if (!el) return;
-    const left = el.scrollLeft > 2;
-    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
-    setStripFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
-  }, []);
-
-  useEffect(() => {
-    updateStripFade();
-    const el = pillStripRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(updateStripFade);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [updateStripFade, filterAgents.length, locale]);
-
-  const handlePillStripWheel = (ev: WheelEvent<HTMLDivElement>) => {
-    const el = pillStripRef.current;
-    if (!el) return;
-    if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX) && el.scrollWidth > el.clientWidth) {
-      el.scrollLeft += ev.deltaY;
-      updateStripFade();
-    }
-  };
-
   const footerStatusText = useMemo(() => {
     if (isUploading && uploadProgress && uploadProgress.totalObjects > 0) {
       return tr.popover.daemonUploading(
@@ -928,48 +898,44 @@ export function TrayPopoverApp() {
         </>
       ) : (
         <>
-          {/* Row 2: Horizontal Single-Line Agent Filter Pill Strip */}
-          <nav
-            ref={pillStripRef}
-            className={`pop-agent-strip ${stripFade.left ? "fade-left" : ""} ${stripFade.right ? "fade-right" : ""}`}
-            role="tablist"
-            aria-label={tr.sessions.filterByAgent}
-            onScroll={updateStripFade}
-            onWheel={handlePillStripWheel}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={selectedHarness === "all"}
-              className={`pop-agent-btn ${selectedHarness === "all" ? "active" : ""}`}
-              title={tr.sessions.allAgents}
-              onClick={() => handleSelectHarness("all")}
-            >
-              <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                <HumaBirdMark size={12} />
-              </span>
-              <span className="pop-agent-btn-label">{tr.popover.overviewTab}</span>
-            </button>
-
-            {filterAgents.map((agent) => {
-              const active = selectedHarness === agent.harness;
-              const label = agent.displayName || getHarnessMeta(agent.harness).displayName;
-              return (
-                <button
-                  key={agent.harness}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`pop-agent-btn ${active ? "active" : ""}`}
-                  title={label}
-                  onClick={() => handleSelectHarness(agent.harness)}
-                >
-                  <AgentIcon harness={agent.harness} variant="bare" size={13} inheritColor />
-                  <span className="pop-agent-btn-label">{label}</span>
-                </button>
-              );
-            })}
-          </nav>
+          {/* Row 2: Zero-Scroll Searchable Agent Scope Selector */}
+          <div className="pop-agent-row">
+            <AgentSelect
+              variant="popover"
+              searchable
+              className="pop-agent-select"
+              value={selectedHarness}
+              agents={filterAgents}
+              countsByAgent={sessionCountsByHarness}
+              totalCount={unifiedSessions.length}
+              allLabel={tr.sessions.allAgents}
+              ariaLabel={tr.sessions.filterByAgent}
+              searchPlaceholder={tr.sessions.agentSearchPlaceholder}
+              emptySearchLabel={tr.sessions.agentSearchEmpty}
+              allIcon={
+                <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                  <HumaBirdMark size={12} />
+                </span>
+              }
+              triggerMeta={
+                selectedHarness === "all" && filterAgents.length > 0
+                  ? tr.sessions.agentCountBadge(filterAgents.length)
+                  : undefined
+              }
+              maxHeight={232}
+              onChange={handleSelectHarness}
+            />
+            {selectedHarness !== "all" && (
+              <button
+                type="button"
+                className="pop-agent-reset-btn"
+                title={tr.sessions.allAgents}
+                onClick={() => handleSelectHarness("all")}
+              >
+                {tr.popover.overviewTab}
+              </button>
+            )}
+          </div>
 
           {/* Compact Inline IPC Error Banner (shown only on transient IPC failure) */}
           {ipcError && (

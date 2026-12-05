@@ -17,6 +17,33 @@ export interface ActivityHeatmapProps {
   className?: string;
 }
 
+export interface EdgeSafeTooltipPosition {
+  pct: number;
+  left: string;
+  transform: string;
+}
+
+/**
+ * Computes edge-interpolated horizontal positioning (`left: pct%`, `transform: translateX(-pct%)`)
+ * so a floating chart tooltip stays strictly within `[0, containerWidth]` at every index:
+ * index 0 is flush-left (`0%`), middle is centered (`50%`), and `count - 1` is flush-right (`100%`).
+ */
+export function computeEdgeSafeTooltipPosition(
+  index: number,
+  count: number,
+): EdgeSafeTooltipPosition {
+  const rawPct =
+    !Number.isFinite(index) || !Number.isFinite(count) || count <= 1
+      ? 50
+      : (Math.max(0, Math.min(count - 1, index)) / (count - 1)) * 100;
+  const pct = Math.round(rawPct * 1000) / 1000;
+  return {
+    pct,
+    left: `${pct}%`,
+    transform: pct === 0 ? "translateX(0%)" : `translateX(-${pct}%)`,
+  };
+}
+
 const HEATMAP_MODES: ReadonlyArray<HeatmapMode> = ["daily", "weekly", "cumulative"];
 
 /**
@@ -59,9 +86,9 @@ export function ActivityHeatmap({
     );
   };
 
-  const tooltipLeftPct = hovered
-    ? Math.max(16, Math.min(84, ((hovered.col + 0.5) / grid.columns) * 100))
-    : 50;
+  const tooltipPos = hovered
+    ? computeEdgeSafeTooltipPosition(hovered.col, grid.columns)
+    : computeEdgeSafeTooltipPosition(0, 1);
 
   return (
     <section
@@ -99,7 +126,7 @@ export function ActivityHeatmap({
         {hovered && (
           <div
             className="pop-chart-tooltip pop-heatmap-tooltip tabular"
-            style={{ left: `${tooltipLeftPct}%` }}
+            style={{ left: tooltipPos.left, transform: tooltipPos.transform }}
             role="status"
           >
             {formatCellTooltip(hovered)}

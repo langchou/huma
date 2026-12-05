@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { buildRecentBars, formatCompactCount, type RecentActivityBar } from "../lib/activity.ts";
 import type { TranslationBundle } from "../lib/i18n.ts";
 import type { ActivityHeatmapDay } from "../lib/types.ts";
+import { computeEdgeSafeTooltipPosition } from "./ActivityHeatmap.tsx";
 
 export interface ActivityHistogramProps {
   days: ReadonlyArray<ActivityHeatmapDay>;
@@ -33,9 +34,9 @@ export function ActivityHistogram({
   const bars = useMemo(() => buildRecentBars(days, barCount), [days, barCount]);
   const [hovered, setHovered] = useState<RecentActivityBar | null>(null);
 
-  const tooltipLeftPct = hovered
-    ? Math.max(18, Math.min(82, ((hovered.index + 0.5) / Math.max(1, bars.length)) * 100))
-    : 50;
+  const tooltipPos = hovered
+    ? computeEdgeSafeTooltipPosition(hovered.index, bars.length)
+    : computeEdgeSafeTooltipPosition(0, 1);
 
   return (
     <section
@@ -59,7 +60,7 @@ export function ActivityHistogram({
         {hovered && (
           <div
             className="pop-chart-tooltip tabular"
-            style={{ left: `${tooltipLeftPct}%` }}
+            style={{ left: tooltipPos.left, transform: tooltipPos.transform }}
             role="status"
           >
             {tr.popover.heatmapDailyTooltip(

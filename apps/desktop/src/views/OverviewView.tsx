@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
+import { AgentSelect } from "../components/AgentSelect.tsx";
 import { QuotaDonutRing } from "../components/EditorialVisuals.tsx";
 import {
   HumaBirdMark,
@@ -156,7 +157,6 @@ export function OverviewView({
   const [selectedHarness, setSelectedHarness] = useState<HarnessType | "all">("all");
   const [heatmapMode, setHeatmapMode] = useState<HeatmapMode>("daily");
   const [heatmapReport, setHeatmapReport] = useState<ActivityHeatmapReport | null>(null);
-  const [filterExpanded, setFilterExpanded] = useState(false);
   const [agentsExpanded, setAgentsExpanded] = useState(false);
   const [liveQuotaOverride, setLiveQuotaOverride] = useState<RemoteQuotaReport | null>(null);
 
@@ -206,25 +206,6 @@ export function OverviewView({
       (a, b) => (sessionCountsByHarness[b.harness] ?? 0) - (sessionCountsByHarness[a.harness] ?? 0),
     );
   }, [connectedAgents, harnesses, sessionCountsByHarness]);
-
-  const { visibleAgents: visibleFilterAgents, collapsedAgents: collapsedFilterAgents } = useMemo(
-    () => splitOverviewAgents(filterAgents, sessionCountsByHarness, 6),
-    [filterAgents, sessionCountsByHarness],
-  );
-
-  const displayedFilterAgents = useMemo(() => {
-    if (filterExpanded) return filterAgents;
-    if (
-      selectedHarness !== "all" &&
-      !visibleFilterAgents.some((a) => a.harness === selectedHarness)
-    ) {
-      const activeExtra = collapsedFilterAgents.find((a) => a.harness === selectedHarness);
-      if (activeExtra) return [...visibleFilterAgents, activeExtra];
-    }
-    return visibleFilterAgents;
-  }, [filterExpanded, filterAgents, visibleFilterAgents, collapsedFilterAgents, selectedHarness]);
-
-  const hiddenFilterCount = Math.max(0, filterAgents.length - displayedFilterAgents.length);
 
   // Per-harness SWR heatmap loader (matches TrayPopoverApp 0ms instant switching)
   const fetchHeatmap = useCallback(async (harness: HarnessType | "all") => {
@@ -569,72 +550,49 @@ export function OverviewView({
           </div>
         </div>
 
-        {/* Agent Scope Filter Pills (unified with Menubar Popover Row 2) */}
+        {/* Unified Searchable Agent Scope Selector (matches Popover & SessionsView) */}
         {filterAgents.length > 0 && (
           <div className="ov-agent-bar">
-            <nav
-              className="ov-agent-strip chrome"
-              role="tablist"
-              aria-label={tr.sessions.filterByAgent}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={selectedHarness === "all"}
-                className={`ov-agent-pill ${selectedHarness === "all" ? "active" : ""}`}
-                title={tr.sessions.allAgents}
-                onClick={() => handleSelectHarness("all")}
-              >
-                <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                  <HumaBirdMark size={12} />
-                </span>
-                <span className="truncate">{tr.popover.overviewTab}</span>
-              </button>
+            <div className="ov-agent-controls">
+              <AgentSelect
+                searchable
+                className="ov-agent-select"
+                value={selectedHarness}
+                agents={filterAgents}
+                countsByAgent={sessionCountsByHarness}
+                totalCount={sessions.length}
+                allLabel={tr.sessions.allAgents}
+                ariaLabel={tr.sessions.filterByAgent}
+                searchPlaceholder={tr.sessions.agentSearchPlaceholder}
+                emptySearchLabel={tr.sessions.agentSearchEmpty}
+                allIcon={
+                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                    <HumaBirdMark size={12} />
+                  </span>
+                }
+                triggerMeta={
+                  selectedHarness === "all"
+                    ? tr.sessions.agentCountBadge(filterAgents.length)
+                    : undefined
+                }
+                maxHeight={266}
+                onChange={handleSelectHarness}
+              />
 
-              {displayedFilterAgents.map((agent) => {
-                const active = selectedHarness === agent.harness;
-                const label = agent.displayName || getHarnessMeta(agent.harness).displayName;
-                const count = sessionCountsByHarness[agent.harness] ?? 0;
-                return (
-                  <button
-                    key={agent.harness}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className={`ov-agent-pill ${active ? "active" : ""}`}
-                    title={label}
-                    onClick={() => handleSelectHarness(agent.harness)}
-                  >
-                    <AgentIcon harness={agent.harness} variant="bare" size={14} inheritColor />
-                    <span className="truncate">{label}</span>
-                    {count > 0 && (
-                      <span className="ov-agent-pill-count tabular">{count}</span>
-                    )}
-                  </button>
-                );
-              })}
-
-              {(hiddenFilterCount > 0 || filterExpanded) && collapsedFilterAgents.length > 0 && (
+              {selectedHarness !== "all" && (
                 <button
                   type="button"
-                  className="ov-agent-pill ov-agent-more-pill"
-                  aria-expanded={filterExpanded}
-                  onClick={() => setFilterExpanded((prev) => !prev)}
+                  className="ov-agent-reset-btn chrome"
+                  title={tr.sessions.allAgents}
+                  onClick={() => handleSelectHarness("all")}
                 >
-                  {filterExpanded ? (
-                    <>
-                      <span>{tr.agents.collapseDisconnected}</span>
-                      <IconChevronUp size={11} />
-                    </>
-                  ) : (
-                    <>
-                      <span className="tabular">+{hiddenFilterCount}</span>
-                      <IconChevronDown size={11} />
-                    </>
-                  )}
+                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                    <HumaBirdMark size={11} />
+                  </span>
+                  <span>{tr.popover.overviewTab}</span>
                 </button>
               )}
-            </nav>
+            </div>
 
             {selectedHarness !== "all" && (
               <button

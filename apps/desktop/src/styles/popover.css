@@ -451,101 +451,225 @@ html.popover-mode #root {
 }
 
 /* ============================================================================
-   Row 2: Horizontal Scrollable Single-Line Agent Filter Pill Strip
+   Row 2: Zero-Scroll Searchable Agent Scope Selector
    ============================================================================ */
 
-.pop-agent-strip {
+.pop-agent-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
-  min-height: 25px;
+  gap: 6px;
+  height: 26px;
+  min-height: 26px;
   width: 100%;
-  max-width: 100%;
+  min-width: 0;
   flex-shrink: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  padding: 1px 0;
 }
 
-.pop-agent-strip.fade-right:not(.fade-left) {
-  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 20px), transparent 100%);
+.pop-agent-select.agent-select {
+  position: static;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
 }
 
-.pop-agent-strip.fade-left:not(.fade-right) {
-  mask-image: linear-gradient(to right, transparent 0%, #000 20px, #000 100%);
-  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 20px, #000 100%);
+.agent-select.is-popover .agent-select-trigger {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 9px 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--pop-pill-border);
+  background: var(--pop-pill-active-bg);
+  box-shadow: var(--pop-pill-active-shadow);
+  color: var(--pop-fg);
+  font-size: 11.5px;
+  font-weight: 580;
+  letter-spacing: -0.01em;
+  gap: 6px;
 }
 
-.pop-agent-strip.fade-left.fade-right {
-  mask-image: linear-gradient(
-    to right,
-    transparent 0%,
-    #000 18px,
-    #000 calc(100% - 18px),
-    transparent 100%
-  );
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent 0%,
-    #000 18px,
-    #000 calc(100% - 18px),
-    transparent 100%
-  );
+.agent-select.is-popover .agent-select-trigger:hover {
+  border-color: var(--pop-card-border-hover);
+  background: var(--pop-pill-hover);
 }
 
-.pop-agent-strip::-webkit-scrollbar {
-  display: none;
+.agent-select.is-popover.open .agent-select-trigger {
+  border-color: var(--pop-pin-ring);
+  background: var(--pop-pill-active-bg);
 }
 
-.pop-agent-btn {
-  height: 24px;
-  padding: 0 8px 0 6px;
+.agent-select.is-popover .agent-select-label {
+  color: var(--pop-fg);
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+
+.agent-select.is-popover .agent-select-all-glyph {
+  color: var(--pop-fg);
+}
+
+.agent-select.is-popover .agent-select-meta,
+.agent-select.is-popover .agent-select-trigger .agent-select-count {
+  font-size: 10px;
+  font-weight: 540;
+  color: var(--pop-muted);
+  background: var(--pop-pill-bg);
+  border: 1px solid var(--pop-pill-border);
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 1.3;
+}
+
+.agent-select.is-popover .agent-select-option .agent-select-count {
+  font-size: 10.5px;
+  color: var(--pop-faint);
+}
+
+.agent-select.is-popover .agent-select-chevron {
+  color: var(--pop-muted);
+}
+
+.agent-select.is-popover .agent-select-popover {
+  top: calc(100% + 5px);
+  left: 0;
+  right: 0;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px;
+  border-radius: 13px;
+  background: rgba(252, 253, 255, 0.96);
+  border: 1px solid var(--pop-float-border);
+  box-shadow: var(--pop-float-shadow);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  z-index: 45;
+}
+
+:root[data-theme="dark"] .popover-viewport .agent-select.is-popover .agent-select-popover {
+  background: rgba(18, 20, 28, 0.96);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .popover-viewport .agent-select.is-popover .agent-select-popover,
+  :root:not([data-theme="light"]):not([data-theme="dark"])
+    .popover-viewport
+    .agent-select.is-popover
+    .agent-select-popover {
+    background: rgba(18, 20, 28, 0.96);
+  }
+}
+
+.agent-select.is-popover .agent-select-search {
+  height: 27px;
+  padding: 0 7px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--pop-pill-border);
+  background: var(--pop-pill-bg);
+}
+
+.agent-select.is-popover .agent-select-search:focus-within {
+  border-color: var(--pop-pin-ring);
+  background: var(--pop-pill-hover);
+  box-shadow: 0 0 0 2px var(--pop-pin-glow);
+}
+
+.agent-select.is-popover .agent-select-search-icon,
+.agent-select.is-popover .agent-select-search-clear {
+  color: var(--pop-muted);
+}
+
+.agent-select.is-popover .agent-select-search-clear:hover {
+  background: var(--pop-pill-hover);
+  color: var(--pop-fg);
+}
+
+.agent-select.is-popover .agent-select-search-input {
+  font-size: 11px;
+  color: var(--pop-fg);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.agent-select.is-popover .agent-select-search-input::placeholder {
+  color: var(--pop-faint);
+}
+
+.agent-select.is-popover .agent-select-list {
+  max-height: 232px;
+  scrollbar-width: thin;
+}
+
+.agent-select.is-popover .agent-select-option {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: var(--pop-fg);
+  gap: 8px;
+}
+
+.agent-select.is-popover .agent-select-option:hover,
+.agent-select.is-popover .agent-select-option.active {
+  background: var(--pop-pill-hover);
+}
+
+.agent-select.is-popover .agent-select-option.selected {
+  background: var(--pop-pill-active-bg);
+  box-shadow: inset 0 0 0 1px var(--pop-pill-active-border);
+  font-weight: 620;
+}
+
+.agent-select.is-popover .agent-select-check {
+  color: var(--pop-fg);
+}
+
+.agent-select.is-popover .agent-select-divider {
+  background: var(--pop-pill-border);
+  margin: 3px 4px;
+}
+
+.agent-select.is-popover .agent-select-empty {
+  padding: 12px 8px;
+  font-size: 11px;
+  color: var(--pop-muted);
+}
+
+.pop-agent-reset-btn {
+  height: 26px;
+  padding: 0 9px;
   border-radius: 999px;
   border: 1px solid var(--pop-pill-border);
   background: var(--pop-pill-bg);
   color: var(--pop-muted);
   font-size: 11px;
-  font-weight: 520;
-  letter-spacing: -0.01em;
+  font-weight: 540;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  cursor: pointer;
-  flex-shrink: 0;
   white-space: nowrap;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out,
-    box-shadow 140ms ease-out;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 130ms ease-out, border-color 130ms ease-out, color 130ms ease-out;
 }
 
-.pop-agent-btn:hover {
+.pop-agent-reset-btn:hover {
   background: var(--pop-pill-hover);
+  border-color: var(--pop-card-border-hover);
   color: var(--pop-fg);
 }
 
-.pop-agent-btn.active {
-  background: var(--pop-pill-active-bg);
-  border-color: var(--pop-pill-active-border);
-  box-shadow: var(--pop-pill-active-shadow);
-  color: var(--pop-fg);
-  font-weight: 620;
-}
-
+.pop-agent-row .huma-inline-mark,
 .pop-agent-btn .huma-inline-mark,
 .brand-mark {
   background: transparent;
   color: currentColor;
   border: none;
-}
-
-.pop-agent-btn-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  max-width: 96px;
 }
 
 /* ============================================================================
@@ -902,6 +1026,7 @@ html.popover-mode #root {
    ============================================================================ */
 
 .pop-bar-strip {
+  position: relative;
   display: grid;
   grid-template-columns: 58px minmax(0, 1fr) 54px;
   gap: 8px;
@@ -956,7 +1081,7 @@ html.popover-mode #root {
 }
 
 .pop-bars-stage {
-  position: relative;
+  position: static;
   height: 42px;
   display: flex;
   align-items: flex-end;
@@ -968,6 +1093,7 @@ html.popover-mode #root {
   height: 38px;
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr);
   gap: 2.5px;
   align-items: stretch;
   min-width: 0;
@@ -977,6 +1103,7 @@ html.popover-mode #root {
   width: 100%;
   min-width: 0;
   height: 100%;
+  min-height: 0;
   margin: 0;
   padding: 0;
   border: none;
@@ -1031,6 +1158,9 @@ html.popover-mode #root {
   bottom: calc(100% + 4px);
   transform: translateX(-50%);
   z-index: 20;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 3px 7px;
   border-radius: 7px;
   background: var(--pop-tooltip-bg);
@@ -1050,7 +1180,7 @@ html.popover-mode #root {
 .pop-heatmap-section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   min-width: 0;
   flex-shrink: 0;
@@ -1087,6 +1217,11 @@ html.popover-mode #root {
   color: var(--pop-muted);
   font-size: 10px;
   font-weight: 520;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 130ms ease-out, border-color 130ms ease-out, color 130ms ease-out;
 }
@@ -1108,13 +1243,13 @@ html.popover-mode #root {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   width: 100%;
   min-width: 0;
 }
 
 .pop-heatmap-tooltip {
-  bottom: calc(100% + 5px);
+  bottom: calc(100% + 6px);
 }
 
 .pop-heatmap-grid {
