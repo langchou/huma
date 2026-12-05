@@ -1223,6 +1223,8 @@ impl ModeBServerCatalog {
             .tcp_nodelay(true);
         if server_is_loopback {
             http_builder = http_builder.no_proxy();
+        } else {
+            http_builder = crate::proxy::apply_proxy_to_reqwest_builder(http_builder, None, false);
         }
         let http_client = http_builder
             .build()
@@ -1246,6 +1248,8 @@ impl ModeBServerCatalog {
             .tcp_nodelay(true);
         if server_is_loopback {
             sse_builder = sse_builder.no_proxy();
+        } else {
+            sse_builder = crate::proxy::apply_proxy_to_reqwest_builder(sse_builder, None, false);
         }
         let sse_client = sse_builder
             .build()

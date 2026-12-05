@@ -1803,6 +1803,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       } satisfies MountGoogleDriveOauthResponse as T;
     }
 
+    case "cancel_google_drive_oauth":
+      return false as T;
+
     case "check_tool_availability":
       return clone(s.tools) as T;
 
@@ -2612,6 +2615,7 @@ export const humaApi = {
   }) => invokeCommand<MountCloudflareResult>("mount_cloudflare_oauth", args),
   mountGoogleDriveOauth: (input: MountGoogleDriveOauthInput) =>
     invokeCommand<MountGoogleDriveOauthResponse>("mount_google_drive_oauth", { input }),
+  cancelGoogleDriveOauth: () => invokeCommand<boolean>("cancel_google_drive_oauth"),
   getRemoteQuota: (remoteName?: string, options?: { forceRefresh?: boolean }) =>
     invokeCommand<RemoteQuotaReport>("get_remote_quota", {
       ...(remoteName ? { remoteName } : {}),

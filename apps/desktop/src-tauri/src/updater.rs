@@ -12,7 +12,7 @@ use crate::types::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, LOCATION, RANGE, USER_AGENT};
-use reqwest::{Client, Proxy, StatusCode};
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -1093,151 +1093,27 @@ impl RollingSpeedTracker {
 }
 
 // ---------------------------------------------------------------------------
-// Proxy Resolution (config.update.proxy > ENV > macOS scutil --proxy)
+// Proxy Resolution (delegated to shared huma_storage::proxy)
 // ---------------------------------------------------------------------------
 
-/// Validates and sanitizes a proxy URL for both Reqwest HTTP clients and child process env vars.
-///
-/// Rejects NUL bytes, CR/LF, ASCII control characters, whitespace, non-URL syntax, missing hosts,
-/// and schemes outside the allowlist (`http`, `https`, `socks5`, `socks5h`, `socks4`, `socks4a`).
-pub fn sanitize_proxy_url(raw: &str) -> Option<String> {
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    let parsed = Url::parse(trimmed).ok()?;
-    let scheme = parsed.scheme().to_ascii_lowercase();
-    if !matches!(
-        scheme.as_str(),
-        "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
-    ) {
-        return None;
-    }
-    let host = parsed.host_str()?;
-    if host.is_empty() {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
-
-/// Parses `scutil --proxy` stdout and returns the highest-priority enabled proxy URL
-/// (`HTTPSProxy` -> `HTTPProxy` -> `SOCKSProxy`).
-pub fn parse_macos_scutil_proxy(text: &str) -> Option<String> {
-    let mut kv: HashMap<String, String> = HashMap::new();
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            kv.insert(k.trim().to_string(), v.trim().to_string());
-        }
-    }
-    let build = |scheme: &str, enable_key: &str, host_key: &str, port_key: &str| -> Option<String> {
-        if kv.get(enable_key).map(String::as_str) != Some("1") {
-            return None;
-        }
-        let host = kv.get(host_key)?.trim();
-        let port: u16 = kv.get(port_key)?.trim().parse().ok()?;
-        if host.is_empty() || port == 0 {
-            return None;
-        }
-        let candidate = if host.contains("://") {
-            host.to_string()
-        } else if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
-            format!("{scheme}://[{host}]:{port}")
-        } else {
-            format!("{scheme}://{host}:{port}")
-        };
-        sanitize_proxy_url(&candidate)
-    };
-    build("http", "HTTPSEnable", "HTTPSProxy", "HTTPSPort")
-        .or_else(|| build("http", "HTTPEnable", "HTTPProxy", "HTTPPort"))
-        .or_else(|| build("socks5h", "SOCKSEnable", "SOCKSProxy", "SOCKSPort"))
-}
-
+pub use huma_storage::proxy::{
+    parse_macos_scutil_proxy, resolve_effective_proxy, sanitize_proxy_url,
+};
 #[cfg(target_os = "macos")]
-const MACOS_PROXY_CACHE_TTL: Duration = Duration::from_secs(30);
-
-#[cfg(target_os = "macos")]
-struct CachedMacosProxy {
-    fetched_at: Instant,
-    proxy: Option<String>,
-}
-
-#[cfg(target_os = "macos")]
-static MACOS_SCUTIL_PROXY_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedMacosProxy>>> =
-    std::sync::OnceLock::new();
-
-#[cfg(target_os = "macos")]
-pub fn discover_macos_system_proxy() -> Option<String> {
-    let cache = MACOS_SCUTIL_PROXY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some(ref entry) = *guard {
-            if entry.fetched_at.elapsed() < MACOS_PROXY_CACHE_TTL {
-                return entry.proxy.clone();
-            }
-        }
-    }
-
-    let discovered = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout)));
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedMacosProxy {
-            fetched_at: Instant::now(),
-            proxy: discovered.clone(),
-        });
-    }
-    discovered
-}
-
-pub fn resolve_effective_proxy(config_proxy: Option<&str>) -> Option<String> {
-    if let Some(p) = config_proxy.and_then(sanitize_proxy_url) {
-        return Some(p);
-    }
-    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
-        if let Ok(val) = std::env::var(var) {
-            if let Some(sanitized) = sanitize_proxy_url(&val) {
-                return Some(sanitized);
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        discover_macos_system_proxy()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
+pub use huma_storage::proxy::discover_macos_system_proxy;
 
 /// Builds a reqwest client with redirect disabled (we enforce strict manual redirect validation!)
 /// and honors explicit/env/system HTTP, HTTPS, and SOCKS5 proxies.
 pub fn build_updater_http_client(config_proxy: Option<&str>) -> IpcResult<Client> {
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(20))
-        .no_proxy();
+        .connect_timeout(Duration::from_secs(20));
 
-    if let Some(proxy_str) = resolve_effective_proxy(config_proxy) {
-        if let Ok(mut proxy) = Proxy::all(&proxy_str) {
-            if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
-                if !no_proxy.trim().is_empty() {
-                    proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&no_proxy));
-                }
-            }
-            builder = builder.proxy(proxy);
-        }
-    }
-
-    builder.build().map_err(|e| {
-        IpcError::with_detail("HTTP_CLIENT_ERROR", "Failed to build HTTP client", e.to_string())
-    })
+    huma_storage::proxy::apply_proxy_to_reqwest_builder(builder, config_proxy, false)
+        .build()
+        .map_err(|e| {
+            IpcError::with_detail("HTTP_CLIENT_ERROR", "Failed to build HTTP client", e.to_string())
+        })
 }
 
 fn validate_canonical_github_host(url: &Url, label: &str, allow_loopback: bool) -> IpcResult<()> {

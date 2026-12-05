@@ -902,6 +902,11 @@ pub async fn mount_google_drive_oauth(
 }
 
 #[tauri::command]
+pub async fn cancel_google_drive_oauth() -> IpcResult<bool> {
+    Ok(remotes::cancel_google_drive_oauth().await)
+}
+
+#[tauri::command]
 pub async fn get_remote_quota(
     state: State<'_, AppState>,
     remote_name: Option<String>,

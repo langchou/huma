@@ -33,9 +33,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "macos")]
-use tauri::RunEvent;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +161,10 @@ fn apply_macos_runtime_dock_icon(resource_dir: Option<&std::path::Path>) {
             app.setApplicationIconImage(Some(&img));
         }
     }
+}
+
+pub(crate) async fn cancel_in_flight_oauth_on_quit() -> bool {
+    crate::remotes::cancel_google_drive_oauth().await
 }
 
 pub fn run() {
@@ -373,6 +375,7 @@ pub fn run() {
                         if !already_quitting {
                             let app_handle = app.clone();
                             tauri::async_runtime::spawn(async move {
+                                let _ = cancel_in_flight_oauth_on_quit().await;
                                 let st = app_handle.state::<AppState>();
                                 let _ = st.sync_service.stop(false).await;
                                 if st.updater.has_staged_update().await {
@@ -434,6 +437,7 @@ pub fn run() {
             commands::clear_remote_credentials,
             commands::mount_cloudflare_oauth,
             commands::mount_google_drive_oauth,
+            commands::cancel_google_drive_oauth,
             commands::get_remote_quota,
             commands::set_remote_quota,
             commands::rotate_remote,
@@ -487,13 +491,17 @@ pub fn run() {
         if let RunEvent::Reopen {
             has_visible_windows,
             ..
-        } = event
+        } = &event
         {
-            if !has_visible_windows {
+            if !*has_visible_windows {
                 show_main_window(app_handle);
             }
+            return;
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (app_handle, event);
+        let _ = app_handle;
+        if matches!(event, RunEvent::Exit) {
+            let _ = tauri::async_runtime::block_on(cancel_in_flight_oauth_on_quit());
+        }
     });
 }

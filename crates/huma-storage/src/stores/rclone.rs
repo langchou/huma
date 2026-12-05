@@ -419,15 +419,15 @@ impl RcloneObjectStore {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let child = Command::new(&self.bin)
-            .args(args)
+        let mut cmd = Command::new(&self.bin);
+        cmd.args(args)
             .env("NO_COLOR", "1")
             .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
+            .stderr(Stdio::piped());
+        crate::proxy::apply_proxy_env_to_tokio_command(&mut cmd, None, false);
+        let child = cmd.spawn().map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     StorageError::InvalidConfig(format!(
                         "rclone binary '{}' not found: {e}",
@@ -663,15 +663,15 @@ impl ObjectStore for RcloneObjectStore {
         };
 
         self.retry_on_rate_limit(|| async {
-            let mut child = Command::new(&self.bin)
-                .args(&rcat_args)
+            let mut cmd = Command::new(&self.bin);
+            cmd.args(&rcat_args)
                 .env("NO_COLOR", "1")
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| {
+                .stderr(Stdio::piped());
+            crate::proxy::apply_proxy_env_to_tokio_command(&mut cmd, None, false);
+            let mut child = cmd.spawn().map_err(|e| {
                     StorageError::Transport(format!("failed spawning rclone rcat: {e}"))
                 })?;
 

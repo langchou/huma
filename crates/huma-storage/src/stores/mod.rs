@@ -102,12 +102,14 @@ pub fn normalize_prefix(prefix: &str) -> StorageResult<String> {
     Ok(out)
 }
 
-/// Builds a shared `reqwest::Client` configured with rustls native roots and sensible timeouts.
+/// Builds a shared `reqwest::Client` configured with rustls native roots, sensible timeouts,
+/// and automatic environment + OS system proxy resolution (always bypassing loopback).
 pub(crate) fn build_http_client() -> StorageResult<reqwest::Client> {
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .user_agent("huma-v2/2.0")
         .connect_timeout(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(60));
+    crate::proxy::apply_proxy_to_reqwest_builder(builder, None, false)
         .build()
         .map_err(|e| StorageError::Transport(format!("failed to build HTTP client: {e}")))
 }

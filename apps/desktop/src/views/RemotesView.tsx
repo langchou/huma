@@ -352,6 +352,65 @@ function buildRemoteUrl(form: WizardFormState): string {
   }
 }
 
+export interface WizardAttemptGuard {
+  beginAttempt: (isGdriveOauth: boolean) => number;
+  isCurrentAttempt: (attemptId: number) => boolean;
+  clearGdriveOauthAttempt: (attemptId: number) => void;
+  cancelActiveAttempt: () => boolean;
+  markMounted: (mounted: boolean) => void;
+  isMounted: () => boolean;
+}
+
+export function createWizardAttemptGuard(
+  onCancelGdriveOauth: () => void,
+): WizardAttemptGuard {
+  let mounted = true;
+  let currentAttemptId = 0;
+  let activeGdriveOauthAttemptId: number | null = null;
+
+  return {
+    beginAttempt(isGdriveOauth: boolean): number {
+      if (activeGdriveOauthAttemptId !== null) {
+        activeGdriveOauthAttemptId = null;
+        onCancelGdriveOauth();
+      }
+      const nextId = ++currentAttemptId;
+      activeGdriveOauthAttemptId = isGdriveOauth ? nextId : null;
+      return nextId;
+    },
+    isCurrentAttempt(attemptId: number): boolean {
+      return mounted && currentAttemptId === attemptId;
+    },
+    clearGdriveOauthAttempt(attemptId: number): void {
+      if (activeGdriveOauthAttemptId === attemptId) {
+        activeGdriveOauthAttemptId = null;
+      }
+    },
+    cancelActiveAttempt(): boolean {
+      currentAttemptId += 1;
+      if (activeGdriveOauthAttemptId !== null) {
+        activeGdriveOauthAttemptId = null;
+        onCancelGdriveOauth();
+        return true;
+      }
+      return false;
+    },
+    markMounted(nextMounted: boolean): void {
+      mounted = nextMounted;
+      if (!nextMounted) {
+        currentAttemptId += 1;
+        if (activeGdriveOauthAttemptId !== null) {
+          activeGdriveOauthAttemptId = null;
+          onCancelGdriveOauth();
+        }
+      }
+    },
+    isMounted(): boolean {
+      return mounted;
+    },
+  };
+}
+
 export function RemotesView({
   remotes,
   tools,
@@ -395,7 +454,21 @@ export function RemotesView({
   const requestedQuotasRef = useRef<Set<string>>(new Set());
   const remotesRef = useRef<ConfiguredRemote[]>(remotes);
   const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
+  const attemptGuardRef = useRef<WizardAttemptGuard | null>(null);
+  if (attemptGuardRef.current === null) {
+    attemptGuardRef.current = createWizardAttemptGuard(() => {
+      void humaApi.cancelGoogleDriveOauth().catch(() => {});
+    });
+  }
   remotesRef.current = remotes;
+
+  useEffect(() => {
+    const guard = attemptGuardRef.current;
+    guard?.markMounted(true);
+    return () => {
+      guard?.markMounted(false);
+    };
+  }, []);
 
   // Mirror lifted cache updates from App (e.g., post-sync force refresh) immediately
   useEffect(() => {
@@ -673,7 +746,19 @@ export function RemotesView({
     });
   };
 
+  const cancelActiveWizardAttempt = useCallback(() => {
+    attemptGuardRef.current?.cancelActiveAttempt();
+    setSaving(false);
+  }, []);
+
+  const closeWizard = () => {
+    cancelActiveWizardAttempt();
+    setWizardError(null);
+    setWizardOpen(false);
+  };
+
   const openAddWizard = () => {
+    cancelActiveWizardAttempt();
     const next = emptyWizard();
     next.name = defaultRemoteNameForProvider(remotes, next.provider);
     next.setAsDefault = remotes.length === 0;
@@ -686,6 +771,7 @@ export function RemotesView({
 
   const openEditWizard = (remote: ConfiguredRemote) => {
     if (remote.providerHint === "git-remote") return;
+    cancelActiveWizardAttempt();
     setForm(wizardFromRemote(remote));
     setWizardError(null);
     setAdvancedGdriveOpen(false);
@@ -709,7 +795,14 @@ export function RemotesView({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
+    const guard = attemptGuardRef.current;
+    if (!guard) return;
     const remoteName = form.name.trim() || defaultRemoteNameForProvider(remotes, form.provider);
+    const isGdriveOauth = form.provider === "gdrive" && form.gdriveAuthMode === "oauth";
+    const shouldSetAsDefault = form.setAsDefault;
+    const providerSnapshot = form.provider;
+    const attemptId = guard.beginAttempt(isGdriveOauth);
     setSaving(true);
     setWizardError(null);
     try {
@@ -724,7 +817,8 @@ export function RemotesView({
           pullAfter: false,
           quota: form.enableR2FreeQuota ? DEFAULT_R2_FREE_QUOTA_POLICY : undefined,
         });
-      } else if (form.provider === "gdrive" && form.gdriveAuthMode === "oauth") {
+        if (!guard.isCurrentAttempt(attemptId)) return;
+      } else if (isGdriveOauth) {
         const trimmedFolder = form.gdriveFolder.trim();
         const res = await humaApi.mountGoogleDriveOauth({
           remoteName,
@@ -745,8 +839,11 @@ export function RemotesView({
               ? false
               : undefined,
         });
-        if (form.setAsDefault && !res.remote?.isDefault) {
+        guard.clearGdriveOauthAttempt(attemptId);
+        if (!guard.isCurrentAttempt(attemptId)) return;
+        if (shouldSetAsDefault && !res.remote?.isDefault) {
           await humaApi.setDefaultRemote(remoteName);
+          if (!guard.isCurrentAttempt(attemptId)) return;
         }
         const cleanMsg = stripAnsi(res.message || "").trim();
         if (cleanMsg) {
@@ -837,19 +934,21 @@ export function RemotesView({
                 : undefined,
         };
         await humaApi.upsertRemote(req);
+        if (!guard.isCurrentAttempt(attemptId)) return;
       }
 
       await onRefreshRemotes();
+      if (!guard.isCurrentAttempt(attemptId)) return;
       if (
-        form.provider === "r2" ||
-        form.provider === "cf-r2" ||
-        form.provider === "gdrive" ||
-        form.provider === "s3" ||
-        form.provider === "oss" ||
-        form.provider === "huma-server" ||
-        form.provider === "webdav" ||
-        form.provider === "local-folder" ||
-        form.provider === "rclone"
+        providerSnapshot === "r2" ||
+        providerSnapshot === "cf-r2" ||
+        providerSnapshot === "gdrive" ||
+        providerSnapshot === "s3" ||
+        providerSnapshot === "oss" ||
+        providerSnapshot === "huma-server" ||
+        providerSnapshot === "webdav" ||
+        providerSnapshot === "local-folder" ||
+        providerSnapshot === "rclone"
       ) {
         requestedQuotasRef.current.add(remoteName);
         void loadQuota(remoteName, { forceRefresh: true });
@@ -857,11 +956,22 @@ export function RemotesView({
       setWizardOpen(false);
       onNotify(successToast, "success");
     } catch (err) {
+      guard.clearGdriveOauthAttempt(attemptId);
+      const errCode =
+        typeof err === "object" && err !== null && "code" in err
+          ? String((err as { code?: unknown }).code ?? "")
+          : "";
+      if (!guard.isCurrentAttempt(attemptId) || errCode === "GDRIVE_OAUTH_CANCELLED") {
+        return;
+      }
       const cleanErr = formatIpcError(err);
       setWizardError(cleanErr);
       onNotify(cleanErr, "error");
     } finally {
-      setSaving(false);
+      guard.clearGdriveOauthAttempt(attemptId);
+      if (guard.isCurrentAttempt(attemptId)) {
+        setSaving(false);
+      }
     }
   };
 
@@ -935,7 +1045,7 @@ export function RemotesView({
           <button
             type="button"
             className="btn btn-primary chrome"
-            onClick={() => (wizardOpen ? setWizardOpen(false) : openAddWizard())}
+            onClick={() => (wizardOpen ? closeWizard() : openAddWizard())}
           >
             <IconPlus size={13} />
             <span>{tr.remotes.addBtn}</span>
@@ -953,7 +1063,7 @@ export function RemotesView({
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost chrome"
-                  onClick={() => setWizardOpen(false)}
+                  onClick={closeWizard}
                 >
                   {tr.remotes.wizardCancel}
                 </button>
@@ -992,6 +1102,9 @@ export function RemotesView({
                         aria-checked={active}
                         className={`provider-card chrome ${active ? "active" : ""}`}
                         onClick={() => {
+                          if (!active) {
+                            cancelActiveWizardAttempt();
+                          }
                           setWizardError(null);
                           if (cardId === "gdrive") {
                             setAdvancedGdriveOpen(false);
@@ -1693,6 +1806,9 @@ export function RemotesView({
                               aria-selected={form.gdriveAuthMode === "oauth"}
                               className={`seg-btn ${form.gdriveAuthMode === "oauth" ? "active" : ""}`}
                               onClick={() => {
+                                if (form.gdriveAuthMode !== "oauth") {
+                                  cancelActiveWizardAttempt();
+                                }
                                 setWizardError(null);
                                 setForm((p) => ({ ...p, gdriveAuthMode: "oauth" }));
                               }}
@@ -1705,6 +1821,9 @@ export function RemotesView({
                               aria-selected={form.gdriveAuthMode === "manual"}
                               className={`seg-btn ${form.gdriveAuthMode === "manual" ? "active" : ""}`}
                               onClick={() => {
+                                if (form.gdriveAuthMode !== "manual") {
+                                  cancelActiveWizardAttempt();
+                                }
                                 setWizardError(null);
                                 setForm((p) => ({ ...p, gdriveAuthMode: "manual" }));
                               }}
@@ -1970,7 +2089,7 @@ export function RemotesView({
                   <button
                     type="button"
                     className="btn chrome"
-                    onClick={() => setWizardOpen(false)}
+                    onClick={closeWizard}
                   >
                     {tr.remotes.wizardCancel}
                   </button>

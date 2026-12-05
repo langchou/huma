@@ -59,6 +59,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -76,6 +77,167 @@ pub type UpsertRemoteParams = UpsertRemoteInput;
 
 static ACTIVE_REMOTE_SYNCS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
 static QUOTA_CACHE_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+static NEXT_GDRIVE_OAUTH_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_GDRIVE_OAUTH: OnceLock<StdMutex<Option<ActiveGdriveOauthSlot>>> = OnceLock::new();
+
+fn gdrive_oauth_cancelled_error() -> IpcError {
+    IpcError::new(
+        "GDRIVE_OAUTH_CANCELLED",
+        "Google Drive authorization was cancelled.",
+    )
+}
+
+#[derive(Clone)]
+struct GdriveOauthCancelToken {
+    rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl GdriveOauthCancelToken {
+    fn new() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (tx, Self { rx })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    fn check_cancelled(&self) -> IpcResult<()> {
+        if self.is_cancelled() {
+            Err(gdrive_oauth_cancelled_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn cancelled(&mut self) {
+        if *self.rx.borrow() {
+            return;
+        }
+        let _ = self.rx.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+async fn run_cancellable<F, T>(
+    cancel: &mut Option<&mut GdriveOauthCancelToken>,
+    fut: F,
+) -> IpcResult<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if let Some(tok) = cancel.as_deref() {
+        tok.check_cancelled()?;
+    }
+    match cancel.as_deref_mut() {
+        Some(tok) => {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => Err(gdrive_oauth_cancelled_error()),
+                res = fut => Ok(res),
+            }
+        }
+        None => Ok(fut.await),
+    }
+}
+
+struct ActiveGdriveOauthSlot {
+    attempt_id: u64,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+fn active_gdrive_oauth() -> &'static StdMutex<Option<ActiveGdriveOauthSlot>> {
+    ACTIVE_GDRIVE_OAUTH.get_or_init(|| StdMutex::new(None))
+}
+
+struct GdriveOauthAttemptGuard {
+    attempt_id: u64,
+    done_tx: tokio::sync::watch::Sender<bool>,
+    cancel_token: GdriveOauthCancelToken,
+}
+
+impl GdriveOauthAttemptGuard {
+    /// Claims exclusive ownership of the interactive Google Drive OAuth flow, canceling and
+    /// waiting for any prior in-flight attempt (and its `rclone` child holding port 53682)
+    /// to terminate cleanly first.
+    async fn begin() -> Self {
+        let attempt_id = NEXT_GDRIVE_OAUTH_ATTEMPT_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let (cancel_tx, cancel_token) = GdriveOauthCancelToken::new();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+
+        let prev = {
+            let mut slot = active_gdrive_oauth()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.replace(ActiveGdriveOauthSlot {
+                attempt_id,
+                cancel_tx,
+                done_rx,
+            })
+        };
+
+        // Construct guard before awaiting `prev_slot` so dropping this future mid-wait still
+        // signals `done_tx` and removes our slot from `ACTIVE_GDRIVE_OAUTH`.
+        let guard = Self {
+            attempt_id,
+            done_tx,
+            cancel_token,
+        };
+
+        if let Some(mut prev_slot) = prev {
+            let _ = prev_slot.cancel_tx.send(true);
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                prev_slot.done_rx.wait_for(|done| *done),
+            )
+            .await;
+        }
+
+        guard
+    }
+
+    fn check_cancelled(&self) -> IpcResult<()> {
+        self.cancel_token.check_cancelled()
+    }
+
+    fn cancel_token_mut(&mut self) -> &mut GdriveOauthCancelToken {
+        &mut self.cancel_token
+    }
+}
+
+impl Drop for GdriveOauthAttemptGuard {
+    fn drop(&mut self) {
+        let _ = self.done_tx.send(true);
+        let mut slot = active_gdrive_oauth()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|s| s.attempt_id == self.attempt_id) {
+            *slot = None;
+        }
+    }
+}
+
+/// Cancels any currently running interactive Google Drive OAuth attempt (killing any active
+/// `rclone` child process and releasing port `53682` or loopback callback listener).
+pub async fn cancel_google_drive_oauth() -> bool {
+    let prev = {
+        let mut slot = active_gdrive_oauth()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slot.take()
+    };
+    if let Some(mut prev_slot) = prev {
+        let _ = prev_slot.cancel_tx.send(true);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            prev_slot.done_rx.wait_for(|done| *done),
+        )
+        .await;
+        true
+    } else {
+        false
+    }
+}
 
 fn active_remote_syncs() -> &'static StdMutex<HashSet<String>> {
     ACTIVE_REMOTE_SYNCS.get_or_init(|| StdMutex::new(HashSet::new()))
@@ -2683,12 +2845,99 @@ fn parse_oauth_callback_query(http_req: &str) -> HashMap<String, String> {
     out
 }
 
+#[cfg(all(test, unix))]
 async fn run_rclone_gdrive_oauth(
     rclone_bin: &Path,
     remote_name: &str,
     app_data: bool,
     timeout: Duration,
 ) -> IpcResult<()> {
+    run_rclone_gdrive_oauth_with_cancel(rclone_bin, remote_name, app_data, timeout, None, None)
+        .await
+}
+
+fn looks_like_rclone_network_failure(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("i/o timeout")
+        || lower.contains("context deadline exceeded")
+        || lower.contains("dial tcp")
+        || lower.contains("proxyconnect")
+        || lower.contains("connection refused")
+        || lower.contains("tls handshake timeout")
+        || lower.contains("network is unreachable")
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+
+    async fn join_until(&mut self, deadline: tokio::time::Instant) -> Option<T> {
+        let handle = self.0.as_mut()?;
+        match tokio::time::timeout_at(deadline, handle).await {
+            Ok(Ok(val)) => {
+                self.0 = None;
+                Some(val)
+            }
+            Ok(Err(_)) => {
+                self.0 = None;
+                None
+            }
+            Err(_) => {
+                self.abort();
+                None
+            }
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+async fn run_rclone_gdrive_oauth_with_cancel(
+    rclone_bin: &Path,
+    remote_name: &str,
+    app_data: bool,
+    timeout: Duration,
+    cancel: Option<&mut GdriveOauthCancelToken>,
+    config_proxy: Option<&str>,
+) -> IpcResult<()> {
+    run_rclone_gdrive_oauth_inner(
+        rclone_bin,
+        remote_name,
+        app_data,
+        timeout,
+        Duration::from_secs(2),
+        cancel,
+        config_proxy,
+    )
+    .await
+}
+
+async fn run_rclone_gdrive_oauth_inner(
+    rclone_bin: &Path,
+    remote_name: &str,
+    app_data: bool,
+    timeout: Duration,
+    pipe_drain_timeout: Duration,
+    mut cancel: Option<&mut GdriveOauthCancelToken>,
+    config_proxy: Option<&str>,
+) -> IpcResult<()> {
+    if let Some(tok) = cancel.as_deref() {
+        tok.check_cancelled()?;
+    }
+
     let scope_arg = if app_data {
         "scope=drive.appfolder"
     } else {
@@ -2712,36 +2961,127 @@ async fn run_rclone_gdrive_oauth(
     .kill_on_drop(true)
     .env("NO_COLOR", "1");
 
-    let child = cmd.spawn().map_err(|e| {
+    if std::env::var_os("RCLONE_CONTIMEOUT").is_none() {
+        cmd.env("RCLONE_CONTIMEOUT", "20s");
+    }
+    if std::env::var_os("RCLONE_LOW_LEVEL_RETRIES").is_none() {
+        cmd.env("RCLONE_LOW_LEVEL_RETRIES", "3");
+    }
+    let active_proxy =
+        huma_storage::proxy::apply_proxy_env_to_tokio_command(&mut cmd, config_proxy, true);
+
+    // Re-check immediately before spawning in case cancel fired while resolving OS system proxy.
+    if let Some(tok) = cancel.as_deref() {
+        tok.check_cancelled()?;
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
         IpcError::with_detail("RCLONE_ERROR", "Failed launching rclone OAuth", e.to_string())
     })?;
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            IpcError::new(
-                "GDRIVE_OAUTH_TIMEOUT",
-                "Timed out waiting for Google Drive authorization via rclone. If another rclone window is stuck on port 53682, close it and retry.",
-            )
-        })?
-        .map_err(|e| {
-            IpcError::with_detail("RCLONE_ERROR", "Failed waiting for rclone OAuth", e.to_string())
-        })?;
+    let mut stdout_task = child.stdout.take().map(|mut pipe| {
+        AbortOnDrop::new(tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf).await;
+            buf
+        }))
+    });
+    let mut stderr_task = child.stderr.take().map(|mut pipe| {
+        AbortOnDrop::new(tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf).await;
+            buf
+        }))
+    });
 
-    if !output.status.success() {
-        let stderr = strip_ansi_escapes(&String::from_utf8_lossy(&output.stderr));
-        let stdout = strip_ansi_escapes(&String::from_utf8_lossy(&output.stdout));
+    let status = {
+        let cancel_fut = async {
+            match cancel.as_deref_mut() {
+                Some(tok) => tok.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = cancel_fut => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(task) = stdout_task.as_mut() {
+                    task.abort();
+                }
+                if let Some(task) = stderr_task.as_mut() {
+                    task.abort();
+                }
+                return Err(gdrive_oauth_cancelled_error());
+            }
+            res = child.wait() => {
+                res.map_err(|e| {
+                    IpcError::with_detail("RCLONE_ERROR", "Failed waiting for rclone OAuth", e.to_string())
+                })?
+            }
+            _ = tokio::time::sleep(timeout) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(task) = stdout_task.as_mut() {
+                    task.abort();
+                }
+                if let Some(task) = stderr_task.as_mut() {
+                    task.abort();
+                }
+                let msg = match active_proxy.as_deref() {
+                    Some(p) => format!(
+                        "Timed out waiting for Google Drive authorization via rclone (proxy: {p}). Verify the proxy can reach oauth2.googleapis.com or close any stuck rclone process on port 53682 and retry."
+                    ),
+                    None => "Timed out waiting for Google Drive authorization via rclone. If another rclone window is stuck on port 53682, close it and retry — or enable your system proxy / TUN if oauth2.googleapis.com requires a proxy.".to_string(),
+                };
+                return Err(IpcError::new("GDRIVE_OAUTH_TIMEOUT", msg));
+            }
+        }
+    };
+
+    // Drain stdout and stderr concurrently under a single shared deadline, aborting lingering
+    // reader tasks (e.g. if a grandchild inherited stdout/stderr FDs) on timeout or cancel.
+    let drain_deadline = tokio::time::Instant::now() + pipe_drain_timeout;
+    let (stdout_bytes, stderr_bytes) = run_cancellable(&mut cancel, async {
+        tokio::join!(
+            async {
+                match stdout_task.as_mut() {
+                    Some(task) => task.join_until(drain_deadline).await.unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            },
+            async {
+                match stderr_task.as_mut() {
+                    Some(task) => task.join_until(drain_deadline).await.unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            },
+        )
+    })
+    .await?;
+
+    if !status.success() {
+        let stderr = strip_ansi_escapes(&String::from_utf8_lossy(&stderr_bytes));
+        let stdout = strip_ansi_escapes(&String::from_utf8_lossy(&stdout_bytes));
         let combined = match (stderr.trim().is_empty(), stdout.trim().is_empty()) {
             (false, false) => format!("{stderr}\n{stdout}"),
             (false, true) => stderr,
             (true, false) => stdout,
             (true, true) => String::new(),
         };
-        let detail = if combined.is_empty() {
-            format!("rclone exited with status {}", output.status)
+        let mut detail = if combined.is_empty() {
+            format!("rclone exited with status {status}")
         } else {
             huma_storage::extract_rclone_error(&combined)
         };
+        if looks_like_rclone_network_failure(&detail) {
+            let proxy_note = match active_proxy.as_deref() {
+                Some(p) => format!(" (proxy={p})"),
+                None => " (no system/env proxy detected; enable System Proxy / TUN or set HTTPS_PROXY to reach oauth2.googleapis.com)".to_string(),
+            };
+            detail.push_str(&proxy_note);
+        }
         return Err(IpcError::with_detail(
             "GDRIVE_OAUTH_FAILED",
             "Google Drive authorization via rclone was cancelled or failed.",
@@ -2752,15 +3092,32 @@ async fn run_rclone_gdrive_oauth(
     Ok(())
 }
 
+#[cfg(test)]
 async fn accept_oauth_loopback_callback(
     listener: &TcpListener,
     expected_path: &str,
     timeout: Duration,
 ) -> IpcResult<HashMap<String, String>> {
+    accept_oauth_loopback_callback_with_cancel(listener, expected_path, timeout, None).await
+}
+
+async fn accept_oauth_loopback_callback_with_cancel(
+    listener: &TcpListener,
+    expected_path: &str,
+    timeout: Duration,
+    mut cancel: Option<&mut GdriveOauthCancelToken>,
+) -> IpcResult<HashMap<String, String>> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        let (mut socket, _) = tokio::time::timeout_at(deadline, listener.accept())
-            .await
+        if let Some(tok) = cancel.as_deref() {
+            tok.check_cancelled()?;
+        }
+        let accept_res = run_cancellable(
+            &mut cancel,
+            tokio::time::timeout_at(deadline, listener.accept()),
+        )
+        .await?;
+        let (mut socket, _) = accept_res
             .map_err(|_| {
                 IpcError::new(
                     "GDRIVE_OAUTH_TIMEOUT",
@@ -2773,7 +3130,19 @@ async fn accept_oauth_loopback_callback(
         let mut req_buf = Vec::with_capacity(2048);
         let mut chunk = [0u8; 2048];
         loop {
-            match tokio::time::timeout_at(read_deadline, socket.read(&mut chunk)).await {
+            let read_res = match run_cancellable(
+                &mut cancel,
+                tokio::time::timeout_at(read_deadline, socket.read(&mut chunk)),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(err) => {
+                    let _ = socket.shutdown().await;
+                    return Err(err);
+                }
+            };
+            match read_res {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => {
                     req_buf.extend_from_slice(&chunk[..n]);
@@ -2785,6 +3154,13 @@ async fn accept_oauth_loopback_callback(
                     }
                 }
                 Ok(Err(_)) | Err(_) => break,
+            }
+        }
+
+        if let Some(tok) = cancel.as_deref() {
+            if tok.is_cancelled() {
+                let _ = socket.shutdown().await;
+                return Err(gdrive_oauth_cancelled_error());
             }
         }
 
@@ -2827,6 +3203,9 @@ async fn accept_oauth_loopback_callback(
         let _ = socket.write_all(response.as_bytes()).await;
         let _ = socket.flush().await;
         let _ = socket.shutdown().await;
+        if let Some(tok) = cancel.as_deref() {
+            tok.check_cancelled()?;
+        }
         return Ok(params);
     }
 }
@@ -2964,16 +3343,22 @@ pub async fn mount_google_drive_oauth(
         "add"
     };
 
+    let mut oauth_guard = GdriveOauthAttemptGuard::begin().await;
+    oauth_guard.check_cancelled()?;
+
     let Some(cid) = client_id else {
         // Optional rclone fallback if installed (zero `huma` CLI!)
         if let Some(rclone_bin) = find_binary_in_path("rclone", None) {
-            run_rclone_gdrive_oauth(
+            run_rclone_gdrive_oauth_with_cancel(
                 &rclone_bin,
                 "huma-gdrive",
                 app_data,
                 Duration::from_secs(GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS),
+                Some(oauth_guard.cancel_token_mut()),
+                None,
             )
             .await?;
+            oauth_guard.check_cancelled()?;
             let rclone_url = format!("rclone://huma-gdrive/{display_folder}");
             let quota_policy = if input.apply_free_tier_cap == Some(true) {
                 Some(RemoteQuotaPolicy {
@@ -3014,6 +3399,55 @@ pub async fn mount_google_drive_oauth(
         ));
     };
 
+    run_native_pkce_gdrive_oauth(
+        paths,
+        NativePkceGdriveOauthParams {
+            remote_name,
+            mode: mode.to_string(),
+            normalized_url,
+            display_folder,
+            app_data,
+            client_id: cid,
+            client_secret,
+            validated_passphrase,
+            apply_free_tier_cap: input.apply_free_tier_cap,
+            timeout: Duration::from_secs(GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS),
+            token_endpoint: "https://oauth2.googleapis.com/token".to_string(),
+            about_endpoint: "https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)"
+                .to_string(),
+        },
+        &mut oauth_guard,
+        open_browser_url,
+    )
+    .await
+}
+
+struct NativePkceGdriveOauthParams {
+    remote_name: String,
+    mode: String,
+    normalized_url: String,
+    display_folder: String,
+    app_data: bool,
+    client_id: String,
+    client_secret: Option<String>,
+    validated_passphrase: Option<String>,
+    apply_free_tier_cap: Option<bool>,
+    timeout: Duration,
+    token_endpoint: String,
+    about_endpoint: String,
+}
+
+async fn run_native_pkce_gdrive_oauth<F>(
+    paths: &HumaPaths,
+    cfg: NativePkceGdriveOauthParams,
+    oauth_guard: &mut GdriveOauthAttemptGuard,
+    open_browser: F,
+) -> IpcResult<MountGoogleDriveOauthResponse>
+where
+    F: FnOnce(&str) -> IpcResult<()>,
+{
+    oauth_guard.check_cancelled()?;
+
     // Native Pure-Rust Loopback OAuth2 PKCE Flow
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
         IpcError::io("Failed to bind loopback OAuth callback listener", e)
@@ -3027,7 +3461,7 @@ pub async fn mount_google_drive_oauth(
     let verifier = generate_pkce_verifier();
     let challenge = compute_pkce_challenge(&verifier);
     let state_token = generate_pkce_verifier();
-    let scope = if app_data {
+    let scope = if cfg.app_data {
         "https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/userinfo.email"
     } else {
         "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.metadata.readonly https://www.googleapis.com/auth/userinfo.email"
@@ -3037,7 +3471,7 @@ pub async fn mount_google_drive_oauth(
         .map_err(|e| IpcError::internal(format!("Failed constructing Google OAuth URL: {e}")))?;
     auth_url
         .query_pairs_mut()
-        .append_pair("client_id", &cid)
+        .append_pair("client_id", &cfg.client_id)
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("response_type", "code")
         .append_pair("scope", scope)
@@ -3047,12 +3481,15 @@ pub async fn mount_google_drive_oauth(
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state_token);
 
-    open_browser_url(auth_url.as_str())?;
+    // Re-check right before opening a browser tab so a pre-cancelled attempt never opens one.
+    oauth_guard.check_cancelled()?;
+    open_browser(auth_url.as_str())?;
 
-    let params = accept_oauth_loopback_callback(
+    let params = accept_oauth_loopback_callback_with_cancel(
         &listener,
         "/oauth2callback",
-        Duration::from_secs(GOOGLE_DRIVE_OAUTH_TIMEOUT_SECS),
+        cfg.timeout,
+        Some(oauth_guard.cancel_token_mut()),
     )
     .await?;
 
@@ -3075,77 +3512,99 @@ pub async fn mount_google_drive_oauth(
         )
     })?;
 
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| IpcError::internal(format!("Failed building HTTP client: {e}")))?;
+    oauth_guard.check_cancelled()?;
+
+    let http = huma_storage::proxy::apply_proxy_to_reqwest_builder(
+        reqwest::Client::builder().timeout(Duration::from_secs(30)),
+        None,
+        true,
+    )
+    .build()
+    .map_err(|e| IpcError::internal(format!("Failed building HTTP client: {e}")))?;
 
     let mut form = vec![
         ("code", code),
-        ("client_id", cid.clone()),
+        ("client_id", cfg.client_id.clone()),
         ("redirect_uri", redirect_uri),
         ("grant_type", "authorization_code".to_string()),
         ("code_verifier", verifier),
     ];
-    if let Some(ref sec) = client_secret {
+    if let Some(ref sec) = cfg.client_secret {
         form.push(("client_secret", sec.clone()));
     }
 
-    let token_resp = http
-        .post("https://oauth2.googleapis.com/token")
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| IpcError::with_detail("GDRIVE_OAUTH_ERROR", "Token exchange failed", e.to_string()))?;
+    let (access_token, refresh_token, account_email) = {
+        let mut cancel_opt = Some(oauth_guard.cancel_token_mut());
+        let token_resp = run_cancellable(
+            &mut cancel_opt,
+            http.post(&cfg.token_endpoint).form(&form).send(),
+        )
+        .await?
+        .map_err(|e| {
+            IpcError::with_detail("GDRIVE_OAUTH_ERROR", "Token exchange failed", e.to_string())
+        })?;
 
-    if !token_resp.status().is_success() {
-        let status = token_resp.status().as_u16();
-        let body = token_resp.text().await.unwrap_or_default();
-        return Err(IpcError::with_detail(
-            "GDRIVE_OAUTH_ERROR",
-            format!("Google OAuth token exchange failed (HTTP {status})"),
-            body,
-        ));
-    }
-
-    let token_json: Value = token_resp.json().await.map_err(|e| {
-        IpcError::with_detail("PARSE_ERROR", "Invalid OAuth token JSON", e.to_string())
-    })?;
-    let access_token = token_json
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    let refresh_token = token_json
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-
-    // Fetch account email best-effort
-    let account_email = if let Some(ref at) = access_token {
-        match http
-            .get("https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)")
-            .bearer_auth(at)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<Value>()
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.get("user")
-                        .and_then(|u| u.get("emailAddress"))
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                }),
-            _ => None,
+        if !token_resp.status().is_success() {
+            let status = token_resp.status().as_u16();
+            let body = run_cancellable(&mut cancel_opt, token_resp.text())
+                .await?
+                .unwrap_or_default();
+            return Err(IpcError::with_detail(
+                "GDRIVE_OAUTH_ERROR",
+                format!("Google OAuth token exchange failed (HTTP {status})"),
+                body,
+            ));
         }
-    } else {
-        None
+
+        let token_json: Value = run_cancellable(&mut cancel_opt, token_resp.json())
+            .await?
+            .map_err(|e| {
+                IpcError::with_detail("PARSE_ERROR", "Invalid OAuth token JSON", e.to_string())
+            })?;
+        let access_token = token_json
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let refresh_token = token_json
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        // Fetch account email best-effort while staying immediately cancellable.
+        let account_email = if let Some(ref at) = access_token {
+            match run_cancellable(
+                &mut cancel_opt,
+                http.get(&cfg.about_endpoint)
+                    .bearer_auth(at)
+                    .timeout(Duration::from_secs(10))
+                    .send(),
+            )
+            .await?
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    run_cancellable(&mut cancel_opt, resp.json::<Value>())
+                        .await?
+                        .ok()
+                        .and_then(|v| {
+                            v.get("user")
+                                .and_then(|u| u.get("emailAddress"))
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                        })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        (access_token, refresh_token, account_email)
     };
 
-    let quota_policy = if input.apply_free_tier_cap == Some(true) {
+    // Re-check before persisting config/credentials so a late cancel never writes a remote.
+    oauth_guard.check_cancelled()?;
+
+    let quota_policy = if cfg.apply_free_tier_cap == Some(true) {
         Some(RemoteQuotaPolicy {
             preset: Some("gdrive-free".to_string()),
             ..Default::default()
@@ -3160,17 +3619,17 @@ pub async fn mount_google_drive_oauth(
     let remote = upsert_remote_sync(
         paths,
         UpsertRemoteInput {
-            name: remote_name,
-            mode: mode.to_string(),
+            name: cfg.remote_name,
+            mode: cfg.mode,
             provider: "gdrive".to_string(),
-            url: normalized_url,
+            url: cfg.normalized_url,
             set_as_default: Some(true),
-            client_id: Some(cid),
-            client_secret,
+            client_id: Some(cfg.client_id),
+            client_secret: cfg.client_secret,
             refresh_token,
             access_token,
             account_email: account_email.clone(),
-            encryption_passphrase: validated_passphrase,
+            encryption_passphrase: cfg.validated_passphrase,
             quota: quota_policy,
             ..Default::default()
         },
@@ -3183,7 +3642,7 @@ pub async fn mount_google_drive_oauth(
 
     Ok(MountGoogleDriveOauthResponse {
         remote,
-        folder: display_folder,
+        folder: cfg.display_folder,
         account_email,
         authenticated_via_browser: true,
         message,
@@ -4084,8 +4543,27 @@ mod mode_b_vault_sync_tests {
 #[cfg(test)]
 mod oauth_mount_tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use std::time::Instant;
     use tokio::net::TcpStream;
+    use tokio::sync::Notify;
+
+    static OAUTH_SLOT_TEST_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    async fn lock_oauth_slot_for_test() -> tokio::sync::MutexGuard<'static, ()> {
+        OAUTH_SLOT_TEST_MUTEX
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
+    fn init_temp_huma_paths() -> (tempfile::TempDir, HumaPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = HumaPaths::from_home(dir.path().join(".huma"));
+        fs::create_dir_all(&paths.home).unwrap();
+        fs::write(&paths.config_path, r#"{"version":2,"remotes":{}}"#).unwrap();
+        (dir, paths)
+    }
 
     #[tokio::test]
     async fn accept_oauth_loopback_callback_survives_preconnect_and_favicon() {
@@ -4294,6 +4772,655 @@ exit 1
             hang_started.elapsed() < Duration::from_secs(5),
             "kill_on_drop must terminate hung rclone promptly, elapsed={:?}",
             hang_started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_rclone_gdrive_oauth_injects_proxy_env_cancels_cleanly_and_reports_network_hints() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env_log = dir.path().join("proxy-env.log");
+
+        // 1. Proxy env propagation: explicit socks5h:// proxy is normalized to Go-compatible
+        //    socks5:// across HTTPS_PROXY/HTTP_PROXY/ALL_PROXY, NO_PROXY bypasses loopback,
+        //    and RCLONE_CONTIMEOUT is set.
+        let proxy_bin = dir.path().join("fake-rclone-proxy");
+        let proxy_script = format!(
+            r#"#!/bin/sh
+set -eu
+cat > '{env}' <<EOF
+HTTPS_PROXY=${{HTTPS_PROXY:-}}
+https_proxy=${{https_proxy:-}}
+HTTP_PROXY=${{HTTP_PROXY:-}}
+ALL_PROXY=${{ALL_PROXY:-}}
+NO_PROXY=${{NO_PROXY:-}}
+RCLONE_CONTIMEOUT=${{RCLONE_CONTIMEOUT:-}}
+EOF
+exit 0
+"#,
+            env = env_log.display()
+        );
+        fs::write(&proxy_bin, proxy_script).unwrap();
+        let mut perms = fs::metadata(&proxy_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&proxy_bin, perms).unwrap();
+
+        run_rclone_gdrive_oauth_with_cancel(
+            &proxy_bin,
+            "huma-gdrive",
+            false,
+            Duration::from_secs(5),
+            None,
+            Some("socks5h://127.0.0.1:7890"),
+        )
+        .await
+        .expect("fake rclone with proxy should succeed");
+
+        let logged = fs::read_to_string(&env_log).unwrap();
+        assert!(logged.contains("HTTPS_PROXY=socks5://127.0.0.1:7890"));
+        assert!(logged.contains("https_proxy=socks5://127.0.0.1:7890"));
+        assert!(logged.contains("HTTP_PROXY=socks5://127.0.0.1:7890"));
+        assert!(logged.contains("ALL_PROXY=socks5://127.0.0.1:7890"));
+        assert!(logged.contains("NO_PROXY=127.0.0.1,localhost,::1"));
+        assert!(logged.contains("RCLONE_CONTIMEOUT="));
+
+        // 2. Network timeout errors include proxy diagnostic context.
+        let net_fail_bin = dir.path().join("fake-rclone-net-fail");
+        fs::write(
+            &net_fail_bin,
+            "#!/bin/sh\necho '2026/12/05 09:57:08 ERROR : Failed to configure token: Post \"https://oauth2.googleapis.com/token\": dial tcp 74.125.142.95:443: i/o timeout' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let mut nf_perms = fs::metadata(&net_fail_bin).unwrap().permissions();
+        nf_perms.set_mode(0o755);
+        fs::set_permissions(&net_fail_bin, nf_perms).unwrap();
+
+        let net_err = run_rclone_gdrive_oauth_with_cancel(
+            &net_fail_bin,
+            "huma-gdrive",
+            false,
+            Duration::from_secs(5),
+            None,
+            Some("http://127.0.0.1:7890"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(net_err.code, "GDRIVE_OAUTH_FAILED");
+        let detail = net_err.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("i/o timeout"), "got: {detail}");
+        assert!(
+            detail.contains("proxy=http://127.0.0.1:7890"),
+            "network failure should surface active proxy diagnostic, got: {detail}"
+        );
+
+        // 3. Single-flight guard + cancel_google_drive_oauth immediately kills hung rclone child.
+        let _slot_lock = lock_oauth_slot_for_test().await;
+        let hang_bin = dir.path().join("fake-rclone-cancel");
+        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut h_perms = fs::metadata(&hang_bin).unwrap().permissions();
+        h_perms.set_mode(0o755);
+        fs::set_permissions(&hang_bin, h_perms).unwrap();
+
+        let started = Instant::now();
+        let first_bin = hang_bin.clone();
+        let first_task = tokio::spawn(async move {
+            let mut guard = GdriveOauthAttemptGuard::begin().await;
+            run_rclone_gdrive_oauth_with_cancel(
+                &first_bin,
+                "huma-gdrive",
+                false,
+                Duration::from_secs(30),
+                Some(guard.cancel_token_mut()),
+                None,
+            )
+            .await
+        });
+
+        // Give the first task a moment to claim the active slot and spawn `sleep 30`.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            cancel_google_drive_oauth().await,
+            "canceling an in-flight OAuth attempt must return true"
+        );
+        let cancel_err = first_task.await.unwrap().unwrap_err();
+        assert_eq!(cancel_err.code, "GDRIVE_OAUTH_CANCELLED");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation must terminate hung rclone promptly, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rclone_oauth_redacts_proxy_credentials_and_reports_go_normalized_proxy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let env_log = dir.path().join("cred-env.log");
+
+        // 1. Network failure: subprocess receives real auth URL (normalized to socks5://), while
+        //    user-facing error redacts credentials and reports Go-normalized `socks5://`.
+        let net_fail_bin = dir.path().join("fake-rclone-cred-fail");
+        let net_fail_script = format!(
+            r#"#!/bin/sh
+printf 'HTTPS_PROXY=%s\n' "${{HTTPS_PROXY:-}}" > '{env}'
+echo '2026/12/05 09:57:08 ERROR : Failed to configure token: Post "https://oauth2.googleapis.com/token": dial tcp 74.125.142.95:443: i/o timeout' >&2
+exit 1
+"#,
+            env = env_log.display()
+        );
+        fs::write(&net_fail_bin, net_fail_script).unwrap();
+        let mut nf_perms = fs::metadata(&net_fail_bin).unwrap().permissions();
+        nf_perms.set_mode(0o755);
+        fs::set_permissions(&net_fail_bin, nf_perms).unwrap();
+
+        let err = run_rclone_gdrive_oauth_with_cancel(
+            &net_fail_bin,
+            "huma-gdrive",
+            false,
+            Duration::from_secs(5),
+            None,
+            Some("socks5h://alice:supersecret@127.0.0.1:1080"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "GDRIVE_OAUTH_FAILED");
+        let logged = fs::read_to_string(&env_log).unwrap();
+        assert!(
+            logged.contains("HTTPS_PROXY=socks5://alice:supersecret@127.0.0.1:1080"),
+            "rclone subprocess must still receive full proxy credentials, got: {logged}"
+        );
+        let detail = err.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("proxy=socks5://127.0.0.1:1080"),
+            "diagnostic should report Go-normalized redacted proxy, got: {detail}"
+        );
+        assert!(!detail.contains("alice"), "username leaked: {detail}");
+        assert!(!detail.contains("supersecret"), "password leaked: {detail}");
+        assert!(
+            !detail.contains("socks5h://"),
+            "unnormalized socks5h:// scheme leaked: {detail}"
+        );
+
+        // 2. Timeout error also redacts proxy credentials and reports Go-normalized URL.
+        let hang_bin = dir.path().join("fake-rclone-cred-timeout");
+        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut h_perms = fs::metadata(&hang_bin).unwrap().permissions();
+        h_perms.set_mode(0o755);
+        fs::set_permissions(&hang_bin, h_perms).unwrap();
+
+        let timeout_err = run_rclone_gdrive_oauth_with_cancel(
+            &hang_bin,
+            "huma-gdrive",
+            false,
+            Duration::from_millis(150),
+            None,
+            Some("socks5h://bob:topsecret@127.0.0.1:1080"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_err.code, "GDRIVE_OAUTH_TIMEOUT");
+        assert!(
+            timeout_err.message.contains("(proxy: socks5://127.0.0.1:1080)"),
+            "timeout message should include Go-normalized redacted proxy, got: {}",
+            timeout_err.message
+        );
+        assert!(
+            !timeout_err.message.contains("bob") && !timeout_err.message.contains("topsecret"),
+            "credentials leaked into timeout message: {}",
+            timeout_err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_and_rclone_pipe_drain_abort_lingering_tasks() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, AtomicOrdering::SeqCst);
+            }
+        }
+
+        // 1. Dropping AbortOnDrop aborts its spawned reader task promptly.
+        let dropped_on_drop = Arc::new(AtomicBool::new(false));
+        let flag1 = Arc::clone(&dropped_on_drop);
+        let guard1 = AbortOnDrop::new(tokio::spawn(async move {
+            let _flag = DropFlag(flag1);
+            std::future::pending::<Vec<u8>>().await
+        }));
+        tokio::task::yield_now().await;
+        drop(guard1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            dropped_on_drop.load(AtomicOrdering::SeqCst),
+            "AbortOnDrop::drop must abort detached pipe task"
+        );
+
+        // 2. join_until timeout aborts its spawned reader task promptly.
+        let dropped_on_timeout = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::clone(&dropped_on_timeout);
+        let mut guard2 = AbortOnDrop::new(tokio::spawn(async move {
+            let _flag = DropFlag(flag2);
+            std::future::pending::<Vec<u8>>().await
+        }));
+        tokio::task::yield_now().await;
+        let joined = guard2
+            .join_until(tokio::time::Instant::now() + Duration::from_millis(50))
+            .await;
+        assert!(joined.is_none());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            dropped_on_timeout.load(AtomicOrdering::SeqCst),
+            "AbortOnDrop::join_until must abort task on timeout"
+        );
+
+        // 3. On Unix, if a grandchild inherits both stdout & stderr FDs after rclone exits,
+        //    draining stdout & stderr runs concurrently under ONE shared deadline (not 2x).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("grandchild.pid");
+            let bin = dir.path().join("fake-rclone-grandchild-fd");
+            let script = format!(
+                "#!/bin/sh\nsleep 15 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            );
+            fs::write(&bin, script).unwrap();
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+
+            let started = Instant::now();
+            run_rclone_gdrive_oauth_inner(
+                &bin,
+                "huma-gdrive",
+                false,
+                Duration::from_secs(5),
+                Duration::from_millis(800),
+                None,
+                Some("http://127.0.0.1:7890"),
+            )
+            .await
+            .expect("exit 0 should succeed even when grandchild inherits FDs");
+            let elapsed = started.elapsed();
+
+            // Clean up the background `sleep 15` grandchild before asserting timing.
+            if let Ok(pid_raw) = fs::read_to_string(&pid_file) {
+                let pid = pid_raw.trim();
+                if !pid.is_empty() {
+                    let _ = std::process::Command::new("kill").arg("-9").arg(pid).status();
+                }
+            }
+
+            assert!(
+                elapsed < Duration::from_millis(1450),
+                "stdout/stderr drain must be concurrent under one 800ms deadline (sequential would take >=1600ms), elapsed={elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_oauth_loopback_callback_cancels_promptly_during_idle_socket_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cancel_tx, mut cancel_token) = GdriveOauthCancelToken::new();
+
+        // Keep an idle preconnect TCP socket open without sending any bytes (simulating a 5s
+        // browser speculative preconnect).
+        let _idle_socket = TcpStream::connect(addr).await.unwrap();
+
+        let started = Instant::now();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let err = accept_oauth_loopback_callback_with_cancel(
+            &listener,
+            "/oauth2callback",
+            Duration::from_secs(10),
+            Some(&mut cancel_token),
+        )
+        .await
+        .unwrap_err();
+        canceller.await.unwrap();
+
+        assert_eq!(err.code, "GDRIVE_OAUTH_CANCELLED");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel during idle socket.read must not wait 5s read timeout, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_oauth_attempt_never_spawns_rclone_or_opens_browser() {
+        let _slot_lock = lock_oauth_slot_for_test().await;
+
+        // 1. Pre-cancel during GdriveOauthAttemptGuard::begin() wait: rclone must NEVER be spawned.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let spawned_flag = dir.path().join("rclone-spawned.flag");
+            let marker_bin = dir.path().join("fake-rclone-marker");
+            let script = format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawned_flag.display());
+            fs::write(&marker_bin, script).unwrap();
+            let mut perms = fs::metadata(&marker_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&marker_bin, perms).unwrap();
+
+            let first_ready = Arc::new(Notify::new());
+            let first_ready_tx = Arc::clone(&first_ready);
+            let attempt1 = tokio::spawn(async move {
+                let mut guard = GdriveOauthAttemptGuard::begin().await;
+                first_ready_tx.notify_one();
+                guard.cancel_token_mut().cancelled().await;
+                // Hold the slot briefly during teardown so attempt 2 waits inside begin().
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            });
+            first_ready.notified().await;
+
+            let bin_for_second = marker_bin.clone();
+            let attempt2 = tokio::spawn(async move {
+                let mut guard = GdriveOauthAttemptGuard::begin().await;
+                guard.check_cancelled()?;
+                run_rclone_gdrive_oauth_with_cancel(
+                    &bin_for_second,
+                    "huma-gdrive",
+                    false,
+                    Duration::from_secs(5),
+                    Some(guard.cancel_token_mut()),
+                    None,
+                )
+                .await
+            });
+
+            // Cancel attempt 2 while it is still blocked in begin() waiting on attempt 1.
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(cancel_google_drive_oauth().await);
+
+            attempt1.await.unwrap();
+            let err2 = attempt2.await.unwrap().unwrap_err();
+            assert_eq!(err2.code, "GDRIVE_OAUTH_CANCELLED");
+            assert!(
+                !spawned_flag.exists(),
+                "pre-cancelled rclone attempt must never spawn rclone"
+            );
+        }
+
+        // 2. Pre-cancel during GdriveOauthAttemptGuard::begin() wait on native PKCE path:
+        //    open_browser must NEVER be called and no remote may be persisted.
+        let (_tmp, paths) = init_temp_huma_paths();
+        let browser_opened = Arc::new(AtomicBool::new(false));
+
+        let first_ready = Arc::new(Notify::new());
+        let first_ready_tx = Arc::clone(&first_ready);
+        let attempt1 = tokio::spawn(async move {
+            let mut guard = GdriveOauthAttemptGuard::begin().await;
+            first_ready_tx.notify_one();
+            guard.cancel_token_mut().cancelled().await;
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        });
+        first_ready.notified().await;
+
+        let paths_for_second = paths.clone();
+        let browser_flag = Arc::clone(&browser_opened);
+        let attempt2 = tokio::spawn(async move {
+            let mut guard = GdriveOauthAttemptGuard::begin().await;
+            run_native_pkce_gdrive_oauth(
+                &paths_for_second,
+                NativePkceGdriveOauthParams {
+                    remote_name: "gdrive-precancel".to_string(),
+                    mode: "add".to_string(),
+                    normalized_url: "gdrive://HumaSync".to_string(),
+                    display_folder: "HumaSync".to_string(),
+                    app_data: false,
+                    client_id: "test-client-id".to_string(),
+                    client_secret: None,
+                    validated_passphrase: None,
+                    apply_free_tier_cap: None,
+                    timeout: Duration::from_secs(5),
+                    token_endpoint: "http://127.0.0.1:1/token".to_string(),
+                    about_endpoint: "http://127.0.0.1:1/about".to_string(),
+                },
+                &mut guard,
+                move |_url| {
+                    browser_flag.store(true, AtomicOrdering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(cancel_google_drive_oauth().await);
+
+        attempt1.await.unwrap();
+        let err2 = attempt2.await.unwrap().unwrap_err();
+        assert_eq!(err2.code, "GDRIVE_OAUTH_CANCELLED");
+        assert!(
+            !browser_opened.load(AtomicOrdering::SeqCst),
+            "pre-cancelled PKCE attempt must never call open_browser"
+        );
+        assert!(list_remotes_sync(&paths).unwrap().remotes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn native_pkce_oauth_cancels_during_token_exchange_and_about_without_persisting() {
+        let _slot_lock = lock_oauth_slot_for_test().await;
+
+        fn simulate_browser_callback(auth_url: &str) -> IpcResult<()> {
+            let parsed = Url::parse(auth_url).unwrap();
+            let mut redirect_uri = String::new();
+            let mut state = String::new();
+            for (k, v) in parsed.query_pairs() {
+                if k == "redirect_uri" {
+                    redirect_uri = v.into_owned();
+                } else if k == "state" {
+                    state = v.into_owned();
+                }
+            }
+            let cb_url = Url::parse(&redirect_uri).unwrap();
+            let port = cb_url.port().unwrap();
+            let path = cb_url.path().to_string();
+            tokio::spawn(async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let req = format!(
+                    "GET {path}?code=test-auth-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                );
+                let _ = stream.write_all(req.as_bytes()).await;
+                let mut sink = Vec::new();
+                let _ = stream.read_to_end(&mut sink).await;
+            });
+            Ok(())
+        }
+
+        // 1. Cancel while token endpoint hangs (would otherwise block 30s and persist on late reply).
+        let (_tmp1, paths1) = init_temp_huma_paths();
+        let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_addr = token_listener.local_addr().unwrap();
+        let token_hit = Arc::new(Notify::new());
+        let token_hit_tx = Arc::clone(&token_hit);
+        let token_server = tokio::spawn(async move {
+            let (mut sock, _) = token_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            token_hit_tx.notify_one();
+            // Stall deliberately without replying.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let paths1_clone = paths1.clone();
+        let pkce_task1 = tokio::spawn(async move {
+            let mut guard = GdriveOauthAttemptGuard::begin().await;
+            run_native_pkce_gdrive_oauth(
+                &paths1_clone,
+                NativePkceGdriveOauthParams {
+                    remote_name: "gdrive-token-cancel".to_string(),
+                    mode: "add".to_string(),
+                    normalized_url: "gdrive://HumaSync".to_string(),
+                    display_folder: "HumaSync".to_string(),
+                    app_data: false,
+                    client_id: "test-client-id".to_string(),
+                    client_secret: None,
+                    validated_passphrase: None,
+                    apply_free_tier_cap: None,
+                    timeout: Duration::from_secs(10),
+                    token_endpoint: format!("http://{token_addr}/token"),
+                    about_endpoint: format!("http://{token_addr}/about"),
+                },
+                &mut guard,
+                simulate_browser_callback,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), token_hit.notified())
+            .await
+            .expect("mock token endpoint should receive POST");
+        let cancel_started = Instant::now();
+        assert!(cancel_google_drive_oauth().await);
+        let err1 = pkce_task1.await.unwrap().unwrap_err();
+        token_server.abort();
+
+        assert_eq!(err1.code, "GDRIVE_OAUTH_CANCELLED");
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(2),
+            "cancel during token exchange must return promptly before 3s/30s timeouts, elapsed={:?}",
+            cancel_started.elapsed()
+        );
+        assert!(
+            list_remotes_sync(&paths1).unwrap().remotes.is_empty(),
+            "cancelled PKCE token exchange must not persist remote"
+        );
+
+        // 2. Cancel while `drive/v3/about` hangs (after token exchange succeeds).
+        let (_tmp2, paths2) = init_temp_huma_paths();
+        let token_ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token_ok_addr = token_ok_listener.local_addr().unwrap();
+        let token_ok_server = tokio::spawn(async move {
+            let (mut sock, _) = token_ok_listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"access_token":"at-123","refresh_token":"rt-456"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let about_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let about_addr = about_listener.local_addr().unwrap();
+        let about_hit = Arc::new(Notify::new());
+        let about_hit_tx = Arc::clone(&about_hit);
+        let about_server = tokio::spawn(async move {
+            let (mut sock, _) = about_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            about_hit_tx.notify_one();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let paths2_clone = paths2.clone();
+        let pkce_task2 = tokio::spawn(async move {
+            let mut guard = GdriveOauthAttemptGuard::begin().await;
+            run_native_pkce_gdrive_oauth(
+                &paths2_clone,
+                NativePkceGdriveOauthParams {
+                    remote_name: "gdrive-about-cancel".to_string(),
+                    mode: "add".to_string(),
+                    normalized_url: "gdrive://HumaSync".to_string(),
+                    display_folder: "HumaSync".to_string(),
+                    app_data: false,
+                    client_id: "test-client-id".to_string(),
+                    client_secret: None,
+                    validated_passphrase: None,
+                    apply_free_tier_cap: None,
+                    timeout: Duration::from_secs(10),
+                    token_endpoint: format!("http://{token_ok_addr}/token"),
+                    about_endpoint: format!("http://{about_addr}/about"),
+                },
+                &mut guard,
+                simulate_browser_callback,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), about_hit.notified())
+            .await
+            .expect("mock about endpoint should receive GET");
+        let cancel2_started = Instant::now();
+        assert!(cancel_google_drive_oauth().await);
+        let err2 = pkce_task2.await.unwrap().unwrap_err();
+        token_ok_server.abort();
+        about_server.abort();
+
+        assert_eq!(err2.code, "GDRIVE_OAUTH_CANCELLED");
+        assert!(
+            cancel2_started.elapsed() < Duration::from_secs(2),
+            "cancel during drive/v3/about must return promptly before 3s/10s timeouts, elapsed={:?}",
+            cancel2_started.elapsed()
+        );
+        assert!(
+            list_remotes_sync(&paths2).unwrap().remotes.is_empty(),
+            "cancelled PKCE about fetch must not persist remote"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_app_oauth_cleanup_cancels_in_flight_rclone_attempt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _slot_lock = lock_oauth_slot_for_test().await;
+        let dir = tempfile::tempdir().unwrap();
+        let hang_bin = dir.path().join("fake-rclone-quit-cleanup");
+        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        let mut perms = fs::metadata(&hang_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&hang_bin, perms).unwrap();
+
+        let started = Instant::now();
+        let bin_clone = hang_bin.clone();
+        let task = tokio::spawn(async move {
+            let mut guard = GdriveOauthAttemptGuard::begin().await;
+            run_rclone_gdrive_oauth_with_cancel(
+                &bin_clone,
+                "huma-gdrive",
+                false,
+                Duration::from_secs(30),
+                Some(guard.cancel_token_mut()),
+                None,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            crate::cancel_in_flight_oauth_on_quit().await,
+            "QuitApp cleanup hook must cancel active OAuth attempt"
+        );
+        assert!(
+            !crate::cancel_in_flight_oauth_on_quit().await,
+            "subsequent QuitApp cleanup call must be a no-op returning false"
+        );
+
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "GDRIVE_OAUTH_CANCELLED");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "QuitApp cleanup must kill hung rclone promptly, elapsed={:?}",
+            started.elapsed()
         );
     }
 }
