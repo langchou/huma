@@ -1,6 +1,6 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
-import { formatSpeed } from "../lib/i18n.ts";
 import type { DesktopUpdateState, NavView } from "../lib/types.ts";
+import { formatTitleBarUpdatePill } from "../lib/update-helpers.ts";
 import { HumaBirdMark, IconArrowUp, IconSidebar, IconSync, IconX } from "./Icons.tsx";
 
 interface TitleBarProps {
@@ -16,12 +16,6 @@ interface TitleBarProps {
   onSyncNow: () => void;
 }
 
-function isSnoozed(snoozedUntil?: string | null): boolean {
-  if (!snoozedUntil) return false;
-  const ts = Date.parse(snoozedUntil);
-  return !Number.isNaN(ts) && ts > Date.now();
-}
-
 export function TitleBar({
   platform,
   nav,
@@ -34,49 +28,7 @@ export function TitleBar({
   onSnoozeUpdate,
   onSyncNow,
 }: TitleBarProps) {
-  const showUpdatePill = (() => {
-    if (!updateState) return false;
-    const { phase, snoozedUntil, skippedVersion, latestVersion } = updateState;
-    if (phase === "idle" || phase === "upToDate" || phase === "checking") return false;
-    if (phase === "available" || phase === "readyToRestart") {
-      if (isSnoozed(snoozedUntil)) return false;
-      if (
-        skippedVersion &&
-        latestVersion &&
-        skippedVersion.replace(/^v/i, "") === latestVersion.replace(/^v/i, "")
-      ) {
-        return false;
-      }
-    }
-    return true;
-  })();
-
-  const updatePillInfo = (() => {
-    if (!updateState) return null;
-    const { phase, bytesDownloaded, totalBytes, bytesPerSecond } = updateState;
-    if (phase === "downloading" || phase === "reconnecting") {
-      const pct =
-        totalBytes && totalBytes > 0 && bytesDownloaded !== undefined
-          ? Math.min(100, Math.round((bytesDownloaded / totalBytes) * 100))
-          : 0;
-      const spd = bytesPerSecond ? ` · ${formatSpeed(bytesPerSecond)}` : "";
-      return {
-        label: `${tr.top.updateDownloading} ${pct}%${spd}`,
-        canSnooze: false,
-        isError: false,
-      };
-    }
-    if (phase === "verifying" || phase === "unpacking") {
-      return { label: tr.top.updateVerifying, canSnooze: false, isError: false };
-    }
-    if (phase === "readyToRestart") {
-      return { label: tr.top.updateReady, canSnooze: true, isError: false };
-    }
-    if (phase === "error") {
-      return { label: tr.top.updateFailed, canSnooze: true, isError: true };
-    }
-    return { label: tr.top.updateAvailable, canSnooze: true, isError: false };
-  })();
+  const updatePillInfo = formatTitleBarUpdatePill(updateState, tr);
 
   const syncLabel = syncing ? tr.top.syncing : tr.top.syncNow;
 
@@ -112,7 +64,7 @@ export function TitleBar({
       </div>
 
       <div className="topbar-right">
-        {showUpdatePill && updatePillInfo && (
+        {updatePillInfo && (
           <div className="update-pill-wrap">
             <button
               type="button"

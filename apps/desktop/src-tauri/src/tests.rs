@@ -36,9 +36,10 @@ use crate::sync_service::{
     stop_legacy_v1_daemon_if_present, SyncService,
 };
 use crate::tray::{
-    compute_popover_position, extract_usable_tray_rect_physical, is_tray_sync_enabled,
-    should_hide_popover_on_blur, should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS,
-    POPOVER_LOGICAL_HEIGHT, POPOVER_LOGICAL_WIDTH, POPOVER_WINDOW_LABEL,
+    compute_popover_position, extract_usable_tray_rect_physical, format_tray_update_label,
+    is_tray_sync_enabled, should_hide_popover_on_blur, should_open_update_modal_on_tray_click,
+    should_suppress_reopen_after_blur, POPOVER_BLUR_DEBOUNCE_MS, POPOVER_LOGICAL_HEIGHT,
+    POPOVER_LOGICAL_WIDTH, POPOVER_WINDOW_LABEL,
 };
 use crate::types::{
     ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
@@ -2435,6 +2436,70 @@ fn navigate_event_serialization_preserves_backward_compat_and_harness() {
     assert_eq!(
         build_navigate_event(Some("   ".to_string()), None, Some("updates".to_string()), None),
         None
+    );
+
+    // When `open_update_modal == Some(true)`, omitted view/tab default cleanly to settings/updates
+    let modal_only_ev = build_navigate_event(None, None, None, Some(true))
+        .expect("default settings updates nav event when openUpdateModal=true");
+    assert_eq!(
+        serde_json::to_value(&modal_only_ev).unwrap(),
+        json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
+    let settings_no_tab_ev = build_navigate_event(Some("settings".to_string()), None, None, Some(true))
+        .expect("settings default updates tab when openUpdateModal=true");
+    assert_eq!(
+        serde_json::to_value(&settings_no_tab_ev).unwrap(),
+        json!({ "view": "settings", "tab": "updates", "openUpdateModal": true })
+    );
+}
+
+#[test]
+fn tray_update_menu_labels_and_modal_routing_cover_all_actionable_phases() {
+    for phase in [
+        UpdatePhase::Available,
+        UpdatePhase::Downloading,
+        UpdatePhase::Reconnecting,
+        UpdatePhase::Verifying,
+        UpdatePhase::Unpacking,
+        UpdatePhase::ReadyToRestart,
+        UpdatePhase::Error,
+    ] {
+        assert!(
+            should_open_update_modal_on_tray_click(phase),
+            "expected phase {phase:?} to open UpdateModal on tray click"
+        );
+    }
+    for phase in [UpdatePhase::Idle, UpdatePhase::Checking, UpdatePhase::UpToDate] {
+        assert!(
+            !should_open_update_modal_on_tray_click(phase),
+            "expected phase {phase:?} to run check instead of immediately opening UpdateModal"
+        );
+    }
+
+    // Never double-prefix `vv` when version includes a leading `v`
+    assert_eq!(
+        format_tray_update_label(UpdatePhase::Available, Some("v2.3.2"), true),
+        "新版本可用：v2.3.2…"
+    );
+    assert_eq!(
+        format_tray_update_label(UpdatePhase::Available, Some("2.3.2"), false),
+        "Update Available: v2.3.2…"
+    );
+    assert_eq!(
+        format_tray_update_label(UpdatePhase::ReadyToRestart, Some("v2.3.2"), false),
+        "Restart to Update to v2.3.2"
+    );
+    assert_eq!(
+        format_tray_update_label(UpdatePhase::Downloading, Some("2.3.2"), true),
+        "正在更新 v2.3.2…"
+    );
+    assert_eq!(
+        format_tray_update_label(UpdatePhase::Error, Some("2.3.2"), false),
+        "Update Failed — Retry…"
+    );
+    assert_eq!(
+        format_tray_update_label(UpdatePhase::UpToDate, Some("2.3.1"), true),
+        "检查更新…"
     );
 }
 

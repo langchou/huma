@@ -179,6 +179,11 @@ type EventName =
   | "quota:invalidated"
   | "sync:pulled";
 
+export interface OpenMainWindowOptions {
+  tab?: string;
+  openUpdateModal?: boolean;
+}
+
 export interface QuotaInvalidatedEvent {
   remoteName?: string | null;
   uploadedAt?: string | null;
@@ -2578,18 +2583,24 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
     }
 
     case "open_main_window": {
-      const view = typeof args.view === "string" ? args.view : undefined;
-      const harness = typeof args.harness === "string" ? args.harness : undefined;
-      const tab = typeof args.tab === "string" ? args.tab : undefined;
+      const rawView =
+        typeof args.view === "string" && args.view.trim() ? args.view.trim() : undefined;
+      const harness =
+        typeof args.harness === "string" && args.harness.trim() ? args.harness.trim() : undefined;
+      const rawTab = typeof args.tab === "string" && args.tab.trim() ? args.tab.trim() : undefined;
       const openUpdateModal =
         typeof args.openUpdateModal === "boolean" ? args.openUpdateModal : undefined;
+      const view = rawView ?? (openUpdateModal ? "settings" : undefined);
+      const tab = rawTab ?? (openUpdateModal && view === "settings" ? "updates" : undefined);
       if (view) {
-        emitDemoEvent("huma:navigate", {
+        const navPayload: NavNavigateEvent = {
           view,
-          harness: harness as HarnessType | undefined,
-          tab,
-          openUpdateModal,
-        });
+          ...(harness ? { harness: harness as HarnessType } : {}),
+          ...(tab ? { tab } : {}),
+          ...(openUpdateModal !== undefined ? { openUpdateModal } : {}),
+        };
+        emitDemoEvent("huma:navigate", navPayload);
+        emitDemoEvent("nav:navigate", navPayload);
       }
       return undefined as T;
     }
@@ -3043,15 +3054,23 @@ export const humaApi = {
   openMainWindow: (
     view?: string,
     harness?: string,
-    tab?: string,
+    tabOrOptions?: string | OpenMainWindowOptions,
     openUpdateModal?: boolean,
-  ) =>
-    invokeCommand<void>("open_main_window", {
+  ) => {
+    const resolvedTab = typeof tabOrOptions === "string" ? tabOrOptions : tabOrOptions?.tab;
+    const resolvedOpenUpdateModal =
+      typeof tabOrOptions === "object" && tabOrOptions !== null
+        ? tabOrOptions.openUpdateModal
+        : openUpdateModal;
+    return invokeCommand<void>("open_main_window", {
       ...(view ? { view } : {}),
       ...(harness ? { harness } : {}),
-      ...(tab ? { tab } : {}),
-      ...(openUpdateModal !== undefined ? { openUpdateModal } : {}),
-    }),
+      ...(resolvedTab ? { tab: resolvedTab } : {}),
+      ...(resolvedOpenUpdateModal !== undefined
+        ? { openUpdateModal: resolvedOpenUpdateModal }
+        : {}),
+    });
+  },
   hidePopover: () => invokeCommand<void>("hide_popover"),
   quitApp: () => invokeCommand<void>("quit_app"),
   getActivityHeatmap: (options?: { harness?: string | null; days?: number }) =>

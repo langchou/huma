@@ -80,20 +80,51 @@ const VALID_NAV_VIEWS: ReadonlySet<NavView> = new Set([
   "settings",
 ]);
 
-function readInitialNav(): NavView {
-  if (typeof window === "undefined") return "overview";
-  try {
-    const v = new URLSearchParams(window.location.search).get("view");
-    if (v && VALID_NAV_VIEWS.has(v as NavView)) return v as NavView;
-  } catch {
-    // ignore URL errors
+const VALID_SETTINGS_TABS: ReadonlySet<SettingsTab> = new Set([
+  "general",
+  "daemon",
+  "agents",
+  "permissions",
+  "updates",
+]);
+
+function readInitialUrlIntent(): {
+  view: NavView;
+  settingsTab: SettingsTab;
+  openUpdateModal: boolean;
+} {
+  if (typeof window === "undefined") {
+    return { view: "overview", settingsTab: "general", openUpdateModal: false };
   }
-  return "overview";
+  try {
+    const searchParams = new URLSearchParams(window.location.search);
+    const rawHash = window.location.hash.replace(/^#/, "");
+    const [hashPath, hashQuery] = rawHash.split("?");
+    const hashParams = new URLSearchParams(hashQuery ?? "");
+    const openUpdateModal =
+      searchParams.get("update") === "1" || hashParams.get("update") === "1";
+    const rawView = searchParams.get("view") || hashPath || "";
+    const view: NavView = VALID_NAV_VIEWS.has(rawView as NavView)
+      ? (rawView as NavView)
+      : openUpdateModal
+        ? "settings"
+        : "overview";
+    const rawTab = searchParams.get("tab") || hashParams.get("tab") || "";
+    const settingsTab: SettingsTab = VALID_SETTINGS_TABS.has(rawTab as SettingsTab)
+      ? (rawTab as SettingsTab)
+      : openUpdateModal
+        ? "updates"
+        : "general";
+    return { view, settingsTab, openUpdateModal };
+  } catch {
+    return { view: "overview", settingsTab: "general", openUpdateModal: false };
+  }
 }
 
 export function App() {
-  const [nav, setNav] = useState<NavView>(readInitialNav);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const initialIntent = useMemo(() => readInitialUrlIntent(), []);
+  const [nav, setNav] = useState<NavView>(initialIntent.view);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>(initialIntent.settingsTab);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(readInitialTheme);
 
@@ -124,7 +155,7 @@ export function App() {
   const [selectedDeviceFilter, setSelectedDeviceFilter] = useState<SessionDeviceFilter>("all");
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null);
   const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(null);
-  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState(initialIntent.openUpdateModal);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [migrationModalOpen, setMigrationModalOpen] = useState(false);
   const [permissionBannerDismissed, setPermissionBannerDismissed] = useState(false);
@@ -157,6 +188,9 @@ export function App() {
   const tr = useMemo(() => getTranslations(locale), [locale]);
   const trRef = useRef(tr);
   trRef.current = tr;
+  const updateStateRef = useRef<DesktopUpdateState | null>(null);
+  updateStateRef.current = updateState;
+  const inFlightNavUpdateSyncRef = useRef(false);
 
   const refreshPermissions = useCallback(async (): Promise<PermissionsStatusReport | null> => {
     setCheckingPermissions(true);
@@ -533,23 +567,51 @@ export function App() {
 
     const handleNavigateEvent = (payload: NavNavigateEvent) => {
       if (!active || !payload) return;
+      const wantsUpdateModal = Boolean(payload.openUpdateModal);
       if (typeof payload.view === "string" && VALID_NAV_VIEWS.has(payload.view as NavView)) {
         setNav(payload.view as NavView);
+      } else if (typeof payload.tab === "string" && VALID_NAV_VIEWS.has(payload.tab as NavView)) {
+        setNav(payload.tab as NavView);
+      } else if (wantsUpdateModal) {
+        setNav("settings");
       }
       if (payload.harness) {
         setSelectedAgent(payload.harness);
       }
-      if (
-        payload.tab === "general" ||
-        payload.tab === "daemon" ||
-        payload.tab === "agents" ||
-        payload.tab === "permissions" ||
-        payload.tab === "updates"
-      ) {
-        setSettingsTab(payload.tab);
+      if (typeof payload.tab === "string" && VALID_SETTINGS_TABS.has(payload.tab as SettingsTab)) {
+        setSettingsTab(payload.tab as SettingsTab);
+      } else if (wantsUpdateModal) {
+        setSettingsTab("updates");
       }
-      if (payload.openUpdateModal) {
+      if (wantsUpdateModal) {
         setUpdateModalOpen(true);
+        const current = updateStateRef.current;
+        const needsRefresh =
+          !current ||
+          current.phase === "idle" ||
+          current.phase === "upToDate" ||
+          (!current.latestVersion && current.phase !== "checking");
+        if (needsRefresh && !inFlightNavUpdateSyncRef.current) {
+          inFlightNavUpdateSyncRef.current = true;
+          void (async () => {
+            try {
+              const fresh = await humaApi.updateGetState();
+              if (!active) return;
+              setUpdateState(fresh);
+              const stillEmpty =
+                fresh.phase === "idle" ||
+                (!fresh.latestVersion && fresh.phase !== "checking" && fresh.phase !== "upToDate");
+              if (stillEmpty) {
+                const checked = await humaApi.updateCheck(true);
+                if (active) setUpdateState(checked);
+              }
+            } catch {
+              // Keep Settings › Updates & About accessible even if offline
+            } finally {
+              inFlightNavUpdateSyncRef.current = false;
+            }
+          })();
+        }
       }
     };
 

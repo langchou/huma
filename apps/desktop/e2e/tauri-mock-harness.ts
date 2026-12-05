@@ -1,6 +1,7 @@
 export interface TauriMockOptions {
   isPopover?: boolean;
   locale?: "zh-CN" | "en";
+  updateState?: Record<string, unknown>;
 }
 
 /**
@@ -16,10 +17,12 @@ export interface TauriMockOptions {
 export function buildTauriMockInitScript(options: TauriMockOptions = {}): string {
   const isPopover = Boolean(options.isPopover);
   const locale = options.locale ?? "zh-CN";
+  const initialUpdateState = options.updateState ?? null;
 
   return `(() => {
   const IS_POPOVER = ${JSON.stringify(isPopover)};
   const DEFAULT_LOCALE = ${JSON.stringify(locale)};
+  const INITIAL_UPDATE_STATE = ${JSON.stringify(initialUpdateState)};
 
   // ---------------------------------------------------------------------------
   // Tauri v2 Callback & Event Plugin Bridge
@@ -1123,7 +1126,9 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
       requestedAuxiliaryPermissions: [],
     },
     tools: { git: true, humaCli: true, humaCliPath: "/Users/dev/.local/bin/huma", wrangler: false, rclone: true, gdriveOauthReady: true },
-    updateState: { phase: "upToDate", currentVersion: "2.3.0", latestVersion: "2.3.0", canSelfUpdate: true, lastCheckedAt: minsAgo(30) },
+    updateState: INITIAL_UPDATE_STATE
+      ? structuredClone(INITIAL_UPDATE_STATE)
+      : { phase: "upToDate", currentVersion: "2.3.0", latestVersion: "2.3.0", canSelfUpdate: true, lastCheckedAt: minsAgo(30) },
     migrationStatus: { v1RepoExists: false, v1HomePath: "~/.huma/repo", v2HomePath: "~/.huma/v2", migrated: true, report: null },
     popoverPinned: false,
   };
@@ -1543,7 +1548,10 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
       case "execute_uninstall":
         return { started: true, removedImmediately: [], scheduledForExit: [] };
       case "open_main_window":
-        if (args.view) emitTauriEvent("huma:navigate", args);
+        if (args.view || args.openUpdateModal) {
+          emitTauriEvent("huma:navigate", args);
+          emitTauriEvent("nav:navigate", args);
+        }
         return null;
       case "hide_popover":
       case "quit_app":
@@ -1581,6 +1589,10 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
     sessionCount: sessions.length,
     remoteDevices: REMOTE_DEVICES,
     emitEvent: emitTauriEvent,
+    setUpdateState: (next) => {
+      store.updateState = structuredClone(next);
+      emitTauriEvent("update:state-changed", store.updateState);
+    },
     getHarnessState: (slug) => store.harnesses.find((h) => h.harness === slug) || null,
     getLastSessionsUpdatedAt: () => lastSessionsUpdatedAt,
   };

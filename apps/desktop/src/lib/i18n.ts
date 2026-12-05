@@ -401,6 +401,20 @@ export const TRANSLATIONS = {
       updatedAt: (time: string) => `更新于 ${time}`,
       syncingLive: "正在同步…",
       openRemotesTip: "前往云端上游设置",
+      updatePillAvailable: (version: string) => (version ? `去更新 v${version}` : "去更新"),
+      updatePillAvailableTip: (version: string) =>
+        version ? `发现新版本 v${version}，点击打开更新窗口` : "发现新版本，点击打开更新窗口",
+      updatePillManualTip: (version: string) =>
+        version
+          ? `新版本 v${version} 可用（需手动下载），点击查看`
+          : "新版本可用（需手动下载），点击查看",
+      updatePillUpdating: (pct: number | null) => (pct !== null ? `更新中 ${pct}%` : "更新中…"),
+      updatePillUpdatingTip: "正在准备更新，点击查看进度",
+      updatePillReady: "重启更新",
+      updatePillReadyTip: (version: string) =>
+        version ? `v${version} 已就绪，点击打开更新并重启` : "更新已就绪，点击打开更新并重启",
+      updatePillRetry: "重试更新",
+      updatePillRetryTip: "更新失败，点击查看详情并重试",
     },
     agents: {
       title: "Agent",
@@ -1475,6 +1489,24 @@ export const TRANSLATIONS = {
       updatedAt: (time: string) => `Updated ${time}`,
       syncingLive: "Syncing…",
       openRemotesTip: "Open Cloud Remotes",
+      updatePillAvailable: (version: string) => (version ? `Update v${version}` : "Update"),
+      updatePillAvailableTip: (version: string) =>
+        version
+          ? `Update v${version} available — click to open updater`
+          : "Update available — click to open updater",
+      updatePillManualTip: (version: string) =>
+        version
+          ? `v${version} available (manual download) — click to view`
+          : "Update available (manual download) — click to view",
+      updatePillUpdating: (pct: number | null) => (pct !== null ? `Updating ${pct}%` : "Updating…"),
+      updatePillUpdatingTip: "Preparing update — click to view progress",
+      updatePillReady: "Restart",
+      updatePillReadyTip: (version: string) =>
+        version
+          ? `v${version} is ready — click to open updater and restart`
+          : "Update is ready — click to open updater and restart",
+      updatePillRetry: "Retry",
+      updatePillRetryTip: "Update failed — click to view details and retry",
     },
     agents: {
       title: "Agents",

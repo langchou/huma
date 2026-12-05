@@ -1566,19 +1566,27 @@ pub fn build_navigate_event(
     tab: Option<String>,
     open_update_modal: Option<bool>,
 ) -> Option<NavigateEvent> {
-    let raw_view = view?;
-    let trimmed = raw_view.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let normalized_view = view.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let resolved_view = match normalized_view {
+        Some(v) => v,
+        None if open_update_modal == Some(true) => "settings".to_string(),
+        None => return None,
+    };
     let normalized_harness = harness
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty());
     let normalized_tab = tab
         .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            if open_update_modal == Some(true) && resolved_view == "settings" {
+                Some("updates".to_string())
+            } else {
+                None
+            }
+        });
     Some(NavigateEvent {
-        view: trimmed.to_string(),
+        view: resolved_view,
         tab: normalized_tab,
         open_update_modal,
         harness: normalized_harness,

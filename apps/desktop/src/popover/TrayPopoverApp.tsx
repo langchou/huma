@@ -48,6 +48,7 @@ import {
   readInitialTheme,
   THEME_STORAGE_KEY,
 } from "../lib/tauri.ts";
+import { formatPopoverUpdatePill } from "../lib/update-helpers.ts";
 import type {
   ActivityHeatmapDay,
   ActivityHeatmapReport,
@@ -332,6 +333,12 @@ export function TrayPopoverApp() {
               .listSessions({ includeLive: false })
               .then((sess) => {
                 if (loadSeqRef.current === seq) setSessionsData(sess);
+              })
+              .catch(() => {}),
+            humaApi
+              .updateGetState()
+              .then((upd) => {
+                if (loadSeqRef.current === seq) setUpdateState(upd);
               })
               .catch(() => {}),
             fetchHeatmap(activeHarness),
@@ -848,10 +855,41 @@ export function TrayPopoverApp() {
   const pullLaneValue = isPulling ? (pullPct !== null ? `${pullPct}%` : "") : (lastPullRel ?? "");
   const hasPullHistory = Boolean(daemon?.state?.lastPullAt) || remoteSessionsCount > 0;
 
-  const hasUpdate = Boolean(
-    updateState &&
-      (updateState.phase === "available" || updateState.phase === "readyToRestart"),
+  const updatePill = useMemo(
+    () => formatPopoverUpdatePill(updateState, tr),
+    [updateState, tr],
   );
+
+  const handleOpenUpdater = useCallback(() => {
+    void openMainWindow("settings", undefined, { tab: "updates", openUpdateModal: true });
+  }, []);
+
+  const updatePillNode = updatePill ? (
+    <button
+      type="button"
+      className={`pop-update-pill tabular${
+        updatePill.tone === "error"
+          ? " is-error"
+          : updatePill.tone === "progress"
+            ? " is-progress"
+            : updatePill.tone === "ready"
+              ? " is-ready"
+              : ""
+      }`}
+      title={updatePill.tooltip}
+      aria-label={updatePill.tooltip}
+      onClick={handleOpenUpdater}
+    >
+      {updatePill.tone === "error" ? (
+        <IconAlert size={11} className="pop-update-pill-icon" />
+      ) : updatePill.tone === "progress" ? (
+        <IconSync size={10} className="pop-update-pill-icon spin" />
+      ) : (
+        <IconArrowUp size={11} className="pop-update-pill-icon" />
+      )}
+      <span className="pop-update-pill-label truncate">{updatePill.label}</span>
+    </button>
+  ) : null;
 
   // Actions
   const handleTogglePin = async () => {
@@ -969,6 +1007,7 @@ export function TrayPopoverApp() {
               {tr.popover.menuQuit}
             </button>
             <div className="pop-footer-actions">
+              {updatePillNode}
               <button
                 type="button"
                 className="pop-circle-btn"
@@ -1222,6 +1261,7 @@ export function TrayPopoverApp() {
             </span>
 
             <div className="pop-footer-actions">
+              {updatePillNode}
               <button
                 type="button"
                 className="pop-circle-btn"
@@ -1240,7 +1280,6 @@ export function TrayPopoverApp() {
                 onClick={() => void openMainWindow("settings")}
               >
                 <IconSettings size={12} />
-                {hasUpdate && <span className="pop-update-dot" aria-hidden="true" />}
               </button>
             </div>
           </footer>

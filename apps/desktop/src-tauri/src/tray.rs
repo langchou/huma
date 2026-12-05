@@ -617,6 +617,92 @@ pub fn is_tray_sync_enabled(prefs: &DesktopPrefs, initialized: bool) -> bool {
     prefs.onboarding_completed && initialized
 }
 
+pub(crate) fn format_tray_update_label(
+    update_phase: UpdatePhase,
+    latest_version: Option<&str>,
+    is_zh: bool,
+) -> String {
+    let clean_ver = latest_version
+        .map(|v| v.trim().trim_start_matches(['v', 'V']))
+        .filter(|v| !v.is_empty());
+    match (update_phase, clean_ver) {
+        (UpdatePhase::ReadyToRestart, Some(ver)) => {
+            if is_zh {
+                format!("重启以更新至 v{ver}")
+            } else {
+                format!("Restart to Update to v{ver}")
+            }
+        }
+        (UpdatePhase::ReadyToRestart, None) => {
+            if is_zh {
+                "重启以更新…".to_string()
+            } else {
+                "Restart to Update…".to_string()
+            }
+        }
+        (UpdatePhase::Available, Some(ver)) => {
+            if is_zh {
+                format!("新版本可用：v{ver}…")
+            } else {
+                format!("Update Available: v{ver}…")
+            }
+        }
+        (
+            UpdatePhase::Downloading
+            | UpdatePhase::Reconnecting
+            | UpdatePhase::Verifying
+            | UpdatePhase::Unpacking,
+            Some(ver),
+        ) => {
+            if is_zh {
+                format!("正在更新 v{ver}…")
+            } else {
+                format!("Updating to v{ver}…")
+            }
+        }
+        (
+            UpdatePhase::Downloading
+            | UpdatePhase::Reconnecting
+            | UpdatePhase::Verifying
+            | UpdatePhase::Unpacking,
+            None,
+        ) => {
+            if is_zh {
+                "正在更新…".to_string()
+            } else {
+                "Updating…".to_string()
+            }
+        }
+        (UpdatePhase::Error, _) => {
+            if is_zh {
+                "更新失败 — 重试…".to_string()
+            } else {
+                "Update Failed — Retry…".to_string()
+            }
+        }
+        _ => {
+            if is_zh {
+                "检查更新…".to_string()
+            } else {
+                "Check for Updates…".to_string()
+            }
+        }
+    }
+}
+
+pub(crate) fn should_open_update_modal_on_tray_click(phase: UpdatePhase) -> bool {
+    matches!(
+        phase,
+        UpdatePhase::Available
+            | UpdatePhase::Downloading
+            | UpdatePhase::Reconnecting
+            | UpdatePhase::Verifying
+            | UpdatePhase::Unpacking
+            | UpdatePhase::ReadyToRestart
+            | UpdatePhase::Error
+    )
+}
+
 fn build_tray_menu_inner(
     app: &AppHandle,
     daemon_report: &DaemonStatusReport,
@@ -641,29 +727,7 @@ fn build_tray_menu_inner(
         (false, true) => "暂停自动同步",
         (false, false) => "Pause Auto-Sync",
     };
-    let update_label = match (update_phase, latest_version) {
-        (UpdatePhase::ReadyToRestart, Some(ver)) => {
-            if is_zh {
-                format!("重启以更新至 v{ver}")
-            } else {
-                format!("Restart to Update to v{ver}")
-            }
-        }
-        (UpdatePhase::Available, Some(ver)) => {
-            if is_zh {
-                format!("新版本可用：v{ver}…")
-            } else {
-                format!("Update Available: v{ver}…")
-            }
-        }
-        _ => {
-            if is_zh {
-                "检查更新…".to_string()
-            } else {
-                "Check for Updates…".to_string()
-            }
-        }
-    };
+    let update_label = format_tray_update_label(update_phase, latest_version, is_zh);
     let quit_label = if is_zh { "退出 Huma" } else { "Quit Huma" };
 
     let status_item = MenuItem::with_id(app, ID_STATUS, &status_label, false, None::<&str>)?;
@@ -831,7 +895,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         }
 
                         show_main_window(&app_handle);
-                        if ustate.phase == UpdatePhase::Available {
+                        if should_open_update_modal_on_tray_click(ustate.phase) {
                             emit_navigate_main(
                                 &app_handle,
                                 &NavigateEvent {
@@ -859,7 +923,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                                 })
                                 .await;
                             if let Ok(st) = checked {
-                                if st.phase == UpdatePhase::Available {
+                                if matches!(
+                                    st.phase,
+                                    UpdatePhase::Available | UpdatePhase::ReadyToRestart
+                                ) {
                                     emit_navigate_main(
                                         &app_handle,
                                         &NavigateEvent {

@@ -1,4 +1,4 @@
-import { humaApi, isTauriRuntime } from "./ipc.ts";
+import { humaApi, isTauriRuntime, type OpenMainWindowOptions } from "./ipc.ts";
 import type {
   MountGoogleDriveOauthInput,
   MountGoogleDriveOauthResponse,
@@ -64,10 +64,10 @@ export function persistThemePreference(theme: ThemePreference): void {
 export async function openMainWindow(
   view?: NavView | string,
   harness?: string,
-  tab?: string,
+  tabOrOptions?: string | OpenMainWindowOptions,
   openUpdateModal?: boolean,
 ): Promise<void> {
-  await humaApi.openMainWindow(view, harness, tab, openUpdateModal);
+  await humaApi.openMainWindow(view, harness, tabOrOptions, openUpdateModal);
 }
 
 export async function hidePopover(): Promise<void> {

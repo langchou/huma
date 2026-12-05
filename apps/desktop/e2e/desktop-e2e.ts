@@ -85,7 +85,7 @@ async function auditLayout(page: CdpPage): Promise<LayoutAuditResult> {
       return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
     };
 
-    const pillEls = document.querySelectorAll(".pill, .tag-chip, .pop-status-pill, .agent-mirror-badge");
+    const pillEls = document.querySelectorAll(".pill, .tag-chip, .pop-status-pill, .pop-update-pill, .agent-mirror-badge");
     for (const el of pillEls) {
       if (!isVisible(el)) continue;
       const r = el.getBoundingClientRect();
@@ -374,13 +374,185 @@ async function verifyPopoverScenario(
     }
     await page.hoverPoint(2, 2);
 
-    // 5. Layout & error audit
+    // 5. No update pill rendered at rest when upToDate
+    const idleUpdatePillCount = await page.eval<number>(
+      `document.querySelectorAll(".pop-update-pill").length`,
+    );
+    assert(
+      idleUpdatePillCount === 0,
+      `Popover (${theme}) should not render .pop-update-pill when upToDate, found ${idleUpdatePillCount}`,
+    );
+
+    // 6. Layout & error audit
     const audit = await auditLayout(page);
     assertLayoutClean(audit, `Popover/${theme}`);
     assert(page.consoleErrors.length === 0, `Popover (${theme}) console errors: ${page.consoleErrors.join("; ")}`);
     assert(page.pageErrors.length === 0, `Popover (${theme}) page errors: ${page.pageErrors.join("; ")}`);
 
     return `theme=${theme}, glass-fused, ${initialOptionsCount} agents, 3 modes, edge tooltips within [0, 400]`;
+  } finally {
+    allConsoleErrors.push(...page.consoleErrors);
+    allPageErrors.push(...page.pageErrors);
+    await page.close();
+  }
+}
+
+const E2E_AVAILABLE_UPDATE_STATE = {
+  phase: "available",
+  currentVersion: "2.3.1",
+  latestVersion: "2.3.2",
+  tagName: "v2.3.2",
+  releaseUrl: "https://github.com/langchou/huma/releases/tag/v2.3.2",
+  assetSizeBytes: 19_293_798,
+  canSelfUpdate: true,
+  snoozedUntil: null,
+  skippedVersion: null,
+  stackedCount: 1,
+  firstNewVersion: "2.3.2",
+  aggregatedSections: [
+    {
+      title: "新功能",
+      items: [{ text: "支持从菜单栏 Popover 一键跳转到桌面端更新窗口", version: "v2.3.2" }],
+    },
+  ],
+};
+
+async function verifyPopoverUpdateScenario(
+  chrome: HeadlessChrome,
+  baseUrl: string,
+  theme: "dark" | "light",
+  allConsoleErrors: string[],
+  allPageErrors: string[],
+): Promise<string> {
+  const page = await chrome.newPage({
+    viewport: { width: 400, height: 520, deviceScaleFactor: 1 },
+    colorScheme: theme,
+    initScript: buildTauriMockInitScript({
+      isPopover: true,
+      locale: "zh-CN",
+      updateState: E2E_AVAILABLE_UPDATE_STATE,
+    }),
+  });
+
+  try {
+    await page.goto(`${baseUrl}/?mode=popover&theme=${theme}`);
+    await page.waitFor(
+      `Boolean(document.querySelector(".pop-update-pill") && document.querySelector(".pop-footer-status"))`,
+      { timeoutMs: 8_000, label: `popover update pill (${theme}) mounted` },
+    );
+    await page.waitFrames(3);
+
+    const footerCheck = await page.eval<{
+      text: string;
+      dotCount: number;
+      pillRect: { left: number; right: number; top: number; bottom: number; width: number; height: number };
+      statusRect: { left: number; right: number; width: number };
+      shellRect: { left: number; right: number };
+      overlaps: string[];
+      labelClipped: boolean;
+      lineHeightPx: number;
+      fontSizePx: number;
+    }>(`(() => {
+      const pill = document.querySelector(".pop-update-pill");
+      const label = pill.querySelector(".pop-update-pill-label");
+      const status = document.querySelector(".pop-footer-status");
+      const shell = document.querySelector(".popover-shell");
+      const btns = Array.from(document.querySelectorAll(".pop-footer-actions .pop-circle-btn"));
+      const pr = pill.getBoundingClientRect();
+      const sr = status.getBoundingClientRect();
+      const sh = shell.getBoundingClientRect();
+      const lcs = getComputedStyle(label);
+      const fontSizePx = parseFloat(lcs.fontSize) || 10.5;
+      const lineHeightPx = lcs.lineHeight === "normal" ? fontSizePx * 1.25 : (parseFloat(lcs.lineHeight) || fontSizePx);
+      const overlaps = [];
+      if (sr.width > 0 && sr.right > pr.left + 0.5) {
+        overlaps.push("status-vs-pill:" + sr.right.toFixed(1) + ">" + pr.left.toFixed(1));
+      }
+      for (let i = 0; i < btns.length; i += 1) {
+        const br = btns[i].getBoundingClientRect();
+        if (pr.right > br.left + 0.5 && pr.left < br.right - 0.5) {
+          overlaps.push("pill-vs-btn" + i + ":" + pr.right.toFixed(1) + ">" + br.left.toFixed(1));
+        }
+      }
+      return {
+        text: (pill.textContent || "").trim(),
+        dotCount: document.querySelectorAll(".pop-update-dot").length,
+        pillRect: { left: pr.left, right: pr.right, top: pr.top, bottom: pr.bottom, width: pr.width, height: pr.height },
+        statusRect: { left: sr.left, right: sr.right, width: sr.width },
+        shellRect: { left: sh.left, right: sh.right },
+        overlaps,
+        labelClipped: label.scrollHeight > label.clientHeight + 2 || lineHeightPx < fontSizePx * 1.18,
+        lineHeightPx,
+        fontSizePx,
+      };
+    })()`);
+
+    assert(
+      footerCheck.text === "去更新 v2.3.2",
+      `Popover (${theme}) expected .pop-update-pill text "去更新 v2.3.2", got "${footerCheck.text}"`,
+    );
+    assert(
+      footerCheck.dotCount === 0,
+      `Popover (${theme}) expected no redundant .pop-update-dot when pill is shown, got ${footerCheck.dotCount}`,
+    );
+    assert(
+      footerCheck.overlaps.length === 0,
+      `Popover (${theme}) footer overlap detected: ${footerCheck.overlaps.join(", ")}`,
+    );
+    assert(
+      !footerCheck.labelClipped,
+      `Popover (${theme}) .pop-update-pill label clipped (font=${footerCheck.fontSizePx}px, lh=${footerCheck.lineHeightPx}px)`,
+    );
+    assert(
+      footerCheck.pillRect.left >= footerCheck.shellRect.left &&
+        footerCheck.pillRect.right <= footerCheck.shellRect.right + 0.5,
+      `Popover (${theme}) .pop-update-pill escaped shell bounds`,
+    );
+
+    // Verify full layout audit with .pop-update-pill visible
+    const audit = await auditLayout(page);
+    assertLayoutClean(audit, `PopoverUpdate/${theme}`);
+
+    // Click .pop-update-pill -> open_main_window IPC invoked with settings/updates + openUpdateModal: true
+    await page.eval(`document.querySelector(".pop-update-pill").click()`);
+    await page.waitFor(
+      `window.__HUMA_E2E__.ipcCalls.some((c) => c.cmd === "open_main_window" && c.args?.openUpdateModal === true)`,
+      { timeoutMs: 4_000, label: `Popover (${theme}) open_main_window IPC` },
+    );
+    const navCall = await page.eval<{ view?: string; tab?: string; openUpdateModal?: boolean } | null>(
+      `window.__HUMA_E2E__.ipcCalls.find((c) => c.cmd === "open_main_window" && c.args?.openUpdateModal === true)?.args || null`,
+    );
+    assert(
+      navCall && navCall.view === "settings" && navCall.tab === "updates" && navCall.openUpdateModal === true,
+      `Popover (${theme}) unexpected open_main_window args: ${JSON.stringify(navCall)}`,
+    );
+
+    // Live update:state-changed transitions in popover footer
+    await page.eval(
+      `window.__HUMA_E2E__.setUpdateState(${JSON.stringify({ ...E2E_AVAILABLE_UPDATE_STATE, phase: "downloading", bytesDownloaded: 45, totalBytes: 100 })})`,
+    );
+    await page.waitFor(
+      `(document.querySelector(".pop-update-pill")?.textContent || "").trim() === "更新中 45%"`,
+      { label: `Popover (${theme}) downloading 45% label` },
+    );
+    await page.eval(
+      `window.__HUMA_E2E__.setUpdateState(${JSON.stringify({ ...E2E_AVAILABLE_UPDATE_STATE, phase: "readyToRestart" })})`,
+    );
+    await page.waitFor(
+      `(document.querySelector(".pop-update-pill")?.textContent || "").trim() === "重启更新"`,
+      { label: `Popover (${theme}) readyToRestart label` },
+    );
+    await page.eval(
+      `window.__HUMA_E2E__.setUpdateState(${JSON.stringify({ ...E2E_AVAILABLE_UPDATE_STATE, phase: "error", error: "network timeout" })})`,
+    );
+    await page.waitFor(
+      `(document.querySelector(".pop-update-pill.is-error")?.textContent || "").trim() === "重试更新"`,
+      { label: `Popover (${theme}) error retry label` },
+    );
+
+    assert(page.consoleErrors.length === 0, `PopoverUpdate (${theme}) console errors: ${page.consoleErrors.join("; ")}`);
+    assert(page.pageErrors.length === 0, `PopoverUpdate (${theme}) page errors: ${page.pageErrors.join("; ")}`);
+    return `theme=${theme}, pill="去更新 v2.3.2", 0 overlaps, open_main_window(settings/updates, modal=true), live phases OK`;
   } finally {
     allConsoleErrors.push(...page.consoleErrors);
     allPageErrors.push(...page.pageErrors);
@@ -736,6 +908,12 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
     );
     await runCheck("Menubar Popover — Light (400×520)", () =>
       verifyPopoverScenario(chrome!, server.url, "light", allConsoleErrors, allPageErrors),
+    );
+    await runCheck("Menubar Popover Update Pill — Dark (400×520)", () =>
+      verifyPopoverUpdateScenario(chrome!, server.url, "dark", allConsoleErrors, allPageErrors),
+    );
+    await runCheck("Menubar Popover Update Pill — Light (400×520)", () =>
+      verifyPopoverUpdateScenario(chrome!, server.url, "light", allConsoleErrors, allPageErrors),
     );
 
     // -------------------------------------------------------------------------
@@ -1316,6 +1494,83 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
 
         assertLayoutClean(await auditLayout(mainPage), "SettingsView/dark");
         return `switch=${viewSwitchMs.settings}ms, Daemon Log loaded, Light<->Dark toggle verified`;
+      });
+
+      // Scenario 7b: Main window `nav:navigate` openUpdateModal handoff from bar
+      await runCheck("Bar -> Main Window Update Modal Navigation", async () => {
+        // Start from Overview and push available update state
+        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".overview-hero-grid"))`);
+        await mainPage.eval(
+          `window.__HUMA_E2E__.setUpdateState(${JSON.stringify(E2E_AVAILABLE_UPDATE_STATE)})`,
+        );
+        await mainPage.waitFrames(2);
+
+        // 1. Canonical payload emitted by popover .pop-update-pill / tray.rs
+        await mainPage.eval(
+          `window.__HUMA_E2E__.emitEvent("nav:navigate", { view: "settings", tab: "updates", openUpdateModal: true })`,
+        );
+        await mainPage.waitFor(
+          `(document.querySelector(".page-title")?.textContent || "").trim() === "设置" && Boolean(document.querySelector(".update-modal"))`,
+          { timeoutMs: 4_000, label: "Settings + .update-modal opened via nav:navigate" },
+        );
+        const modalInfo = await mainPage.eval<{
+          width: number;
+          height: number;
+          heading: string;
+          activeSettingsTab: string;
+        }>(`(() => {
+          const m = document.querySelector(".update-modal");
+          const r = m.getBoundingClientRect();
+          const activeSeg = document.querySelector(".page-header .segmented .seg-btn.active");
+          return {
+            width: r.width,
+            height: r.height,
+            heading: (document.querySelector("#huma-update-modal-title")?.textContent || "").trim(),
+            activeSettingsTab: (activeSeg?.textContent || "").trim(),
+          };
+        })()`);
+        assert(
+          modalInfo.width > 200 && modalInfo.height > 150 && modalInfo.heading.includes("2.3.2"),
+          `UpdateModal not visibly rendered with v2.3.2: ${JSON.stringify(modalInfo)}`,
+        );
+        assert(
+          modalInfo.activeSettingsTab.includes("更新"),
+          `Expected active Settings tab "更新与关于", got "${modalInfo.activeSettingsTab}"`,
+        );
+        assertLayoutClean(await auditLayout(mainPage), "UpdateModal/dark");
+
+        // Close modal and return to Settings -> General so subsequent Light sweep keeps same start tab
+        await mainPage.eval(`document.querySelector('.update-modal button[aria-label="Close"]')?.click()`);
+        await mainPage.waitFor(`!document.querySelector(".update-modal")`, {
+          timeoutMs: 3_000,
+          label: "UpdateModal closed",
+        });
+
+        // 2. Shorthand `{ tab: "settings", openUpdateModal: true }` compatibility
+        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".overview-hero-grid"))`);
+        await mainPage.eval(
+          `window.__HUMA_E2E__.emitEvent("nav:navigate", { tab: "settings", openUpdateModal: true })`,
+        );
+        await mainPage.waitFor(
+          `(document.querySelector(".page-title")?.textContent || "").trim() === "设置" && Boolean(document.querySelector(".update-modal"))`,
+          { timeoutMs: 4_000, label: "Settings + .update-modal opened via shorthand nav:navigate" },
+        );
+        await mainPage.eval(`document.querySelector('.update-modal button[aria-label="Close"]')?.click()`);
+        await mainPage.waitFor(`!document.querySelector(".update-modal")`, {
+          timeoutMs: 3_000,
+          label: "UpdateModal closed after shorthand check",
+        });
+
+        // Restore upToDate state & Settings -> General tab for Light sweep
+        await mainPage.eval(
+          `window.__HUMA_E2E__.setUpdateState({ phase: "upToDate", currentVersion: "2.3.0", latestVersion: "2.3.0", canSelfUpdate: true })`,
+        );
+        await clickByText(mainPage, ".page-header .segmented .seg-btn", "常规", { exact: true });
+        await mainPage.waitFor(`(document.body.innerText || "").includes("外观主题")`, {
+          label: "Restored Settings General tab before Light sweep",
+        });
+
+        return `modal="${modalInfo.heading}" (${Math.round(modalInfo.width)}×${Math.round(modalInfo.height)}), tab="${modalInfo.activeSettingsTab}", shorthand OK`;
       });
 
       // Light Theme Cross-View Visual & Layout Integrity Gate (1200x820 + 880x820)
