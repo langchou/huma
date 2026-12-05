@@ -4,25 +4,29 @@
 //! crates directly inside the single Huma Desktop process.
 
 use crate::config::{
-    load_config, now_iso_string, read_json_object, update_config, write_json_atomic,
+    compatible_same_harnesses, list_auto_mirror_enabled_harnesses, load_config, now_iso_string,
+    read_json_object, requires_native_binary_mirror, supports_cross_agent_mirror,
+    supports_native_auto_mirror, update_config, write_json_atomic, VALID_HARNESSES,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{expand_tilde, HumaPaths};
 use crate::types::{
-    ActivityHeatmapDay, ActivityHeatmapReport, CheckpointRef, CommitFileStat, ConfigPatch,
-    DeleteBranchResponse, DetectHarnessesResponse, DlpAuditEventItem, ExportGitLayoutResult,
-    GitCommitDetailResponse, GitLogEntry, GitLogResponse, GitRefsResponse, HarnessDetectionItem,
-    HydrateHeadResult, InitHumaResponse, ListSessionsResponse, LocalBranchRef, LocalCoalesceResult,
-    ProjectSummary, SearchSessionHit, SearchSessionsResult, SearchTurnHit, SessionArtifactEntry,
-    SessionDetailResponse, SessionHeadSummary, SetupAntigravityResponse, StatusResponse,
-    SynthesizeHeadsResult, V1MigrationReport, V1MigrationStatus,
+    ActivityHeatmapDay, ActivityHeatmapReport, AutoMirrorRunReport, CheckpointRef, CommitFileStat,
+    ConfigPatch, DeleteBranchResponse, DetectHarnessesResponse, DlpAuditEventItem,
+    ExportGitLayoutResult, GitCommitDetailResponse, GitLogEntry, GitLogResponse, GitRefsResponse,
+    HarnessDetectionItem, HydrateHeadResult, InitHumaResponse, ListSessionsResponse,
+    LocalBranchRef, LocalCoalesceResult, ProjectSummary, SearchSessionHit, SearchSessionsResult,
+    SearchTurnHit, SessionArtifactEntry, SessionDetailResponse, SessionHeadSummary,
+    SetupAntigravityResponse, StatusResponse, SynthesizeHeadsResult, V1MigrationReport,
+    V1MigrationStatus,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, SecondsFormat, TimeZone, Utc};
 use futures_util::FutureExt;
 use huma_adapters::{
-    exported_session_to_ingest_request, hydrated_head_data_to_snapshot_with_options, AdapterEnv,
-    AdapterRegistry, ExportOptions, HydrateBridgeOptions, IngestBridgeOptions, ListFilter,
-    LiveSessionSummary, RestoreMode, RestoreOptions,
+    exported_session_to_ingest_request, extract_session_metadata,
+    hydrated_head_data_to_snapshot_with_options, AdapterEnv, AdapterRegistry, ExportOptions,
+    HydrateBridgeOptions, IngestBridgeOptions, ListFilter, LiveSessionSummary, RestoreMode,
+    RestoreOptions,
 };
 use huma_core::cas::LocalCasStore;
 use huma_core::db::{SessionListFilter, V2Database};
@@ -32,7 +36,10 @@ use huma_core::fingerprint::{
     resolve_project_identity_with_options, ProjectIdentity, ResolveProjectOptions,
 };
 use huma_core::hlc::{Hlc, HlcClock};
-use huma_core::ids::{sanitize_device_id, ContentHash, HarnessId, HeadId, ProjectId, SessionId};
+use huma_core::ids::{
+    derive_fork_conversation_uuid, sanitize_device_id, ContentHash, HarnessId, HeadId, ProjectId,
+    SessionId,
+};
 use huma_core::ingest::{
     create_explicit_fork, hydrate_head_snapshot_with_options, ingest_exported_session,
     resolve_restore_target_conversation_id, synthesize_heads as core_synthesize_heads,
@@ -47,6 +54,7 @@ use huma_core::model::{
 use huma_core::tcc::is_macos_tcc_protected_path_for;
 use huma_core::traits::DlpPolicy;
 use huma_core::wal::hwal_event_to_outbox_record;
+use huma_core::{AutoMirrorCandidate, AutoMirrorRecord};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -55,6 +63,9 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
+
+/// Maximum number of unmirrored heads processed per enabled `autoMirror` harness in a single pass.
+pub const DEFAULT_AUTO_MIRROR_PER_CYCLE: usize = 25;
 
 /// Parameters for in-process live session ingestion (`snapshot_now` & `SyncService`).
 #[derive(Debug, Clone, Default)]
@@ -92,6 +103,10 @@ pub type IngestSessionTestHook = Arc<dyn Fn(HarnessId, &str) -> Result<(), Strin
 #[cfg(test)]
 pub type IngestBatchTestHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+#[cfg(test)]
+pub type AutoMirrorProbeTestHook =
+    Arc<dyn Fn(HarnessId, &str) -> Result<(), huma_adapters::AdapterError> + Send + Sync>;
+
 type HeatmapCacheKey = (Option<String>, usize, String);
 
 /// Thread-safe in-process Huma v2 Engine shared via Tauri `AppState`.
@@ -107,11 +122,16 @@ pub struct V2Engine {
     /// (`write` lock in `compact_local_storage` & boot auto-heal) so orphan pruning never races
     /// with active session ingestion/forking/checkpointing.
     maintenance_lock: RwLock<()>,
+    /// Serializes concurrent auto-mirror passes so two triggers (e.g. toggling `autoMirror` ON
+    /// while a background pull finishes) never write the same native agent file simultaneously.
+    auto_mirror_lock: tokio::sync::Mutex<()>,
     min_orphan_age_secs: u64,
     #[cfg(test)]
     ingest_session_hook: Mutex<Option<IngestSessionTestHook>>,
     #[cfg(test)]
     ingest_batch_fault_hook: Mutex<Option<IngestBatchTestHook>>,
+    #[cfg(test)]
+    auto_mirror_probe_hook: Mutex<Option<AutoMirrorProbeTestHook>>,
 }
 
 impl V2Engine {
@@ -125,11 +145,14 @@ impl V2Engine {
             heatmap_cache: Mutex::new(HashMap::new()),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
+            auto_mirror_lock: tokio::sync::Mutex::new(()),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
             #[cfg(test)]
             ingest_session_hook: Mutex::new(None),
             #[cfg(test)]
             ingest_batch_fault_hook: Mutex::new(None),
+            #[cfg(test)]
+            auto_mirror_probe_hook: Mutex::new(None),
         }
     }
 
@@ -143,11 +166,14 @@ impl V2Engine {
             heatmap_cache: Mutex::new(HashMap::new()),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
+            auto_mirror_lock: tokio::sync::Mutex::new(()),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
             #[cfg(test)]
             ingest_session_hook: Mutex::new(None),
             #[cfg(test)]
             ingest_batch_fault_hook: Mutex::new(None),
+            #[cfg(test)]
+            auto_mirror_probe_hook: Mutex::new(None),
         }
     }
 
@@ -169,6 +195,14 @@ impl V2Engine {
     pub fn set_ingest_batch_fault_hook(&self, hook: Option<IngestBatchTestHook>) {
         *self
             .ingest_batch_fault_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub fn set_auto_mirror_probe_hook(&self, hook: Option<AutoMirrorProbeTestHook>) {
+        *self
+            .auto_mirror_probe_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
@@ -452,21 +486,27 @@ impl V2Engine {
             .unwrap_or_default();
         for det in &detections {
             let key = det.harness.as_str().to_string();
-            let existing_enabled = harnesses_map
-                .get(&key)
-                .and_then(|v| v.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
             if det.detected || harnesses_map.contains_key(&key) {
-                harnesses_map.insert(
-                    key,
-                    json!({
-                        "detected": det.detected,
-                        "enabled": existing_enabled,
-                        "dataDir": det.data_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        "detectedAt": now,
-                    }),
+                let mut entry = harnesses_map
+                    .get(&key)
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let existing_enabled = entry
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                entry.insert("detected".to_string(), Value::Bool(det.detected));
+                entry.insert("enabled".to_string(), Value::Bool(existing_enabled));
+                entry.insert(
+                    "dataDir".to_string(),
+                    det.data_dir
+                        .as_ref()
+                        .map(|p| Value::String(p.to_string_lossy().into_owned()))
+                        .unwrap_or(Value::Null),
                 );
+                entry.insert("detectedAt".to_string(), Value::String(now.clone()));
+                harnesses_map.insert(key, Value::Object(entry));
             }
         }
         root.insert("harnesses".to_string(), Value::Object(harnesses_map));
@@ -491,7 +531,7 @@ impl V2Engine {
     }
 
     /// Detects all 33+ harnesses directly via `AdapterRegistry::with_all_defaults`, merging user
-    /// `enabled` overrides from `config.json`.
+    /// `enabled` & `autoMirror` overrides from `config.json` plus mirrored session counts from SQLite.
     pub async fn detect_harnesses(&self) -> DetectHarnessesResponse {
         let env = self.adapter_env();
         let registry = AdapterRegistry::with_all_defaults(env.clone());
@@ -506,26 +546,54 @@ impl V2Engine {
             .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
             .unwrap_or_default();
 
+        let mirrored_counts: HashMap<String, usize> = self
+            .open_store()
+            .ok()
+            .and_then(|(db, _, _)| db.count_auto_mirrored_by_harness().ok())
+            .unwrap_or_default();
+
         let items = detections
             .into_iter()
             .map(|det| {
                 let id = det.harness.as_str().to_string();
-                let enabled = config_harnesses
-                    .get(&id)
+                let entry = config_harnesses.get(&id);
+                let enabled = entry
                     .and_then(|v| v.get("enabled"))
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
+                let auto_mirror = entry
+                    .and_then(|v| v.get("autoMirror"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let supports_cross_agent = supports_cross_agent_mirror(&id);
+                let mirrored_sessions_count = mirrored_counts.get(&id).copied().unwrap_or(0);
                 HarnessDetectionItem {
                     harness: id,
                     display_name: det.display_name,
                     detected: det.detected,
                     enabled,
                     data_dir: det.data_dir.map(|p| p.to_string_lossy().into_owned()),
+                    auto_mirror,
+                    supports_cross_agent_mirror: supports_cross_agent,
+                    mirrored_sessions_count,
                 }
             })
             .collect();
 
         DetectHarnessesResponse { harnesses: items }
+    }
+
+    /// Returns `true` when at least one enabled harness has `autoMirror == true`.
+    pub fn has_auto_mirror_enabled_harnesses(&self) -> bool {
+        !list_auto_mirror_enabled_harnesses(&self.paths).is_empty()
+    }
+
+    /// Returns `true` when at least one enabled harness with `supports_cross_agent_mirror` has
+    /// `autoMirror == true` (meaning newly ingested local sessions may need cross-agent mirroring).
+    pub fn has_cross_agent_auto_mirror_enabled(&self) -> bool {
+        list_auto_mirror_enabled_harnesses(&self.paths)
+            .iter()
+            .any(|h| supports_cross_agent_mirror(h))
     }
 
     /// Returns the set of harnesses NOT explicitly disabled (`enabled: false`) in `config.json`.
@@ -1271,6 +1339,10 @@ impl V2Engine {
             }
 
             let existing_binding = bindings_map.get(&(live.harness, conv_id.clone()));
+            let auto_mirror_rec = db
+                .find_auto_mirror_by_target_conv(harness_name, &conv_id)
+                .ok()
+                .flatten();
 
             if let Some(want_slug) = params
                 .session_slug
@@ -1292,19 +1364,28 @@ impl V2Engine {
                 }
             }
 
-            // Conservative mtime fast-skip unless explicitly forced or checkpoint requested
+            // Conservative mtime fast-skip unless explicitly forced or checkpoint requested.
+            // For auto-mirrored targets, never fast-skip when `step_count` exceeds the mirrored
+            // turn watermark so same-millisecond user continuations are always inspected.
             if !params.force && params.checkpoint_name.is_none() {
                 if let Some(b) = existing_binding {
-                    let unchanged_mtime = match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
-                        (Some(cur), Some(prev)) => cur <= prev,
-                        _ => false,
-                    };
-                    let unchanged_turns = live
-                        .step_count
-                        .is_none_or(|sc| sc <= b.last_ingested_turn_cnt);
-                    if unchanged_mtime && unchanged_turns {
-                        summary.unchanged += 1;
-                        continue;
+                    let mirror_may_have_continued = auto_mirror_rec.as_ref().is_some_and(|rec| {
+                        live.step_count
+                            .is_some_and(|sc| (sc as usize) > rec.target_turn_count)
+                    });
+                    if !mirror_may_have_continued {
+                        let unchanged_mtime =
+                            match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
+                                (Some(cur), Some(prev)) => cur <= prev,
+                                _ => false,
+                            };
+                        let unchanged_turns = live
+                            .step_count
+                            .is_none_or(|sc| sc <= b.last_ingested_turn_cnt);
+                        if unchanged_mtime && unchanged_turns {
+                            summary.unchanged += 1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -1351,10 +1432,155 @@ impl V2Engine {
                 }
             };
 
+            // Echo-loop guard: if this live conversation was created by Huma auto-mirroring
+            // and the user has NOT added newer turns beyond the mirrored turn count, skip
+            // re-ingesting completely (0 duplicate sessions, 0 redundant outbox events).
+            let exported_turn_count = exported.turns.len();
+            let continuation_mirror: Option<AutoMirrorRecord> =
+                if let Some(ref rec) = auto_mirror_rec {
+                    if exported_turn_count <= rec.target_turn_count {
+                        summary.unchanged += 1;
+                        continue;
+                    }
+                    Some(rec.clone())
+                } else {
+                    None
+                };
+
             let ingest_step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ingest_guard = self
+                    .maintenance_lock
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+
+                let (effective_exported, effective_identity) =
+                    if let Some(ref mirror_rec) = continuation_mirror {
+                        let src_sid = SessionId::from_str(&mirror_rec.source_session_id)
+                            .map_err(|e| {
+                                IpcError::internal(format!(
+                                    "Invalid auto-mirror source_session_id: {e}"
+                                ))
+                            })?;
+                        let src_hid = HeadId::parse(&mirror_rec.source_head_id).map_err(|e| {
+                            IpcError::internal(format!("Invalid auto-mirror source_head_id: {e}"))
+                        })?;
+
+                        // Ensure this mirrored conversation is bound to its own local continuation
+                        // fork head under `src_sid` so we NEVER mutate or overwrite `src_hid`.
+                        let already_forked_locally = db
+                            .find_binding(live.harness, &conv_id)
+                            .map_err(map_core_err)?
+                            .and_then(|b| {
+                                if b.session_id == src_sid && b.head_id != src_hid {
+                                    db.get_head(src_sid, &b.head_id).ok().flatten()
+                                } else {
+                                    None
+                                }
+                            })
+                            .is_some_and(|h| {
+                                h.harness == live.harness && h.owner_device_id == device_id
+                            });
+
+                        if !already_forked_locally {
+                            let src_head = db
+                                .get_head(src_sid, &src_hid)
+                                .map_err(map_core_err)?
+                                .ok_or_else(|| {
+                                    IpcError::not_found(format!(
+                                        "Auto-mirror source head {src_sid}/{src_hid} not found"
+                                    ))
+                                })?;
+                            let fork_reason = if src_head.harness != live.harness {
+                                ForkReason::CrossHarnessHandoff
+                            } else {
+                                ForkReason::ConcurrentContinuation
+                            };
+                            create_explicit_fork(
+                                &ExplicitForkRequest {
+                                    session_id: src_sid,
+                                    source_head_id: src_hid.clone(),
+                                    target_device_id: device_id.clone(),
+                                    target_owner_actor_id: None,
+                                    target_harness: live.harness,
+                                    branch_name: None,
+                                    fork_reason,
+                                    target_conversation_id: Some(conv_id.clone()),
+                                    bind_locally: true,
+                                    created_at: None,
+                                },
+                                &db,
+                                cas.as_ref(),
+                                &clock,
+                            )
+                            .map_err(map_core_err)?;
+                        }
+
+                        // Count turns already ingested onto this continuation fork after its fork point
+                        // so only genuinely new turns are appended onto the causal DAG.
+                        let active_binding = db
+                            .find_binding(live.harness, &conv_id)
+                            .map_err(map_core_err)?
+                            .ok_or_else(|| {
+                                IpcError::internal(format!(
+                                    "Missing continuation binding for {harness_name}/{conv_id}"
+                                ))
+                            })?;
+                        let active_head = db
+                            .get_head(src_sid, &active_binding.head_id)
+                            .map_err(map_core_err)?
+                            .ok_or_else(|| {
+                                IpcError::not_found(format!(
+                                    "Continuation head {src_sid}/{} not found",
+                                    active_binding.head_id
+                                ))
+                            })?;
+                        let chain = db
+                            .get_head_turn_chain(src_sid, &active_head.head_id)
+                            .map_err(map_core_err)?;
+                        let already_continued_turns = match active_head
+                            .forked_from
+                            .as_ref()
+                            .and_then(|f| f.turn_hash.as_ref())
+                        {
+                            Some(fork_tip) => chain
+                                .iter()
+                                .position(|t| &t.turn_hash == fork_tip)
+                                .map(|pos| chain.len().saturating_sub(pos + 1))
+                                .unwrap_or(0),
+                            None => chain.len(),
+                        };
+
+                        let skip_prefix = mirror_rec
+                            .target_turn_count
+                            .saturating_add(already_continued_turns);
+                        if exported.turns.len() <= skip_prefix && params.checkpoint_name.is_none() {
+                            return Ok(None);
+                        }
+
+                        let mut trimmed_exported = exported.clone();
+                        trimmed_exported.turns = if skip_prefix < exported.turns.len() {
+                            exported.turns[skip_prefix..].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+
+                        let mut resolved_identity = identity.clone();
+                        if let Ok(Some(orig_sess)) = db.get_session(src_sid) {
+                            trimmed_exported.title = orig_sess.title.clone();
+                            if let Ok(Some(orig_proj)) = db.get_project(&orig_sess.project_id) {
+                                resolved_identity =
+                                    project_to_identity(&orig_proj, live.project_path.clone());
+                            }
+                        }
+
+                        (trimmed_exported, resolved_identity)
+                    } else {
+                        (exported.clone(), identity.clone())
+                    };
+
                 let mut bridge_opts = IngestBridgeOptions::for_device(&device_id)
                     .with_adapter_env(&env)
-                    .with_project_identity(identity.clone())
+                    .with_project_identity(effective_identity)
                     .with_snapshot_kind(params.snapshot_kind.unwrap_or(SnapshotKind::HeadLatest));
 
                 if let Some(org_id) = crate::remotes::default_remote_org_id(&self.paths) {
@@ -1367,7 +1593,8 @@ impl V2Engine {
                     bridge_opts = bridge_opts.with_checkpoint_name(cp.clone());
                 }
 
-                let ingest_req = exported_session_to_ingest_request(&exported, &bridge_opts);
+                let ingest_req =
+                    exported_session_to_ingest_request(&effective_exported, &bridge_opts);
 
                 #[cfg(test)]
                 if let Some(hook) = self
@@ -1380,10 +1607,6 @@ impl V2Engine {
                     hook(live.harness, &conv_id).map_err(IpcError::internal)?;
                 }
 
-                let _ingest_guard = self
-                    .maintenance_lock
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
                 ingest_exported_session(
                     &ingest_req,
                     &db,
@@ -1392,11 +1615,16 @@ impl V2Engine {
                     self.dlp_scanner.as_ref(),
                     &dlp_policy,
                 )
+                .map(Some)
                 .map_err(map_core_err)
             }));
 
             let outcome = match ingest_step {
-                Ok(Ok(outcome)) => outcome,
+                Ok(Ok(Some(outcome))) => outcome,
+                Ok(Ok(None)) => {
+                    summary.unchanged += 1;
+                    continue;
+                }
                 Ok(Err(err)) => {
                     summary.failed += 1;
                     let readable = crate::sync_service::format_ipc_error_readable(&err);
@@ -2084,6 +2312,543 @@ impl V2Engine {
                 "warnings": result.warnings,
             }
         }))
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Agent Auto-Mirroring (`harnesses.<slug>.autoMirror`, v2.2.0)
+    // -----------------------------------------------------------------------
+
+    /// Loop-free, non-destructive per-agent auto-mirroring pass.
+    ///
+    /// - Processes at most `max_per_harness` (default `DEFAULT_AUTO_MIRROR_PER_CYCLE = 25`)
+    ///   unmirrored heads per enabled `autoMirror` harness, newest first.
+    /// - Strictly uses `RestoreMode::Native` (NEVER `Handoff`). Harnesses without native
+    ///   restore support safely count as `skipped`.
+    /// - Isolates every candidate with panic catching + error logging to `sync.log` so one
+    ///   locked DB or broken session never aborts the pass or sync cycle.
+    /// - Protects local user edits: before updating a Huma-owned mirror, probes the local
+    ///   agent and skips if the user added newer turns locally.
+    pub async fn run_auto_mirror_pass(
+        &self,
+        target_harness_filter: Option<&str>,
+        max_per_harness: usize,
+    ) -> IpcResult<AutoMirrorRunReport> {
+        if !self.paths.is_initialized() {
+            return Ok(AutoMirrorRunReport::default());
+        }
+
+        let enabled_auto_mirrors = list_auto_mirror_enabled_harnesses(&self.paths);
+        let target_harnesses: Vec<String> = match target_harness_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                if !VALID_HARNESSES.contains(&raw) {
+                    return Err(IpcError::invalid_input(format!(
+                        "Unsupported harness \"{raw}\""
+                    )));
+                }
+                if enabled_auto_mirrors.iter().any(|h| h == raw) {
+                    vec![raw.to_string()]
+                } else {
+                    return Ok(AutoMirrorRunReport::default());
+                }
+            }
+            None => enabled_auto_mirrors,
+        };
+
+        if target_harnesses.is_empty() {
+            return Ok(AutoMirrorRunReport::default());
+        }
+
+        let _pass_guard = self.auto_mirror_lock.lock().await;
+        let (mut db, cas, _clock) = self.open_store()?;
+        let local_device_id = self.resolve_device_id();
+        let env = self.adapter_env();
+        let registry = AdapterRegistry::with_all_defaults(env.clone());
+        let device_paths = read_device_paths_map(&self.paths);
+        let has_remote = has_configured_default_remote(&self.paths);
+        let cap = if max_per_harness == 0 {
+            DEFAULT_AUTO_MIRROR_PER_CYCLE
+        } else {
+            max_per_harness
+        };
+
+        let mut report = AutoMirrorRunReport::default();
+
+        for target_slug in target_harnesses {
+            let Ok(target_hid) = HarnessId::from_str(&target_slug) else {
+                continue;
+            };
+            let same_family = compatible_same_harnesses(&target_slug);
+            let include_cross = supports_cross_agent_mirror(&target_slug);
+
+            // Harnesses that only implement Handoff (no native store restore) must NEVER write
+            // stray `.md` handoffs or fail a sync cycle — count any eligible heads as skipped.
+            if !supports_native_auto_mirror(&target_slug) {
+                if let Ok(cands) = db.list_unmirrored_heads_for_target(
+                    &target_slug,
+                    same_family,
+                    &local_device_id,
+                    false,
+                    cap,
+                ) {
+                    report.skipped_count += cands.len();
+                }
+                continue;
+            }
+
+            let Some(adapter) = registry.get(target_hid) else {
+                continue;
+            };
+
+            let candidates = match db.list_unmirrored_heads_for_target(
+                &target_slug,
+                same_family,
+                &local_device_id,
+                include_cross,
+                cap,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    report.failed_count += 1;
+                    crate::sync_service::append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!(
+                            "[auto-mirror] warning: failed listing candidates for harness={target_slug}: {err}"
+                        ),
+                    );
+                    continue;
+                }
+            };
+
+            for cand in candidates {
+                let outcome = std::panic::AssertUnwindSafe(self.mirror_single_candidate(
+                    &db,
+                    &cas,
+                    &env,
+                    adapter.as_ref(),
+                    &target_slug,
+                    target_hid,
+                    same_family,
+                    &device_paths,
+                    has_remote,
+                    &cand,
+                ))
+                .catch_unwind()
+                .await;
+
+                match outcome {
+                    Ok(AutoMirrorCandidateOutcome::Mirrored) => {
+                        report.mirrored_count += 1;
+                        *report.by_harness.entry(target_slug.clone()).or_insert(0) += 1;
+                    }
+                    Ok(AutoMirrorCandidateOutcome::Skipped) => {
+                        report.skipped_count += 1;
+                    }
+                    Ok(AutoMirrorCandidateOutcome::Failed(reason)) => {
+                        report.failed_count += 1;
+                        crate::sync_service::append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[auto-mirror] warning: harness={target_slug} session={} head={} failed: {reason}",
+                                cand.session_id, cand.head_id
+                            ),
+                        );
+                    }
+                    Err(panic_payload) => {
+                        report.failed_count += 1;
+                        let panic_msg =
+                            crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                        crate::sync_service::append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[auto-mirror] warning: harness={target_slug} session={} head={} panicked: {panic_msg}",
+                                cand.session_id, cand.head_id
+                            ),
+                        );
+                        // Defensive DB health recovery after panic
+                        let db_healthy =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let _ = db.with_raw_connection(|_| Ok(()));
+                                let _ = db.count_sessions(None);
+                            }))
+                            .is_ok();
+                        if !db_healthy {
+                            *self.db_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            if let Ok((fresh_db, _, _)) = self.open_store() {
+                                db = fresh_db;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mirror_single_candidate(
+        &self,
+        db: &V2Database,
+        cas: &LocalCasStore,
+        env: &AdapterEnv,
+        adapter: &dyn huma_adapters::HarnessAdapter,
+        target_slug: &str,
+        target_hid: HarnessId,
+        same_family: &[&str],
+        device_paths: &HashMap<String, Vec<String>>,
+        has_remote: bool,
+        cand: &AutoMirrorCandidate,
+    ) -> AutoMirrorCandidateOutcome {
+        let Ok(sid) = SessionId::from_str(&cand.session_id) else {
+            return AutoMirrorCandidateOutcome::Skipped;
+        };
+        let Ok(hid) = HeadId::parse(&cand.head_id) else {
+            return AutoMirrorCandidateOutcome::Skipped;
+        };
+
+        let head = match db.get_head(sid, &hid) {
+            Ok(Some(h)) => h,
+            Ok(None) => return AutoMirrorCandidateOutcome::Skipped,
+            Err(e) => return AutoMirrorCandidateOutcome::Failed(format!("get_head: {e}")),
+        };
+        let session = match db.get_session(sid) {
+            Ok(Some(s)) => s,
+            Ok(None) => return AutoMirrorCandidateOutcome::Skipped,
+            Err(e) => return AutoMirrorCandidateOutcome::Failed(format!("get_session: {e}")),
+        };
+
+        let needs_binary_mirror = requires_native_binary_mirror(target_slug);
+
+        // Same-family binary mirrors (Antigravity / Agy-CLI): require native `.db`/`.pb` mirror
+        // artifacts and hydrate them lazily from the default remote on demand.
+        if needs_binary_mirror {
+            if head.native_mirror_redacted || !head.has_native_mirror {
+                return AutoMirrorCandidateOutcome::Skipped;
+            }
+            let missing_chunks = count_missing_local_chunks(db, cas, &head).unwrap_or(0);
+            if !head.native_mirror_hydrated || missing_chunks > 0 {
+                if !has_remote {
+                    return AutoMirrorCandidateOutcome::Skipped;
+                }
+                match self
+                    .hydrate_head(&cand.session_id, &cand.head_id, None)
+                    .await
+                {
+                    Ok(hres) if hres.hydrated => {}
+                    Ok(_) => return AutoMirrorCandidateOutcome::Skipped,
+                    Err(err) => {
+                        return AutoMirrorCandidateOutcome::Failed(format!(
+                            "hydrate_head: {}",
+                            crate::sync_service::format_ipc_error_readable(&err)
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Hydrate snapshot from local SQLite + CAS inside a panic-safe synchronous boundary
+        let snapshot = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let hydrated = hydrate_head_snapshot_with_options(
+                db,
+                cas,
+                sid,
+                &hid,
+                HydrateOptions {
+                    allow_unhydrated_chunks: true,
+                },
+            )
+            .map_err(|e| format!("hydrate_head_snapshot: {e}"))?;
+
+            let mut bridge_opts = HydrateBridgeOptions::default();
+            if matches!(target_hid, HarnessId::Pi | HarnessId::PiDesktop) {
+                if let Ok(heads) = db.list_heads(sid) {
+                    if heads.len() > 1 {
+                        let mut extra = Vec::new();
+                        for sibling in &heads {
+                            if sibling.head_id == hid {
+                                continue;
+                            }
+                            if let Ok(sib_hydrated) = hydrate_head_snapshot_with_options(
+                                db,
+                                cas,
+                                sid,
+                                &sibling.head_id,
+                                HydrateOptions {
+                                    allow_unhydrated_chunks: true,
+                                },
+                            ) {
+                                extra.push(sib_hydrated);
+                            }
+                        }
+                        bridge_opts = bridge_opts.with_additional_heads(extra);
+                    }
+                }
+            }
+
+            hydrated_head_data_to_snapshot_with_options(hydrated, bridge_opts)
+                .map_err(|e| format!("prepare snapshot: {e}"))
+        })) {
+            Ok(Ok(snap)) => snap,
+            Ok(Err(msg)) => return AutoMirrorCandidateOutcome::Failed(msg),
+            Err(panic_payload) => {
+                return AutoMirrorCandidateOutcome::Failed(format!(
+                    "prepare snapshot panicked: {}",
+                    crate::sync_service::format_panic_payload(panic_payload.as_ref())
+                ));
+            }
+        };
+
+        if needs_binary_mirror {
+            let has_hydrated_binary = snapshot.artifacts.iter().any(|a| {
+                a.artifact_kind == ArtifactKind::NativeMirror
+                    && !a.bytes.is_empty()
+                    && (a.relative_path.ends_with(".db") || a.relative_path.ends_with(".pb"))
+            });
+            if !has_hydrated_binary {
+                return AutoMirrorCandidateOutcome::Skipped;
+            }
+        } else {
+            // Text-to-native synthesis requires at least one user/assistant turn so we never
+            // create empty stub files on disk.
+            let has_text_turns = snapshot
+                .turns
+                .iter()
+                .any(|t| matches!(t.role, huma_core::model::TurnRole::User | huma_core::model::TurnRole::Assistant));
+            if !has_text_turns {
+                return AutoMirrorCandidateOutcome::Skipped;
+            }
+        }
+
+        let probe_export_opts = ExportOptions {
+            env: Some(env.clone()),
+            include_tool_results: true,
+            include_system_messages: true,
+            include_native_mirror: false,
+            include_full_transcript: false,
+            since_step_index: None,
+        };
+
+        // Overwrite safety & destination conversation ID resolution
+        let (target_conv_id, overwrite_existing) =
+            if let Some(ref existing_cid) = cand.existing_target_conversation_id {
+                // 1. If local_head_bindings was already rebound to a forked continuation head,
+                //    the user continued this conversation locally -> NEVER overwrite!
+                if let Ok(Some(b)) = db.find_binding(target_hid, existing_cid) {
+                    if b.session_id != sid || b.head_id != hid {
+                        return AutoMirrorCandidateOutcome::Skipped;
+                    }
+                }
+                // 2. Probe live agent storage exhaustively to prove the user did NOT edit locally.
+                //    ONLY allow `force = true` when the probe explicitly confirms unmodified content,
+                //    or `force = false` when the file was deleted (`ConversationNotFound`).
+                //    Any transient lock/I/O/parse error or panic MUST fail safely and NEVER fall
+                //    through to `force = true`!
+                let prev_turns = cand.existing_target_turn_count.unwrap_or(0);
+                let probe_result = std::panic::AssertUnwindSafe(async {
+                    #[cfg(test)]
+                    if let Some(hook) = self
+                        .auto_mirror_probe_hook
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .cloned()
+                    {
+                        hook(target_hid, existing_cid)?;
+                    }
+                    adapter.export_session(existing_cid, &probe_export_opts).await
+                })
+                .catch_unwind()
+                .await;
+
+                match probe_result {
+                    Ok(Ok(local_exp)) => {
+                        if local_exp.turns.len() > prev_turns {
+                            crate::sync_service::append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                &format!(
+                                    "[auto-mirror] skipping overwrite for harness={target_slug} conv={existing_cid} (local user edits detected: {} > {})",
+                                    local_exp.turns.len(),
+                                    prev_turns
+                                ),
+                            );
+                            return AutoMirrorCandidateOutcome::Skipped;
+                        }
+                        // For binary-mirror-only harnesses (`antigravity` / `agy-cli`) whose
+                        // plaintext turn count stays 0 (e.g. encrypted `.pb` conversation),
+                        // also verify the local conversation file mtime has not advanced beyond
+                        // our recorded mirror watermark.
+                        if needs_binary_mirror && prev_turns == 0 {
+                            let stored_mtime = db
+                                .get_auto_mirror_record_for_session_head(
+                                    target_slug,
+                                    &cand.session_id,
+                                    &cand.head_id,
+                                )
+                                .ok()
+                                .flatten()
+                                .and_then(|r| r.target_file_mtime_ms);
+                            if let (Some(prev_ms), Some(cur_ms)) = (
+                                stored_mtime,
+                                binary_mirror_local_mtime_ms(env, target_hid, existing_cid),
+                            ) {
+                                if cur_ms > prev_ms {
+                                    crate::sync_service::append_sync_log(
+                                        &self.paths.v2_sync_log_path,
+                                        &format!(
+                                            "[auto-mirror] skipping overwrite for binary mirror harness={target_slug} conv={existing_cid} (local file modified: mtime {} > {})",
+                                            cur_ms, prev_ms
+                                        ),
+                                    );
+                                    return AutoMirrorCandidateOutcome::Skipped;
+                                }
+                            }
+                        }
+                        (existing_cid.clone(), true)
+                    }
+                    Ok(Err(huma_adapters::AdapterError::ConversationNotFound { .. })) => {
+                        // Local mirrored file was deleted -> safe to recreate without force.
+                        (existing_cid.clone(), false)
+                    }
+                    Ok(Err(err)) => {
+                        return AutoMirrorCandidateOutcome::Failed(format!(
+                            "overwrite safety probe failed (refusing overwrite): {err}"
+                        ));
+                    }
+                    Err(panic_payload) => {
+                        return AutoMirrorCandidateOutcome::Failed(format!(
+                            "overwrite safety probe panicked (refusing overwrite): {}",
+                            crate::sync_service::format_panic_payload(panic_payload.as_ref())
+                        ));
+                    }
+                }
+            } else {
+                let is_same_family = same_family.contains(&cand.source_harness.as_str());
+                match derive_auto_mirror_conv_id(db, target_hid, &head, is_same_family) {
+                    Ok(cid) => (cid, false),
+                    Err(e) => {
+                        return AutoMirrorCandidateOutcome::Failed(format!(
+                            "derive target conv id: {}",
+                            e.message
+                        ));
+                    }
+                }
+            };
+
+        let target_project_path = device_paths
+            .get(session.project_id.as_str())
+            .and_then(|v| v.first())
+            .map(PathBuf::from)
+            .or_else(|| {
+                extract_session_metadata(&snapshot).and_then(|meta| {
+                    meta.workspace_paths
+                        .into_iter()
+                        .map(PathBuf::from)
+                        .find(|p| !env.is_tcc_protected(p) && p.is_dir())
+                })
+            });
+
+        let restore_opts = RestoreOptions {
+            env: Some(env.clone()),
+            target_project_path,
+            target_conversation_id: Some(target_conv_id.clone()),
+            mode: RestoreMode::Native,
+            model: None,
+            out_dir: None,
+            dry_run: false,
+            force: overwrite_existing,
+        };
+
+        let result = match std::panic::AssertUnwindSafe(
+            adapter.restore_head(&snapshot, &restore_opts),
+        )
+        .catch_unwind()
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                let err_str = err.to_string();
+                if !overwrite_existing && err_str.to_ascii_lowercase().contains("already exists") {
+                    crate::sync_service::append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!(
+                            "[auto-mirror] skipping harness={target_slug} conv={target_conv_id} (destination already exists)"
+                        ),
+                    );
+                    return AutoMirrorCandidateOutcome::Skipped;
+                }
+                return AutoMirrorCandidateOutcome::Failed(format!("restore_head: {err_str}"));
+            }
+            Err(panic_payload) => {
+                return AutoMirrorCandidateOutcome::Failed(format!(
+                    "restore_head panicked: {}",
+                    crate::sync_service::format_panic_payload(panic_payload.as_ref())
+                ));
+            }
+        };
+
+        // Never accept a fallback Handoff result inside auto-mirror
+        if result.mode != RestoreMode::Native {
+            return AutoMirrorCandidateOutcome::Skipped;
+        }
+
+        let final_conv_id = result.conversation_id.unwrap_or(target_conv_id);
+        let target_file_mtime_ms = result.native_path.as_deref().and_then(file_mtime_ms);
+
+        // Measure the exact exported turn count on disk so our ingest echo-loop guard matches
+        // 1-for-1 (even when an adapter filters out system/tool-only turns during synthesis).
+        let target_turn_count = match std::panic::AssertUnwindSafe(
+            adapter.export_session(&final_conv_id, &probe_export_opts),
+        )
+        .catch_unwind()
+        .await
+        {
+            Ok(Ok(exp)) => exp.turns.len(),
+            _ => snapshot.turns.len(),
+        };
+
+        let persist_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ingest_guard = self
+                .maintenance_lock
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = now_iso_string();
+            let rec = AutoMirrorRecord {
+                target_harness: target_slug.to_string(),
+                source_head_id: hid.as_str().to_string(),
+                source_session_id: sid.to_string(),
+                source_snapshot_hash: cand.snapshot_hash.clone(),
+                target_conversation_id: final_conv_id.clone(),
+                target_file_mtime_ms,
+                target_turn_count,
+                mirrored_at: now.clone(),
+            };
+            db.upsert_auto_mirror_record(&rec)
+                .map_err(|e| format!("upsert_auto_mirror_record: {e}"))?;
+            db.upsert_binding(&LocalHeadBinding {
+                harness: target_hid,
+                source_conversation_id: final_conv_id,
+                session_id: sid,
+                head_id: hid.clone(),
+                bound_project_id: session.project_id.clone(),
+                last_ingested_mtime_ms: target_file_mtime_ms,
+                last_ingested_turn_cnt: target_turn_count as u64,
+                bound_at: now,
+            })
+            .map_err(|e| format!("upsert_binding: {e}"))?;
+            Ok::<(), String>(())
+        }));
+
+        match persist_res {
+            Ok(Ok(())) => AutoMirrorCandidateOutcome::Mirrored,
+            Ok(Err(msg)) => AutoMirrorCandidateOutcome::Failed(msg),
+            Err(panic_payload) => AutoMirrorCandidateOutcome::Failed(format!(
+                "persist mirror record panicked: {}",
+                crate::sync_service::format_panic_payload(panic_payload.as_ref())
+            )),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4084,4 +4849,132 @@ pub fn is_tcc_safe_watch_path(path: &Path, home_dir: &Path) -> bool {
     let p_str = path.to_string_lossy();
     let h_str = home_dir.to_string_lossy();
     !is_macos_tcc_protected_path_for(&p_str, Some(&h_str), cfg!(target_os = "macos"))
+}
+
+enum AutoMirrorCandidateOutcome {
+    Mirrored,
+    Skipped,
+    Failed(String),
+}
+
+fn has_configured_default_remote(paths: &HumaPaths) -> bool {
+    paths
+        .config_path
+        .is_file()
+        .then(|| read_json_object(&paths.config_path).ok())
+        .flatten()
+        .and_then(|root| {
+            root.get("defaultRemote")
+                .and_then(Value::as_str)
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false)
+}
+
+fn is_safe_conv_id_segment(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('.')
+        && !raw.contains("..")
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Computes a deterministic, collision-free conversation ID for an auto-mirrored target
+/// WITHOUT mutating `local_head_bindings` prior to a successful restore.
+///
+/// Includes `(session_id, head_id, target_harness)` in the UUIDv5 derivation so two distinct
+/// sessions sharing the same default `head_id` (`<device>:<harness>:main`) NEVER collide.
+fn derive_auto_mirror_conv_id(
+    db: &V2Database,
+    target_harness: HarnessId,
+    head: &SessionHead,
+    is_same_family: bool,
+) -> IpcResult<String> {
+    if is_same_family {
+        if let Some(src) = head
+            .source_conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_safe_conv_id_segment(s))
+        {
+            match db.find_binding(target_harness, src).map_err(map_core_err)? {
+                None => return Ok(src.to_string()),
+                Some(b) if b.session_id == head.session_id && b.head_id == head.head_id => {
+                    return Ok(src.to_string());
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let seed = format!(
+        "auto-mirror:{}:{}:{}",
+        head.session_id,
+        head.head_id.as_str(),
+        target_harness.as_str()
+    );
+    Ok(derive_fork_conversation_uuid(seed).to_string())
+}
+
+fn file_mtime_ms(path: &Path) -> Option<i64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_millis() as i64)
+}
+
+/// Returns the latest filesystem mtime (Unix ms) among local `.db`/`.pb` conversation files
+/// for `antigravity` or `agy-cli` (used as an extra modification guard when plaintext turn
+/// count is 0, e.g. encrypted `.pb` conversations).
+fn binary_mirror_local_mtime_ms(
+    env: &AdapterEnv,
+    target_harness: HarnessId,
+    conv_id: &str,
+) -> Option<i64> {
+    if !is_safe_conv_id_segment(conv_id) {
+        return None;
+    }
+    let candidate_roots: Vec<PathBuf> = match target_harness {
+        HarnessId::Antigravity => vec![
+            env.home_dir.join(".gemini").join("antigravity"),
+            env.home_dir.join(".gemini").join("antigravity-insiders"),
+        ],
+        HarnessId::AgyCli => {
+            if let Some(custom) = env.env_var("ANTIGRAVITY_CLI_HOME") {
+                vec![expand_tilde(&custom)]
+            } else {
+                vec![env.home_dir.join(".gemini").join("antigravity-cli")]
+            }
+        }
+        _ => return None,
+    };
+
+    let mut latest: Option<i64> = None;
+    for root in candidate_roots {
+        let conv_dir = root.join("conversations");
+        if env.is_tcc_protected(&conv_dir) {
+            continue;
+        }
+        for ext in ["db", "pb"] {
+            let file = conv_dir.join(format!("{conv_id}.{ext}"));
+            if let Some(ms) = file_mtime_ms(&file) {
+                latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+            }
+        }
+    }
+    latest
+}
+
+fn project_to_identity(project: &Project, root_path: Option<String>) -> ProjectIdentity {
+    ProjectIdentity {
+        project_id: project.project_id.clone(),
+        name: project.name.clone(),
+        kind: project.kind,
+        root_path,
+        git_root_commit: project.git_root_commit.clone(),
+        git_remote_url: project.git_remote_url.clone(),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    }
 }

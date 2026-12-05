@@ -1,9 +1,13 @@
 use crate::config::{
     apply_harness_overrides, load_config, load_desktop_prefs, persist_onboarding_completed,
-    persist_onboarding_reset, resolve_effective_locale, set_harness_enabled as set_harness_enabled_sync,
-    set_language as set_language_sync, update_config as update_config_sync,
+    persist_onboarding_reset, resolve_effective_locale,
+    set_harness_auto_mirror as set_harness_auto_mirror_sync,
+    set_harness_enabled as set_harness_enabled_sync, set_language as set_language_sync,
+    update_config as update_config_sync,
 };
-use crate::engine::{setup_antigravity_skill_sync, IngestSessionsParams};
+use crate::engine::{
+    setup_antigravity_skill_sync, IngestSessionsParams, DEFAULT_AUTO_MIRROR_PER_CYCLE,
+};
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{check_tool_availability as check_tools_sync, expand_tilde};
 use crate::permissions;
@@ -14,21 +18,22 @@ use crate::tray::{
     emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
 };
 use crate::types::{
-    ActivityHeatmapReport, AppBootstrap, AutostartStatusResponse, ClearRemoteCredentialsResponse,
-    CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch, ConfiguredRemote,
-    DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse,
-    DaemonSyncNowResponse, DeleteBranchResponse, DesktopUpdateState, DetectHarnessesResponse,
-    DlpAuditEventItem, ExportGitLayoutResult, GcRemoteResult, GitCommitDetailResponse,
-    GitLogResponse, GitOperationStatusEvent, GitRefsResponse, HydrateHeadResult, InitHumaResponse,
-    ListRemotesResponse, ListSessionsResponse, LocalCoalesceResult, MountCloudflareOauthResponse,
-    MountGoogleDriveOauthInput, MountGoogleDriveOauthResponse, NavigateEvent, OkResponse,
-    OpenPermissionSettingsResponse, PermissionPane, PermissionsStatusReport,
-    PickDirectoryResponse, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotateResult,
-    RemoveRemoteResponse, ResetOnboardingResponse, SearchSessionsResult, SessionDetailResponse,
-    SetAutostartResponse, SetDefaultRemoteResponse, SetLanguageResponse, SetPopoverPinnedResult,
-    SetupAntigravityResponse, StatusResponse, SynthesizeHeadsResult, ToolAvailabilityResponse,
-    UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse, UpdateLaunchResponse,
-    V1MigrationReport, V1MigrationStatus, VerifyRemoteResponse,
+    ActivityHeatmapReport, AppBootstrap, AutoMirrorRunReport, AutostartStatusResponse,
+    ClearRemoteCredentialsResponse, CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch,
+    ConfiguredRemote, DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport,
+    DaemonStopResponse, DaemonSyncNowResponse, DeleteBranchResponse, DesktopUpdateState,
+    DetectHarnessesResponse, DlpAuditEventItem, ExportGitLayoutResult, GcRemoteResult,
+    GitCommitDetailResponse, GitLogResponse, GitOperationStatusEvent, GitRefsResponse,
+    HydrateHeadResult, InitHumaResponse, ListRemotesResponse, ListSessionsResponse,
+    LocalCoalesceResult, MountCloudflareOauthResponse, MountGoogleDriveOauthInput,
+    MountGoogleDriveOauthResponse, NavigateEvent, OkResponse, OpenPermissionSettingsResponse,
+    PermissionPane, PermissionsStatusReport, PickDirectoryResponse, RemoteQuotaPolicy,
+    RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
+    SearchSessionsResult, SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse,
+    SetLanguageResponse, SetPopoverPinnedResult, SetupAntigravityResponse, StatusResponse,
+    SynthesizeHeadsResult, ToolAvailabilityResponse, UninstallExecuteResponse, UninstallOptions,
+    UninstallPreviewResponse, UpdateLaunchResponse, V1MigrationReport, V1MigrationStatus,
+    VerifyRemoteResponse,
 };
 use crate::uninstall;
 use crate::AppState;
@@ -273,6 +278,105 @@ pub async fn set_harness_enabled(
             .map_err(|e| IpcError::internal(format!("Harness toggle task failed: {e}")))??;
     let _ = app.emit("harnesses:changed", ());
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn set_harness_auto_mirror(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    harness: String,
+    auto_mirror: bool,
+) -> IpcResult<Value> {
+    let paths = state.paths.clone();
+    let harness_for_persist = harness.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        set_harness_auto_mirror_sync(&paths, &harness_for_persist, auto_mirror)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("Harness auto-mirror toggle task failed: {e}")))??;
+
+    let _ = app.emit("harnesses:changed", ());
+
+    if auto_mirror {
+        let engine = state.engine.clone();
+        let app_bg = app.clone();
+        let log_path = state.paths.v2_sync_log_path.clone();
+        tauri::async_runtime::spawn(async move {
+            match std::panic::AssertUnwindSafe(
+                engine.run_auto_mirror_pass(Some(&harness), DEFAULT_AUTO_MIRROR_PER_CYCLE),
+            )
+            .catch_unwind()
+            .await
+            {
+                Ok(Ok(rep)) => {
+                    if rep.mirrored_count > 0 || rep.failed_count > 0 {
+                        crate::sync_service::append_sync_log(
+                            &log_path,
+                            &format!(
+                                "[auto-mirror] mirrored={} skipped={} failed={}",
+                                rep.mirrored_count, rep.skipped_count, rep.failed_count
+                            ),
+                        );
+                    }
+                    if rep.mirrored_count > 0 {
+                        let _ = app_bg.emit("harnesses:changed", ());
+                        let _ = app_bg.emit("sessions:updated", ());
+                    }
+                }
+                Ok(Err(err)) => {
+                    crate::sync_service::append_sync_log(
+                        &log_path,
+                        &format!(
+                            "[auto-mirror] background pass failed for harness={harness}: {}",
+                            crate::sync_service::format_ipc_error_readable(&err)
+                        ),
+                    );
+                }
+                Err(panic_payload) => {
+                    let panic_msg =
+                        crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                    crate::sync_service::append_sync_log(
+                        &log_path,
+                        &format!(
+                            "[auto-mirror] background pass panicked for harness={harness}: {panic_msg}"
+                        ),
+                    );
+                }
+            }
+        });
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn run_auto_mirror_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    harness: Option<String>,
+) -> IpcResult<AutoMirrorRunReport> {
+    let target = harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let report = state
+        .engine
+        .run_auto_mirror_pass(target, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await?;
+    if report.mirrored_count > 0 || report.failed_count > 0 {
+        crate::sync_service::append_sync_log(
+            &state.paths.v2_sync_log_path,
+            &format!(
+                "[auto-mirror] mirrored={} skipped={} failed={}",
+                report.mirrored_count, report.skipped_count, report.failed_count
+            ),
+        );
+    }
+    if report.mirrored_count > 0 {
+        let _ = app.emit("harnesses:changed", ());
+        let _ = app.emit("sessions:updated", ());
+    }
+    Ok(report)
 }
 
 #[tauri::command]
@@ -913,6 +1017,21 @@ pub async fn git_sync(
     };
 
     op_guard.finish();
+
+    let local_committed = local_snapshot
+        .as_ref()
+        .and_then(|s| s.get("committed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let already_mirrored_via_pull = pull_stats
+        .as_ref()
+        .is_some_and(|stats| stats.pulled_sessions > 0);
+    if local_committed
+        && !already_mirrored_via_pull
+        && state.engine.has_cross_agent_auto_mirror_enabled()
+    {
+        state.sync_service.run_auto_mirror_isolated().await;
+    }
 
     sync_res.map(|(_name, rep)| {
         let mut val = remotes::bidirectional_report_to_json(&resolved_name, &rep);

@@ -119,6 +119,21 @@ pub struct HarnessDetectionItem {
     pub detected: bool,
     pub enabled: bool,
     pub data_dir: Option<String>,
+    #[serde(default)]
+    pub auto_mirror: bool,
+    #[serde(default)]
+    pub supports_cross_agent_mirror: bool,
+    #[serde(default)]
+    pub mirrored_sessions_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoMirrorRunReport {
+    pub mirrored_count: usize,
+    pub skipped_count: usize,
+    pub failed_count: usize,
+    pub by_harness: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

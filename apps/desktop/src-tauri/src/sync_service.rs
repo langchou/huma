@@ -12,7 +12,9 @@ use crate::config::{
     load_desktop_prefs, now_iso_string, read_json_object, read_resource_profile,
     save_desktop_prefs,
 };
-use crate::engine::{IngestBatchSummary, IngestSessionsParams, V2Engine};
+use crate::engine::{
+    IngestBatchSummary, IngestSessionsParams, V2Engine, DEFAULT_AUTO_MIRROR_PER_CYCLE,
+};
 use crate::error::{strip_ansi_escapes, IpcError, IpcResult};
 use crate::paths::{user_home_dir, HumaPaths};
 use crate::permissions::is_protected_or_symlink_to_protected;
@@ -20,9 +22,9 @@ use crate::remotes::{
     is_remote_sync_in_flight, remote_sync_lock_key, ModeBSseFingerprint, RemoteSyncGuard,
 };
 use crate::types::{
-    DaemonControlResponse, DaemonLogsResponse, DaemonStateFile, DaemonStatusReport,
-    DaemonStopResponse, DaemonSyncNowResponse, PullProgressReport, SyncPulledEvent,
-    UploadProgressReport,
+    AutoMirrorRunReport, DaemonControlResponse, DaemonLogsResponse, DaemonStateFile,
+    DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse, PullProgressReport,
+    SyncPulledEvent, UploadProgressReport,
 };
 use futures_util::FutureExt;
 use huma_core::model::SnapshotKind;
@@ -237,6 +239,7 @@ pub struct PullCompletionStats {
 
 pub type StateChangeCallback = Arc<dyn Fn(DaemonStatusReport) + Send + Sync>;
 pub type SyncPulledCallback = Arc<dyn Fn(SyncPulledEvent) + Send + Sync>;
+pub type AutoMirrorCallback = Arc<dyn Fn(AutoMirrorRunReport) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct SyncServiceOptions {
@@ -475,6 +478,7 @@ pub struct SyncService {
     handle: tokio::sync::Mutex<Option<RunningHandle>>,
     on_state_change: Mutex<Option<StateChangeCallback>>,
     on_sync_pulled: Mutex<Option<SyncPulledCallback>>,
+    on_auto_mirror: Mutex<Option<AutoMirrorCallback>>,
     progress_gen: Arc<AtomicU64>,
     last_auto_maint: Mutex<HashMap<String, Instant>>,
     startup_catchup_delay: Duration,
@@ -498,6 +502,7 @@ impl SyncService {
             handle: tokio::sync::Mutex::new(None),
             on_state_change: Mutex::new(None),
             on_sync_pulled: Mutex::new(None),
+            on_auto_mirror: Mutex::new(None),
             progress_gen: Arc::new(AtomicU64::new(0)),
             last_auto_maint: Mutex::new(HashMap::new()),
             startup_catchup_delay: STARTUP_CATCHUP_DELAY,
@@ -755,6 +760,14 @@ impl SyncService {
         }
     }
 
+    /// Registers an auto-mirror completion listener (used by `lib.rs` to emit
+    /// `harnesses:changed` + `sessions:updated` whenever `mirrored_count > 0`).
+    pub fn set_auto_mirror_callback(&self, cb: AutoMirrorCallback) {
+        if let Ok(mut guard) = self.on_auto_mirror.lock() {
+            *guard = Some(cb);
+        }
+    }
+
     fn notify_state_changed(&self, report: DaemonStatusReport) {
         if let Ok(guard) = self.on_state_change.lock() {
             if let Some(cb) = guard.as_ref() {
@@ -767,6 +780,62 @@ impl SyncService {
         if let Ok(guard) = self.on_sync_pulled.lock() {
             if let Some(cb) = guard.as_ref() {
                 cb(event);
+            }
+        }
+    }
+
+    fn notify_auto_mirror(&self, report: AutoMirrorRunReport) {
+        if let Ok(guard) = self.on_auto_mirror.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(report);
+            }
+        }
+    }
+
+    /// Runs `V2Engine::run_auto_mirror_pass` inside a panic- and error-isolated boundary so
+    /// mirroring failures NEVER disrupt or fail a sync cycle.
+    pub async fn run_auto_mirror_isolated(&self) -> Option<AutoMirrorRunReport> {
+        match std::panic::AssertUnwindSafe(
+            self.engine
+                .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE),
+        )
+        .catch_unwind()
+        .await
+        {
+            Ok(Ok(rep)) => {
+                if rep.mirrored_count > 0 || rep.failed_count > 0 {
+                    append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!(
+                            "[auto-mirror] mirrored={} skipped={} failed={}",
+                            rep.mirrored_count, rep.skipped_count, rep.failed_count
+                        ),
+                    );
+                }
+                if rep.mirrored_count > 0 {
+                    self.notify_auto_mirror(rep.clone());
+                }
+                Some(rep)
+            }
+            Ok(Err(err)) => {
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!(
+                        "[auto-mirror] warning: {}",
+                        format_ipc_error_readable(&err)
+                    ),
+                );
+                None
+            }
+            Err(panic_payload) => {
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!(
+                        "[auto-mirror] panicked: {}",
+                        format_panic_payload(panic_payload.as_ref())
+                    ),
+                );
+                None
             }
         }
     }
@@ -1790,6 +1859,9 @@ impl SyncService {
         if let Some(ev) = final_pulled_event {
             self.notify_sync_pulled(ev);
         }
+        if stats.pulled_sessions > 0 && self.engine.has_auto_mirror_enabled_harnesses() {
+            self.run_auto_mirror_isolated().await;
+        }
         stats
     }
 
@@ -2034,6 +2106,9 @@ impl SyncService {
 
         if should_spawn_auto_maint {
             self.maybe_spawn_auto_maintenance(remote_name).await;
+        }
+        if stats.pulled_sessions > 0 && self.engine.has_auto_mirror_enabled_harnesses() {
+            self.run_auto_mirror_isolated().await;
         }
         stats
     }
@@ -2527,7 +2602,7 @@ impl SyncService {
             self.query_pending_counts(Some(remote_name));
         let remote_counts = self.try_query_remote_counts();
 
-        let (report, final_pulled_event) = {
+        let (report, final_pulled_event, sse_pulled_sessions) = {
             let mut st = self.state.write().await;
             let pulled_sessions = st
                 .in_flight_pull
@@ -2599,13 +2674,16 @@ impl SyncService {
             if st.active_remote.is_none() {
                 st.phase = resting_phase(&st, sync_error.is_some());
             }
-            (st.to_status_report(&self.paths), final_ev)
+            (st.to_status_report(&self.paths), final_ev, pulled_sessions)
         };
         phase_guard.disarm();
 
         self.notify_state_changed(report);
         if let Some(ev) = final_pulled_event {
             self.notify_sync_pulled(ev);
+        }
+        if (pulled || sse_pulled_sessions > 0) && self.engine.has_auto_mirror_enabled_harnesses() {
+            self.run_auto_mirror_isolated().await;
         }
     }
 
@@ -2993,7 +3071,7 @@ impl SyncService {
             }
         }
 
-        let (report, summary_json, final_pulled_event) = {
+        let (report, summary_json, final_pulled_event, cycle_pulled_any) = {
             let mut st = self.state.write().await;
             let pulled_sessions = st
                 .in_flight_pull
@@ -3074,7 +3152,12 @@ impl SyncService {
             if st.active_remote.is_none() {
                 st.phase = resting_phase(&st, sync_error.is_some());
             }
-            (st.to_status_report(&self.paths), summary_json, final_ev)
+            (
+                st.to_status_report(&self.paths),
+                summary_json,
+                final_ev,
+                did_pull_any,
+            )
         };
         phase_guard.disarm();
 
@@ -3097,6 +3180,13 @@ impl SyncService {
         }
 
         drop(_remote_guard);
+
+        let should_auto_mirror = (cycle_pulled_any
+            && self.engine.has_auto_mirror_enabled_harnesses())
+            || (committed && self.engine.has_cross_agent_auto_mirror_enabled());
+        if should_auto_mirror {
+            self.run_auto_mirror_isolated().await;
+        }
 
         if sync_error.is_none() && events_pushed > 0 {
             if let Some(ref rname) = resolved_remote {

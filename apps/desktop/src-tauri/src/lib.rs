@@ -253,6 +253,14 @@ pub fn run() {
                 let _ = app_for_pull_events.emit("sync:pulled", &event);
             }));
 
+            let app_for_mirror_events = app.handle().clone();
+            sync_service.set_auto_mirror_callback(Arc::new(move |report| {
+                if report.mirrored_count > 0 {
+                    let _ = app_for_mirror_events.emit("harnesses:changed", ());
+                    let _ = app_for_mirror_events.emit("sessions:updated", ());
+                }
+            }));
+
             let updater = Arc::new(
                 UpdaterManager::new(
                     paths.clone(),
@@ -404,6 +412,8 @@ pub fn run() {
             commands::set_language,
             commands::detect_harnesses,
             commands::set_harness_enabled,
+            commands::set_harness_auto_mirror,
+            commands::run_auto_mirror_now,
             commands::setup_antigravity_skill,
             // In-Process Sync Service & Autostart
             commands::get_daemon_status,

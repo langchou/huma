@@ -3,14 +3,17 @@ use crate::commands::{
     status_response_from_value, validate_external_http_url,
 };
 use crate::config::{
-    apply_harness_overrides, clear_remote_credentials, detect_harnesses_in_home,
-    detect_harnesses_with_context, has_remote_credentials, has_remote_encryption, load_config,
-    load_credentials, load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
-    read_resource_profile, save_credentials, save_desktop_prefs, set_harness_enabled, set_language,
-    update_config, validate_resource_profile, write_json_atomic, CredentialsFile,
-    HarnessProbeContext, StoredRemoteCredential, HARNESS_DETECTORS, VALID_HARNESSES,
+    apply_harness_overrides, clear_remote_credentials, compatible_same_harnesses,
+    detect_harnesses_in_home, detect_harnesses_with_context, has_remote_credentials,
+    has_remote_encryption, list_auto_mirror_enabled_harnesses, load_config, load_credentials,
+    load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
+    read_resource_profile, requires_native_binary_mirror, save_credentials, save_desktop_prefs,
+    set_harness_auto_mirror, set_harness_enabled, set_language, supports_cross_agent_mirror,
+    supports_native_auto_mirror, update_config, validate_resource_profile, write_json_atomic,
+    CredentialsFile, HarnessProbeContext, StoredRemoteCredential, HARNESS_DETECTORS,
+    VALID_HARNESSES,
 };
-use crate::engine::{IngestSessionsParams, V2Engine};
+use crate::engine::{IngestSessionsParams, V2Engine, DEFAULT_AUTO_MIRROR_PER_CYCLE};
 use crate::error::{strip_ansi_escapes, IpcError};
 use crate::paths::{
     check_tool_availability, compute_gdrive_oauth_ready, resolve_default_gdrive_client_id,
@@ -10502,4 +10505,1121 @@ async fn end_to_end_pull_tracks_remote_sessions_remote_devices_origin_device_id_
     let reloaded_state = svc_c2.status().await.state.unwrap();
     assert_eq!(reloaded_state["remoteSessionsCount"].as_u64(), Some(3));
     assert_eq!(reloaded_state["remoteDevicesCount"].as_u64(), Some(2));
+}
+
+// ---------------------------------------------------------------------------
+// Per-Agent Auto-Mirroring (`harnesses.<slug>.autoMirror`, v2.2.0)
+// ---------------------------------------------------------------------------
+
+fn write_sample_codex_rollout(
+    home: &std::path::Path,
+    project_dir: &std::path::Path,
+    session_uuid: &str,
+    turns: &[(&str, &str, &str)], // (role: "user" | "assistant", text, iso_ts)
+) -> std::path::PathBuf {
+    let dir = home
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("05");
+    fs::create_dir_all(&dir).expect("create codex sessions dir");
+    let file = dir.join(format!("rollout-2026-12-05T10-00-00-{session_uuid}.jsonl"));
+    let cwd_str = project_dir.to_string_lossy().into_owned();
+    let mut lines = vec![serde_json::to_string(&json!({
+        "timestamp": "2026-12-05T10:00:00.000Z",
+        "type": "session_meta",
+        "payload": {
+            "id": session_uuid,
+            "cwd": cwd_str,
+            "originator": "codex_cli_rs",
+            "cli_version": "0.1.0",
+        }
+    }))
+    .unwrap()];
+
+    for (role, text, ts) in turns {
+        let content_type = if *role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        lines.push(
+            serde_json::to_string(&json!({
+                "timestamp": ts,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{ "type": content_type, "text": text }],
+                }
+            }))
+            .unwrap(),
+        );
+    }
+    fs::write(&file, format!("{}\n", lines.join("\n"))).expect("write codex rollout");
+    file
+}
+
+fn find_files_with_ext(root: &std::path::Path, ext: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some(ext) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn count_outbox_rows(db: &huma_core::db::V2Database) -> i64 {
+    db.with_read_connection(|conn| {
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM outbox_events", [], |r| r.get(0))?;
+        Ok(count)
+    })
+    .expect("count outbox_events")
+}
+
+#[test]
+fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_invalid() {
+    let (_tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+    let fake_home = _tmp.path().join("fake-home");
+    fs::create_dir_all(fake_home.join(".claude").join("projects")).unwrap();
+    fs::create_dir_all(fake_home.join(".gemini").join("antigravity").join("conversations"))
+        .unwrap();
+
+    // Defaults to false before any toggle
+    let before = detect_harnesses_in_home(&paths, &fake_home);
+    let cc_before = before
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "claude-code")
+        .expect("claude-code entry");
+    assert!(!cc_before.auto_mirror);
+    assert!(cc_before.supports_cross_agent_mirror);
+    assert_eq!(cc_before.mirrored_sessions_count, 0);
+
+    let ag_before = before
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "antigravity")
+        .expect("antigravity entry");
+    assert!(!ag_before.auto_mirror);
+    assert!(!ag_before.supports_cross_agent_mirror);
+    assert!(list_auto_mirror_enabled_harnesses(&paths).is_empty());
+
+    // Capability matrix sanity checks
+    assert!(supports_native_auto_mirror("antigravity"));
+    assert!(supports_native_auto_mirror("agy-cli"));
+    assert!(!supports_cross_agent_mirror("antigravity"));
+    assert!(!supports_cross_agent_mirror("agy-cli"));
+    assert!(requires_native_binary_mirror("antigravity"));
+    assert!(requires_native_binary_mirror("agy-cli"));
+    assert_eq!(
+        compatible_same_harnesses("antigravity"),
+        &["antigravity", "agy-cli"]
+    );
+    for cross in [
+        "claude-code",
+        "codex",
+        "gemini-cli",
+        "opencode",
+        "pi",
+        "pi-desktop",
+        "kimi",
+        "workbuddy",
+        "cursor",
+        "zcode",
+    ] {
+        assert!(
+            supports_cross_agent_mirror(cross),
+            "{cross} must support cross-agent mirroring"
+        );
+        assert!(supports_native_auto_mirror(cross));
+    }
+    for handoff_only in ["claude-desktop", "cline", "devin", "droid", "hermes", "manual"] {
+        assert!(
+            !supports_cross_agent_mirror(handoff_only),
+            "{handoff_only} must NOT advertise cross-agent native mirroring"
+        );
+        assert!(!supports_native_auto_mirror(handoff_only));
+    }
+
+    // Enable autoMirror on claude-code & antigravity, preserving unknown config keys
+    let updated = set_harness_auto_mirror(&paths, "claude-code", true).expect("enable cc mirror");
+    assert_eq!(updated["harnesses"]["claude-code"]["autoMirror"], Value::Bool(true));
+    assert_eq!(
+        updated["unknownTopLevelObject"]["nestedKey"],
+        json!(42),
+        "unknown top-level keys must be preserved"
+    );
+
+    let updated_ag =
+        set_harness_auto_mirror(&paths, "antigravity", true).expect("enable ag mirror");
+    assert_eq!(
+        updated_ag["harnesses"]["antigravity"]["autoMirror"],
+        Value::Bool(true)
+    );
+    assert_eq!(
+        updated_ag["harnesses"]["antigravity"]["dataDir"],
+        json!("/tmp/ag"),
+        "existing harness metadata keys must be preserved"
+    );
+    assert_eq!(
+        list_auto_mirror_enabled_harnesses(&paths),
+        vec!["antigravity".to_string(), "claude-code".to_string()]
+    );
+
+    // Disabling a harness excludes it from active auto-mirror targets even if autoMirror == true
+    set_harness_enabled(&paths, "antigravity", false).expect("disable antigravity");
+    assert_eq!(
+        list_auto_mirror_enabled_harnesses(&paths),
+        vec!["claude-code".to_string()]
+    );
+
+    // Reloaded detection reflects persisted autoMirror flag
+    let after = detect_harnesses_in_home(&paths, &fake_home);
+    let cc_after = after
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "claude-code")
+        .unwrap();
+    assert!(cc_after.auto_mirror);
+
+    // Toggling back off persists cleanly
+    let off = set_harness_auto_mirror(&paths, "claude-code", false).expect("disable cc mirror");
+    assert_eq!(off["harnesses"]["claude-code"]["autoMirror"], Value::Bool(false));
+    assert!(list_auto_mirror_enabled_harnesses(&paths).is_empty());
+
+    // Invalid harness slug is rejected
+    let err = set_harness_auto_mirror(&paths, "nonexistent-agent", true)
+        .expect_err("invalid harness must fail");
+    assert_eq!(err.code, "INVALID_INPUT");
+}
+
+#[tokio::test]
+async fn auto_mirror_disabled_writes_nothing_to_disk() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("disabled-mirror-app");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-mirror-off"), Some("Mirror Off Mac"))
+        .await
+        .expect("init_huma");
+
+    let codex_uuid = "11111111-2222-4333-8444-555555555551";
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            ("user", "Build a rate limiter", "2026-12-05T10:00:01.000Z"),
+            (
+                "assistant",
+                "Here is a token bucket implementation.",
+                "2026-12-05T10:00:05.000Z",
+            ),
+        ],
+    );
+
+    let batch = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest codex");
+    assert_eq!(batch.created, 1);
+
+    // autoMirror is false by default -> both global and per-harness passes must mirror nothing
+    let report_all = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run pass none");
+    assert_eq!(report_all.mirrored_count, 0);
+    assert_eq!(report_all.skipped_count, 0);
+    assert_eq!(report_all.failed_count, 0);
+    assert!(report_all.by_harness.is_empty());
+
+    let report_cc = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run pass claude-code");
+    assert_eq!(report_cc.mirrored_count, 0);
+    assert!(
+        find_files_with_ext(&home.join(".claude").join("projects"), "jsonl").is_empty(),
+        "no Claude Code JSONL files may be written when autoMirror is false"
+    );
+}
+
+#[tokio::test]
+async fn auto_mirror_codex_to_claude_code_e2e_zero_echo_and_user_continuation() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("cross-agent-app");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-mirror-e2e"), Some("Mirror E2E Mac"))
+        .await
+        .expect("init_huma");
+
+    let codex_uuid = "22222222-3333-4444-8555-666666666662";
+    let codex_file = write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            (
+                "user",
+                "Design an OAuth PKCE flow for Huma desktop",
+                "2026-12-05T11:00:01.000Z",
+            ),
+            (
+                "assistant",
+                "Use S256 code_challenge with a local loopback callback.",
+                "2026-12-05T11:00:05.000Z",
+            ),
+        ],
+    );
+
+    let ingest1 = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("initial ingest");
+    assert_eq!(ingest1.created, 1);
+
+    let (db, _, _) = engine.open_store().expect("open_store");
+    assert_eq!(db.count_sessions(None).unwrap(), 1);
+    let orig_session = db
+        .list_sessions(&huma_core::db::SessionListFilter::default())
+        .unwrap()
+        .pop()
+        .expect("original session")
+        .session;
+    let orig_heads = db.list_heads(orig_session.session_id).unwrap();
+    assert_eq!(orig_heads.len(), 1);
+    let orig_codex_head_id = orig_heads[0].head_id.clone();
+    let outbox_before_mirror = count_outbox_rows(&db);
+
+    // Enable autoMirror on Claude Code and run pass
+    set_harness_auto_mirror(&paths, "claude-code", true).expect("enable claude-code autoMirror");
+
+    let mirror_rep = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run auto-mirror pass");
+    assert_eq!(mirror_rep.mirrored_count, 1);
+    assert_eq!(mirror_rep.failed_count, 0);
+    assert_eq!(mirror_rep.by_harness.get("claude-code").copied(), Some(1));
+
+    // Native Claude Code JSONL file must exist under ~/.claude/projects/
+    let cc_files = find_files_with_ext(&home.join(".claude").join("projects"), "jsonl");
+    assert_eq!(cc_files.len(), 1, "expected exactly 1 mirrored Claude Code JSONL");
+    let cc_file = &cc_files[0];
+    let cc_raw = fs::read_to_string(cc_file).expect("read mirrored cc jsonl");
+    assert!(cc_raw.contains("Design an OAuth PKCE flow for Huma desktop"));
+    assert!(cc_raw.contains("Use S256 code_challenge with a local loopback callback."));
+
+    // AutoMirrorRecord & counts must be stored in SQLite and reflected in detect_harnesses
+    let mirrored_conv_id = cc_file
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let rec = db
+        .find_auto_mirror_by_target_conv("claude-code", &mirrored_conv_id)
+        .expect("find_auto_mirror_by_target_conv")
+        .expect("auto mirror record must exist");
+    assert_eq!(rec.source_session_id, orig_session.session_id.to_string());
+    assert_eq!(rec.source_head_id, orig_codex_head_id.as_str());
+    assert_eq!(rec.target_turn_count, 2);
+
+    let counts = db.count_auto_mirrored_by_harness().unwrap();
+    assert_eq!(counts.get("claude-code").copied(), Some(1));
+
+    let detected = engine.detect_harnesses().await;
+    let cc_det = detected
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "claude-code")
+        .expect("claude-code in detect_harnesses");
+    assert!(cc_det.auto_mirror);
+    assert!(cc_det.supports_cross_agent_mirror);
+    assert_eq!(cc_det.mirrored_sessions_count, 1);
+    let ag_det = detected
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "antigravity")
+        .expect("antigravity in detect_harnesses");
+    assert!(!ag_det.supports_cross_agent_mirror);
+
+    // ECHO-LOOP SAFETY: re-running ingest_sessions (both force=false AND force=true) must
+    // produce ZERO duplicate sessions and ZERO new outbox events!
+    for force_flag in [false, true] {
+        let echo_ingest = engine
+            .ingest_sessions(IngestSessionsParams {
+                all: true,
+                force: force_flag,
+                ..Default::default()
+            })
+            .await
+            .expect("echo ingest pass");
+        assert_eq!(echo_ingest.created, 0, "force={force_flag}: must create 0 sessions");
+        assert_eq!(echo_ingest.updated, 0, "force={force_flag}: must update 0 sessions");
+        assert_eq!(
+            db.count_sessions(None).unwrap(),
+            1,
+            "force={force_flag}: still 1 logical session"
+        );
+        assert_eq!(
+            count_outbox_rows(&db),
+            outbox_before_mirror,
+            "force={force_flag}: 0 redundant outbox events allowed"
+        );
+    }
+
+    // Second auto-mirror pass is a clean no-op
+    let mirror_rep2 = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("second mirror pass");
+    assert_eq!(mirror_rep2.mirrored_count, 0);
+    assert_eq!(mirror_rep2.failed_count, 0);
+
+    // USER CONTINUATION: append a genuine 3rd turn to the mirrored Claude Code JSONL!
+    let turn3_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee3";
+    let turn3_line = serde_json::to_string(&json!({
+        "parentUuid": Value::Null,
+        "isSidechain": false,
+        "userType": "external",
+        "cwd": project_dir.to_string_lossy(),
+        "sessionId": mirrored_conv_id,
+        "version": "2.0.0",
+        "type": "user",
+        "uuid": turn3_uuid,
+        "timestamp": "2026-12-05T11:05:00.000Z",
+        "message": {
+            "role": "user",
+            "content": "Now add refresh-token rotation tests in Claude Code."
+        }
+    }))
+    .unwrap();
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(cc_file).unwrap();
+        writeln!(f, "{turn3_line}").unwrap();
+    }
+
+    let cont_ingest = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("continuation ingest");
+    assert_eq!(cont_ingest.created, 0, "must attach to existing session, not create duplicate");
+    assert_eq!(cont_ingest.updated, 1);
+    assert_eq!(cont_ingest.total_turns_added, 1);
+
+    // Still 1 logical session, now with 2 heads: untouched Codex head + new Claude Code fork head
+    assert_eq!(db.count_sessions(None).unwrap(), 1);
+    let heads_after_cont = db.list_heads(orig_session.session_id).unwrap();
+    assert_eq!(heads_after_cont.len(), 2);
+    let codex_head = heads_after_cont
+        .iter()
+        .find(|h| h.head_id == orig_codex_head_id)
+        .expect("original codex head intact");
+    assert_eq!(codex_head.harness, huma_core::ids::HarnessId::Codex);
+    assert_eq!(codex_head.turn_count, 2);
+
+    let cc_head = heads_after_cont
+        .iter()
+        .find(|h| h.harness == huma_core::ids::HarnessId::ClaudeCode)
+        .expect("new claude-code continuation head");
+    assert_eq!(
+        cc_head.forked_from.as_ref().map(|f| f.head_id.as_str()),
+        Some(orig_codex_head_id.as_str())
+    );
+    assert_eq!(cc_head.turn_count, 3);
+    let cc_chain = db
+        .get_head_turn_chain(orig_session.session_id, &cc_head.head_id)
+        .unwrap();
+    assert_eq!(cc_chain.len(), 3);
+    assert!(cc_chain[2]
+        .content
+        .contains("Now add refresh-token rotation tests in Claude Code."));
+
+    // Re-ingesting without further edits produces 0 new turns & 0 new outbox events
+    let outbox_after_cont1 = count_outbox_rows(&db);
+    let noop_after_cont = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            force: true,
+            ..Default::default()
+        })
+        .await
+        .expect("noop after continuation");
+    assert_eq!(noop_after_cont.created, 0);
+    assert_eq!(noop_after_cont.updated, 0);
+    assert_eq!(count_outbox_rows(&db), outbox_after_cont1);
+
+    // Second continuation turn in Claude Code reuses the SAME continuation head (still 2 heads, 4 turns)
+    let turn4_line = serde_json::to_string(&json!({
+        "parentUuid": turn3_uuid,
+        "isSidechain": false,
+        "userType": "external",
+        "cwd": project_dir.to_string_lossy(),
+        "sessionId": mirrored_conv_id,
+        "version": "2.0.0",
+        "type": "assistant",
+        "uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee4",
+        "timestamp": "2026-12-05T11:06:00.000Z",
+        "message": {
+            "role": "assistant",
+            "content": "Added unit tests covering token rotation."
+        }
+    }))
+    .unwrap();
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(cc_file).unwrap();
+        writeln!(f, "{turn4_line}").unwrap();
+    }
+    let cont_ingest2 = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("second continuation ingest");
+    assert_eq!(cont_ingest2.created, 0);
+    assert_eq!(cont_ingest2.total_turns_added, 1);
+    assert_eq!(db.count_sessions(None).unwrap(), 1);
+    assert_eq!(db.list_heads(orig_session.session_id).unwrap().len(), 2);
+    let cc_chain2 = db
+        .get_head_turn_chain(orig_session.session_id, &cc_head.head_id)
+        .unwrap();
+    assert_eq!(cc_chain2.len(), 4);
+
+    // OVERWRITE PROTECTION: even if the original Codex session advances, auto-mirror must NEVER
+    // clobber the user-continued Claude Code file!
+    let _ = codex_file;
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            (
+                "user",
+                "Design an OAuth PKCE flow for Huma desktop",
+                "2026-12-05T11:00:01.000Z",
+            ),
+            (
+                "assistant",
+                "Use S256 code_challenge with a local loopback callback.",
+                "2026-12-05T11:00:05.000Z",
+            ),
+            (
+                "user",
+                "Later update on Codex side",
+                "2026-12-05T11:10:00.000Z",
+            ),
+        ],
+    );
+    let codex_adv = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            force: true,
+            ..Default::default()
+        })
+        .await
+        .expect("advance codex");
+    assert_eq!(codex_adv.updated, 1);
+
+    let post_cont_mirror = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("mirror after continuation");
+    assert_eq!(post_cont_mirror.mirrored_count, 0);
+    let cc_after_raw = fs::read_to_string(cc_file).expect("read cc jsonl after advance");
+    assert!(cc_after_raw.contains("Now add refresh-token rotation tests in Claude Code."));
+    assert!(cc_after_raw.contains("Added unit tests covering token rotation."));
+}
+
+#[tokio::test]
+async fn auto_mirror_updates_unmodified_mirror_and_protects_uningested_local_edits() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("update-mirror-app");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-mirror-upd"), Some("Mirror Update Mac"))
+        .await
+        .expect("init_huma");
+
+    let codex_uuid = "33333333-4444-4555-8666-777777777773";
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            ("user", "Initial question", "2026-12-05T12:00:01.000Z"),
+            ("assistant", "Initial answer", "2026-12-05T12:00:05.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    let rep1 = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(rep1.mirrored_count, 1);
+
+    let cc_files = find_files_with_ext(&home.join(".claude").join("projects"), "jsonl");
+    assert_eq!(cc_files.len(), 1);
+    let cc_file = cc_files[0].clone();
+    let conv_id = cc_file.file_stem().unwrap().to_string_lossy().into_owned();
+
+    // 1. Source advances while mirrored file is UNMODIFIED -> Huma safely updates its own mirror!
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            ("user", "Initial question", "2026-12-05T12:00:01.000Z"),
+            ("assistant", "Initial answer", "2026-12-05T12:00:05.000Z"),
+            ("user", "Follow-up from Codex", "2026-12-05T12:02:00.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            force: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let rep2 = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(rep2.mirrored_count, 1);
+    assert_eq!(rep2.failed_count, 0);
+    let updated_raw = fs::read_to_string(&cc_file).unwrap();
+    assert!(updated_raw.contains("Follow-up from Codex"));
+
+    let (db, _, _) = engine.open_store().unwrap();
+    let rec2 = db
+        .find_auto_mirror_by_target_conv("claude-code", &conv_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec2.target_turn_count, 3);
+
+    // 2. Now user edits Claude Code locally (WITHOUT running ingest yet!), and Codex ALSO advances ->
+    //    live probe in run_auto_mirror_pass MUST detect local edits and skip overwriting!
+    {
+        use std::io::Write;
+        let local_turn = serde_json::to_string(&json!({
+            "parentUuid": Value::Null,
+            "isSidechain": false,
+            "userType": "external",
+            "cwd": project_dir.to_string_lossy(),
+            "sessionId": conv_id,
+            "version": "2.0.0",
+            "type": "user",
+            "uuid": "bbbbbbbb-cccc-4ddd-8eee-fffffffffff9",
+            "timestamp": "2026-12-05T12:03:00.000Z",
+            "message": {
+                "role": "user",
+                "content": "Un-ingested precious local user edit!"
+            }
+        }))
+        .unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(&cc_file).unwrap();
+        writeln!(f, "{local_turn}").unwrap();
+    }
+
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            ("user", "Initial question", "2026-12-05T12:00:01.000Z"),
+            ("assistant", "Initial answer", "2026-12-05T12:00:05.000Z"),
+            ("user", "Follow-up from Codex", "2026-12-05T12:02:00.000Z"),
+            (
+                "assistant",
+                "New Codex reply that must not clobber Claude Code",
+                "2026-12-05T12:04:00.000Z",
+            ),
+        ],
+    );
+    // Ingest ONLY codex so Claude Code's local edit is NOT ingested yet
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            harness: Some("codex".to_string()),
+            force: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let rep3 = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(rep3.mirrored_count, 0);
+    assert_eq!(rep3.skipped_count, 1);
+    assert_eq!(rep3.failed_count, 0);
+    let preserved = fs::read_to_string(&cc_file).unwrap();
+    assert!(
+        preserved.contains("Un-ingested precious local user edit!"),
+        "local un-ingested user edit must never be overwritten"
+    );
+
+    // 3. Handoff-only adapter (`cline`) with autoMirror=true must safely skip and never fail
+    set_harness_auto_mirror(&paths, "cline", true).unwrap();
+    let cline_rep = engine
+        .run_auto_mirror_pass(Some("cline"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(cline_rep.mirrored_count, 0);
+    assert_eq!(cline_rep.failed_count, 0);
+}
+
+#[tokio::test]
+async fn auto_mirror_antigravity_is_same_family_only_and_never_writes_stray_handoffs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("ag-mirror-app");
+    fs::create_dir_all(&project_dir).unwrap();
+    let ag_dir = home.join(".gemini").join("antigravity");
+    fs::create_dir_all(ag_dir.join("conversations")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-local-ag"), Some("Local AG Mac"))
+        .await
+        .expect("init_huma");
+
+    // 1. Ingest a local Codex session (must NEVER be cross-agent mirrored into Antigravity)
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        "44444444-5555-4666-8777-888888888884",
+        &[
+            ("user", "Codex prompt", "2026-12-05T13:00:01.000Z"),
+            ("assistant", "Codex reply", "2026-12-05T13:00:05.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 2. Seed a remote Antigravity head from another device WITHOUT a native `.db` mirror
+    //    (remove the local_head_bindings row that ingest_exported_session writes so SQLite
+    //    accurately represents a remote head pulled from another machine, not yet on local disk).
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::enterprise_default();
+        let remote_conv = "55555555-6666-4777-8888-999999999995";
+        huma_core::ingest::ingest_exported_session(
+            &huma_core::ingest::IngestRequest {
+                device_id: "remote-other-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(remote_conv.to_string()),
+                title: "Remote AG Session Without Binary Mirror".to_string(),
+                created_at: "2026-12-05T13:05:00Z".to_string(),
+                updated_at: "2026-12-05T13:05:10Z".to_string(),
+                turns: vec![huma_core::ingest::IngestTurn {
+                    step_index: Some(0),
+                    role: huma_core::model::TurnRole::User,
+                    turn_type: huma_core::model::TurnType::Message,
+                    content: "Hello from remote Antigravity".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: huma_core::model::TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-05T13:05:05Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE harness = 'antigravity' AND source_conversation_id = ?1",
+                rusqlite::params![remote_conv],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let rep = engine
+        .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run antigravity mirror pass");
+
+    assert_eq!(rep.mirrored_count, 0);
+    assert_eq!(rep.failed_count, 0);
+    assert_eq!(
+        rep.skipped_count, 1,
+        "only the remote mirrorless antigravity head is considered and safely skipped (codex excluded)"
+    );
+    assert!(
+        find_files_with_ext(&ag_dir, "md").is_empty(),
+        "Antigravity auto-mirror must NEVER write stray .md handoff files"
+    );
+}
+
+#[tokio::test]
+async fn sync_service_triggers_auto_mirror_and_emits_callback_and_log() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("sync-auto-mirror-app");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-svc-mirror"), Some("Svc Mirror Mac"))
+        .await
+        .expect("init_huma");
+
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        "66666666-7777-4888-8999-aaaaaaaaaaa6",
+        &[
+            ("user", "Sync service auto-mirror test", "2026-12-05T14:00:01.000Z"),
+            ("assistant", "Confirmed mirrored by SyncService.", "2026-12-05T14:00:05.000Z"),
+        ],
+    );
+
+    let svc = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+    let mirror_reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cb_reports = Arc::clone(&mirror_reports);
+    svc.set_auto_mirror_callback(Arc::new(move |rep| {
+        cb_reports.lock().unwrap().push(rep);
+    }));
+
+    let res = svc
+        .sync_now(None, Some(false))
+        .await
+        .expect("sync_now with auto-mirror");
+    assert!(res.completed);
+
+    {
+        let reps = mirror_reports.lock().unwrap();
+        assert_eq!(reps.len(), 1, "auto-mirror callback must fire once");
+        assert_eq!(reps[0].mirrored_count, 1);
+        assert_eq!(reps[0].by_harness.get("claude-code").copied(), Some(1));
+    }
+
+    let log_text = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
+    assert!(
+        log_text.contains("[auto-mirror] mirrored=1 skipped=0 failed=0"),
+        "sync.log must record [auto-mirror] summary; got:\n{log_text}"
+    );
+
+    // Second sync_now must not re-mirror or create duplicates
+    let res2 = svc
+        .sync_now(None, Some(false))
+        .await
+        .expect("second sync_now");
+    assert!(res2.completed);
+    assert_eq!(mirror_reports.lock().unwrap().len(), 1);
+    let (db, _, _) = engine.open_store().unwrap();
+    assert_eq!(db.count_sessions(None).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn auto_mirror_probe_failure_refuses_overwrite_and_recreates_on_not_found() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("probe-safety-app");
+    fs::create_dir_all(&project_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-probe-safety"), Some("Probe Safety Mac"))
+        .await
+        .expect("init_huma");
+
+    let codex_uuid = "77777777-8888-4999-8aaa-bbbbbbbbbbb7";
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            ("user", "Original prompt", "2026-12-05T15:00:01.000Z"),
+            ("assistant", "Original reply", "2026-12-05T15:00:05.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    let rep1 = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(rep1.mirrored_count, 1);
+
+    let cc_files = find_files_with_ext(&home.join(".claude").join("projects"), "jsonl");
+    assert_eq!(cc_files.len(), 1);
+    let cc_file = cc_files[0].clone();
+    let original_bytes = fs::read(&cc_file).expect("read mirrored cc jsonl");
+
+    // Advance source Codex head so `list_unmirrored_heads_for_target` queues an update
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        codex_uuid,
+        &[
+            ("user", "Original prompt", "2026-12-05T15:00:01.000Z"),
+            ("assistant", "Original reply", "2026-12-05T15:00:05.000Z"),
+            (
+                "user",
+                "Source turn 3 that MUST NOT clobber on probe error",
+                "2026-12-05T15:02:00.000Z",
+            ),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            harness: Some("codex".to_string()),
+            force: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 1. Transient SQLite lock / I/O error during overwrite-safety probe MUST fail safely
+    //    and NEVER fall through to `force: true` overwrite!
+    engine.set_auto_mirror_probe_hook(Some(Arc::new(|_hid, _cid| {
+        Err(huma_adapters::AdapterError::Sqlite(
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("database is locked".to_string()),
+            ),
+        ))
+    })));
+    let err_rep = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(err_rep.mirrored_count, 0);
+    assert_eq!(err_rep.failed_count, 1);
+    assert_eq!(
+        fs::read(&cc_file).unwrap(),
+        original_bytes,
+        "local mirrored file must remain 100% untouched when probe returns Sqlite error"
+    );
+
+    // 2. Panic during overwrite-safety probe MUST ALSO fail safely and NEVER overwrite!
+    engine.set_auto_mirror_probe_hook(Some(Arc::new(|_hid, _cid| {
+        panic!("simulated transient probe panic");
+    })));
+    let panic_rep = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(panic_rep.mirrored_count, 0);
+    assert_eq!(panic_rep.failed_count, 1);
+    assert_eq!(
+        fs::read(&cc_file).unwrap(),
+        original_bytes,
+        "local mirrored file must remain 100% untouched when probe panics"
+    );
+
+    let log_text = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
+    assert!(log_text.contains("overwrite safety probe failed (refusing overwrite)"));
+    assert!(log_text.contains("overwrite safety probe panicked (refusing overwrite)"));
+
+    // 3. Deleting the local mirrored file causes `ConversationNotFound`, which safely
+    //    recreates the file with `force: false`!
+    engine.set_auto_mirror_probe_hook(None);
+    fs::remove_file(&cc_file).expect("remove local mirrored file");
+    assert!(!cc_file.exists());
+
+    let recreate_rep = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(recreate_rep.mirrored_count, 1);
+    assert_eq!(recreate_rep.failed_count, 0);
+    let recreated_text = fs::read_to_string(&cc_file).expect("read recreated cc jsonl");
+    assert!(recreated_text.contains("Source turn 3 that MUST NOT clobber on probe error"));
+}
+
+#[tokio::test]
+async fn auto_mirror_binary_zero_turn_mtime_guard_skips_locally_modified_pb() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_dir = home.join(".gemini").join("antigravity");
+    let conv_dir = ag_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-local-pb"), Some("Local PB Mac"))
+        .await
+        .expect("init_huma");
+
+    let conv_id = "88888888-9999-4aaa-8bbb-ccccccccccc8";
+    let (db, cas, clock) = engine.open_store().unwrap();
+    let dlp = huma_core::dlp::DefaultDlpScanner::new();
+    let policy = huma_core::traits::DlpPolicy::enterprise_default();
+
+    // Seed remote encrypted `.pb`-only Antigravity head (0 plaintext turns, valid native .pb mirror)
+    let seed_pb_head = |pb_bytes: &[u8], updated_at: &str| {
+        let outcome = huma_core::ingest::ingest_exported_session(
+            &huma_core::ingest::IngestRequest {
+                device_id: "remote-pb-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(conv_id.to_string()),
+                title: "Remote Encrypted PB Session".to_string(),
+                created_at: "2026-12-05T16:00:00Z".to_string(),
+                updated_at: updated_at.to_string(),
+                turns: Vec::new(),
+                artifacts: vec![huma_core::ingest::IngestArtifact {
+                    relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                    artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                    bytes: pb_bytes.to_vec(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                }],
+                snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+        outcome
+    };
+
+    let outcome1 = seed_pb_head(b"initial-encrypted-pb-payload-v1", "2026-12-05T16:00:10Z");
+    // Remove local binding written by ingest_exported_session so it looks like a pulled remote head
+    db.with_raw_connection(|conn| {
+        conn.execute(
+            "DELETE FROM local_head_bindings WHERE harness = 'antigravity' AND source_conversation_id = ?1",
+            rusqlite::params![conv_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let rep1 = engine
+        .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(rep1.mirrored_count, 1);
+    assert_eq!(rep1.failed_count, 0);
+
+    let local_pb = conv_dir.join(format!("{conv_id}.pb"));
+    assert_eq!(fs::read(&local_pb).unwrap(), b"initial-encrypted-pb-payload-v1");
+
+    // Simulate user modifying the encrypted `.pb` file locally (plaintext turn count stays 0,
+    // but file mtime advances past `AutoMirrorRecord.target_file_mtime_ms`).
+    std::thread::sleep(Duration::from_millis(25));
+    fs::write(&local_pb, b"locally-edited-encrypted-pb-bytes").unwrap();
+    // Ensure stored watermark is strictly older even on coarse-mtime filesystems
+    let mut rec = db
+        .get_auto_mirror_record_for_session_head(
+            "antigravity",
+            &outcome1.session_id.to_string(),
+            outcome1.head_id.as_str(),
+        )
+        .unwrap()
+        .expect("stored auto mirror record");
+    assert_eq!(rec.target_turn_count, 0);
+    rec.target_file_mtime_ms = Some(rec.target_file_mtime_ms.unwrap_or(1_700_000_000_000) - 5_000);
+    db.upsert_auto_mirror_record(&rec).unwrap();
+
+    // Advance remote `.pb` head on `remote-pb-mac` (rebind back to remote head as if pulled)
+    let _outcome2 = seed_pb_head(b"remote-updated-pb-payload-v2", "2026-12-05T16:05:10Z");
+
+    let rep2 = engine
+        .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .unwrap();
+    assert_eq!(rep2.mirrored_count, 0);
+    assert_eq!(rep2.skipped_count, 1);
+    assert_eq!(rep2.failed_count, 0);
+    assert_eq!(
+        fs::read(&local_pb).unwrap(),
+        b"locally-edited-encrypted-pb-bytes",
+        "locally modified zero-turn encrypted .pb file must NOT be overwritten"
+    );
 }

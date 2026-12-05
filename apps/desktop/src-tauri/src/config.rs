@@ -352,6 +352,171 @@ pub fn set_harness_enabled(paths: &HumaPaths, harness: &str, enabled: bool) -> I
     Ok(Value::Object(root))
 }
 
+/// Returns `true` for harnesses whose Rust adapter synthesizes native local session files
+/// directly from universal text turns under `RestoreMode::Native` (supporting cross-agent
+/// auto-mirroring in addition to cross-device same-harness restore).
+///
+/// Verified against every adapter in `crates/huma-adapters/src/tier1/` & `tier2/`:
+/// - `antigravity` & `agy-cli` require native `.db`/`.pb` mirror artifacts (`false`).
+/// - Handoff-only adapters (`claude-desktop`, `raft`, `cindy`, `cline`, `devin`, `droid`,
+///   `dsh`, `grok`, `hermes`, `minimax-code`, `dim`, `alma`, `openmausbot`, `catpaw`,
+///   `liveagent`, `manual`) do not write native stores (`false`).
+pub fn supports_cross_agent_mirror(harness: &str) -> bool {
+    matches!(
+        harness,
+        "claude-code"
+            | "codex"
+            | "gemini-cli"
+            | "kimi"
+            | "opencode"
+            | "pi"
+            | "pi-desktop"
+            | "cursor"
+            | "qoder"
+            | "qoder-cn"
+            | "omp"
+            | "stepcode"
+            | "workbuddy"
+            | "workbuddy-ai"
+            | "codebuddy"
+            | "zcode"
+    )
+}
+
+/// Returns `true` if `harness` supports non-handoff `RestoreMode::Native` auto-mirroring
+/// (either via cross-agent text-to-native synthesis OR same-family binary mirror restore).
+pub fn supports_native_auto_mirror(harness: &str) -> bool {
+    supports_cross_agent_mirror(harness) || requires_native_binary_mirror(harness)
+}
+
+/// Returns `true` for harnesses whose `RestoreMode::Native` requires same-family binary
+/// mirror artifacts (`.db`/`.pb`), specifically `antigravity` and `agy-cli`.
+pub fn requires_native_binary_mirror(harness: &str) -> bool {
+    matches!(harness, "antigravity" | "agy-cli")
+}
+
+/// Returns the compatible same-family source harness slugs for `harness`.
+/// `antigravity` and `agy-cli` share the `.db`/`.pb` mirror format and can restore each
+/// other's remote sessions natively.
+pub fn compatible_same_harnesses(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "antigravity" | "agy-cli" => &["antigravity", "agy-cli"],
+        "claude-code" => &["claude-code"],
+        "claude-desktop" => &["claude-desktop"],
+        "codex" => &["codex"],
+        "gemini-cli" => &["gemini-cli"],
+        "kimi" => &["kimi"],
+        "zcode" => &["zcode"],
+        "pi" => &["pi"],
+        "pi-desktop" => &["pi-desktop"],
+        "omp" => &["omp"],
+        "stepcode" => &["stepcode"],
+        "raft" => &["raft"],
+        "cindy" => &["cindy"],
+        "workbuddy" => &["workbuddy"],
+        "workbuddy-ai" => &["workbuddy-ai"],
+        "codebuddy" => &["codebuddy"],
+        "opencode" => &["opencode"],
+        "cursor" => &["cursor"],
+        "cline" => &["cline"],
+        "droid" => &["droid"],
+        "grok" => &["grok"],
+        "qoder" => &["qoder"],
+        "qoder-cn" => &["qoder-cn"],
+        "dsh" => &["dsh"],
+        "hermes" => &["hermes"],
+        "devin" => &["devin"],
+        "minimax-code" => &["minimax-code"],
+        "dim" => &["dim"],
+        "liveagent" => &["liveagent"],
+        "alma" => &["alma"],
+        "openmausbot" => &["openmausbot"],
+        "catpaw" => &["catpaw"],
+        "manual" => &["manual"],
+        _ => &[],
+    }
+}
+
+/// Persists `harnesses.<slug>.autoMirror` into `config.json` atomically while preserving
+/// all unknown top-level and per-harness keys.
+pub fn set_harness_auto_mirror(
+    paths: &HumaPaths,
+    harness: &str,
+    auto_mirror: bool,
+) -> IpcResult<Value> {
+    if !VALID_HARNESSES.contains(&harness) {
+        return Err(IpcError::invalid_input(format!(
+            "Unsupported harness \"{harness}\""
+        )));
+    }
+    if !paths.config_path.is_file() {
+        return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
+    }
+
+    let mut root = read_json_object(&paths.config_path)?;
+    let mut harnesses = root
+        .get("harnesses")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut entry = harnesses
+        .get(harness)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut m = Map::new();
+            m.insert("detected".to_string(), Value::Bool(false));
+            m.insert("enabled".to_string(), Value::Bool(true));
+            m.insert("dataDir".to_string(), Value::Null);
+            m
+        });
+
+    entry.insert("autoMirror".to_string(), Value::Bool(auto_mirror));
+    harnesses.insert(harness.to_string(), Value::Object(entry));
+    root.insert("harnesses".to_string(), Value::Object(harnesses));
+    root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
+
+    let disk_value = Value::Object(root.clone());
+    write_json_atomic(&paths.config_path, &disk_value, 0o644)?;
+
+    let prefs = load_desktop_prefs(paths);
+    root.insert("closeToTray".to_string(), Value::Bool(prefs.close_to_tray));
+    Ok(Value::Object(root))
+}
+
+/// Returns the sorted list of harness slugs that have both `enabled != false` AND
+/// `autoMirror == true` in `config.json`.
+pub fn list_auto_mirror_enabled_harnesses(paths: &HumaPaths) -> Vec<String> {
+    let config_harnesses: Map<String, Value> = paths
+        .config_path
+        .is_file()
+        .then(|| read_json_object(&paths.config_path).ok())
+        .flatten()
+        .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for (slug, entry) in config_harnesses {
+        if !VALID_HARNESSES.contains(&slug.as_str()) {
+            continue;
+        }
+        let enabled = entry
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let auto_mirror = entry
+            .get("autoMirror")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if enabled && auto_mirror {
+            out.push(slug);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Atomically applies multiple harness `enabled` overrides into `config.json`.
 /// Used during onboarding strictly BEFORE spawning the background daemon so unchecked
 /// harnesses are never scanned or ingested on the first tick.
@@ -1569,6 +1734,11 @@ pub fn detect_harnesses_with_context(
             .and_then(|v| v.get("enabled"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
+        let auto_mirror = config_harnesses
+            .get(spec.id)
+            .and_then(|v| v.get("autoMirror"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         items.push(HarnessDetectionItem {
             harness: spec.id.to_string(),
@@ -1576,6 +1746,9 @@ pub fn detect_harnesses_with_context(
             detected: detected_dir.is_some(),
             enabled,
             data_dir: detected_dir.map(|p| p.to_string_lossy().into_owned()),
+            auto_mirror,
+            supports_cross_agent_mirror: supports_cross_agent_mirror(spec.id),
+            mirrored_sessions_count: 0,
         });
     }
 
