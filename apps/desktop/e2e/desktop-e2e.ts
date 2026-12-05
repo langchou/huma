@@ -941,7 +941,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Boot latency ${bootMs}ms exceeded budget ${BUDGETS.bootMs}ms`,
         );
 
-        // Fused 3-in-1 .overview-hero-grid + histogram + heatmap
+        // Fused 3-in-1 .overview-hero-grid + compact stacked right rail + histogram + heatmap
         const ovCheck = await mainPage.eval<{
           heroGridBg: string;
           heroCardBg: string;
@@ -949,22 +949,100 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           kpiCardsCount: number;
           barsCount: number;
           heatCellsCount: number;
+          heroGridWidth: number;
+          sidePairWidth: number;
+          sidePairRatio: number;
+          cardsStackedVertically: boolean;
+          bandOverlaps: string[];
+          bandClips: string[];
         }>(`(() => {
           const grid = document.querySelector(".overview-hero-grid");
           const hero = document.querySelector(".bento-hero-card");
+          const sidePair = document.querySelector(".overview-hero-grid .bento-side-pair");
+          const cards = Array.from(document.querySelectorAll(".overview-hero-grid .bento-kpi-card"));
+          const gridRect = grid.getBoundingClientRect();
+          const sideRect = sidePair ? sidePair.getBoundingClientRect() : { width: 0 };
+          const c1 = cards[0]?.getBoundingClientRect();
+          const c2 = cards[1]?.getBoundingClientRect();
+          const cardsStackedVertically = Boolean(
+            c1 && c2 && c2.top >= c1.bottom - 1 && Math.abs(c1.left - c2.left) <= 1.5,
+          );
+          const bandOverlaps = [];
+          const bandClips = [];
+          const overlaps = (a, b) =>
+            a.width > 0 &&
+            b.width > 0 &&
+            a.height > 0 &&
+            b.height > 0 &&
+            a.right > b.left + 0.5 &&
+            b.right > a.left + 0.5 &&
+            a.bottom > b.top + 0.5 &&
+            b.bottom > a.top + 0.5;
+          cards.forEach((card, idx) => {
+            const cr = card.getBoundingClientRect();
+            for (const rowSel of [".bento-kpi-head", ".bento-kpi-metric-row"]) {
+              const row = card.querySelector(rowSel);
+              if (!row) continue;
+              const kids = Array.from(row.children).map((el) => ({
+                label: (el.textContent || el.tagName).trim().slice(0, 24),
+                rect: el.getBoundingClientRect(),
+              }));
+              for (let i = 0; i < kids.length; i += 1) {
+                const k = kids[i];
+                if (k.rect.right > cr.right + 1.5 || k.rect.left < cr.left - 1.5) {
+                  bandClips.push("band" + (idx + 1) + ":" + rowSel + ":" + k.label);
+                }
+                for (let j = i + 1; j < kids.length; j += 1) {
+                  if (overlaps(k.rect, kids[j].rect)) {
+                    bandOverlaps.push("band" + (idx + 1) + ":" + rowSel + ":" + k.label + "<->" + kids[j].label);
+                  }
+                }
+              }
+            }
+            const head = card.querySelector(".bento-kpi-head")?.getBoundingClientRect();
+            const metric = card.querySelector(".bento-kpi-metric-row")?.getBoundingClientRect();
+            const foot = card.querySelector(".bento-kpi-foot")?.getBoundingClientRect();
+            if (head && metric && overlaps(head, metric)) bandOverlaps.push("band" + (idx + 1) + ":head<->metric");
+            if (metric && foot && overlaps(metric, foot)) bandOverlaps.push("band" + (idx + 1) + ":metric<->foot");
+            const actionBtn = card.querySelector(".bento-kpi-action");
+            if (actionBtn) {
+              const br = actionBtn.getBoundingClientRect();
+              if (br.right > cr.right + 1 || actionBtn.scrollWidth > actionBtn.clientWidth + 1) {
+                bandClips.push("band" + (idx + 1) + ":actionBtn");
+              }
+            }
+          });
           return {
             heroGridBg: getComputedStyle(grid).backgroundColor,
             heroCardBg: getComputedStyle(hero).backgroundColor,
             heroCardBorder: getComputedStyle(hero).borderTopWidth,
-            kpiCardsCount: document.querySelectorAll(".overview-hero-grid .bento-kpi-card").length,
+            kpiCardsCount: cards.length,
             barsCount: document.querySelectorAll(".ov-histogram .pop-bar-col").length,
             heatCellsCount: document.querySelectorAll(".ov-heatmap button.pop-heatmap-cell").length,
+            heroGridWidth: Math.round(gridRect.width * 10) / 10,
+            sidePairWidth: Math.round(sideRect.width * 10) / 10,
+            sidePairRatio: gridRect.width > 0 ? Math.round((sideRect.width / gridRect.width) * 1000) / 1000 : 1,
+            cardsStackedVertically,
+            bandOverlaps,
+            bandClips,
           };
         })()`);
 
         assert(
           ovCheck.heroCardBg === "rgba(0, 0, 0, 0)" && ovCheck.heroCardBorder === "0px" && ovCheck.kpiCardsCount === 2,
           `Overview 3-in-1 glass sheet check failed: ${JSON.stringify(ovCheck)}`,
+        );
+        assert(
+          ovCheck.sidePairRatio > 0.2 && ovCheck.sidePairRatio < 0.36,
+          `Overview right rail ratio expected <0.36 at 1200×820, got ${ovCheck.sidePairRatio} (${ovCheck.sidePairWidth}/${ovCheck.heroGridWidth})`,
+        );
+        assert(
+          ovCheck.cardsStackedVertically,
+          `Overview right rail cards expected stacked vertically at 1200×820: ${JSON.stringify(ovCheck)}`,
+        );
+        assert(
+          ovCheck.bandOverlaps.length === 0 && ovCheck.bandClips.length === 0,
+          `Overview right rail overlap/clip detected: overlaps=${JSON.stringify(ovCheck.bandOverlaps)}, clips=${JSON.stringify(ovCheck.bandClips)}`,
         );
         assert(ovCheck.barsCount === 24, `Expected 24 histogram bars in Overview, got ${ovCheck.barsCount}`);
         assert(ovCheck.heatCellsCount >= 150, `Expected >=150 heatmap cells in Overview, got ${ovCheck.heatCellsCount}`);
@@ -996,7 +1074,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Switch to OverviewView took ${viewSwitchMs.overview}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
         );
 
-        return `boot=${bootMs}ms, 24 bars + ${ovCheck.heatCellsCount} heatmap cells, 管理上游 round-trip OK`;
+        return `boot=${bootMs}ms, rail=${Math.round(ovCheck.sidePairRatio * 100)}% (${ovCheck.sidePairWidth}/${ovCheck.heroGridWidth}px), 24 bars + ${ovCheck.heatCellsCount} heatmap cells, 管理上游 round-trip OK`;
       });
 
       // Scenario 3: AgentsView (1200x820 Dark)
@@ -1748,10 +1826,23 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         // Settings Light
         assertLayoutClean(await auditLayout(mainPage), "SettingsView/light/1200x820");
 
-        // Overview Light
+        // Overview Light (1200x820 + 880x820 horizontal 2-col rail check)
         const ovMs = await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".overview-hero-grid"))`);
         assert(ovMs < BUDGETS.viewSwitchMs, `Light Overview switch ${ovMs}ms > ${BUDGETS.viewSwitchMs}ms`);
         assertLayoutClean(await auditLayout(mainPage), "OverviewView/light/1200x820");
+        await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
+        const ovNarrowHorizontal = await mainPage.eval<boolean>(`(() => {
+          const cards = Array.from(document.querySelectorAll(".overview-hero-grid .bento-kpi-card"));
+          if (cards.length !== 2) return false;
+          const c1 = cards[0].getBoundingClientRect();
+          const c2 = cards[1].getBoundingClientRect();
+          return c2.left >= c1.right - 1 && Math.abs(c1.top - c2.top) <= 1.5;
+        })()`);
+        assert(ovNarrowHorizontal, "OverviewView/light/880x820 right rail expected horizontal 2-column strip");
+        assertLayoutClean(await auditLayout(mainPage), "OverviewView/light/880x820");
+        await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
 
         // Agents Light (1200x820 + 880x820 with Antigravity 立即镜像 & 清理镜像 visible)
         const agMs = await switchSidebarNav(mainPage, "Agent", `document.querySelectorAll(".agent-connect-row.connected").length >= 10`);

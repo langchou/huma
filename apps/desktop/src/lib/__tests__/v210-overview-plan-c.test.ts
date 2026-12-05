@@ -307,9 +307,11 @@ describe("Overview Bento & Popover CSS overflow hardening", () => {
     );
 
     const heroGrid = /\.overview-hero-grid\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(heroGrid).toContain("minmax(0, 1.25fr) minmax(0, 1fr)");
+    expect(heroGrid).toContain("minmax(0, 1fr) minmax(248px, 288px)");
 
     const sidePair = /\.bento-side-pair\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
+    expect(sidePair).toContain("grid-template-columns: minmax(0, 1fr);");
+    expect(sidePair).toContain("grid-template-rows: repeat(2, minmax(0, 1fr));");
     expect(sidePair).toContain("min-width: 0;");
     expect(sidePair).toContain("overflow: hidden;");
 

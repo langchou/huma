@@ -150,7 +150,7 @@ describe("Liquid Glass Main Desktop GUI ('gui'), Vibrancy Scoping, Performance &
 
   test("fuses Overview hero grid into one continuous glass sheet and flattens detail/remote box-in-box nesting", () => {
     const heroGrid = extractCssRule(appCss, ".overview-hero-grid");
-    expect(heroGrid).toContain("minmax(0, 1.25fr) minmax(0, 1fr)");
+    expect(heroGrid).toContain("minmax(0, 1fr) minmax(248px, 288px)");
     expect(heroGrid).toContain("gap: 0;");
     expect(heroGrid).toContain("background: var(--glass-sheet);");
     expect(heroGrid).toContain("backdrop-filter:");

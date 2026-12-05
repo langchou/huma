@@ -849,7 +849,7 @@ export function OverviewView({
           </div>
 
           <div className="bento-side-pair">
-            {/* Cloud Quota Bento Card */}
+            {/* Band 1: Cloud Quota Compact Rail */}
             <button
               type="button"
               className="bento-kpi-card chrome"
@@ -861,22 +861,26 @@ export function OverviewView({
                 <QuotaDonutRing
                   percent={activeQuotaSummary?.displayPercent ?? null}
                   tone={activeQuotaSummary?.tone}
-                  size={30}
-                  strokeWidth={3.8}
+                  size={22}
+                  strokeWidth={3.2}
                 />
               </div>
-              <div className="bento-kpi-value tabular truncate">{quotaHeadline}</div>
+              <div className="bento-kpi-metric-row">
+                <span className="bento-kpi-value tabular truncate">{quotaHeadline}</span>
+                {quotaDisplay.subtitle && (
+                  <span
+                    className="bento-kpi-sub tabular truncate"
+                    title={quotaDisplay.subtitleTooltip}
+                  >
+                    {quotaDisplay.subtitle}
+                  </span>
+                )}
+              </div>
               <div className="bento-kpi-foot">
-                <div
-                  className="bento-kpi-sub tabular truncate"
-                  title={quotaDisplay.subtitleTooltip}
-                >
-                  {quotaDisplay.subtitle}
-                </div>
                 <div className="bento-kpi-pills">
                   {quotaDisplay.providerBadge && (
                     <span className="pill tabular" title={quotaDisplay.providerBadge.tooltip}>
-                      {renderOverviewProviderIcon(quotaDisplay.providerBadge.icon, 11)}
+                      {renderOverviewProviderIcon(quotaDisplay.providerBadge.icon, 10)}
                       <span className="truncate">{quotaDisplay.providerBadge.label}</span>
                     </span>
                   )}
@@ -895,7 +899,7 @@ export function OverviewView({
               </div>
             </button>
 
-            {/* Daemon Auto-Sync Bento Card */}
+            {/* Band 2: Daemon Auto-Sync Compact Rail */}
             <div className="bento-kpi-card" style={{ cursor: "default" }}>
               <div className="bento-kpi-head">
                 <span className="bento-kpi-label truncate">{tr.popover.syncTitle}</span>
@@ -913,7 +917,17 @@ export function OverviewView({
                   <span>{syncLiveLabel}</span>
                 </span>
               </div>
-              <div className="bento-kpi-value truncate">{syncHeadline}</div>
+              <div className="bento-kpi-metric-row is-split">
+                <span className="bento-kpi-value is-status truncate">{syncHeadline}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm chrome bento-kpi-action"
+                  onClick={onToggleRunDaemon}
+                  disabled={busy.daemonOp}
+                >
+                  {isRunning ? tr.daemon.stop : tr.daemon.start}
+                </button>
+              </div>
               <div className="bento-kpi-foot">
                 <div
                   className="bento-kpi-sub tabular truncate"
@@ -921,17 +935,6 @@ export function OverviewView({
                   style={cleanDaemonError ? { color: "var(--red)" } : undefined}
                 >
                   {daemonSubLine}
-                </div>
-                <div className="bento-kpi-pills">
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    style={{ height: 24, padding: "0 11px", fontSize: 11.5 }}
-                    onClick={onToggleRunDaemon}
-                    disabled={busy.daemonOp}
-                  >
-                    {isRunning ? tr.daemon.stop : tr.daemon.start}
-                  </button>
                 </div>
               </div>
             </div>
