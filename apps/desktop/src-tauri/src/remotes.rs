@@ -2905,6 +2905,40 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+async fn spawn_rclone_oauth_with_etxtbsy_retry<T, F>(
+    cancel: &mut Option<&mut GdriveOauthCancelToken>,
+    mut spawn_fn: F,
+) -> IpcResult<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        if let Some(tok) = cancel.as_deref() {
+            tok.check_cancelled()?;
+        }
+        match spawn_fn() {
+            Ok(child) => return Ok(child),
+            Err(e)
+                if huma_storage::stores::rclone::is_executable_file_busy(&e)
+                    && attempt
+                        < huma_storage::stores::rclone::SPAWN_ETXTBSY_BACKOFF_DELAYS.len() =>
+            {
+                let delay = huma_storage::stores::rclone::SPAWN_ETXTBSY_BACKOFF_DELAYS[attempt];
+                attempt += 1;
+                run_cancellable(cancel, tokio::time::sleep(delay)).await?;
+            }
+            Err(e) => {
+                return Err(IpcError::with_detail(
+                    "RCLONE_ERROR",
+                    "Failed launching rclone OAuth",
+                    e.to_string(),
+                ));
+            }
+        }
+    }
+}
+
 async fn run_rclone_gdrive_oauth_with_cancel(
     rclone_bin: &Path,
     remote_name: &str,
@@ -2970,14 +3004,9 @@ async fn run_rclone_gdrive_oauth_inner(
     let active_proxy =
         huma_storage::proxy::apply_proxy_env_to_tokio_command(&mut cmd, config_proxy, true);
 
-    // Re-check immediately before spawning in case cancel fired while resolving OS system proxy.
-    if let Some(tok) = cancel.as_deref() {
-        tok.check_cancelled()?;
-    }
-
-    let mut child = cmd.spawn().map_err(|e| {
-        IpcError::with_detail("RCLONE_ERROR", "Failed launching rclone OAuth", e.to_string())
-    })?;
+    // Re-check immediately before spawning (and across any transient Unix ETXTBSY retries) in case
+    // cancel fired while resolving OS system proxy or waiting on backoff.
+    let mut child = spawn_rclone_oauth_with_etxtbsy_retry(&mut cancel, || cmd.spawn()).await?;
 
     let mut stdout_task = child.stdout.take().map(|mut pipe| {
         AbortOnDrop::new(tokio::spawn(async move {
@@ -4548,13 +4577,32 @@ mod oauth_mount_tests {
     use tokio::net::TcpStream;
     use tokio::sync::Notify;
 
-    static OAUTH_SLOT_TEST_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    static ACTIVE_OAUTH_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
-    async fn lock_oauth_slot_for_test() -> tokio::sync::MutexGuard<'static, ()> {
-        OAUTH_SLOT_TEST_MUTEX
+    async fn lock_active_oauth_test() -> tokio::sync::MutexGuard<'static, ()> {
+        ACTIVE_OAUTH_TEST_LOCK
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
             .await
+    }
+
+    #[cfg(unix)]
+    fn write_fake_executable(path: &Path, content: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut file = fs::File::create(&tmp_path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut perms = fs::metadata(&tmp_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&tmp_path, perms).unwrap();
+        fs::rename(&tmp_path, path).unwrap();
     }
 
     fn init_temp_huma_paths() -> (tempfile::TempDir, HumaPaths) {
@@ -4661,8 +4709,6 @@ mod oauth_mount_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_rclone_gdrive_oauth_uses_noninteractive_args_closed_stdin_and_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let args_log = dir.path().join("args.log");
         let env_log = dir.path().join("env.log");
@@ -4685,10 +4731,7 @@ exit 0
             args = args_log.display(),
             env = env_log.display()
         );
-        fs::write(&ok_bin, ok_script).unwrap();
-        let mut perms = fs::metadata(&ok_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&ok_bin, perms).unwrap();
+        write_fake_executable(&ok_bin, &ok_script);
 
         let started = Instant::now();
         run_rclone_gdrive_oauth(&ok_bin, "huma-gdrive", false, Duration::from_secs(5))
@@ -4726,10 +4769,7 @@ cat >&2 <<'EOF'
 EOF
 exit 1
 "#;
-        fs::write(&fail_bin, fail_script).unwrap();
-        let mut fail_perms = fs::metadata(&fail_bin).unwrap().permissions();
-        fail_perms.set_mode(0o755);
-        fs::set_permissions(&fail_bin, fail_perms).unwrap();
+        write_fake_executable(&fail_bin, fail_script);
 
         let fail_err =
             run_rclone_gdrive_oauth(&fail_bin, "huma-gdrive", false, Duration::from_secs(5))
@@ -4748,10 +4788,7 @@ exit 1
 
         // 3. Hung rclone child is cleanly killed on timeout and returns GDRIVE_OAUTH_TIMEOUT.
         let hang_bin = dir.path().join("fake-rclone-hang");
-        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        let mut hang_perms = fs::metadata(&hang_bin).unwrap().permissions();
-        hang_perms.set_mode(0o755);
-        fs::set_permissions(&hang_bin, hang_perms).unwrap();
+        write_fake_executable(&hang_bin, "#!/bin/sh\nexec sleep 30\n");
 
         let hang_started = Instant::now();
         let timeout_err = run_rclone_gdrive_oauth(
@@ -4778,8 +4815,7 @@ exit 1
     #[cfg(unix)]
     #[tokio::test]
     async fn run_rclone_gdrive_oauth_injects_proxy_env_cancels_cleanly_and_reports_network_hints() {
-        use std::os::unix::fs::PermissionsExt;
-
+        let _slot_lock = lock_active_oauth_test().await;
         let dir = tempfile::tempdir().unwrap();
         let env_log = dir.path().join("proxy-env.log");
 
@@ -4802,10 +4838,7 @@ exit 0
 "#,
             env = env_log.display()
         );
-        fs::write(&proxy_bin, proxy_script).unwrap();
-        let mut perms = fs::metadata(&proxy_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&proxy_bin, perms).unwrap();
+        write_fake_executable(&proxy_bin, &proxy_script);
 
         run_rclone_gdrive_oauth_with_cancel(
             &proxy_bin,
@@ -4828,14 +4861,10 @@ exit 0
 
         // 2. Network timeout errors include proxy diagnostic context.
         let net_fail_bin = dir.path().join("fake-rclone-net-fail");
-        fs::write(
+        write_fake_executable(
             &net_fail_bin,
             "#!/bin/sh\necho '2026/12/05 09:57:08 ERROR : Failed to configure token: Post \"https://oauth2.googleapis.com/token\": dial tcp 74.125.142.95:443: i/o timeout' >&2\nexit 1\n",
-        )
-        .unwrap();
-        let mut nf_perms = fs::metadata(&net_fail_bin).unwrap().permissions();
-        nf_perms.set_mode(0o755);
-        fs::set_permissions(&net_fail_bin, nf_perms).unwrap();
+        );
 
         let net_err = run_rclone_gdrive_oauth_with_cancel(
             &net_fail_bin,
@@ -4856,12 +4885,8 @@ exit 0
         );
 
         // 3. Single-flight guard + cancel_google_drive_oauth immediately kills hung rclone child.
-        let _slot_lock = lock_oauth_slot_for_test().await;
         let hang_bin = dir.path().join("fake-rclone-cancel");
-        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        let mut h_perms = fs::metadata(&hang_bin).unwrap().permissions();
-        h_perms.set_mode(0o755);
-        fs::set_permissions(&hang_bin, h_perms).unwrap();
+        write_fake_executable(&hang_bin, "#!/bin/sh\nexec sleep 30\n");
 
         let started = Instant::now();
         let first_bin = hang_bin.clone();
@@ -4896,8 +4921,6 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn rclone_oauth_redacts_proxy_credentials_and_reports_go_normalized_proxy() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let env_log = dir.path().join("cred-env.log");
 
@@ -4912,10 +4935,7 @@ exit 1
 "#,
             env = env_log.display()
         );
-        fs::write(&net_fail_bin, net_fail_script).unwrap();
-        let mut nf_perms = fs::metadata(&net_fail_bin).unwrap().permissions();
-        nf_perms.set_mode(0o755);
-        fs::set_permissions(&net_fail_bin, nf_perms).unwrap();
+        write_fake_executable(&net_fail_bin, &net_fail_script);
 
         let err = run_rclone_gdrive_oauth_with_cancel(
             &net_fail_bin,
@@ -4947,10 +4967,7 @@ exit 1
 
         // 2. Timeout error also redacts proxy credentials and reports Go-normalized URL.
         let hang_bin = dir.path().join("fake-rclone-cred-timeout");
-        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        let mut h_perms = fs::metadata(&hang_bin).unwrap().permissions();
-        h_perms.set_mode(0o755);
-        fs::set_permissions(&hang_bin, h_perms).unwrap();
+        write_fake_executable(&hang_bin, "#!/bin/sh\nexec sleep 30\n");
 
         let timeout_err = run_rclone_gdrive_oauth_with_cancel(
             &hang_bin,
@@ -5021,8 +5038,6 @@ exit 1
         //    draining stdout & stderr runs concurrently under ONE shared deadline (not 2x).
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let dir = tempfile::tempdir().unwrap();
             let pid_file = dir.path().join("grandchild.pid");
             let bin = dir.path().join("fake-rclone-grandchild-fd");
@@ -5030,10 +5045,7 @@ exit 1
                 "#!/bin/sh\nsleep 15 &\necho $! > '{}'\nexit 0\n",
                 pid_file.display()
             );
-            fs::write(&bin, script).unwrap();
-            let mut perms = fs::metadata(&bin).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&bin, perms).unwrap();
+            write_fake_executable(&bin, &script);
 
             let started = Instant::now();
             run_rclone_gdrive_oauth_inner(
@@ -5100,21 +5112,16 @@ exit 1
 
     #[tokio::test]
     async fn pre_cancelled_oauth_attempt_never_spawns_rclone_or_opens_browser() {
-        let _slot_lock = lock_oauth_slot_for_test().await;
+        let _slot_lock = lock_active_oauth_test().await;
 
         // 1. Pre-cancel during GdriveOauthAttemptGuard::begin() wait: rclone must NEVER be spawned.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let dir = tempfile::tempdir().unwrap();
             let spawned_flag = dir.path().join("rclone-spawned.flag");
             let marker_bin = dir.path().join("fake-rclone-marker");
             let script = format!("#!/bin/sh\ntouch '{}'\nexit 0\n", spawned_flag.display());
-            fs::write(&marker_bin, script).unwrap();
-            let mut perms = fs::metadata(&marker_bin).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&marker_bin, perms).unwrap();
+            write_fake_executable(&marker_bin, &script);
 
             let first_ready = Arc::new(Notify::new());
             let first_ready_tx = Arc::clone(&first_ready);
@@ -5214,7 +5221,7 @@ exit 1
 
     #[tokio::test]
     async fn native_pkce_oauth_cancels_during_token_exchange_and_about_without_persisting() {
-        let _slot_lock = lock_oauth_slot_for_test().await;
+        let _slot_lock = lock_active_oauth_test().await;
 
         fn simulate_browser_callback(auth_url: &str) -> IpcResult<()> {
             let parsed = Url::parse(auth_url).unwrap();
@@ -5380,15 +5387,10 @@ exit 1
     #[cfg(unix)]
     #[tokio::test]
     async fn quit_app_oauth_cleanup_cancels_in_flight_rclone_attempt() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let _slot_lock = lock_oauth_slot_for_test().await;
+        let _slot_lock = lock_active_oauth_test().await;
         let dir = tempfile::tempdir().unwrap();
         let hang_bin = dir.path().join("fake-rclone-quit-cleanup");
-        fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        let mut perms = fs::metadata(&hang_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&hang_bin, perms).unwrap();
+        write_fake_executable(&hang_bin, "#!/bin/sh\nexec sleep 30\n");
 
         let started = Instant::now();
         let bin_clone = hang_bin.clone();
@@ -5422,5 +5424,75 @@ exit 1
             "QuitApp cleanup must kill hung rclone promptly, elapsed={:?}",
             started.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn spawn_rclone_oauth_retries_etxtbsy_and_respects_cancel() {
+        // 1. Non-ETXTBSY error fails immediately on attempt 1.
+        let mut attempts = 0usize;
+        let mut no_cancel: Option<&mut GdriveOauthCancelToken> = None;
+        let err =
+            spawn_rclone_oauth_with_etxtbsy_retry(&mut no_cancel, || -> std::io::Result<()> {
+                attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "missing rclone",
+                ))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "RCLONE_ERROR");
+        assert_eq!(attempts, 1);
+
+        // 2. Transient Unix ETXTBSY (errno 26) retries and succeeds on attempt 3.
+        #[cfg(unix)]
+        {
+            let mut busy_attempts = 0usize;
+            let mut no_cancel: Option<&mut GdriveOauthCancelToken> = None;
+            let val = spawn_rclone_oauth_with_etxtbsy_retry(&mut no_cancel, || {
+                busy_attempts += 1;
+                if busy_attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(26))
+                } else {
+                    Ok("spawned")
+                }
+            })
+            .await
+            .expect("transient ETXTBSY should recover on retry");
+            assert_eq!(val, "spawned");
+            assert_eq!(busy_attempts, 3);
+
+            // 3. Persistent ETXTBSY exhausts all 6 attempts and returns RCLONE_ERROR.
+            let mut exhausted_attempts = 0usize;
+            let mut no_cancel: Option<&mut GdriveOauthCancelToken> = None;
+            let exhausted_err = spawn_rclone_oauth_with_etxtbsy_retry(
+                &mut no_cancel,
+                || -> std::io::Result<()> {
+                    exhausted_attempts += 1;
+                    Err(std::io::Error::from_raw_os_error(26))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(exhausted_err.code, "RCLONE_ERROR");
+            assert_eq!(exhausted_attempts, 6);
+
+            // 4. Cancellation fired during ETXTBSY backoff returns GDRIVE_OAUTH_CANCELLED promptly.
+            let (cancel_tx, mut cancel_tok) = GdriveOauthCancelToken::new();
+            let mut cancel_attempts = 0usize;
+            let mut cancel_opt = Some(&mut cancel_tok);
+            let cancel_err = spawn_rclone_oauth_with_etxtbsy_retry(
+                &mut cancel_opt,
+                || -> std::io::Result<()> {
+                    cancel_attempts += 1;
+                    let _ = cancel_tx.send(true);
+                    Err(std::io::Error::from_raw_os_error(26))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(cancel_err.code, "GDRIVE_OAUTH_CANCELLED");
+            assert_eq!(cancel_attempts, 1);
+        }
     }
 }

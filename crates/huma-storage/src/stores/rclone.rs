@@ -43,6 +43,61 @@ pub const RCLONE_RATE_LIMIT_BACKOFF_DELAYS: [Duration; 3] = [
     Duration::from_secs(10),
 ];
 
+/// Backoff delays between transient Unix `ETXTBSY` (`errno 26`, "Text file busy") subprocess
+/// spawn retries (up to 6 total attempts: 1 initial attempt + 5 retries).
+pub const SPAWN_ETXTBSY_BACKOFF_DELAYS: [Duration; 5] = [
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(60),
+    Duration::from_millis(80),
+];
+
+/// Returns `true` when `err` is Unix `ETXTBSY` (`errno 26`, "Text file busy").
+///
+/// Uses `raw_os_error() == Some(26)` instead of `ErrorKind::ExecutableFileBusy`
+/// (stabilized in Rust 1.83) to stay compatible with workspace MSRV `rust-version = "1.82"`.
+pub fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(26)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+async fn retry_spawn_on_etxtbsy<T, F>(mut spawn_fn: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match spawn_fn() {
+            Ok(child) => return Ok(child),
+            Err(e)
+                if is_executable_file_busy(&e) && attempt < SPAWN_ETXTBSY_BACKOFF_DELAYS.len() =>
+            {
+                let delay = SPAWN_ETXTBSY_BACKOFF_DELAYS[attempt];
+                attempt += 1;
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Spawns `cmd`, retrying up to 6 attempts with short exponential backoff when Unix `execve`
+/// transiently returns `ETXTBSY` (e.g. a concurrent thread forked while a freshly written
+/// executable's writable FD was still open).
+pub async fn spawn_command_retry_etxtbsy(
+    cmd: &mut Command,
+) -> std::io::Result<tokio::process::Child> {
+    retry_spawn_on_etxtbsy(|| cmd.spawn()).await
+}
+
 /// Configuration for [`RcloneObjectStore`].
 #[derive(Debug, Clone)]
 pub struct RcloneConfig {
@@ -427,16 +482,16 @@ impl RcloneObjectStore {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::proxy::apply_proxy_env_to_tokio_command(&mut cmd, None, false);
-        let child = cmd.spawn().map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    StorageError::InvalidConfig(format!(
-                        "rclone binary '{}' not found: {e}",
-                        self.bin.display()
-                    ))
-                } else {
-                    StorageError::Transport(format!("failed spawning rclone {label}: {e}"))
-                }
-            })?;
+        let child = spawn_command_retry_etxtbsy(&mut cmd).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                StorageError::InvalidConfig(format!(
+                    "rclone binary '{}' not found: {e}",
+                    self.bin.display()
+                ))
+            } else {
+                StorageError::Transport(format!("failed spawning rclone {label}: {e}"))
+            }
+        })?;
 
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Ok(Ok(output)) => Ok(output),
@@ -671,9 +726,9 @@ impl ObjectStore for RcloneObjectStore {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             crate::proxy::apply_proxy_env_to_tokio_command(&mut cmd, None, false);
-            let mut child = cmd.spawn().map_err(|e| {
-                    StorageError::Transport(format!("failed spawning rclone rcat: {e}"))
-                })?;
+            let mut child = spawn_command_retry_etxtbsy(&mut cmd).await.map_err(|e| {
+                StorageError::Transport(format!("failed spawning rclone rcat: {e}"))
+            })?;
 
             let out = tokio::time::timeout(timeout, async {
                 if let Some(mut stdin) = child.stdin.take() {
@@ -970,6 +1025,123 @@ impl ObjectStore for RcloneObjectStore {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn write_fake_executable(path: &Path, content: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        {
+            let mut file = std::fs::File::create(&tmp_path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&tmp_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmp_path, perms).unwrap();
+        std::fs::rename(&tmp_path, path).unwrap();
+    }
+
+    #[test]
+    fn is_executable_file_busy_detects_unix_errno_26() {
+        let etxtbsy = std::io::Error::from_raw_os_error(26);
+        assert_eq!(is_executable_file_busy(&etxtbsy), cfg!(unix));
+        assert!(!is_executable_file_busy(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing",
+        )));
+        assert!(!is_executable_file_busy(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        )));
+    }
+
+    #[tokio::test]
+    async fn retry_spawn_on_etxtbsy_retries_transient_busy_exhausts_at_six_and_fast_fails_other_errors(
+    ) {
+        // Non-ETXTBSY errors fail immediately on attempt 1.
+        let mut not_found_attempts = 0usize;
+        let err = retry_spawn_on_etxtbsy(|| -> std::io::Result<()> {
+            not_found_attempts += 1;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing binary",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(not_found_attempts, 1);
+
+        #[cfg(unix)]
+        {
+            // Transient ETXTBSY (errno 26) recovers cleanly on attempt 3.
+            let mut recover_attempts = 0usize;
+            let result = retry_spawn_on_etxtbsy(|| {
+                recover_attempts += 1;
+                if recover_attempts < 3 {
+                    Err(std::io::Error::from_raw_os_error(26))
+                } else {
+                    Ok("spawned")
+                }
+            })
+            .await
+            .expect("transient ETXTBSY should succeed on retry");
+            assert_eq!(result, "spawned");
+            assert_eq!(recover_attempts, 3);
+
+            // Persistent ETXTBSY exhausts all 6 attempts (1 initial + 5 backoff retries).
+            let mut exhausted_attempts = 0usize;
+            let exhausted = retry_spawn_on_etxtbsy(|| -> std::io::Result<()> {
+                exhausted_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(26))
+            })
+            .await
+            .unwrap_err();
+            assert!(is_executable_file_busy(&exhausted));
+            assert_eq!(exhausted_attempts, 6);
+        }
+
+        #[cfg(not(unix))]
+        {
+            let mut non_unix_attempts = 0usize;
+            let _ = retry_spawn_on_etxtbsy(|| -> std::io::Result<()> {
+                non_unix_attempts += 1;
+                Err(std::io::Error::from_raw_os_error(26))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(non_unix_attempts, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_command_retry_etxtbsy_reuses_command_across_failed_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("fake-reusable-bin");
+
+        let mut cmd = Command::new(&fake_bin);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // First spawn fails cleanly because the binary does not exist yet.
+        let first_err = spawn_command_retry_etxtbsy(&mut cmd).await.unwrap_err();
+        assert_eq!(first_err.kind(), std::io::ErrorKind::NotFound);
+
+        // Creating the executable afterwards and reusing the exact same `Command` succeeds.
+        write_fake_executable(&fake_bin, "#!/bin/sh\nprintf 'reused-ok'\n");
+        let child = spawn_command_retry_etxtbsy(&mut cmd)
+            .await
+            .expect("reusing tokio::process::Command after failed spawn should succeed");
+        let output = child.wait_with_output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"reused-ok");
+    }
+
     #[test]
     fn missing_rclone_binary_returns_invalid_config_gracefully() {
         let err = RcloneObjectStore::new(RcloneConfig {
@@ -1018,8 +1190,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn passes_double_dash_before_positional_remote_arguments() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("fake-rclone");
         let log_file = dir.path().join("args.log");
@@ -1029,10 +1199,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  cat) printf 'hello'; exit 0 ;;\n  rcat) cat >/dev/null; exit 0 ;;\n  lsjson)\n    if [ \"$2\" = \"--stat\" ]; then printf '{{}}'; exit 0; fi\n    printf '[]'; exit 0\n    ;;\n  deletefile) exit 0 ;;\n  about) printf '{{\"total\":1000,\"used\":100}}'; exit 0 ;;\n  *) exit 1 ;;\nesac\n",
             log_file.display()
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        write_fake_executable(&fake_bin, &script);
 
         let store = RcloneObjectStore::new(RcloneConfig {
             remote_name: "myremote".to_string(),
@@ -1070,8 +1237,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn retries_transient_gdrive_403_rate_limit_on_put_many_and_put_until_success() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("fake-rclone-retry");
         let counter_file = dir.path().join("attempts.count");
@@ -1122,10 +1287,7 @@ esac
             stage_log = stage_dirs_log.display(),
             rcat_body = rcat_body_file.display(),
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        write_fake_executable(&fake_bin, &script);
 
         let store = RcloneObjectStore::new(RcloneConfig {
             remote_name: "huma-gdrive".to_string(),
@@ -1184,8 +1346,6 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn permanent_auth_errors_fail_immediately_without_retrying() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("fake-rclone-auth-fail");
         let counter_file = dir.path().join("auth_attempts.count");
@@ -1206,10 +1366,7 @@ exit 1
 "#,
             counter = counter_file.display()
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        write_fake_executable(&fake_bin, &script);
 
         let store = RcloneObjectStore::new(RcloneConfig {
             remote_name: "huma-gdrive".to_string(),
@@ -1260,8 +1417,6 @@ exit 1
     #[cfg(unix)]
     #[tokio::test]
     async fn put_many_routes_large_single_packfile_to_rclone_copy_and_tiny_to_rcat() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("fake-rclone-single-wave");
         let invocations_log = dir.path().join("invocations.log");
@@ -1301,10 +1456,7 @@ esac
             invocations = invocations_log.display(),
             staged_sizes = staged_sizes_log.display(),
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        write_fake_executable(&fake_bin, &script);
 
         let store = RcloneObjectStore::new(RcloneConfig {
             remote_name: "huma-gdrive".to_string(),
@@ -1383,8 +1535,6 @@ esac
     #[cfg(unix)]
     #[tokio::test]
     async fn direct_large_put_uses_drive_chunk_size_and_batch_copy_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("fake-rclone-slow-rcat");
         let invocations_log = dir.path().join("rcat_args.log");
@@ -1401,10 +1551,7 @@ exit 0
 "#,
             invocations = invocations_log.display(),
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        write_fake_executable(&fake_bin, &script);
 
         let store = RcloneObjectStore::new(RcloneConfig {
             remote_name: "huma-gdrive".to_string(),
@@ -1457,8 +1604,6 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn list_prefix_targets_narrow_subdir_with_fast_list_reconstructs_keys_and_handles_missing_dir() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let fake_bin = dir.path().join("fake-rclone-list");
         let log_file = dir.path().join("list_args.log");
@@ -1492,10 +1637,7 @@ esac
 "#,
             log = log_file.display()
         );
-        std::fs::write(&fake_bin, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_bin, perms).unwrap();
+        write_fake_executable(&fake_bin, &script);
 
         let store = RcloneObjectStore::new(RcloneConfig {
             remote_name: "huma-gdrive".to_string(),
