@@ -15,6 +15,7 @@ A native desktop app for macOS, Windows, and Linux that captures conversations a
 [![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX_DO-1c1c1e?logo=linux&logoColor=white)](https://linux.do/)
 
 **English** · [简体中文](./README.zh-CN.md)
 
@@ -153,6 +154,10 @@ bun run build:desktop
 ```
 
 Issues and pull requests are welcome.
+
+## Community
+
+Thanks to the **[LINUX DO](https://linux.do/)** community — a new ideal-driven technical community for developers. Feel free to share feedback, ideas, and bug reports via GitHub Issues or on [LINUX DO](https://linux.do/).
 
 ## License
 

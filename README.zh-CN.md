@@ -15,6 +15,7 @@
 [![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX_DO-1c1c1e?logo=linux&logoColor=white)](https://linux.do/)
 
 [English](./README.md) · **简体中文**
 
@@ -153,6 +154,10 @@ bun run build:desktop
 ```
 
 欢迎提交 Issue 和 Pull Request。
+
+## 社区与致谢
+
+本项目首发分享于 **[LINUX DO](https://linux.do/)** 社区，感谢并认可 [LINUX DO](https://linux.do/)（真诚、友善、团结、专业）的开源与技术交流氛围。欢迎通过 GitHub Issues 或在 [LINUX DO](https://linux.do/) 社区交流使用体验与改进建议。
 
 ## 开源协议
 
