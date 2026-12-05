@@ -2,6 +2,32 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.5] - 2026-12-05
+
+<!-- lang:en -->
+### Google Drive OAuth & Automatic System Proxy Detection
+
+- **Automatic System Proxy Resolution for OAuth, `rclone`, and Cloud Stores**: Added a shared proxy engine (`huma_storage::proxy`) with explicit override → environment variables (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`) → OS system proxy discovery (macOS `scutil --proxy` and Windows `Internet Settings` registry), automatic `socks5h:// → socks5://` normalization for Go/`rclone`, loopback-safe `NO_PROXY` (`127.0.0.1,localhost,::1`), and credential redaction in user-facing diagnostics — eliminating Google Drive OAuth token-exchange hangs when Huma Desktop is launched from Finder/Spotlight behind a system proxy without inherited shell env vars.
+- **Full-Lifecycle Interactive OAuth Cancellation & Cleanup**: Added single-flight OAuth attempt tracking (`GdriveOauthAttemptGuard`) and a `cancel_google_drive_oauth` IPC command wired into Remotes modal close/reopen/provider-switch/unmount and app quit (`WindowCloseAction::QuitApp` & `RunEvent::Exit`), ensuring hung `rclone` child processes (releasing port `53682`), idle loopback preconnect sockets, and in-flight PKCE HTTP exchanges terminate cleanly without persisting stale state.
+
+### Unified Desktop Overview & Menubar Popover Experience
+
+- **Shared Activity Heatmap, Histogram & Agent-Scoped Hero**: Redesigned the main Desktop **Overview** view to reuse the menubar Popover's `ActivityHeatmap` (182-day real IPC heatmap with per-harness SWR cache and local fallback synthesizer), `ActivityHistogram`, agent-scoped pill switcher, and honest cloud sync coverage hero metric (`resolvePopoverHeroMetric` / `computeHonestSyncCoverage`), replacing the legacy standalone trend chart with a cohesive Light/Dark experience across both surfaces.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### Google Drive OAuth 与系统代理自动探测
+
+- **OAuth、`rclone` 与云端存储全链路自动继承系统代理**：新增共享代理探测与注入模块（`huma_storage::proxy`），按「显式配置 → 环境变量（`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`）→ 操作系统系统代理（macOS `scutil --proxy` 与 Windows 注册表）」顺序自动解析，针对 Go/`rclone` 子进程自动转换 `socks5h:// → socks5://`、始终注入回环免代理（`127.0.0.1,localhost,::1`）并在诊断提示中自动脱敏代理凭据，彻底解决从 Finder/Spotlight 启动的桌面端因未继承终端代理变量而导致 Google Drive 授权后 `oauth2.googleapis.com` 换取 Token 卡死的问题。
+- **全生命周期 OAuth 授权取消与退出清理**：新增单飞行 OAuth 守卫（`GdriveOauthAttemptGuard`）与 `cancel_google_drive_oauth` IPC 命令，完整联动远端配置弹窗关闭/切换/卸载以及应用退出（`WindowCloseAction::QuitApp` 与 `RunEvent::Exit`），确保阻塞中的 `rclone` 子进程（即时释放 `53682` 端口）、空闲回环连接与在途 PKCE 请求均可秒级中止且绝不写入脏配置。
+
+### 桌面端总览页与菜单栏浮窗视觉统一
+
+- **复用菜单栏热力图、柱状图与按 Agent 筛选总览**：重构桌面端主窗口 **总览（Overview）** 页面，直接复用菜单栏浮窗的 `ActivityHeatmap`（182 天真实 IPC 热力图、按 Agent 的 SWR 缓存与本地回退聚合）、`ActivityHistogram` 柱状图、Agent 切换胶囊以及诚实云端同步覆盖率主指标（`resolvePopoverHeroMetric` / `computeHonestSyncCoverage`），移除旧版独立趋势图，实现亮/暗色模式下主窗口与菜单栏浮窗的高度一致体验。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.4] - 2026-12-05
 
 <!-- lang:en -->
