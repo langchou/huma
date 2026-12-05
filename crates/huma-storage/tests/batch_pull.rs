@@ -490,15 +490,21 @@ async fn mode_a_cold_pull_partitions_many_text_packfiles_into_bounded_waves() {
         70
     );
 
-    // 1 batch get_many for 70 WALs + 2 bounded waves (64 + 6) for 70 Text packfiles!
+    // 1 batch get_many for 70 WALs + 3 bounded waves (32 + 32 + 6) for 70 Text packfiles!
     let calls = probe.recorded_get_many();
-    assert_eq!(calls.len(), 3, "expected 1 WAL batch + 2 packfile waves, got {calls:?}");
+    assert_eq!(
+        calls.len(),
+        4,
+        "expected 1 WAL batch + 3 packfile waves (32+32+6), got {calls:?}"
+    );
     assert_eq!(calls[0].keys.len(), 70);
     assert_eq!(calls[0].concurrency, 4);
-    assert_eq!(calls[1].keys.len(), 64);
+    assert_eq!(calls[1].keys.len(), 32);
     assert_eq!(calls[1].concurrency, 4);
-    assert_eq!(calls[2].keys.len(), 6);
+    assert_eq!(calls[2].keys.len(), 32);
     assert_eq!(calls[2].concurrency, 4);
+    assert_eq!(calls[3].keys.len(), 6);
+    assert_eq!(calls[3].concurrency, 4);
 }
 
 // ---------------------------------------------------------------------------

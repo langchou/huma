@@ -70,6 +70,38 @@ pub struct PulledEventWithWriter {
     pub event: HwalEvent,
 }
 
+/// A single discovered unapplied writer WAL file ready to batch-fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWalSpec {
+    pub writer_device_id: String,
+    pub filename: String,
+    pub key: String,
+    pub hlc_max: Hlc,
+    pub size_bytes: u64,
+}
+
+/// Discovery snapshot returned by [`ModeACatalog::discover_pull_work`] after listing
+/// `v2/epochs/` and `v2/writers/` concurrently.
+#[derive(Debug, Clone)]
+pub struct PullDiscovery {
+    /// Newer valid `.hepoch` baseline (and its remote wire size in bytes), if present.
+    pub latest_epoch: Option<(ParsedEpochKey, EpochDocument, u64)>,
+    /// Unapplied per-writer `.hwal` segments strictly newer than each writer's effective
+    /// watermark, ordered monotonically by `(writer_device_id, filename)`.
+    pub pending_wals: Vec<PendingWalSpec>,
+    /// Count of distinct remote writer devices contributing events to this pull.
+    pub remote_devices: usize,
+}
+
+/// A decoded `.hwal` segment retaining its exact originating `(writer_device_id, filename)`.
+#[derive(Debug, Clone)]
+pub struct PulledWalSegment {
+    pub writer_device_id: String,
+    pub filename: String,
+    pub wire_bytes: u64,
+    pub segment: HwalSegment,
+}
+
 /// Detailed pull result preserving per-event `writer_device_id` attribution and `HPAK1`
 /// packfile object locators for [`crate::mode_a::ModeASyncEngine`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -697,14 +729,22 @@ impl ModeACatalog {
     }
 
     /// Downloads, decrypts, unpacks, and cryptographically verifies multiple solid Zstd
-    /// [`PackClass::Text`] `HPAK1` packfiles in batch via [`ObjectStore::get_many`].
-    pub async fn fetch_text_packfiles(
+    /// [`PackClass::Text`] `HPAK1` packfiles in batch via [`ObjectStore::get_many`], streaming
+    /// each unpacked packfile directly to `on_packfile` and dropping its in-memory buffers
+    /// immediately before decoding the next packfile.
+    ///
+    /// Returns the total encrypted wire bytes fetched across the requested packfiles.
+    pub async fn fetch_and_stream_text_packfiles<F>(
         &self,
         packfile_keys: &[String],
-    ) -> StorageResult<Vec<(String, Vec<PackfileEntryOutput>)>> {
+        mut on_packfile: F,
+    ) -> StorageResult<u64>
+    where
+        F: FnMut(String, Vec<PackfileEntryOutput>, u64) -> StorageResult<()>,
+    {
         self.ensure_vault_manifest(false).await?;
         if packfile_keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok(0);
         }
 
         let mut unique_keys: Vec<String> = Vec::with_capacity(packfile_keys.len());
@@ -720,26 +760,51 @@ impl ModeACatalog {
             .get_many(&unique_keys, self.effective_download_concurrency())
             .await?;
 
-        let mut results = Vec::with_capacity(unique_keys.len());
+        let mut total_wire_bytes = 0u64;
         let mut all_verified_keys = Vec::new();
         for key in unique_keys {
             let payload = raw_map.remove(&key).flatten();
+            let wire_bytes = payload.as_ref().map(|p| p.bytes.len() as u64).unwrap_or(0);
             let (entries, verified_keys) =
                 self.decode_and_verify_text_packfile(&key, payload).await?;
             all_verified_keys.extend(verified_keys);
-            results.push((key, entries));
+            total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+            on_packfile(key, entries, wire_bytes)?;
         }
 
         if !all_verified_keys.is_empty() {
             let mut known = self.known_remote_keys.write().await;
             known.extend(all_verified_keys);
         }
+        Ok(total_wire_bytes)
+    }
+
+    /// Downloads, decrypts, unpacks, and cryptographically verifies multiple solid Zstd
+    /// [`PackClass::Text`] `HPAK1` packfiles in batch via [`ObjectStore::get_many`].
+    pub async fn fetch_text_packfiles(
+        &self,
+        packfile_keys: &[String],
+    ) -> StorageResult<Vec<(String, Vec<PackfileEntryOutput>)>> {
+        let mut results = Vec::with_capacity(packfile_keys.len());
+        self.fetch_and_stream_text_packfiles(packfile_keys, |key, entries, _wire_bytes| {
+            results.push((key, entries));
+            Ok(())
+        })
+        .await?;
         Ok(results)
     }
 
     /// Downloads, decrypts, and verifies multiple legacy loose `.hpack` blobs in batch via
-    /// [`ObjectStore::get_many`].
-    pub async fn fetch_packs(&self, pack_hashes: &[String]) -> StorageResult<Vec<(String, Vec<u8>)>> {
+    /// [`ObjectStore::get_many`], streaming each verified blob directly to `on_pack` and dropping
+    /// raw buffers immediately. Returns total fetched remote wire bytes.
+    pub async fn fetch_and_stream_packs<F>(
+        &self,
+        pack_hashes: &[String],
+        mut on_pack: F,
+    ) -> StorageResult<u64>
+    where
+        F: FnMut(String, Vec<u8>, u64) -> StorageResult<()>,
+    {
         self.ensure_vault_manifest(false).await?;
         let mut unique: Vec<(ContentHash, String)> = Vec::with_capacity(pack_hashes.len());
         let mut seen: HashSet<ContentHash> = HashSet::with_capacity(pack_hashes.len());
@@ -751,7 +816,7 @@ impl ModeACatalog {
             }
         }
         if unique.is_empty() {
-            return Ok(Vec::new());
+            return Ok(0);
         }
 
         let keys: Vec<String> = unique.iter().map(|(_, k)| k.clone()).collect();
@@ -761,22 +826,97 @@ impl ModeACatalog {
             .await?;
 
         let mut known_to_add = Vec::with_capacity(unique.len());
-        let mut out = Vec::with_capacity(unique.len());
+        let mut total_wire_bytes = 0u64;
         for (expected, key) in unique {
             let Some(payload) = raw_map.remove(&key).flatten() else {
                 return Err(StorageError::NotFound { key });
             };
+            let remote_wire_bytes = payload.bytes.len() as u64;
             let plain_wire = self.encryption.decode_cas_object(&payload.bytes).await?;
+            drop(payload);
             let _ = decode_hpack1(&plain_wire, Some(&expected))?;
             known_to_add.push(key);
-            out.push((expected.to_string(), plain_wire));
+            total_wire_bytes = total_wire_bytes.saturating_add(remote_wire_bytes);
+            on_pack(expected.to_string(), plain_wire, remote_wire_bytes)?;
         }
 
         if !known_to_add.is_empty() {
             let mut known = self.known_remote_keys.write().await;
             known.extend(known_to_add);
         }
+        Ok(total_wire_bytes)
+    }
+
+    /// Downloads, decrypts, and verifies multiple legacy loose `.hpack` blobs in batch via
+    /// [`ObjectStore::get_many`].
+    pub async fn fetch_packs(&self, pack_hashes: &[String]) -> StorageResult<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::with_capacity(pack_hashes.len());
+        self.fetch_and_stream_packs(pack_hashes, |hash, wire, _remote_bytes| {
+            out.push((hash, wire));
+            Ok(())
+        })
+        .await?;
         Ok(out)
+    }
+
+    /// Downloads, decrypts, and verifies multiple legacy loose `.hchk` chunks in batch via
+    /// [`ObjectStore::get_many`], streaming each verified chunk directly to `on_chunk` and
+    /// dropping raw buffers immediately. Returns total fetched remote wire bytes.
+    pub async fn fetch_and_stream_chunks<F>(
+        &self,
+        chunk_hashes: &[String],
+        mut on_chunk: F,
+    ) -> StorageResult<u64>
+    where
+        F: FnMut(String, Vec<u8>, u64) -> StorageResult<()>,
+    {
+        self.ensure_vault_manifest(false).await?;
+        let mut unique: Vec<(ContentHash, String)> = Vec::with_capacity(chunk_hashes.len());
+        let mut seen: HashSet<ContentHash> = HashSet::with_capacity(chunk_hashes.len());
+        for raw in chunk_hashes {
+            let parsed = ContentHash::parse(raw)?;
+            if seen.insert(parsed.clone()) {
+                let key = layout::chunk_key(&parsed);
+                unique.push((parsed, key));
+            }
+        }
+        if unique.is_empty() {
+            return Ok(0);
+        }
+
+        let keys: Vec<String> = unique.iter().map(|(_, k)| k.clone()).collect();
+        let mut raw_map = self
+            .store
+            .get_many(&keys, self.effective_download_concurrency())
+            .await?;
+
+        let mut known_to_add = Vec::with_capacity(unique.len());
+        let mut total_wire_bytes = 0u64;
+        for (expected, key) in unique {
+            let Some(payload) = raw_map.remove(&key).flatten() else {
+                return Err(StorageError::NotFound { key });
+            };
+            let remote_wire_bytes = payload.bytes.len() as u64;
+            let plain_wire = self.encryption.decode_cas_object(&payload.bytes).await?;
+            drop(payload);
+            let raw = decode_hchk1(&plain_wire)?;
+            let actual = hash_chunk(&raw);
+            if actual != expected {
+                return Err(StorageError::Core(CoreError::CasCorrupt {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                }));
+            }
+            known_to_add.push(key);
+            total_wire_bytes = total_wire_bytes.saturating_add(remote_wire_bytes);
+            on_chunk(expected.to_string(), plain_wire, remote_wire_bytes)?;
+        }
+
+        if !known_to_add.is_empty() {
+            let mut known = self.known_remote_keys.write().await;
+            known.extend(known_to_add);
+        }
+        Ok(total_wire_bytes)
     }
 
     /// Fetches a single `.hchk` chunk from a [`PackClass::Mirror`] `HPAK1` packfile using a
@@ -874,40 +1014,53 @@ impl ModeACatalog {
     }
 
     /// Batch-fetches chunks across multiple [`PackClass::Mirror`] `HPAK1` packfiles via
-    /// [`ObjectStore::get_many`] (used in [`crate::HydrationMode::Eager`] when multiple chunks per
-    /// packfile are requested so full Mirror packfiles are transferred in a single batch call).
-    pub async fn fetch_mirror_packfiles_chunks(
+    /// [`ObjectStore::get_many`], streaming each verified chunk to `on_chunk` and dropping each
+    /// packfile's raw bytes as soon as its chunks are extracted. Returns total wire bytes fetched.
+    pub async fn fetch_and_stream_mirror_packfiles_chunks<F>(
         &self,
         groups: &[(String, Vec<PackObjectLoc>)],
-    ) -> StorageResult<Vec<(String, Vec<u8>)>> {
+        mut on_chunk: F,
+    ) -> StorageResult<u64>
+    where
+        F: FnMut(String, Vec<u8>) -> StorageResult<()>,
+    {
         self.ensure_vault_manifest(false).await?;
-        let mut keys: Vec<String> = Vec::with_capacity(groups.len());
-        let mut seen: HashSet<&str> = HashSet::with_capacity(groups.len());
-        for (packfile_key, locs) in groups {
-            if !locs.is_empty() && seen.insert(packfile_key.as_str()) {
-                keys.push(packfile_key.clone());
-            }
-        }
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let raw_map = self
-            .store
-            .get_many(&keys, self.effective_download_concurrency())
-            .await?;
-
-        let mut out = Vec::new();
-        let mut verified_keys = Vec::new();
+        // Coalesce duplicate packfile keys while preserving deterministic order so removing a
+        // packfile buffer from `raw_map` drops its bytes immediately after all its chunks are read.
+        let mut grouped_order: Vec<String> = Vec::with_capacity(groups.len());
+        let mut grouped_locs: HashMap<String, Vec<PackObjectLoc>> =
+            HashMap::with_capacity(groups.len());
         for (packfile_key, locs) in groups {
             if locs.is_empty() {
                 continue;
             }
-            let Some(payload) = raw_map.get(packfile_key).and_then(|opt| opt.as_ref()) else {
-                return Err(StorageError::NotFound {
-                    key: packfile_key.clone(),
-                });
+            if !grouped_locs.contains_key(packfile_key) {
+                grouped_order.push(packfile_key.clone());
+            }
+            grouped_locs
+                .entry(packfile_key.clone())
+                .or_default()
+                .extend(locs.iter().cloned());
+        }
+        if grouped_order.is_empty() {
+            return Ok(0);
+        }
+
+        let mut raw_map = self
+            .store
+            .get_many(&grouped_order, self.effective_download_concurrency())
+            .await?;
+
+        let mut verified_keys = Vec::new();
+        let mut total_wire_bytes = 0u64;
+        for packfile_key in grouped_order {
+            let Some(locs) = grouped_locs.remove(&packfile_key) else {
+                continue;
             };
+            let Some(payload) = raw_map.remove(&packfile_key).flatten() else {
+                return Err(StorageError::NotFound { key: packfile_key });
+            };
+            total_wire_bytes = total_wire_bytes.saturating_add(payload.bytes.len() as u64);
             for loc in locs {
                 let expected = ContentHash::parse(&loc.object_hash)?;
                 let enc_slice =
@@ -922,14 +1075,31 @@ impl ModeACatalog {
                     }));
                 }
                 verified_keys.push(layout::chunk_key(&expected));
-                out.push((loc.object_hash.clone(), plain_wire));
+                on_chunk(loc.object_hash, plain_wire)?;
             }
+            // `payload` drops here before moving to the next mirror packfile.
         }
 
         if !verified_keys.is_empty() {
             let mut known = self.known_remote_keys.write().await;
             known.extend(verified_keys);
         }
+        Ok(total_wire_bytes)
+    }
+
+    /// Batch-fetches chunks across multiple [`PackClass::Mirror`] `HPAK1` packfiles via
+    /// [`ObjectStore::get_many`] (used in [`crate::HydrationMode::Eager`] when multiple chunks per
+    /// packfile are requested so full Mirror packfiles are transferred in a single batch call).
+    pub async fn fetch_mirror_packfiles_chunks(
+        &self,
+        groups: &[(String, Vec<PackObjectLoc>)],
+    ) -> StorageResult<Vec<(String, Vec<u8>)>> {
+        let mut out = Vec::new();
+        self.fetch_and_stream_mirror_packfiles_chunks(groups, |hash, wire| {
+            out.push((hash, wire));
+            Ok(())
+        })
+        .await?;
         Ok(out)
     }
 
@@ -941,6 +1111,16 @@ impl ModeACatalog {
         &self,
         known_epoch_cursor: Option<&str>,
     ) -> StorageResult<Option<(ParsedEpochKey, EpochDocument)>> {
+        Ok(self
+            .load_latest_valid_epoch_if_changed_with_size(known_epoch_cursor)
+            .await?
+            .map(|(meta, doc, _size)| (meta, doc)))
+    }
+
+    async fn load_latest_valid_epoch_if_changed_with_size(
+        &self,
+        known_epoch_cursor: Option<&str>,
+    ) -> StorageResult<Option<(ParsedEpochKey, EpochDocument, u64)>> {
         let epoch_metas = self.store.list_prefix(EPOCHS_PREFIX).await?;
         let mut parsed_epochs: Vec<ParsedEpochKey> = epoch_metas
             .iter()
@@ -963,6 +1143,7 @@ impl ModeACatalog {
             let Some(payload) = self.store.get(&key).await? else {
                 continue;
             };
+            let wire_bytes = payload.bytes.len() as u64;
             let decoded = match self.encryption.decode_document(&payload.bytes).await {
                 Ok(b) => b,
                 Err(err @ StorageError::Auth(_)) => return Err(err),
@@ -974,7 +1155,7 @@ impl ModeACatalog {
             if doc.format != HEPOCH_FORMAT_V1 {
                 continue;
             }
-            return Ok(Some((ep_meta, doc)));
+            return Ok(Some((ep_meta, doc, wire_bytes)));
         }
 
         Ok(None)
@@ -995,6 +1176,120 @@ impl ModeACatalog {
         Ok(seg)
     }
 
+    /// Concurrently discovers any newer `.hepoch` baseline (`v2/epochs/`) and all unapplied
+    /// per-writer `.hwal` files (`v2/writers/`) without issuing redundant `cursor.json` GETs.
+    pub async fn discover_pull_work(&self, cursor: &SyncCursorSet) -> StorageResult<PullDiscovery> {
+        self.ensure_vault_manifest(false).await?;
+
+        let (latest_epoch, writer_objects) = tokio::try_join!(
+            self.load_latest_valid_epoch_if_changed_with_size(cursor.epoch_cursor.as_deref()),
+            self.store.list_prefix(WRITERS_PREFIX),
+        )?;
+
+        let mut effective_watermarks = cursor.writer_cursors.clone();
+        let mut device_set: HashSet<String> = HashSet::new();
+
+        if let Some((_, ref epoch_doc, _)) = latest_epoch {
+            for (writer, wm) in &epoch_doc.writer_watermarks {
+                device_set.insert(writer.clone());
+                let entry = effective_watermarks
+                    .entry(writer.clone())
+                    .or_insert_with(|| wm.clone());
+                if wm > entry {
+                    *entry = wm.clone();
+                }
+            }
+            for ev in &epoch_doc.events {
+                let writer_id = epoch_doc
+                    .event_writers
+                    .get(&ev.event_id)
+                    .cloned()
+                    .unwrap_or_else(|| infer_writer_from_event(ev));
+                device_set.insert(writer_id);
+            }
+        }
+
+        // Partition discovered `.hwal` segments by writer directly from the `v2/writers/` listing.
+        // Checking each writer's highest listed filename against `effective_watermarks` skips idle
+        // writers in-memory with zero redundant `cursor.json` network GETs.
+        let mut writer_wals: BTreeMap<String, Vec<(ParsedWalKey, u64)>> = BTreeMap::new();
+        for meta in &writer_objects {
+            if let Some(parsed_wal) = layout::parse_wal_segment_key(&meta.key) {
+                writer_wals
+                    .entry(parsed_wal.writer_device_id.clone())
+                    .or_default()
+                    .push((parsed_wal, meta.size_bytes));
+            }
+        }
+
+        let mut pending_wals: Vec<PendingWalSpec> = Vec::new();
+        for (writer_id, mut wals) in writer_wals {
+            wals.sort_by(|a, b| a.0.filename.cmp(&b.0.filename));
+            let known_wm = effective_watermarks.get(&writer_id);
+
+            let max_listed = wals.last().map(|(w, _)| w.filename.as_str());
+            if max_listed.is_none_or(|m| known_wm.is_some_and(|wm| m <= wm.as_str())) {
+                continue;
+            }
+
+            device_set.insert(writer_id.clone());
+            for (wal, size_bytes) in wals {
+                if known_wm.is_some_and(|wm| wal.filename.as_str() <= wm.as_str()) {
+                    continue;
+                }
+                let key = layout::wal_segment_key(&writer_id, &wal.filename)?;
+                pending_wals.push(PendingWalSpec {
+                    writer_device_id: writer_id.clone(),
+                    filename: wal.filename,
+                    key,
+                    hlc_max: wal.hlc_max,
+                    size_bytes,
+                });
+            }
+        }
+
+        Ok(PullDiscovery {
+            latest_epoch,
+            pending_wals,
+            remote_devices: device_set.len(),
+        })
+    }
+
+    /// Batch-fetches and decodes the requested `.hwal` segments via [`ObjectStore::get_many`],
+    /// preserving exact input order and returning `(segments, total_wire_bytes)`.
+    pub async fn fetch_wal_segments(
+        &self,
+        specs: &[PendingWalSpec],
+    ) -> StorageResult<(Vec<PulledWalSegment>, u64)> {
+        self.ensure_vault_manifest(false).await?;
+        if specs.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let wal_keys: Vec<String> = specs.iter().map(|s| s.key.clone()).collect();
+        let mut raw_wals = self
+            .store
+            .get_many(&wal_keys, self.effective_download_concurrency())
+            .await?;
+
+        let mut out = Vec::with_capacity(specs.len());
+        let mut total_wire_bytes = 0u64;
+        for spec in specs {
+            let payload = raw_wals.remove(&spec.key).flatten();
+            let wire_bytes = payload.as_ref().map(|p| p.bytes.len() as u64).unwrap_or(0);
+            let segment = self.decode_wal_payload(&spec.key, payload).await?;
+            total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+            out.push(PulledWalSegment {
+                writer_device_id: spec.writer_device_id.clone(),
+                filename: spec.filename.clone(),
+                wire_bytes,
+                segment,
+            });
+        }
+
+        Ok((out, total_wire_bytes))
+    }
+
     /// Pulls delta events from `.hepoch` baseline (on cold start or whenever a newer valid epoch
     /// supersedes `cursor.epoch_cursor`) and per-writer `.hwal` segments, preserving each event's
     /// originating `writer_device_id`.
@@ -1002,23 +1297,14 @@ impl ModeACatalog {
         &self,
         cursor: &SyncCursorSet,
     ) -> StorageResult<DetailedPullBatch> {
-        self.ensure_vault_manifest(false).await?;
+        let discovery = self.discover_pull_work(cursor).await?;
 
         let mut updated_cursors = cursor.clone();
         let mut collected: Vec<PulledEventWithWriter> = Vec::new();
         let mut seen_event_ids: HashSet<Uuid> = HashSet::new();
         let mut loc_map: BTreeMap<(String, String), PackObjectLoc> = BTreeMap::new();
 
-        // 1 & 2. Concurrently check `v2/epochs/` metadata (fetching `.hepoch` only when the
-        //    highest valid epoch filename differs from `cursor.epoch_cursor`) AND list
-        //    `v2/writers/` so cloud pulls issue both prefix listings in parallel instead of
-        //    two sequential round-trips.
-        let (latest_epoch, writer_objects) = tokio::try_join!(
-            self.load_latest_valid_epoch_if_changed(cursor.epoch_cursor.as_deref()),
-            self.store.list_prefix(WRITERS_PREFIX),
-        )?;
-
-        if let Some((ep_meta, epoch_doc)) = latest_epoch {
+        if let Some((ep_meta, epoch_doc, _wire_bytes)) = discovery.latest_epoch {
             updated_cursors.epoch_cursor = Some(ep_meta.filename);
             for (writer, wm) in epoch_doc.writer_watermarks {
                 let entry = updated_cursors
@@ -1049,84 +1335,32 @@ impl ModeACatalog {
             }
         }
 
-        // Partition discovered `.hwal` segments by writer directly from the `v2/writers/` listing.
-        // Because `list_prefix(WRITERS_PREFIX)` already returns every writer's `.hwal` filenames,
-        // checking each writer's highest listed filename against `updated_cursors.writer_cursors`
-        // skips idle writers in-memory with zero redundant `cursor.json` network GETs.
-        let mut writer_wals: BTreeMap<String, Vec<ParsedWalKey>> = BTreeMap::new();
-        for meta in &writer_objects {
-            if let Some(parsed_wal) = layout::parse_wal_segment_key(&meta.key) {
-                writer_wals
-                    .entry(parsed_wal.writer_device_id.clone())
-                    .or_default()
-                    .push(parsed_wal);
-            }
-        }
-
-        // Select ONLY WAL segments strictly newer than each writer's watermark
-        let mut wals_to_fetch: Vec<(String, String, String)> = Vec::new(); // (writer_id, filename, full_key)
-        for (writer_id, mut wals) in writer_wals {
-            wals.sort_by(|a, b| a.filename.cmp(&b.filename));
-            let known_wm = updated_cursors.writer_cursors.get(&writer_id);
-
-            // Fast skip when no listed WAL exceeds the known watermark
-            let max_listed = wals.last().map(|w| w.filename.as_str());
-            if max_listed.is_none_or(|m| known_wm.is_some_and(|wm| m <= wm.as_str())) {
-                continue;
-            }
-
-            for wal in wals {
-                if known_wm.is_some_and(|wm| wal.filename.as_str() <= wm.as_str()) {
-                    continue;
-                }
-                let full_key = layout::wal_segment_key(&writer_id, &wal.filename)?;
-                wals_to_fetch.push((writer_id.clone(), wal.filename, full_key));
-            }
-        }
-
-        // Fetch all unapplied `.hwal` segments in batch via `ObjectStore::get_many`, then decode
-        // and verify them in exact monotonic `(writer_id, filename)` order.
-        let mut fetched_wals: Vec<(String, String, HwalSegment)> =
-            Vec::with_capacity(wals_to_fetch.len());
-        if !wals_to_fetch.is_empty() {
-            let wal_keys: Vec<String> = wals_to_fetch
-                .iter()
-                .map(|(_, _, key)| key.clone())
-                .collect();
-            let mut raw_wals = self
-                .store
-                .get_many(&wal_keys, self.effective_download_concurrency())
-                .await?;
-            for (writer_id, filename, key) in wals_to_fetch {
-                let payload = raw_wals.remove(&key).flatten();
-                let seg = self.decode_wal_payload(&key, payload).await?;
-                fetched_wals.push((writer_id, filename, seg));
-            }
-        }
+        let (mut fetched_wals, _) = self.fetch_wal_segments(&discovery.pending_wals).await?;
 
         // Deterministic HLC ordering so newer WAL `object_locations` win cleanly over older ones.
         fetched_wals.sort_by(|a, b| {
-            a.2.hlc_max
-                .cmp(&b.2.hlc_max)
-                .then_with(|| a.0.cmp(&b.0))
-                .then_with(|| a.1.cmp(&b.1))
+            a.segment
+                .hlc_max
+                .cmp(&b.segment.hlc_max)
+                .then_with(|| a.writer_device_id.cmp(&b.writer_device_id))
+                .then_with(|| a.filename.cmp(&b.filename))
         });
 
-        for (writer_id, filename, seg) in fetched_wals {
+        for wal in fetched_wals {
             let entry = updated_cursors
                 .writer_cursors
-                .entry(writer_id.clone())
-                .or_insert_with(|| filename.clone());
-            if filename > *entry {
-                *entry = filename;
+                .entry(wal.writer_device_id)
+                .or_insert_with(|| wal.filename.clone());
+            if wal.filename > *entry {
+                *entry = wal.filename;
             }
-            for mut loc in seg.object_locations {
+            for mut loc in wal.segment.object_locations {
                 let kind = normalize_loc_kind(&loc.object_kind).to_string();
                 loc.object_kind = kind.clone();
                 loc_map.insert((kind, loc.object_hash.clone()), loc);
             }
-            let seg_writer = seg.writer_device_id;
-            for ev in seg.events {
+            let seg_writer = wal.segment.writer_device_id;
+            for ev in wal.segment.events {
                 if seen_event_ids.insert(ev.event_id) {
                     collected.push(PulledEventWithWriter {
                         writer_device_id: seg_writer.clone(),
@@ -1361,49 +1595,12 @@ impl SyncCatalog for ModeACatalog {
     }
 
     async fn fetch_chunks(&self, chunk_hashes: &[String]) -> StorageResult<Vec<(String, Vec<u8>)>> {
-        self.ensure_vault_manifest(false).await?;
-        let mut unique: Vec<(ContentHash, String)> = Vec::with_capacity(chunk_hashes.len());
-        let mut seen: HashSet<ContentHash> = HashSet::with_capacity(chunk_hashes.len());
-        for raw in chunk_hashes {
-            let parsed = ContentHash::parse(raw)?;
-            if seen.insert(parsed.clone()) {
-                let key = layout::chunk_key(&parsed);
-                unique.push((parsed, key));
-            }
-        }
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let keys: Vec<String> = unique.iter().map(|(_, k)| k.clone()).collect();
-        let mut raw_map = self
-            .store
-            .get_many(&keys, self.effective_download_concurrency())
-            .await?;
-
-        let mut known_to_add = Vec::with_capacity(unique.len());
-        let mut out = Vec::with_capacity(unique.len());
-        for (expected, key) in unique {
-            let Some(payload) = raw_map.remove(&key).flatten() else {
-                return Err(StorageError::NotFound { key });
-            };
-            let plain_wire = self.encryption.decode_cas_object(&payload.bytes).await?;
-            let raw = decode_hchk1(&plain_wire)?;
-            let actual = hash_chunk(&raw);
-            if actual != expected {
-                return Err(StorageError::Core(CoreError::CasCorrupt {
-                    expected: expected.to_string(),
-                    actual: actual.to_string(),
-                }));
-            }
-            known_to_add.push(key);
-            out.push((expected.to_string(), plain_wire));
-        }
-
-        if !known_to_add.is_empty() {
-            let mut known = self.known_remote_keys.write().await;
-            known.extend(known_to_add);
-        }
+        let mut out = Vec::with_capacity(chunk_hashes.len());
+        self.fetch_and_stream_chunks(chunk_hashes, |hash, wire, _remote_bytes| {
+            out.push((hash, wire));
+            Ok(())
+        })
+        .await?;
         Ok(out)
     }
 
@@ -1766,7 +1963,7 @@ pub(crate) fn normalize_loc_kind(kind: &str) -> &str {
     }
 }
 
-fn infer_writer_from_event(ev: &HwalEvent) -> String {
+pub(crate) fn infer_writer_from_event(ev: &HwalEvent) -> String {
     match &ev.payload {
         HwalEventPayload::HeadAdvance { head_id, .. } => head_id
             .parts()

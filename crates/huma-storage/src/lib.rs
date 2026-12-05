@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 pub use mode_a::{
     BidirectionalSyncReport, EpochDocument, EpochSnapshot, HydrateHeadReport, HydrationMode,
-    ModeACatalog, ModeACatalogOptions, ModeASyncEngine, PullReport, PushOptions, PushProgress,
-    PushProgressCallback, PushReport, VaultEncryptionConfig, VaultManifest, WriterCursor,
+    ModeACatalog, ModeACatalogOptions, ModeASyncEngine, PullProgress, PullProgressCallback,
+    PullReport, PushOptions, PushProgress, PushProgressCallback, PushReport, VaultEncryptionConfig,
+    VaultManifest, WriterCursor,
 };
 pub use mode_b::{
     mode_b_org_key_scope, mode_b_org_vault_scope_key, normalize_server_url, replay_events_into_db,

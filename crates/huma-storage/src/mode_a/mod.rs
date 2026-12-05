@@ -7,14 +7,16 @@ pub mod engine;
 pub mod layout;
 
 pub use catalog::{
-    DetailedPullBatch, DetailedPushAck, ModeACatalog, ModeACatalogOptions, PulledEventWithWriter,
+    DetailedPullBatch, DetailedPushAck, ModeACatalog, ModeACatalogOptions, PendingWalSpec,
+    PullDiscovery, PulledEventWithWriter, PulledWalSegment,
 };
 pub use codec::VaultEncryptionConfig;
 pub use engine::{
-    BidirectionalSyncReport, HydrateHeadReport, HydrationMode, ModeASyncEngine, PullReport,
-    PushOptions, PushProgress, PushProgressCallback, PushReport, DEFAULT_MAX_EVENTS_PER_WAVE,
-    DEFAULT_MAX_WAVE_BYTES, DEFAULT_MAX_WAVE_OBJECTS, LEGACY_MAX_EVENTS_PER_WAVE,
-    LEGACY_MAX_WAVE_OBJECTS,
+    BidirectionalSyncReport, HydrateHeadReport, HydrationMode, ModeASyncEngine, PullProgress,
+    PullProgressCallback, PullReport, PushOptions, PushProgress, PushProgressCallback, PushReport,
+    DEFAULT_MAX_EVENTS_PER_WAVE, DEFAULT_MAX_WAVE_BYTES, DEFAULT_MAX_WAVE_OBJECTS,
+    DEFAULT_PULL_PACKFILE_WAVE_BYTES, DEFAULT_PULL_PACKFILE_WAVE_COUNT,
+    DEFAULT_PULL_WAL_BATCH_COUNT, LEGACY_MAX_EVENTS_PER_WAVE, LEGACY_MAX_WAVE_OBJECTS,
 };
 pub use layout::{
     chunk_key, epoch_filename, epoch_key, l1_packfile_key, pack_key, packfile_key, parse_chunk_key,
