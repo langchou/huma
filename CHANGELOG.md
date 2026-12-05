@@ -2,6 +2,26 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.3.2] - 2026-12-05
+
+<!-- lang:en -->
+### Menubar Popover & Native Tray One-Click Update Pill
+
+- **Liquid Glass Menubar Popover Update Pill**: Added a `.pop-update-pill` capsule button in the Menubar Popover footer (across both normal and onboarding views, in Light, Dark, and System-Dark appearances) displaying live update phases (`available`/manual, `downloading`/`reconnecting`/`verifying`/`unpacking` progress, `readyToRestart`, and `error`), synchronized in real time via `update:state-changed` and sharing `update-helpers.ts` presentation logic with `TitleBar`.
+- **One-Click GUI Update Modal Navigation**: Clicking the popover update pill (or the native tray menu update item) hides the popover when unpinned, brings the main GUI window to front, navigates to `Settings › Updates & About`, and automatically opens `UpdateModal` (`openUpdateModal: true`, also supporting `#settings?update=1` with deduplicated state synchronization).
+- **Unit & Headless Chrome E2E Coverage**: Added unit tests (`bar-update-pill.test.ts` and Rust `build_navigate_event` coverage) alongside headless Chrome E2E checks verifying Dark/Light popover layout, live phase transitions, IPC payload contracts, and main-window `UpdateModal` rendering.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 菜单栏 Popover 与原生托盘一键更新胶囊
+
+- **Liquid Glass 菜单栏 Popover 更新胶囊**：在菜单栏 Popover 底部新增 `.pop-update-pill` 胶囊按钮（覆盖常规与首次引导视图，适配浅色、深色与跟随系统深色外观），实时展示各更新阶段（`available`/手动更新、`downloading`/`reconnecting`/`verifying`/`unpacking` 进度、`readyToRestart` 及 `error`），通过 `update:state-changed` 实时同步并与 `TitleBar` 共享 `update-helpers.ts` 状态逻辑。
+- **一键直达主窗口更新弹窗**：点击 Popover 更新胶囊（或原生托盘菜单更新项）后，若未固定则自动隐藏 Popover，将主 GUI 窗口置前，导航至「设置 › 更新与关于」，并自动打开 `UpdateModal`（`openUpdateModal: true`，同时支持 `#settings?update=1` 与去重状态同步）。
+- **单元测试与无头 Chrome E2E 覆盖**：新增单元测试（`bar-update-pill.test.ts` 与 Rust `build_navigate_event` 覆盖）及无头 Chrome E2E 用例，验证深/浅色 Popover 布局、实时阶段切换、IPC 负载契约与主窗口 `UpdateModal` 渲染。
+<!-- /lang:zh-CN -->
+
 ## [v2.3.1] - 2026-12-05
 
 <!-- lang:en -->
