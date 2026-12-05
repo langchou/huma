@@ -47,6 +47,7 @@ pub use compact_local::{
     LocalCoalesceOptions, LocalCoalesceReport, MissingPackRepairReport, DEFAULT_KEEP_RECENT_HOURS,
     DEFAULT_MIN_ORPHAN_AGE_SECS,
 };
+pub use db::{AutoMirrorCandidate, AutoMirrorRecord};
 pub use disagg::{
     disaggregate_turn_content, extract_turn_blob_hashes, rehydrate_turn_content, DisaggBlobRef,
     DisaggResult, TURN_BLOB_THRESHOLD_BYTES, TURN_BLOB_TOKEN_PREFIX, TURN_BLOB_TOKEN_SUFFIX,
