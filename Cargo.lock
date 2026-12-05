@@ -1852,7 +1852,7 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "huma-adapters"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1876,7 +1876,7 @@ dependencies = [
 
 [[package]]
 name = "huma-core"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "huma-desktop"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1949,7 +1949,7 @@ dependencies = [
 
 [[package]]
 name = "huma-storage"
-version = "2.3.3"
+version = "2.3.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
