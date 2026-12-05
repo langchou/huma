@@ -81,6 +81,10 @@ jobs:
       - name: Build desktop frontend
         run: bun run build
 
+      - name: Run desktop E2E functional & performance suite (headless Chrome)
+        working-directory: .
+        run: bun run e2e:ui --skip-build
+
   verify-scripts:
     runs-on: ubuntu-latest
     steps:

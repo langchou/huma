@@ -8,7 +8,10 @@
     "build": "vite build",
     "preview": "vite preview --port 1420",
     "typecheck": "tsc --noEmit",
-    "test": "bun test src/lib/__tests__"
+    "test": "bun test src/lib/__tests__",
+    "e2e": "bun run ../../scripts/run-e2e.ts",
+    "e2e:ui": "bun run e2e/desktop-e2e.ts",
+    "e2e:rust": "bun run ../../scripts/run-e2e.ts --rust-only"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
