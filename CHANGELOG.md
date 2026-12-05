@@ -2,6 +2,34 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.2.0] - 2026-12-05
+
+<!-- lang:en -->
+### Per-Agent Auto-Mirroring & Native Session Synthesis
+
+- **Opt-In Per-Agent Auto-Mirror (`harnesses.<slug>.autoMirror`)**: Added per-agent Auto-Mirroring (off by default) that automatically writes pulled sessions natively into enabled agents' local storage directories after every sync and pull cycle, so cross-device and cross-agent conversations appear directly inside your preferred AI coding tools.
+- **Same-Family Native Binary Mirroring & 16-Agent Cross-Agent Synthesis**: Restores Antigravity and Antigravity CLI conversations via native same-family binary mirroring with on-demand artifact hydration and clear restart-to-load guidance (with zero stray `.md` handoff files), while synthesizing full native session files across 16 text-native agents (including Claude Code, Codex, Cursor, Pi, OpenCode, Kimi Code, and ZCode).
+
+### Echo-Loop Prevention, Overwrite Safety & Agents UI
+
+- **SQLite v4 `auto_mirror_records` & Echo/Overwrite Protection**: Introduced SQLite schema v4 (`auto_mirror_records`) to track mirrored heads, prevent `A -> B -> A` and `A -> B -> C` echo loops during subsequent scans, automatically create an explicit fork when you continue a mirrored session locally, and guard against clobbering locally edited files or racing transient agent file locks.
+- **Per-Agent Auto-Mirror Controls in `AgentsView`**: Added per-agent **Auto-Mirror** toggles, explicit capability scope descriptions (same-family vs. cross-agent), mirrored-session count badges, and an on-demand **Mirror Now** trigger with live progress and toast feedback.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 按 Agent 自动镜像与原生会话落盘
+
+- **按 Agent 按需开启的自动镜像（`harnesses.<slug>.autoMirror`）**：新增默认关闭的按 Agent 自动镜像能力，每次同步或拉取完成后，自动将拉取到的会话以目标工具原生格式写入已开启自动镜像的本地目录，让跨设备与跨工具会话直接出现在常用的 AI 编程助手中。
+- **同源原生二进制镜像与 16 款文本原生 Agent 跨工具合成**：针对 Antigravity / Antigravity CLI 提供同源原生二进制镜像，支持按需补全 Artifact 与重启加载提示（零残留 `.md` 交接文件）；同时面向 16 款文本原生 Agent（包括 Claude Code、Codex、Cursor、Pi、OpenCode、Kimi Code、ZCode 等）提供跨 Agent 原生会话格式合成落盘。
+
+### 回声环防护、本地覆写保护与 Agents 界面控制
+
+- **SQLite v4 `auto_mirror_records` 状态追踪与回声/覆写保护**：新增 SQLite v4 表 `auto_mirror_records` 精确记录镜像状态，彻底阻断后续扫描中的 `A -> B -> A` 与 `A -> B -> C` 回声循环；当你在本地继续编辑已镜像会话时自动分叉为显式 Fork，并对本地修改与临时文件锁提供安全防覆写保护。
+- **`AgentsView` 自动镜像控制体验**：在 **Agents** 视图中新增每个 Agent 的 **自动镜像** 独立开关、能力范围说明（同源原生落盘 vs. 跨 Agent 镜像）、已镜像会话数徽章，以及按需触发的 **立即镜像（Mirror Now）** 按钮与实时状态提示。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.9] - 2026-12-05
 
 <!-- lang:en -->
