@@ -307,3 +307,143 @@ export function resolveActiveHead(
   }
   return detail.heads[0] ?? null;
 }
+
+// =============================================================================
+// Cross-Device Session Origin Detection & Filtering
+// =============================================================================
+
+export type SessionDeviceFilter = "all" | "local" | "remote";
+
+export interface SessionDeviceOriginInfo {
+  /** Canonical origin device identifier (`originDeviceId ?? meta.sourceDevice`). */
+  originDeviceId: string | null;
+  /** True when the session itself originated on another device (`originDeviceId !== local`). */
+  isFromRemoteOrigin: boolean;
+  /** Distinct remote device IDs found in `originDeviceId` or session `heads`. */
+  remoteDeviceIds: string[];
+  /** True when either `originDeviceId` or any session head belongs to another device. */
+  isCrossDevice: boolean;
+  /** Primary remote device ID to show in row/detail badges. */
+  primaryRemoteDevice: string | null;
+}
+
+export function buildLocalDeviceSet(
+  localDeviceId?: string | null,
+  localDeviceName?: string | null,
+): ReadonlySet<string> {
+  const set = new Set<string>();
+  const idNorm = localDeviceId?.trim().toLowerCase();
+  if (idNorm) set.add(idNorm);
+  const nameNorm = localDeviceName?.trim().toLowerCase();
+  if (nameNorm) set.add(nameNorm);
+  return set;
+}
+
+/**
+ * Classifies whether a session originated on another device or contains heads
+ * synced from another device by comparing `originDeviceId`, `meta.sourceDevice`,
+ * and every head's `ownerDeviceId` / `deviceId` against the local device identity.
+ */
+export function resolveSessionDeviceOrigin(
+  session: {
+    originDeviceId?: string | null;
+    meta?: { sourceDevice?: string | null } | null;
+    heads?: ReadonlyArray<Pick<SessionHeadSummary, "ownerDeviceId"> & { deviceId?: string | null }> | null;
+  },
+  localDeviceIdOrSet?: string | ReadonlySet<string> | null,
+  localDeviceName?: string | null,
+): SessionDeviceOriginInfo {
+  const originRaw = (session.originDeviceId ?? session.meta?.sourceDevice ?? "").trim();
+  const originDeviceId = originRaw || null;
+
+  const localSet: ReadonlySet<string> =
+    localDeviceIdOrSet instanceof Set
+      ? localDeviceIdOrSet
+      : buildLocalDeviceSet(
+          typeof localDeviceIdOrSet === "string" ? localDeviceIdOrSet : null,
+          localDeviceName,
+        );
+
+  if (localSet.size === 0) {
+    return {
+      originDeviceId,
+      isFromRemoteOrigin: false,
+      remoteDeviceIds: [],
+      isCrossDevice: false,
+      primaryRemoteDevice: null,
+    };
+  }
+
+  const seenRemote = new Set<string>();
+  const remoteDeviceIds: string[] = [];
+
+  const recordIfRemote = (candidate: string | null | undefined): boolean => {
+    const trimmed = candidate?.trim() ?? "";
+    if (!trimmed) return false;
+    const norm = trimmed.toLowerCase();
+    if (localSet.has(norm)) return false;
+    if (!seenRemote.has(norm)) {
+      seenRemote.add(norm);
+      remoteDeviceIds.push(trimmed);
+    }
+    return true;
+  };
+
+  const isFromRemoteOrigin = recordIfRemote(originDeviceId);
+  if (Array.isArray(session.heads)) {
+    for (const head of session.heads) {
+      recordIfRemote(head.deviceId ?? head.ownerDeviceId);
+    }
+  }
+
+  const isCrossDevice = isFromRemoteOrigin || remoteDeviceIds.length > 0;
+  const primaryRemoteDevice = isFromRemoteOrigin
+    ? originDeviceId
+    : remoteDeviceIds[0] ?? null;
+
+  return {
+    originDeviceId,
+    isFromRemoteOrigin,
+    remoteDeviceIds,
+    isCrossDevice,
+    primaryRemoteDevice,
+  };
+}
+
+export function matchesSessionDeviceFilter(
+  origin: Pick<SessionDeviceOriginInfo, "isFromRemoteOrigin" | "isCrossDevice">,
+  filter: SessionDeviceFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "remote") return origin.isCrossDevice;
+  return !origin.isFromRemoteOrigin;
+}
+
+/**
+ * Formats a compact display label for a session's remote origin/peer device(s),
+ * e.g. `"Mac-Studio"` or `"Mac-Studio +1"`.
+ */
+export function formatRemoteDeviceLabel(
+  origin: Pick<SessionDeviceOriginInfo, "primaryRemoteDevice" | "remoteDeviceIds">,
+): string {
+  const primary = origin.primaryRemoteDevice?.trim();
+  if (!primary) return "";
+  const extraCount = Math.max(0, origin.remoteDeviceIds.length - 1);
+  return extraCount > 0 ? `${primary} +${extraCount}` : primary;
+}
+
+/**
+ * Counts distinct remote device IDs across a set of classified sessions.
+ */
+export function countDistinctRemoteDevices(
+  sessions: ReadonlyArray<Pick<SessionDeviceOriginInfo, "remoteDeviceIds">>,
+): number {
+  const unique = new Set<string>();
+  for (const s of sessions) {
+    for (const dev of s.remoteDeviceIds) {
+      const norm = dev.trim().toLowerCase();
+      if (norm) unique.add(norm);
+    }
+  }
+  return unique.size;
+}

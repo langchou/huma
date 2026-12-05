@@ -11,6 +11,7 @@ import {
   IconChevronRight,
   IconCloudDownload,
   IconFolder,
+  IconMonitor,
   IconSearch,
   IconShieldCheck,
   IconSync,
@@ -28,13 +29,18 @@ import {
 import { formatIpcError, humaApi } from "../lib/ipc.ts";
 import { computeScrollTopForIndex, computeVisibleWindow } from "../lib/list-window.ts";
 import {
+  buildLocalDeviceSet,
   buildSessionHeadTree,
   countSessionHeads,
   flattenSessionHeadTree,
   formatHeadLabel,
+  formatRemoteDeviceLabel,
   hasUnhydratedHeads,
+  matchesSessionDeviceFilter,
   normalizeSessionTimelineCommit,
   resolveActiveHead,
+  resolveSessionDeviceOrigin,
+  type SessionDeviceFilter,
 } from "../lib/session-helpers.ts";
 import type {
   CheckoutResult,
@@ -68,6 +74,11 @@ export interface UnifiedSessionRow {
   updatedAtMs: number;
   conversationId: string | null;
   isUntrackedLive: boolean;
+  originDeviceId: string | null;
+  isFromRemoteOrigin: boolean;
+  isCrossDevice: boolean;
+  remoteDeviceIds: string[];
+  primaryRemoteDevice: string | null;
 }
 
 interface SessionsViewProps {
@@ -75,9 +86,13 @@ interface SessionsViewProps {
   harnesses: DetectedHarnessInfo[];
   selectedAgent: HarnessType | "all";
   selectedSessionKey: string | null;
+  localDeviceId?: string | null;
+  localDeviceName?: string | null;
+  deviceFilter?: SessionDeviceFilter;
   locale: Locale;
   tr: TranslationBundle;
   onSelectAgent: (agent: HarnessType | "all") => void;
+  onSelectDeviceFilter?: (filter: SessionDeviceFilter) => void;
   onSelectSessionKey: (key: string | null) => void;
   onJumpToCommit: (shaOrShort: string) => void;
   onSnapshotSession: (row: UnifiedSessionRow) => Promise<void>;
@@ -208,6 +223,19 @@ const SessionListRow = React.memo(function SessionListRow({
         <span className="tabular" style={{ color: "var(--muted)" }}>
           · {row.turnsCount} {sessionsTr.turnsUnit}
         </span>
+        {row.isCrossDevice && row.primaryRemoteDevice && (
+          <span
+            className="pill pill-remote-device"
+            title={sessionsTr.remoteDevicesTooltip(row.remoteDeviceIds.join(", "))}
+          >
+            <IconMonitor size={10} />
+            <span className="truncate">
+              {row.isFromRemoteOrigin
+                ? sessionsTr.fromDeviceBadge(formatRemoteDeviceLabel(row))
+                : sessionsTr.crossDeviceBadge(formatRemoteDeviceLabel(row))}
+            </span>
+          </span>
+        )}
         {row.headCount > 1 && (
           <span className="pill pill-accent tabular">
             <IconBranch size={10} />
@@ -250,8 +278,13 @@ const SessionListRow = React.memo(function SessionListRow({
   );
 });
 
-export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSessionRow[] {
+export function buildUnifiedSessions(
+  data: ListSessionsResult | null,
+  localDeviceId?: string | null,
+  localDeviceName?: string | null,
+): UnifiedSessionRow[] {
   if (!data) return [];
+  const localDeviceSet = buildLocalDeviceSet(localDeviceId, localDeviceName);
   const liveBySlug = new Map<string, LiveSyncState>();
   const liveByConvId = new Map<string, LiveSyncState>();
 
@@ -275,6 +308,7 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
     const liveState =
       liveBySlug.get(key) ?? (convKey ? liveByConvId.get(convKey) : undefined) ?? "synced";
     const updatedAt = s.lastTurnAt || s.meta.updatedAt;
+    const origin = resolveSessionDeviceOrigin(s, localDeviceSet);
     return {
       key,
       sessionId: s.sessionId || s.meta.id,
@@ -294,6 +328,11 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       updatedAtMs: parseTimestampMs(updatedAt),
       conversationId: s.meta.sourceConversationId,
       isUntrackedLive: false,
+      originDeviceId: origin.originDeviceId,
+      isFromRemoteOrigin: origin.isFromRemoteOrigin,
+      isCrossDevice: origin.isCrossDevice,
+      remoteDeviceIds: origin.remoteDeviceIds,
+      primaryRemoteDevice: origin.primaryRemoteDevice,
     };
   });
 
@@ -318,6 +357,11 @@ export function buildUnifiedSessions(data: ListSessionsResult | null): UnifiedSe
       updatedAtMs: parseTimestampMs(updatedAt),
       conversationId: untracked.summary.conversationId,
       isUntrackedLive: true,
+      originDeviceId: localDeviceId ?? null,
+      isFromRemoteOrigin: false,
+      isCrossDevice: false,
+      remoteDeviceIds: [],
+      primaryRemoteDevice: null,
     });
   }
 
@@ -330,9 +374,13 @@ export function SessionsView({
   harnesses,
   selectedAgent,
   selectedSessionKey,
+  localDeviceId = null,
+  localDeviceName = null,
+  deviceFilter: controlledDeviceFilter,
   locale,
   tr,
   onSelectAgent,
+  onSelectDeviceFilter,
   onSelectSessionKey,
   onJumpToCommit,
   onSnapshotSession,
@@ -344,6 +392,18 @@ export function SessionsView({
   const [ftsResult, setFtsResult] = useState<SearchSessionsResult | null>(null);
   const [ftsSearching, setFtsSearching] = useState(false);
   const [stateFilter, setStateFilter] = useState<"all" | LiveSyncState>("all");
+  const [internalDeviceFilter, setInternalDeviceFilter] = useState<SessionDeviceFilter>("all");
+  const activeDeviceFilter = controlledDeviceFilter ?? internalDeviceFilter;
+  const setActiveDeviceFilter = useCallback(
+    (next: SessionDeviceFilter) => {
+      if (onSelectDeviceFilter) {
+        onSelectDeviceFilter(next);
+      } else {
+        setInternalDeviceFilter(next);
+      }
+    },
+    [onSelectDeviceFilter],
+  );
   const [detailTab, setDetailTab] = useState<DetailTab>("merges");
   const [restoreMode, setRestoreMode] = useState<RestoreMode>("native");
   const [crossTarget, setCrossTarget] = useState<HarnessType>("claude-code");
@@ -376,7 +436,18 @@ export function SessionsView({
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
 
-  const allRows = useMemo(() => buildUnifiedSessions(sessionsData), [sessionsData]);
+  const allRows = useMemo(
+    () => buildUnifiedSessions(sessionsData, localDeviceId, localDeviceName),
+    [sessionsData, localDeviceId, localDeviceName],
+  );
+
+  const remoteCount = useMemo(
+    () =>
+      allRows.filter(
+        (row) => (selectedAgent === "all" || row.harness === selectedAgent) && row.isCrossDevice,
+      ).length,
+    [allRows, selectedAgent],
+  );
 
   const countsByAgent = useMemo(() => {
     const map: Record<string, number> = {};
@@ -468,12 +539,15 @@ export function SessionsView({
     const q = search.trim().toLowerCase();
     return allRows.filter((row) => {
       if (selectedAgent !== "all" && row.harness !== selectedAgent) return false;
+      if (!matchesSessionDeviceFilter(row, activeDeviceFilter)) return false;
       if (stateFilter !== "all" && row.state !== stateFilter) return false;
       if (q) {
         const localMatch =
           row.title.toLowerCase().includes(q) ||
           row.projectName.toLowerCase().includes(q) ||
-          row.slug.toLowerCase().includes(q);
+          row.slug.toLowerCase().includes(q) ||
+          (row.originDeviceId?.toLowerCase().includes(q) ?? false) ||
+          row.remoteDeviceIds.some((dev) => dev.toLowerCase().includes(q));
         const ftsMatch =
           (row.sessionId && ftsSnippetByKey.has(`id:${row.sessionId}`)) ||
           ftsSnippetByKey.has(`key:${row.key}`);
@@ -483,7 +557,7 @@ export function SessionsView({
       }
       return true;
     });
-  }, [allRows, selectedAgent, stateFilter, search, ftsSnippetByKey]);
+  }, [allRows, selectedAgent, activeDeviceFilter, stateFilter, search, ftsSnippetByKey]);
 
   const currentRow = useMemo(() => {
     if (filtered.length === 0) return null;
@@ -529,8 +603,8 @@ export function SessionsView({
     };
   }, []);
 
-  // Reset scrollTop to top whenever search/agent/state filters change
-  const filterKey = `${search}\0${selectedAgent}\0${stateFilter}`;
+  // Reset scrollTop to top whenever search/agent/device/state filters change
+  const filterKey = `${search}\0${selectedAgent}\0${activeDeviceFilter}\0${stateFilter}`;
   useEffect(() => {
     if (prevFilterKeyRef.current === null) {
       prevFilterKeyRef.current = filterKey;
@@ -876,6 +950,39 @@ export function SessionsView({
         </div>
 
         <div className="sessions-toolbar-filters">
+          <div
+            className="segmented sessions-device-filter chrome"
+            role="group"
+            aria-label={tr.sessions.filterByDevice}
+          >
+            <button
+              type="button"
+              className={`seg-btn ${activeDeviceFilter === "all" ? "active" : ""}`}
+              aria-pressed={activeDeviceFilter === "all"}
+              onClick={() => setActiveDeviceFilter("all")}
+            >
+              {tr.sessions.deviceAll}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${activeDeviceFilter === "local" ? "active" : ""}`}
+              aria-pressed={activeDeviceFilter === "local"}
+              onClick={() => setActiveDeviceFilter("local")}
+            >
+              {tr.sessions.deviceLocal}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn tabular ${activeDeviceFilter === "remote" ? "active" : ""}`}
+              aria-pressed={activeDeviceFilter === "remote"}
+              onClick={() => setActiveDeviceFilter("remote")}
+            >
+              {remoteCount > 0
+                ? tr.sessions.deviceRemoteCount(remoteCount)
+                : tr.sessions.deviceRemote}
+            </button>
+          </div>
+
           <AgentSelect
             value={selectedAgent}
             agents={visibleHarnesses}
@@ -1008,6 +1115,21 @@ export function SessionsView({
                       {formatSessionProjectLabel(currentRow.projectName)} / {currentRow.slug}
                     </span>
                     {renderStatePill(currentRow.state)}
+                    {currentRow.isCrossDevice && currentRow.primaryRemoteDevice && (
+                      <span
+                        className="pill pill-remote-device"
+                        title={tr.sessions.remoteDevicesTooltip(
+                          currentRow.remoteDeviceIds.join(", "),
+                        )}
+                      >
+                        <IconMonitor size={10} />
+                        <span className="truncate">
+                          {currentRow.isFromRemoteOrigin
+                            ? tr.sessions.fromDeviceBadge(formatRemoteDeviceLabel(currentRow))
+                            : tr.sessions.crossDeviceBadge(formatRemoteDeviceLabel(currentRow))}
+                        </span>
+                      </span>
+                    )}
                     {headTreeNodes.length > 1 && (
                       <span className="pill pill-accent tabular">
                         <IconBranch size={10} />

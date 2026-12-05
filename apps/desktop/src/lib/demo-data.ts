@@ -146,6 +146,7 @@ export interface DemoStore {
   tools: ToolAvailability;
   updateState: DesktopUpdateState;
   skillInstalled: boolean;
+  demoRemotePullApplied: boolean;
 }
 
 export function createDemoStore(): DemoStore {
@@ -169,6 +170,19 @@ export function createDemoStore(): DemoStore {
     typeof window !== "undefined" &&
     typeof window.location?.search === "string" &&
     new URLSearchParams(window.location.search).get("migrate") === "1";
+  const forceDemoPull =
+    typeof window !== "undefined" &&
+    typeof window.location?.search === "string" &&
+    new URLSearchParams(window.location.search).get("demoPull") === "1";
+  const forceDemoUpload =
+    !forceDemoPull &&
+    typeof window !== "undefined" &&
+    typeof window.location?.search === "string" &&
+    new URLSearchParams(window.location.search).get("demoUpload") === "1";
+  const forceDemoLocal =
+    typeof window !== "undefined" &&
+    typeof window.location?.search === "string" &&
+    new URLSearchParams(window.location.search).get("demoLocal") === "1";
 
   const harnesses: DetectedHarnessInfo[] = [
     { harness: "antigravity", displayName: "Antigravity", detected: true, enabled: true, dataDir: "~/.gemini/antigravity" },
@@ -629,6 +643,7 @@ export function createDemoStore(): DemoStore {
         mergeCount: 2,
         lastTurnAt: minsAgo(2),
         sessionId: agySessionId,
+        originDeviceId: "macbook-pro",
         headCount: agyHeads.length,
         heads: agyHeads,
         dlpRedactionsCount: 2,
@@ -656,6 +671,7 @@ export function createDemoStore(): DemoStore {
         mergeCount: 1,
         lastTurnAt: minsAgo(38),
         sessionId: claudeSessionId,
+        originDeviceId: "macbook-pro",
         headCount: claudeHeads.length,
         heads: claudeHeads,
         dlpRedactionsCount: 1,
@@ -682,6 +698,7 @@ export function createDemoStore(): DemoStore {
         artifactCount: 1,
         mergeCount: 1,
         lastTurnAt: hoursAgo(3),
+        originDeviceId: "Mac-Studio",
       },
       {
         projectFingerprint: "pi-88c1e0",
@@ -693,7 +710,7 @@ export function createDemoStore(): DemoStore {
           title: "Pi / Pi Desktop 双向会话适配器与原生还原测试",
           sourceHarness: "pi",
           sourceConversationId: "pi-conv-03",
-          sourceDevice: "MacBook-Pro",
+          sourceDevice: "Work-MBP",
           codeCommitSha: "87af7c5",
           codeBranch: "main",
           tags: ["pi"],
@@ -704,6 +721,7 @@ export function createDemoStore(): DemoStore {
         artifactCount: 1,
         mergeCount: 0,
         lastTurnAt: hoursAgo(26),
+        originDeviceId: "Work-MBP",
       },
       {
         projectFingerprint: "huma-4f91a2",
@@ -726,6 +744,7 @@ export function createDemoStore(): DemoStore {
         artifactCount: 0,
         mergeCount: 0,
         lastTurnAt: hoursAgo(20),
+        originDeviceId: "macbook-pro",
       },
     ],
     liveSessions: [
@@ -1574,13 +1593,51 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
           diverged: false,
         },
         lastError: null,
-        phase: "idle",
+        phase: forceDemoPull ? "pulling" : forceDemoUpload ? "uploading" : "idle",
         paused: false,
         idleSeconds: 45,
-        pendingUpload: false,
-        pendingUploadCommits: 0,
+        pendingUpload: forceDemoUpload,
+        pendingUploadCommits: forceDemoUpload ? 14 : 0,
+        pendingUploadSessions: forceDemoUpload ? 2 : 0,
         lastActivityAt: minsAgo(3),
         lastUploadAt: minsAgo(2),
+        lastPullAt: minsAgo(2),
+        lastPullSessions: 2,
+        lastPullTurns: 48,
+        remoteSessionsCount: 2,
+        remoteDevicesCount: 2,
+        uploadProgress: forceDemoUpload
+          ? {
+              remoteName: "origin",
+              stage: "uploading",
+              completedObjects: 112,
+              totalObjects: 160,
+              completedBytes: 44_900_000,
+              totalBytes: 66_500_000,
+              completedEvents: 38,
+              totalEvents: 52,
+              waveIndex: 5,
+              totalWaves: 6,
+              detail: null,
+            }
+          : null,
+        pullProgress: forceDemoPull
+          ? {
+              remoteName: "origin",
+              stage: "downloading-packs",
+              completedWaves: 3,
+              totalWaves: 10,
+              completedObjects: 48,
+              totalObjects: 120,
+              downloadedBytes: 128_000_000,
+              totalBytes: 384_000_000,
+              pulledEvents: 86,
+              pulledSessions: 42,
+              pulledTurns: 618,
+              remoteDevices: 2,
+            }
+          : null,
+        activeRemote: forceDemoPull || forceDemoUpload ? "origin" : null,
         trackedSessionsCount: 5,
         lastSyncNowNonce: null,
       },
@@ -1712,7 +1769,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
     },
     commits,
     commitDetails,
-    remotes,
+    remotes: forceDemoLocal ? [] : remotes,
     remoteQuotas: {
       origin: {
         remoteName: "origin",
@@ -1808,5 +1865,6 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       recentReleases: DEMO_RECENT_RELEASES,
     },
     skillInstalled: true,
+    demoRemotePullApplied: false,
   };
 }

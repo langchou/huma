@@ -10,6 +10,7 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconChevronUp,
+  IconCloudDownload,
   IconCloudflare,
   IconEnterpriseServer,
   IconGoogleDrive,
@@ -41,15 +42,21 @@ import {
 import { humaApi, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
 import {
   computeHonestSyncCoverage,
+  computePullProgressPercent,
   fetchRemoteQuotaCached,
+  formatOverviewPullStripText,
+  formatPopoverPullSummary,
   formatQuotaBytes,
   getQuotaMeterSummary,
   invalidateCachedRemoteQuota,
+  isDaemonPulling,
+  isDaemonUploading,
   isQuotaSupportedRemote,
   resolveOverviewQuotaDisplay,
   resolvePopoverHeroMetric,
   type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
+import { countDistinctRemoteDevices } from "../lib/session-helpers.ts";
 import type {
   ActivityHeatmapReport,
   AppBootstrap,
@@ -88,18 +95,21 @@ interface OverviewViewProps {
   busy: {
     initializing: boolean;
     syncing: boolean;
+    pulling?: boolean;
     snapshotting: boolean;
     daemonOp: boolean;
   };
   onInitHuma: () => void;
   onSnapshotNow: () => void;
   onSyncNow: () => void;
+  onPullNow?: () => void;
   onTogglePauseDaemon: () => void;
   onToggleRunDaemon: () => void;
   onNavigateRemotes: () => void;
   onNavigateHistory: () => void;
   onNavigateAgents: () => void;
   onOpenAgentSessions: (harness: HarnessType) => void;
+  onOpenRemoteSessions?: (harness?: HarnessType | "all") => void;
   onJumpToCommit: (sha: string) => void;
 }
 
@@ -146,12 +156,14 @@ export function OverviewView({
   onInitHuma,
   onSnapshotNow,
   onSyncNow,
+  onPullNow,
   onTogglePauseDaemon,
   onToggleRunDaemon,
   onNavigateRemotes,
   onNavigateHistory,
   onNavigateAgents,
   onOpenAgentSessions,
+  onOpenRemoteSessions,
   onJumpToCommit,
 }: OverviewViewProps) {
   const [selectedHarness, setSelectedHarness] = useState<HarnessType | "all">("all");
@@ -172,18 +184,19 @@ export function OverviewView({
     ? stripAnsi(daemon.state.lastError).trim()
     : "";
   const isError = Boolean(daemon?.state?.phase === "error" || cleanDaemonError);
+  const pullProgress = daemon?.state?.pullProgress ?? null;
   const uploadProgress = daemon?.state?.uploadProgress ?? null;
-  const isUploading =
-    busy.syncing ||
-    daemon?.state?.phase === "uploading" ||
-    daemon?.state?.phase === "snapshotting" ||
-    Boolean(uploadProgress && uploadProgress.totalObjects > 0);
+  const isPulling = Boolean(busy.pulling) || isDaemonPulling(daemon?.state);
+  const isUploading = !isPulling && (busy.syncing || isDaemonUploading(daemon?.state));
   const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
   const pendingCommits = daemon?.state?.pendingUploadCommits ?? 0;
   const pendingUploadSessions = daemon?.state?.pendingUploadSessions ?? 0;
   const lastUploadText = daemon?.state?.lastUploadAt
     ? formatRelativeTime(daemon.state.lastUploadAt, locale)
     : tr.daemon.never;
+  const lastPullText = daemon?.state?.lastPullAt
+    ? formatRelativeTime(daemon.state.lastPullAt, locale)
+    : tr.daemon.neverPulled;
 
   const defaultRemote =
     remotes.find((r) => r.isDefault) ??
@@ -229,7 +242,13 @@ export function OverviewView({
   // Revalidate active harness heatmap on mount and whenever underlying data refreshes
   useEffect(() => {
     void fetchHeatmap(selectedHarnessRef.current);
-  }, [fetchHeatmap, refreshToken, daemon?.state?.lastUploadAt, commits.length]);
+  }, [
+    fetchHeatmap,
+    refreshToken,
+    daemon?.state?.lastUploadAt,
+    daemon?.state?.lastPullAt,
+    commits.length,
+  ]);
 
   const handleSelectHarness = useCallback(
     (next: HarnessType | "all") => {
@@ -381,6 +400,25 @@ export function OverviewView({
     sessionCountsByHarness,
   ]);
 
+  const scopedRemoteSessionsCount = useMemo(
+    () => scopedSessions.filter((s) => s.isCrossDevice).length,
+    [scopedSessions],
+  );
+  const remoteSessionsCount =
+    selectedHarness === "all"
+      ? Math.max(daemon?.state?.remoteSessionsCount ?? 0, scopedRemoteSessionsCount)
+      : scopedRemoteSessionsCount;
+  const remoteDevicesCount = useMemo(
+    () =>
+      Math.max(
+        selectedHarness === "all" ? (daemon?.state?.remoteDevicesCount ?? 0) : 0,
+        countDistinctRemoteDevices(scopedSessions),
+      ),
+    [selectedHarness, daemon?.state?.remoteDevicesCount, scopedSessions],
+  );
+  const pullPct = computePullProgressPercent(pullProgress);
+  const pullStripText = formatOverviewPullStripText(pullProgress, tr);
+
   const syncCoverage = useMemo(
     () =>
       computeHonestSyncCoverage({
@@ -419,9 +457,12 @@ export function OverviewView({
           scopedTotal,
           isAllScope: selectedHarness === "all",
           isUploading,
+          isPulling,
           isError,
           uploadProgress,
+          pullProgress,
           pendingUploadSessions,
+          remoteSessionsCount,
           quotaSummary: activeQuotaSummary,
           quotaSubtitle: quotaDisplay.subtitle,
         },
@@ -432,9 +473,12 @@ export function OverviewView({
       scopedTotal,
       selectedHarness,
       isUploading,
+      isPulling,
       isError,
       uploadProgress,
+      pullProgress,
       pendingUploadSessions,
+      remoteSessionsCount,
       activeQuotaSummary,
       quotaDisplay.subtitle,
       tr,
@@ -457,9 +501,11 @@ export function OverviewView({
     ? "muted"
     : isError
       ? "error"
-      : isPaused || syncCoverage.hasCloudPending || isUploading
-        ? "amber"
-        : "green";
+      : isPulling
+        ? "pull"
+        : isPaused || syncCoverage.hasCloudPending || isUploading
+          ? "amber"
+          : "green";
   const syncLiveLabel = !isRunning
     ? tr.popover.offBadge
     : isError
@@ -469,17 +515,29 @@ export function OverviewView({
         : tr.popover.liveBadge;
   const syncHeadline = !isRunning
     ? tr.popover.stateStopped
-    : isUploading
-      ? tr.popover.stateSyncing
-      : isPaused
-        ? tr.popover.statePaused
-        : tr.popover.stateAuto;
+    : isPulling
+      ? tr.popover.statePulling
+      : isUploading
+        ? tr.popover.stateSyncing
+        : isPaused
+          ? tr.popover.statePaused
+          : tr.popover.stateAuto;
 
   const daemonSubLine = cleanDaemonError
     ? cleanDaemonError
-    : isUploading && uploadProgress && uploadProgress.totalObjects > 0
-      ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
-      : `${lastUploadText} · ${idleSeconds}s`;
+    : isPulling
+      ? formatPopoverPullSummary(pullProgress, tr)
+      : isUploading && uploadProgress && uploadProgress.totalObjects > 0
+        ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
+        : daemon?.state?.lastPullAt
+          ? tr.overview.pullAndUploadMeta(lastPullText, lastUploadText)
+          : `${lastUploadText} · ${idleSeconds}s`;
+
+  const daemonSubTooltip = cleanDaemonError
+    ? cleanDaemonError
+    : isPulling
+      ? pullStripText
+      : `${tr.daemon.lastPull}: ${lastPullText} · ${tr.daemon.lastUpload}: ${lastUploadText} · ${tr.daemon.idleHint(idleSeconds)}`;
 
   const { visibleAgents, collapsedAgents } = useMemo(
     () => splitOverviewAgents(connectedAgents, sessionCountsByHarness, 6),
@@ -665,6 +723,70 @@ export function OverviewView({
               </div>
             </div>
 
+            {isPulling ? (
+              <div className="ov-pull-strip" role="status" aria-live="polite">
+                <div className="ov-pull-strip-head">
+                  <span className="ov-pull-strip-copy truncate" title={pullStripText}>
+                    <IconCloudDownload size={13} className="ov-pull-strip-icon" />
+                    <span className="tabular truncate">{pullStripText}</span>
+                  </span>
+                  {pullPct !== null && (
+                    <span className="ov-pull-strip-pct mono tabular">{pullPct}%</span>
+                  )}
+                </div>
+                <div className="ov-pull-progress-track" aria-hidden="true">
+                  <span
+                    className={`ov-pull-progress-fill ${pullPct === null ? "indeterminate" : ""}`}
+                    style={pullPct !== null ? { width: `${pullPct}%` } : undefined}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="ov-bidi-row">
+                {remoteSessionsCount > 0 ? (
+                  <button
+                    type="button"
+                    className="ov-remote-sessions-link chrome"
+                    title={
+                      remoteDevicesCount > 0
+                        ? tr.overview.remoteSessionsDevicesTip(
+                            remoteSessionsCount,
+                            remoteDevicesCount,
+                          )
+                        : tr.overview.remoteSessionsLink(remoteSessionsCount)
+                    }
+                    onClick={() => onOpenRemoteSessions?.(selectedHarness)}
+                  >
+                    <IconCloudDownload size={12} />
+                    <span className="tabular truncate">
+                      {tr.overview.remoteSessionsLink(remoteSessionsCount)}
+                    </span>
+                    <IconArrowUpRight size={11} />
+                  </button>
+                ) : defaultRemote ? (
+                  <span className="ov-bidi-empty truncate">
+                    <IconCloudDownload size={12} />
+                    <span className="truncate">{tr.overview.noRemoteSessionsYet}</span>
+                  </span>
+                ) : (
+                  <span />
+                )}
+
+                <span
+                  className="ov-bidi-timestamps tabular truncate"
+                  title={`${tr.daemon.lastPull}: ${lastPullText} · ${tr.daemon.lastUpload}: ${lastUploadText}`}
+                >
+                  <span>
+                    {tr.daemon.lastPull} {lastPullText}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {tr.daemon.lastUpload} {lastUploadText}
+                  </span>
+                </span>
+              </div>
+            )}
+
             <div className="ov-hero-footer">
               <div className="ov-kpi-strip tabular">
                 <div className="ov-kpi-cell">
@@ -692,11 +814,30 @@ export function OverviewView({
                   type="button"
                   className="btn btn-sm btn-primary chrome"
                   onClick={onSyncNow}
-                  disabled={busy.syncing}
+                  disabled={busy.syncing || Boolean(busy.pulling)}
                 >
-                  <IconSync size={12} className={busy.syncing ? "spin" : undefined} />
+                  <IconSync size={12} className={busy.syncing || isUploading ? "spin" : undefined} />
                   <span>{busy.syncing ? tr.top.syncing : tr.top.syncNow}</span>
                 </button>
+                {onPullNow && defaultRemote && (
+                  <button
+                    type="button"
+                    className="btn btn-sm chrome"
+                    onClick={onPullNow}
+                    disabled={Boolean(busy.pulling) || busy.syncing || isPulling}
+                  >
+                    {busy.pulling || isPulling ? (
+                      <IconSync size={12} className="spin" />
+                    ) : (
+                      <IconCloudDownload size={12} />
+                    )}
+                    <span>
+                      {busy.pulling || isPulling
+                        ? tr.daemon.pullingCloudBtn
+                        : tr.daemon.pullCloudBtn}
+                    </span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-sm chrome"
@@ -776,8 +917,12 @@ export function OverviewView({
                 <span className="bento-live-pill">
                   <span
                     className={`status-dot ${
-                      syncDotTone === "error" ? "amber" : syncDotTone
-                    } ${isUploading ? "pulse" : ""}`}
+                      syncDotTone === "error"
+                        ? "amber"
+                        : syncDotTone === "pull"
+                          ? "pull"
+                          : syncDotTone
+                    } ${isPulling || isUploading ? "pulse" : ""}`}
                     style={syncDotTone === "error" ? { background: "var(--red)" } : undefined}
                   />
                   <span>{syncLiveLabel}</span>
@@ -787,7 +932,7 @@ export function OverviewView({
               <div className="bento-kpi-foot">
                 <div
                   className="bento-kpi-sub tabular truncate"
-                  title={cleanDaemonError || daemonSubLine}
+                  title={daemonSubTooltip}
                   style={cleanDaemonError ? { color: "var(--red)" } : undefined}
                 >
                   {daemonSubLine}

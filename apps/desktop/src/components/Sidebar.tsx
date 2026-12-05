@@ -1,6 +1,6 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
 import { stripAnsi } from "../lib/ipc.ts";
-import { formatQuotaBytes } from "../lib/quota-helpers.ts";
+import { computePullProgressPercent, formatQuotaBytes } from "../lib/quota-helpers.ts";
 import type { DaemonStatusReport, NavView } from "../lib/types.ts";
 import {
   HumaBirdMark,
@@ -88,6 +88,38 @@ export function getDaemonIndicator(
       text: tr.daemon.paused,
       tooltip: tr.daemon.paused,
       progressPercent: null,
+    };
+  }
+  if (st?.phase === "pulling" || st?.pullProgress) {
+    const prog = st.pullProgress ?? null;
+    const text =
+      prog && prog.totalWaves > 0
+        ? tr.daemon.pullingWaves(
+            Math.min(prog.totalWaves, Math.max(1, prog.completedWaves || 1)),
+            prog.totalWaves,
+          )
+        : prog && prog.totalObjects > 0
+          ? tr.daemon.pullingObjects(
+              Math.max(0, Math.min(prog.completedObjects, prog.totalObjects)),
+              prog.totalObjects,
+            )
+          : tr.daemon.pulling;
+    const tooltip = prog
+      ? tr.daemon.pullProgressTooltip(
+          formatQuotaBytes(prog.downloadedBytes),
+          formatQuotaBytes(prog.totalBytes),
+          prog.completedWaves,
+          prog.totalWaves,
+          prog.pulledSessions,
+        )
+      : tr.daemon.pulling;
+    return {
+      tone: "accent",
+      icon: "sync",
+      spinning: true,
+      text,
+      tooltip,
+      progressPercent: computePullProgressPercent(prog),
     };
   }
   if (st?.phase === "uploading") {

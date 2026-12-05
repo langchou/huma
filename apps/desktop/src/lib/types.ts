@@ -374,6 +374,7 @@ export type DaemonPhase =
   | "idle"
   | "watching"
   | "snapshotting"
+  | "pulling"
   | "uploading"
   | "paused"
   | "error";
@@ -397,6 +398,36 @@ export interface DaemonSyncSummary {
   diverged: boolean;
   deviceBranchCreated?: string;
   error?: string | null;
+}
+
+export type PullProgressStage =
+  | "listing"
+  | "downloading-wal"
+  | "downloading-packs"
+  | "applying"
+  | (string & {});
+
+export interface PullProgressReport {
+  remoteName: string;
+  stage: PullProgressStage;
+  completedWaves: number;
+  totalWaves: number;
+  completedObjects: number;
+  totalObjects: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  pulledEvents: number;
+  pulledSessions: number;
+  pulledTurns: number;
+  remoteDevices: number;
+}
+
+export interface SyncPulledEvent {
+  remoteName: string;
+  pulledSessions: number;
+  pulledTurns: number;
+  completedWaves: number;
+  totalWaves: number;
 }
 
 export interface UploadProgressReport {
@@ -439,6 +470,12 @@ export interface DaemonState {
   lastSyncNowNonce: string | null;
   sseActive?: boolean;
   uploadProgress?: UploadProgressReport | null;
+  pullProgress?: PullProgressReport | null;
+  lastPullAt?: string | null;
+  lastPullSessions?: number;
+  lastPullTurns?: number;
+  remoteSessionsCount?: number;
+  remoteDevicesCount?: number;
   activeRemote?: string | null;
 }
 
@@ -566,6 +603,7 @@ export interface SessionSummary {
   mergeCount: number;
   lastTurnAt: string | null;
   sessionId?: string;
+  originDeviceId?: string | null;
   headCount?: number;
   heads?: SessionHeadSummary[];
   dlpRedactionsCount?: number;
@@ -1009,6 +1047,13 @@ export interface StorageSyncResult {
   diverged?: boolean;
   deviceBranchCreated?: string;
   message?: string;
+  eventsPulled?: number;
+  eventsPushed?: number;
+  pulledSessions?: number;
+  pulledTurns?: number;
+  turnsIndexed?: number;
+  snapshotsIndexed?: number;
+  pushedSessions?: number;
 }
 
 export interface BidirectionalSyncResult {
@@ -1020,6 +1065,13 @@ export interface BidirectionalSyncResult {
   alreadyInProgress?: boolean;
   message?: string;
   localSnapshot?: unknown;
+  eventsPulled?: number;
+  eventsPushed?: number;
+  pulledSessions?: number;
+  pulledTurns?: number;
+  turnsIndexed?: number;
+  snapshotsIndexed?: number;
+  pushedSessions?: number;
 }
 
 export type GitSyncResult = BidirectionalSyncResult;

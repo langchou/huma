@@ -77,6 +77,7 @@ import type {
   SnapshotResult,
   StatusReport,
   StorageSyncResult,
+  SyncPulledEvent,
   SynthesizeHeadsResult,
   ThemePreference,
   ToolAvailability,
@@ -173,7 +174,8 @@ type EventName =
   | "huma:navigate"
   | "popover:shown"
   | "harnesses:changed"
-  | "quota:invalidated";
+  | "quota:invalidated"
+  | "sync:pulled";
 
 export interface QuotaInvalidatedEvent {
   remoteName?: string | null;
@@ -189,6 +191,7 @@ type EventPayloadMap = {
   "popover:shown": unknown;
   "harnesses:changed": unknown;
   "quota:invalidated": QuotaInvalidatedEvent | null | undefined;
+  "sync:pulled": SyncPulledEvent;
 };
 
 let demoStoreInstance: DemoStore | null = null;
@@ -520,9 +523,40 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         s.daemon.running = true;
         s.daemon.state.status = "running";
         s.daemon.state.paused = false;
-        s.daemon.state.phase = "uploading";
+        s.daemon.state.phase = "pulling";
         s.daemon.state.lastError = null;
         s.daemon.state.activeRemote = targetRemote;
+        s.daemon.state.uploadProgress = null;
+        s.daemon.state.pullProgress = {
+          remoteName: targetRemote,
+          stage: "downloading-packs",
+          completedWaves: 1,
+          totalWaves: 2,
+          completedObjects: 16,
+          totalObjects: 32,
+          downloadedBytes: 8_400_000,
+          totalBytes: 16_800_000,
+          pulledEvents: 6,
+          pulledSessions: 1,
+          pulledTurns: 12,
+          remoteDevices: s.daemon.state.remoteDevicesCount ?? 2,
+        };
+      }
+      emitDemoEvent("daemon:state-changed", s.daemon);
+      emitDemoEvent("sync:pulled", {
+        remoteName: targetRemote,
+        pulledSessions: 1,
+        pulledTurns: 12,
+        completedWaves: 1,
+        totalWaves: 2,
+      });
+      await new Promise((r) => setTimeout(r, 120));
+      if (s.daemon.state) {
+        s.daemon.state.pullProgress = null;
+        s.daemon.state.lastPullAt = new Date().toISOString();
+        s.daemon.state.lastPullSessions = 1;
+        s.daemon.state.lastPullTurns = 12;
+        s.daemon.state.phase = "uploading";
         s.daemon.state.uploadProgress = {
           remoteName: targetRemote,
           stage: "uploading",
@@ -538,7 +572,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         };
       }
       emitDemoEvent("daemon:state-changed", s.daemon);
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 150));
       if (s.daemon.state) {
         s.daemon.state.uploadProgress = {
           remoteName: targetRemote,
@@ -555,7 +589,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         };
       }
       emitDemoEvent("daemon:state-changed", s.daemon);
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 150));
       const nowIso = new Date().toISOString();
       if (s.daemon.state) {
         s.daemon.state.phase = "idle";
@@ -563,15 +597,17 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         s.daemon.state.pendingUploadCommits = 0;
         s.daemon.state.pendingUploadSessions = 0;
         s.daemon.state.lastUploadAt = nowIso;
+        s.daemon.state.lastPullAt = nowIso;
         s.daemon.state.totalSyncs += 1;
         s.daemon.state.uploadProgress = null;
+        s.daemon.state.pullProgress = null;
         s.daemon.state.activeRemote = null;
       }
       for (const live of s.sessionsData.liveSessions) {
         if (live.syncState === "modified") live.syncState = "synced";
       }
       s.daemonLogs.push(
-        `${nowIso.slice(0, 19)}Z [sync] manual sync completed cleanly -> ${targetRemote}`,
+        `${nowIso.slice(0, 19)}Z [sync] manual bidirectional sync completed cleanly <-> ${targetRemote}`,
       );
       emitDemoEvent("daemon:state-changed", s.daemon);
       emitDemoEvent("quota:invalidated", { remoteName: targetRemote, uploadedAt: nowIso });
@@ -1592,14 +1628,199 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       } satisfies ReconcileBranchesResult as T;
     }
 
-    case "git_pull":
+    case "git_pull": {
+      const targetRemote =
+        (typeof args.remoteName === "string" && args.remoteName.trim()) ||
+        s.config.defaultRemote ||
+        s.remotes[0]?.name ||
+        "origin";
+      emitDemoEvent("git:operation-status", { op: "pull", running: true });
+      const hasNewRemoteSession = !s.demoRemotePullApplied;
+
+      if (s.daemon.state) {
+        s.daemon.state.phase = "pulling";
+        s.daemon.state.lastError = null;
+        s.daemon.state.activeRemote = targetRemote;
+        s.daemon.state.pullProgress = {
+          remoteName: targetRemote,
+          stage: hasNewRemoteSession ? "downloading-packs" : "listing",
+          completedWaves: hasNewRemoteSession ? 1 : 0,
+          totalWaves: hasNewRemoteSession ? 2 : 0,
+          completedObjects: hasNewRemoteSession ? 18 : 0,
+          totalObjects: hasNewRemoteSession ? 36 : 0,
+          downloadedBytes: hasNewRemoteSession ? 14_200_000 : 0,
+          totalBytes: hasNewRemoteSession ? 28_400_000 : 0,
+          pulledEvents: hasNewRemoteSession ? 7 : 0,
+          pulledSessions: hasNewRemoteSession ? 1 : 0,
+          pulledTurns: hasNewRemoteSession ? 14 : 0,
+          remoteDevices: s.daemon.state.remoteDevicesCount ?? 2,
+        };
+      }
+      emitDemoEvent("daemon:state-changed", s.daemon);
+      if (hasNewRemoteSession) {
+        emitDemoEvent("sync:pulled", {
+          remoteName: targetRemote,
+          pulledSessions: 1,
+          pulledTurns: 14,
+          completedWaves: 1,
+          totalWaves: 2,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 90));
+
+      const nowIso = new Date().toISOString();
+      let pulledSessions = 0;
+      let pulledTurns = 0;
+
+      if (hasNewRemoteSession) {
+        s.demoRemotePullApplied = true;
+        pulledSessions = 1;
+        pulledTurns = 14;
+        const pulledSlug = "claude-mac-studio-wave-pull";
+        const pulledId = "0195a8f0-1122-7c00-8009-000000000009";
+        if (!s.sessionsData.sessions.some((sess) => sess.meta.slug === pulledSlug)) {
+          const pulledMeta = {
+            schemaVersion: 2,
+            id: pulledId,
+            slug: pulledSlug,
+            title: "Streaming Wave Pull 与跨设备会话同步验证",
+            sourceHarness: "claude-code" as HarnessType,
+            sourceConversationId: "claude-studio-pull-09",
+            sourceDevice: "Mac-Studio",
+            codeCommitSha: null,
+            codeBranch: "v2",
+            tags: ["pull", "cross-device"],
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          const pulledHead: SessionHeadSummary = {
+            headId: "head-studio-pull-09",
+            sessionId: pulledId,
+            ownerDeviceId: "Mac-Studio",
+            harness: "claude-code",
+            sourceConversationId: "claude-studio-pull-09",
+            status: "active",
+            turnCount: 14,
+            artifactCount: 1,
+            hasNativeMirror: true,
+            nativeMirrorHydrated: false,
+            nativeMirrorRedacted: false,
+            lastTurnAt: nowIso,
+            updatedAt: nowIso,
+          };
+          s.sessionsData.sessions.unshift({
+            projectFingerprint: "huma-4f91a2",
+            projectName: "huma",
+            meta: pulledMeta,
+            turnCount: 14,
+            artifactCount: 1,
+            mergeCount: 0,
+            lastTurnAt: nowIso,
+            sessionId: pulledId,
+            originDeviceId: "Mac-Studio",
+            headCount: 1,
+            heads: [pulledHead],
+            dlpRedactionsCount: 0,
+            hasUnhydratedMirror: true,
+          });
+          s.sessionDetails[`huma-4f91a2/${pulledSlug}`] = {
+            projectFingerprint: "huma-4f91a2",
+            sessionId: pulledId,
+            activeHeadId: pulledHead.headId,
+            heads: [pulledHead],
+            dlpAuditEvents: [],
+            meta: pulledMeta,
+            turns: [
+              {
+                id: "t-pull-01",
+                sequence: 1,
+                role: "user",
+                sourceHarness: "claude-code",
+                sourceDevice: "Mac-Studio",
+                createdAt: nowIso,
+                content: "验证从 Mac-Studio 推送的会话能通过分波拉取实时出现在另一台 Mac 上。",
+              },
+              {
+                id: "t-pull-02",
+                sequence: 2,
+                role: "assistant",
+                sourceHarness: "claude-code",
+                sourceDevice: "Mac-Studio",
+                createdAt: nowIso,
+                content: "已完成按波次增量拉取与 SQLite 事务提交，新会话会随波次实时入库。",
+              },
+            ],
+            artifacts: [],
+            context: "从 Mac-Studio 拉取同步的跨设备会话。",
+            merges: [],
+            commits: [],
+          };
+          s.status.totalSessions = s.sessionsData.sessions.length;
+        }
+
+        if (s.daemon.state) {
+          s.daemon.state.pullProgress = {
+            remoteName: targetRemote,
+            stage: "applying",
+            completedWaves: 2,
+            totalWaves: 2,
+            completedObjects: 36,
+            totalObjects: 36,
+            downloadedBytes: 28_400_000,
+            totalBytes: 28_400_000,
+            pulledEvents: 14,
+            pulledSessions: 1,
+            pulledTurns: 14,
+            remoteDevices: 2,
+          };
+        }
+        emitDemoEvent("daemon:state-changed", s.daemon);
+        emitDemoEvent("sync:pulled", {
+          remoteName: targetRemote,
+          pulledSessions: 1,
+          pulledTurns: 14,
+          completedWaves: 2,
+          totalWaves: 2,
+        });
+        await new Promise((r) => setTimeout(r, 90));
+      }
+
+      if (s.daemon.state) {
+        s.daemon.state.phase = "idle";
+        s.daemon.state.pullProgress = null;
+        s.daemon.state.activeRemote = null;
+        s.daemon.state.lastPullAt = nowIso;
+        s.daemon.state.lastPullSessions = pulledSessions;
+        s.daemon.state.lastPullTurns = pulledTurns;
+        s.daemon.state.remoteSessionsCount =
+          (s.daemon.state.remoteSessionsCount ?? 2) + pulledSessions;
+        s.daemon.state.remoteDevicesCount = Math.max(2, s.daemon.state.remoteDevicesCount ?? 2);
+        s.daemon.state.trackedSessionsCount = s.sessionsData.sessions.length;
+      }
+      s.daemonLogs.push(
+        `${nowIso.slice(0, 19)}Z [pull] pulled ${pulledSessions} sessions (${pulledTurns} turns) from ${targetRemote}`,
+      );
+      emitDemoEvent("daemon:state-changed", s.daemon);
+      emitDemoEvent("git:operation-status", { op: "pull", running: false });
+
       return {
-        remote: String(args.remoteName ?? s.config.defaultRemote ?? "origin"),
+        remote: targetRemote,
         branch: s.gitRefs.headBranch ?? "main",
-        pulled: true,
-        updated: false,
-        message: "Already up to date",
+        pulled: pulledSessions > 0,
+        updated: pulledSessions > 0,
+        pushed: false,
+        diverged: false,
+        eventsPulled: pulledSessions > 0 ? 14 : 0,
+        pulledSessions,
+        pulledTurns,
+        turnsIndexed: pulledTurns,
+        snapshotsIndexed: pulledSessions,
+        message:
+          pulledSessions > 0
+            ? `Pulled 14 events (${pulledTurns} turns, ${pulledSessions} snapshots) from ${targetRemote}`
+            : "Already up to date",
       } satisfies StorageSyncResult as T;
+    }
 
     case "git_push":
       if (s.daemon.state) {
@@ -1625,6 +1846,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         pushed: true,
         diverged: false,
         alreadyInProgress: false,
+        pulledSessions: 1,
+        pulledTurns: 12,
+        pushedSessions: 1,
         message: "Synced cleanly",
       } satisfies BidirectionalSyncResult as T;
     }

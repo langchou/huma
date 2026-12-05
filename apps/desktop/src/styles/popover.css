@@ -63,6 +63,7 @@ html.popover-mode #root {
   --pop-track-bg: rgba(15, 23, 42, 0.1);
   --pop-emerald: #16a34a;
   --pop-amber: #d97706;
+  --pop-pull: #2563eb;
   --pop-crimson: #dc2626;
 
   --pop-bar-0: rgba(15, 23, 42, 0.11);
@@ -141,6 +142,7 @@ html.popover-mode #root {
   --pop-track-bg: rgba(255, 255, 255, 0.12);
   --pop-emerald: #10e956;
   --pop-amber: #f59e0b;
+  --pop-pull: #38bdf8;
   --pop-crimson: #ef4444;
 
   --pop-bar-0: rgba(255, 255, 255, 0.14);
@@ -211,6 +213,7 @@ html.popover-mode #root {
     --pop-track-bg: rgba(255, 255, 255, 0.12);
     --pop-emerald: #10e956;
     --pop-amber: #f59e0b;
+    --pop-pull: #38bdf8;
     --pop-crimson: #ef4444;
 
     --pop-bar-0: rgba(255, 255, 255, 0.14);
@@ -810,8 +813,273 @@ html.popover-mode #root {
   background: var(--pop-amber);
 }
 
+.pop-progress-fill.tone-pull {
+  background: var(--pop-pull);
+}
+
 .pop-progress-fill.tone-danger {
   background: var(--pop-crimson);
+}
+
+.pop-progress-fill.tone-idle {
+  background: var(--pop-faint);
+  opacity: 0.35;
+}
+
+.pop-progress-fill.is-indeterminate {
+  width: 38%;
+  animation: popIndeterminate 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes popIndeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop-progress-fill.is-indeterminate {
+    animation: none;
+    width: 50%;
+  }
+}
+
+/* ============================================================================
+   Section 1: Minimalist Unified Local <-> Cloud Bidirectional Sync Card (v2.1.9)
+   ============================================================================ */
+
+.pop-body-stack {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 12px;
+}
+
+.pop-sync-card {
+  border-radius: 13px;
+  background: var(--pop-card-bg);
+  border: 1px solid var(--pop-card-border);
+  box-shadow: var(--pop-card-shadow);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.pop-sync-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pop-sync-remote-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 5px 2px 2px;
+  margin: -2px 0 -2px -2px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 130ms ease-out;
+}
+
+.pop-sync-remote-btn:hover {
+  background: var(--pop-pill-bg);
+}
+
+.pop-sync-remote-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--pop-pill-bg);
+  border: 1px solid var(--pop-pill-border);
+  color: var(--pop-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.pop-sync-remote-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pop-sync-remote-name {
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  color: var(--pop-fg);
+}
+
+.pop-sync-remote-quota {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--pop-muted);
+}
+
+.pop-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  height: 20px;
+  padding: 0 7.5px;
+  border-radius: 999px;
+  border: 1px solid var(--pop-pill-border);
+  background: var(--pop-pill-bg);
+  font-size: 10px;
+  font-weight: 580;
+  line-height: 1;
+  color: var(--pop-fg-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pop-sync-lanes {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  padding-top: 11px;
+  border-top: 1px solid var(--pop-pill-border);
+  min-width: 0;
+}
+
+.pop-sync-lane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pop-lane-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pop-lane-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--pop-fg-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pop-lane-icon {
+  opacity: 0.78;
+  flex-shrink: 0;
+}
+
+.pop-lane-readout {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pop-lane-detail {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--pop-muted);
+  text-align: right;
+  min-width: 0;
+}
+
+.pop-lane-value {
+  font-size: 11px;
+  font-weight: 680;
+  letter-spacing: -0.015em;
+  color: var(--pop-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pop-lane-value.muted {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--pop-faint);
+}
+
+.pop-sync-lane .pop-progress-track {
+  margin: 0;
+  height: 5px;
+}
+
+.pop-sync-error {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 520;
+  color: var(--pop-crimson);
+  min-width: 0;
+}
+
+.pop-local-cta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px dashed var(--pop-pill-active-border);
+  background: var(--pop-pill-bg);
+  color: var(--pop-fg-2);
+  font-size: 11px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background-color 130ms ease-out, border-color 130ms ease-out, color 130ms ease-out;
+}
+
+.pop-local-cta:hover {
+  background: var(--pop-pill-hover);
+  border-color: var(--pop-card-border-hover);
+  color: var(--pop-fg);
+}
+
+/* Section 2: Clean Frosted Card Framing for Activity Heatmap */
+.pop-heatmap-card {
+  border-radius: 13px;
+  background: var(--pop-card-bg);
+  border: 1px solid var(--pop-card-border);
+  box-shadow: var(--pop-card-shadow);
+  padding: 12px 13px 10px;
+  width: 100%;
+  min-width: 0;
+  flex-shrink: 0;
+  overflow: visible;
 }
 
 .pop-kpi-strip {
@@ -938,6 +1206,10 @@ html.popover-mode #root {
 
 .pop-live-dot.warn {
   background: var(--pop-amber);
+}
+
+.pop-live-dot.pull {
+  background: var(--pop-pull);
 }
 
 .pop-live-dot.danger {

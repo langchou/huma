@@ -200,6 +200,26 @@ export const TRANSLATIONS = {
         totalWaves > 0
           ? `已上传 ${completedBytes} / ${totalBytes} · 波次 ${wave}/${totalWaves}`
           : `已上传 ${completedBytes} / ${totalBytes}`,
+      pulling: "正在拉取…",
+      pullingWaves: (wave: number, totalWaves: number) => `拉取中 ${wave}/${totalWaves} 波`,
+      pullingObjects: (completed: number, total: number) => `拉取中 ${completed}/${total}`,
+      pullProgressTooltip: (
+        downloadedBytes: string,
+        totalBytes: string,
+        wave: number,
+        totalWaves: number,
+        sessions: number,
+      ) => {
+        const parts: string[] = [];
+        if (totalWaves > 0) parts.push(`波次 ${wave}/${totalWaves}`);
+        if (totalBytes && totalBytes !== "0 B") {
+          parts.push(`已下载 ${downloadedBytes} / ${totalBytes}`);
+        } else if (downloadedBytes && downloadedBytes !== "0 B") {
+          parts.push(`已下载 ${downloadedBytes}`);
+        }
+        if (sessions > 0) parts.push(`已入库 ${sessions} 会话`);
+        return parts.length > 0 ? parts.join(" · ") : "正在从云端拉取…";
+      },
       paused: "已暂停",
       stopped: "同步已停止",
       error: "同步出错",
@@ -207,6 +227,10 @@ export const TRANSLATIONS = {
       pendingCommits: "个待上传提交",
       lastUpload: "上次上传",
       never: "尚未上传",
+      lastPull: "上次拉取",
+      neverPulled: "尚未拉取",
+      pullCloudBtn: "拉取云端",
+      pullingCloudBtn: "拉取中…",
       start: "启动后台",
       stop: "停止后台",
       pause: "暂停自动同步",
@@ -235,6 +259,17 @@ export const TRANSLATIONS = {
       e2eeOn: "端到端加密已启用",
       compressionOn: "无损智能压缩",
       noCommits: "尚无提交记录，点击「立即快照」捕获首个会话版本。",
+      remoteSessionsLink: (count: number) => `来自其他设备 ${count} 个会话`,
+      remoteSessionsDevicesTip: (sessions: number, devices: number) =>
+        `查看来自其他 ${devices} 台设备的 ${sessions} 个同步会话`,
+      noRemoteSessionsYet: "暂无其他设备同步会话",
+      pullStageListing: "正在检查云端更新",
+      pullStageDownloadingWal: "正在同步云端日志",
+      pullStageDownloadingPacks: "正在从云端拉取",
+      pullStageApplying: "正在入库本地会话",
+      pullAppliedSessions: (count: number) => `已入库 ${count} 会话`,
+      pullAndUploadMeta: (lastPull: string, lastUpload: string) =>
+        `拉取 ${lastPull} · 上传 ${lastUpload}`,
     },
     popover: {
       allAgents: "全部",
@@ -271,6 +306,7 @@ export const TRANSLATIONS = {
       errorBadge: "异常",
       stateAuto: "运行中",
       stateSyncing: "同步中",
+      statePulling: "拉取中",
       statePaused: "已暂停",
       stateStopped: "已停止",
       idleSub: (sec: number, tag: string) => `空闲 ${sec}s · ${tag}`,
@@ -319,6 +355,30 @@ export const TRANSLATIONS = {
       daemonWatching: "后台监听",
       daemonPendingUpload: "待上传",
       daemonUploading: (done: number, total: number) => `上传中 ${done}/${total}`,
+      daemonPulling: (done: number, total: number) => `拉取中 ${done}/${total}`,
+      daemonPullingWaves: (wave: number, totalWaves: number) => `拉取中 ${wave}/${totalWaves} 波`,
+      pullCheckingLive: "正在检查云端更新…",
+      pullWavesWithSessions: (wave: number, totalWaves: number, sessions: number) =>
+        `拉取中 ${wave}/${totalWaves} 波 · +${sessions} 会话`,
+      pullWavesOnly: (wave: number, totalWaves: number) => `拉取中 ${wave}/${totalWaves} 波`,
+      pullSessionsOnly: (sessions: number) => `已拉取 +${sessions} 会话`,
+      pullBaselineSessions: (sessions: number) => `已入库 ${sessions} 会话`,
+      remoteSessionsCompact: (count: number) => `含 ${count} 跨设备`,
+      updatedWithRemote: (time: string, count: number) => `更新于 ${time} · 含 ${count} 跨设备`,
+      laneUpload: "上传",
+      laneDownload: "拉取",
+      uploadedRatio: (synced: number, total: number) => `已上传 ${synced}/${total}`,
+      localTrackedRatio: (synced: number, total: number) => `已记录 ${synced}/${total}`,
+      uploadLaneWavesBytes: (wave: number, totalWaves: number, done: string, total: string) =>
+        `波次 ${wave}/${totalWaves} · ${done} / ${total}`,
+      pullLaneWavesSessions: (wave: number, totalWaves: number, sessions: number) =>
+        `波次 ${wave}/${totalWaves} · 已拉取 ${sessions} 会话`,
+      pullLaneWavesBytes: (wave: number, totalWaves: number, done: string, total: string) =>
+        `波次 ${wave}/${totalWaves} · ${done} / ${total}`,
+      pullLaneRemoteSessions: (count: number) => `来自其他设备 ${count} 会话`,
+      pullLaneUpToDate: "云端已是最新",
+      statusNotConfigured: "未配置",
+      configureRemoteCta: "配置云端同步上游",
       daemonSyncError: "同步异常",
       packfileBadge: "大包",
       cloudCapacityLabel: "云端空间",
@@ -378,6 +438,14 @@ export const TRANSLATIONS = {
       stateSynced: "已同步",
       stateModified: "本地有变更",
       stateUntracked: "未追踪",
+      filterByDevice: "按来源设备筛选",
+      deviceAll: "全部设备",
+      deviceLocal: "本机",
+      deviceRemote: "其他设备",
+      deviceRemoteCount: (count: number) => `其他设备 (${count})`,
+      fromDeviceBadge: (device: string) => `来自 ${device}`,
+      crossDeviceBadge: (device: string) => `跨设备 · ${device}`,
+      remoteDevicesTooltip: (devices: string) => `同步来源设备：${devices}`,
       turnsUnit: "轮对话",
       mergesUnit: "次跨端合并",
       tabMerges: "合并与提交记录",
@@ -520,6 +588,8 @@ export const TRANSLATIONS = {
       testConn: "测试连接",
       testing: "测试中…",
       setDefault: "设为默认",
+      pullThis: "拉取",
+      pulling: "拉取中…",
       syncThis: "立即同步",
       syncing: "同步中…",
       uploadStagePreparing: "准备上传对象",
@@ -534,8 +604,10 @@ export const TRANSLATIONS = {
       remove: "移除",
       wizardTitleAdd: "挂载上传目的地",
       wizardTitleEdit: "编辑上传目的地",
+      inlineEditHeading: "编辑配置",
       wizardCancel: "取消",
       wizardSave: "保存并挂载",
+      wizardSaveEdit: "保存修改",
       wizardUpdating: "保存中…",
       providerLabel: "存储类型",
       remoteName: "上游名称",
@@ -644,6 +716,8 @@ export const TRANSLATIONS = {
       gdriveAccessToken: "Access Token（可选）",
       gdriveAccessTokenPlaceholder: "短期访问令牌，未提供 Refresh Token 时使用",
       gdriveReloginCheck: "重新打开浏览器完成授权（刷新 OAuth 令牌）",
+      gdriveReloginInlineCheck: "重新授权 Google 账号（仅在令牌失效或切换账号时勾选）",
+      gdriveReauthSave: "重新授权并保存",
       gdriveOauthAction: "使用 Google 登录并挂载",
       gdriveOauthWaiting: "正在等待浏览器中完成 Google 登录…",
       gdriveOauthWaitingHint:
@@ -991,6 +1065,16 @@ export const TRANSLATIONS = {
       syncAlreadyInProgress: (name: string) => `${name} 正在同步中，已合并本次请求`,
       syncRemoteDone: (name: string) => `已完成 ${name} 同步`,
       syncDone: "已完成双向同步并上传至默认上游",
+      syncBidirectionalSummary: (pulled: number, pushed: number) =>
+        `同步完成：拉取 +${pulled} 会话，上传 +${pushed} 会话`,
+      pullStarted: (name: string) => `正在从 ${name} 拉取云端会话…`,
+      pullRemoteDone: (name: string, sessions: number, turns: number) =>
+        sessions > 0 && turns > 0
+          ? `已从 ${name} 拉取 +${sessions} 会话（+${turns} 轮对话）`
+          : sessions > 0
+            ? `已从 ${name} 拉取 +${sessions} 会话`
+            : `已从 ${name} 拉取 +${turns} 轮对话`,
+      pullRemoteUpToDate: (name: string) => `${name} 云端已是最新，无新增会话`,
       snapshotDone: (sha: string) => `已创建快照提交 ${sha}`,
       snapshotNoChanges: "当前会话无新的变更需要快照",
       pulled: "已从上游拉取最新变更",
@@ -1175,6 +1259,28 @@ export const TRANSLATIONS = {
         totalWaves > 0
           ? `Uploaded ${completedBytes} / ${totalBytes} · Wave ${wave}/${totalWaves}`
           : `Uploaded ${completedBytes} / ${totalBytes}`,
+      pulling: "Pulling…",
+      pullingWaves: (wave: number, totalWaves: number) => `Pulling ${wave}/${totalWaves}`,
+      pullingObjects: (completed: number, total: number) => `Pulling ${completed}/${total}`,
+      pullProgressTooltip: (
+        downloadedBytes: string,
+        totalBytes: string,
+        wave: number,
+        totalWaves: number,
+        sessions: number,
+      ) => {
+        const parts: string[] = [];
+        if (totalWaves > 0) parts.push(`Wave ${wave}/${totalWaves}`);
+        if (totalBytes && totalBytes !== "0 B") {
+          parts.push(`Downloaded ${downloadedBytes} / ${totalBytes}`);
+        } else if (downloadedBytes && downloadedBytes !== "0 B") {
+          parts.push(`Downloaded ${downloadedBytes}`);
+        }
+        if (sessions > 0) {
+          parts.push(`${sessions} ${sessions === 1 ? "session" : "sessions"} applied`);
+        }
+        return parts.length > 0 ? parts.join(" · ") : "Pulling from cloud…";
+      },
       paused: "Paused",
       stopped: "Sync stopped",
       error: "Sync error",
@@ -1182,6 +1288,10 @@ export const TRANSLATIONS = {
       pendingCommits: "pending commits",
       lastUpload: "Last upload",
       never: "Never uploaded",
+      lastPull: "Last pull",
+      neverPulled: "Never pulled",
+      pullCloudBtn: "Pull Cloud",
+      pullingCloudBtn: "Pulling…",
       start: "Start Daemon",
       stop: "Stop Daemon",
       pause: "Pause Auto-Sync",
@@ -1210,6 +1320,19 @@ export const TRANSLATIONS = {
       e2eeOn: "E2EE Enabled",
       compressionOn: "Smart Compression",
       noCommits: "No commits yet. Click Snapshot Now to record your first session snapshot.",
+      remoteSessionsLink: (count: number) =>
+        `${count} ${count === 1 ? "session" : "sessions"} from other devices`,
+      remoteSessionsDevicesTip: (sessions: number, devices: number) =>
+        `View ${sessions} synced ${sessions === 1 ? "session" : "sessions"} from ${devices} other ${devices === 1 ? "device" : "devices"}`,
+      noRemoteSessionsYet: "No sessions from other devices yet",
+      pullStageListing: "Checking cloud updates",
+      pullStageDownloadingWal: "Downloading sync logs",
+      pullStageDownloadingPacks: "Pulling from cloud",
+      pullStageApplying: "Applying pulled sessions",
+      pullAppliedSessions: (count: number) =>
+        `${count} ${count === 1 ? "session" : "sessions"} applied`,
+      pullAndUploadMeta: (lastPull: string, lastUpload: string) =>
+        `Pull ${lastPull} · Upload ${lastUpload}`,
     },
     popover: {
       allAgents: "All",
@@ -1246,6 +1369,7 @@ export const TRANSLATIONS = {
       errorBadge: "Error",
       stateAuto: "Auto",
       stateSyncing: "Syncing",
+      statePulling: "Pulling",
       statePaused: "Paused",
       stateStopped: "Stopped",
       idleSub: (sec: number, tag: string) => `Idle ${sec}s · ${tag}`,
@@ -1295,6 +1419,32 @@ export const TRANSLATIONS = {
       daemonWatching: "Watching",
       daemonPendingUpload: "Pending",
       daemonUploading: (done: number, total: number) => `Uploading ${done}/${total}`,
+      daemonPulling: (done: number, total: number) => `Pulling ${done}/${total}`,
+      daemonPullingWaves: (wave: number, totalWaves: number) => `Pulling ${wave}/${totalWaves}`,
+      pullCheckingLive: "Checking cloud updates…",
+      pullWavesWithSessions: (wave: number, totalWaves: number, sessions: number) =>
+        `Pulling ${wave}/${totalWaves} · +${sessions}`,
+      pullWavesOnly: (wave: number, totalWaves: number) => `Pulling ${wave}/${totalWaves} waves`,
+      pullSessionsOnly: (sessions: number) =>
+        `Pulled +${sessions} ${sessions === 1 ? "session" : "sessions"}`,
+      pullBaselineSessions: (sessions: number) => `${sessions} applied`,
+      remoteSessionsCompact: (count: number) => `${count} remote`,
+      updatedWithRemote: (time: string, count: number) => `Updated ${time} · ${count} remote`,
+      laneUpload: "Upload",
+      laneDownload: "Pull",
+      uploadedRatio: (synced: number, total: number) => `Uploaded ${synced}/${total}`,
+      localTrackedRatio: (synced: number, total: number) => `Tracked ${synced}/${total}`,
+      uploadLaneWavesBytes: (wave: number, totalWaves: number, done: string, total: string) =>
+        `Wave ${wave}/${totalWaves} · ${done}/${total}`,
+      pullLaneWavesSessions: (wave: number, totalWaves: number, sessions: number) =>
+        `Wave ${wave}/${totalWaves} · +${sessions} ${sessions === 1 ? "session" : "sessions"}`,
+      pullLaneWavesBytes: (wave: number, totalWaves: number, done: string, total: string) =>
+        `Wave ${wave}/${totalWaves} · ${done}/${total}`,
+      pullLaneRemoteSessions: (count: number) =>
+        `${count} from other ${count === 1 ? "device" : "devices"}`,
+      pullLaneUpToDate: "Cloud up to date",
+      statusNotConfigured: "Not set",
+      configureRemoteCta: "Configure cloud remote",
       daemonSyncError: "Sync Error",
       packfileBadge: "Pack",
       cloudCapacityLabel: "Cloud Space",
@@ -1359,6 +1509,14 @@ export const TRANSLATIONS = {
       stateSynced: "Synced",
       stateModified: "Modified",
       stateUntracked: "Untracked",
+      filterByDevice: "Filter by source device",
+      deviceAll: "All Devices",
+      deviceLocal: "This Device",
+      deviceRemote: "Other Devices",
+      deviceRemoteCount: (count: number) => `Other (${count})`,
+      fromDeviceBadge: (device: string) => `From ${device}`,
+      crossDeviceBadge: (device: string) => `Cross-device · ${device}`,
+      remoteDevicesTooltip: (devices: string) => `Synced from devices: ${devices}`,
       turnsUnit: "turns",
       mergesUnit: "merges",
       tabMerges: "Merges & Commits",
@@ -1503,6 +1661,8 @@ export const TRANSLATIONS = {
       testConn: "Test",
       testing: "Testing…",
       setDefault: "Set Default",
+      pullThis: "Pull",
+      pulling: "Pulling…",
       syncThis: "Sync Now",
       syncing: "Syncing…",
       uploadStagePreparing: "Preparing objects",
@@ -1517,8 +1677,10 @@ export const TRANSLATIONS = {
       remove: "Remove",
       wizardTitleAdd: "Mount New Destination",
       wizardTitleEdit: "Edit Destination",
+      inlineEditHeading: "Edit Configuration",
       wizardCancel: "Cancel",
       wizardSave: "Save & Mount",
+      wizardSaveEdit: "Save Changes",
       wizardUpdating: "Saving…",
       providerLabel: "Storage Type",
       remoteName: "Remote Name",
@@ -1630,6 +1792,9 @@ export const TRANSLATIONS = {
       gdriveAccessToken: "Access Token (optional)",
       gdriveAccessTokenPlaceholder: "Short-lived token fallback when Refresh Token is omitted",
       gdriveReloginCheck: "Force fresh browser sign-in (replace stored OAuth tokens)",
+      gdriveReloginInlineCheck:
+        "Re-authorize Google account (only needed to refresh token or switch account)",
+      gdriveReauthSave: "Re-authorize & Save",
       gdriveOauthAction: "Sign in with Google & Mount",
       gdriveOauthWaiting: "Waiting for Google sign-in in your browser…",
       gdriveOauthWaitingHint:
@@ -1987,6 +2152,16 @@ export const TRANSLATIONS = {
       syncAlreadyInProgress: (name: string) => `${name} is already syncing — merged request`,
       syncRemoteDone: (name: string) => `Synced ${name} cleanly`,
       syncDone: "Synced and uploaded to default remote",
+      syncBidirectionalSummary: (pulled: number, pushed: number) =>
+        `Sync complete: pulled +${pulled}, uploaded +${pushed} sessions`,
+      pullStarted: (name: string) => `Pulling sessions from ${name}…`,
+      pullRemoteDone: (name: string, sessions: number, turns: number) =>
+        sessions > 0 && turns > 0
+          ? `Pulled +${sessions} ${sessions === 1 ? "session" : "sessions"} (+${turns} ${turns === 1 ? "turn" : "turns"}) from ${name}`
+          : sessions > 0
+            ? `Pulled +${sessions} ${sessions === 1 ? "session" : "sessions"} from ${name}`
+            : `Pulled +${turns} ${turns === 1 ? "turn" : "turns"} from ${name}`,
+      pullRemoteUpToDate: (name: string) => `${name} is already up to date — no new sessions`,
       snapshotDone: (sha: string) => `Created snapshot commit ${sha}`,
       snapshotNoChanges: "Working sessions are already up to date",
       pulled: "Pulled latest changes from remote",

@@ -20,12 +20,15 @@ import {
   summarizeDirectoryAudit,
 } from "./lib/permissions-helper.ts";
 import {
+  extractSyncOutcomeCounts,
   fetchRemoteQuotaCached,
   getCachedRemoteQuotasSnapshot,
   invalidateCachedRemoteQuota,
+  isDaemonPulling,
   isQuotaSupportedRemote,
   setCachedRemoteQuota,
 } from "./lib/quota-helpers.ts";
+import type { SessionDeviceFilter } from "./lib/session-helpers.ts";
 import { persistThemePreference, readInitialTheme } from "./lib/tauri.ts";
 import type {
   AppBootstrap,
@@ -117,6 +120,7 @@ export function App() {
 
   // Cross-view selection & modal state
   const [selectedAgent, setSelectedAgent] = useState<HarnessType | "all">("all");
+  const [selectedDeviceFilter, setSelectedDeviceFilter] = useState<SessionDeviceFilter>("all");
   const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null);
   const [selectedCommitSha, setSelectedCommitSha] = useState<string | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -131,6 +135,8 @@ export function App() {
   const [checkingPermissions, setCheckingPermissions] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncingRemoteName, setSyncingRemoteName] = useState<string | null>(null);
+  const [pulling, setPulling] = useState(false);
+  const [pullingRemoteName, setPullingRemoteName] = useState<string | null>(null);
   const [snapshotting, setSnapshotting] = useState(false);
   const [daemonOp, setDaemonOp] = useState(false);
   const [gitBusyOp, setGitBusyOp] = useState<string | null>(null);
@@ -492,6 +498,36 @@ export function App() {
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
+    let lastPulledRefreshAt = 0;
+    let pulledRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerPulledRefresh = () => {
+      if (!active) return;
+      lastPulledRefreshAt = Date.now();
+      void refreshGitAndSessions({ includeLive: false });
+      void humaApi
+        .getDaemonStatus()
+        .then((dae) => {
+          if (active) setDaemon(dae);
+        })
+        .catch(() => {});
+    };
+
+    const schedulePulledRefresh = () => {
+      const elapsed = Date.now() - lastPulledRefreshAt;
+      if (elapsed >= 1500) {
+        if (pulledRefreshTimer) {
+          clearTimeout(pulledRefreshTimer);
+          pulledRefreshTimer = null;
+        }
+        triggerPulledRefresh();
+      } else if (!pulledRefreshTimer) {
+        pulledRefreshTimer = setTimeout(() => {
+          pulledRefreshTimer = null;
+          triggerPulledRefresh();
+        }, 1500 - elapsed);
+      }
+    };
 
     const handleNavigateEvent = (payload: NavNavigateEvent) => {
       if (!active || !payload) return;
@@ -527,6 +563,7 @@ export function App() {
           if (!active) return;
           setGitBusyOp(payload.running ? payload.op : null);
           if (payload.op === "sync") setSyncing(payload.running);
+          if (payload.op === "pull") setPulling(payload.running);
         }),
         subscribeEvent("nav:navigate", handleNavigateEvent),
         subscribeEvent("huma:navigate", handleNavigateEvent),
@@ -534,6 +571,10 @@ export function App() {
           if (!active) return;
           harnessesCacheRef.current = null;
           void fetchHarnesses({ force: true }).catch(() => {});
+        }),
+        subscribeEvent("sync:pulled", () => {
+          if (!active) return;
+          schedulePulledRefresh();
         }),
       ]);
       if (!active) {
@@ -546,15 +587,26 @@ export function App() {
     void setup();
     return () => {
       active = false;
+      if (pulledRefreshTimer) {
+        clearTimeout(pulledRefreshTimer);
+        pulledRefreshTimer = null;
+      }
       for (const u of unlisteners) u();
     };
-  }, [fetchHarnesses]);
+  }, [fetchHarnesses, refreshGitAndSessions]);
 
   // Derived session counts per agent
   const unifiedSessions = useMemo(
-    () => buildUnifiedSessions(sessionsData),
-    [sessionsData],
+    () =>
+      buildUnifiedSessions(
+        sessionsData,
+        config?.deviceId ?? status?.deviceId ?? null,
+        config?.deviceName ?? null,
+      ),
+    [sessionsData, config?.deviceId, status?.deviceId, config?.deviceName],
   );
+  const trackedSessionsCountRef = useRef(0);
+  trackedSessionsCountRef.current = sessionsData?.sessions.length ?? 0;
   const sessionCountsByHarness = useMemo(() => {
     const map: Record<string, number> = {};
     for (const s of unifiedSessions) {
@@ -603,24 +655,34 @@ export function App() {
       remotes.find((r) => r.isDefault)?.name ??
       config?.defaultRemote ??
       "default";
+    const prevDaemon = daemon;
+    const prevSessionCount = trackedSessionsCountRef.current;
     setSyncing(true);
     setSyncingRemoteName(targetName);
     setGitBusyOp("sync");
     notify(tr.toasts.syncStarted(targetName), "info");
     try {
       let alreadyInProgress = false;
+      let syncRes:
+        | Awaited<ReturnType<typeof humaApi.gitSync>>
+        | Awaited<ReturnType<typeof humaApi.daemonSyncNow>>
+        | null = null;
       if (remoteName) {
         const res = await humaApi.gitSync({ remoteName });
         alreadyInProgress = Boolean(res?.alreadyInProgress);
+        syncRes = res;
       } else {
         const res = await humaApi.daemonSyncNow();
         alreadyInProgress = Boolean(res?.alreadyInProgress);
+        syncRes = res;
       }
       if (alreadyInProgress) {
         notify(tr.toasts.syncAlreadyInProgress(targetName), "info");
         return;
       }
       await refreshGitAndSessions({ includeLive: false });
+      const nextDaemon = await humaApi.getDaemonStatus().catch(() => null);
+      if (nextDaemon) setDaemon(nextDaemon);
       const remotesRes = await humaApi.listRemotes();
       setRemotes(remotesRes.remotes);
       const quotaTarget =
@@ -632,10 +694,26 @@ export function App() {
         void refreshRemoteQuota(quotaTarget.name, { forceRefresh: true });
       }
       refreshLiveOverlayInBackground();
-      notify(
-        remoteName ? tr.toasts.syncRemoteDone(remoteName) : tr.toasts.syncDone,
-        "success",
+      const outcome = extractSyncOutcomeCounts(
+        syncRes && "pulled" in syncRes ? syncRes : undefined,
+        prevDaemon,
+        nextDaemon ?? (syncRes && "state" in syncRes && syncRes.state ? { ...(prevDaemon ?? { running: true, stalePidCleaned: false, pid: null, logPath: "" }), state: syncRes.state } : null),
+        {
+          prevSessionCount,
+          nextSessionCount: trackedSessionsCountRef.current,
+        },
       );
+      if (outcome.pulledSessions > 0 || outcome.pushedSessions > 0) {
+        notify(
+          tr.toasts.syncBidirectionalSummary(outcome.pulledSessions, outcome.pushedSessions),
+          "success",
+        );
+      } else {
+        notify(
+          remoteName ? tr.toasts.syncRemoteDone(remoteName) : tr.toasts.syncDone,
+          "success",
+        );
+      }
     } catch (err) {
       notifyError(err);
     } finally {
@@ -725,16 +803,46 @@ export function App() {
     }
   };
 
-  const handlePull = async () => {
+  const handlePull = async (remoteName?: string) => {
+    const targetName =
+      remoteName ??
+      remotes.find((r) => r.isDefault)?.name ??
+      config?.defaultRemote ??
+      remotes[0]?.name ??
+      "origin";
+    const prevDaemon = daemon;
+    const prevSessionCount = trackedSessionsCountRef.current;
+    setPulling(true);
+    setPullingRemoteName(targetName);
     setGitBusyOp("pull");
+    notify(tr.toasts.pullStarted(targetName), "info");
     try {
-      await humaApi.gitPull({ autoMerge: true });
-      await refreshGitAndSessions();
-      notify(tr.toasts.pulled, "success");
+      const res = await humaApi.gitPull({ remoteName: targetName, autoMerge: true });
+      await refreshGitAndSessions({ includeLive: false });
+      const nextDaemon = await humaApi.getDaemonStatus().catch(() => null);
+      if (nextDaemon) setDaemon(nextDaemon);
+      refreshLiveOverlayInBackground();
+      const outcome = extractSyncOutcomeCounts(res, prevDaemon, nextDaemon, {
+        prevSessionCount,
+        nextSessionCount: trackedSessionsCountRef.current,
+      });
+      if (outcome.pulledSessions > 0 || outcome.pulledTurns > 0) {
+        notify(
+          tr.toasts.pullRemoteDone(targetName, outcome.pulledSessions, outcome.pulledTurns),
+          "success",
+        );
+      } else if (outcome.anyPulled) {
+        notify(tr.toasts.pulled, "success");
+      } else {
+        notify(tr.toasts.pullRemoteUpToDate(targetName), "info");
+      }
     } catch (err) {
-      notify(formatIpcError(err), "error");
+      notifyError(err);
     } finally {
+      setPulling(false);
+      setPullingRemoteName(null);
       setGitBusyOp(null);
+      void humaApi.getDaemonStatus().then(setDaemon).catch(() => {});
     }
   };
 
@@ -1090,7 +1198,12 @@ export function App() {
           platform={platform}
           nav={nav}
           sidebarCollapsed={sidebarCollapsed}
-          syncing={syncing || daemon?.state?.phase === "uploading"}
+          syncing={
+            syncing ||
+            pulling ||
+            isDaemonPulling(daemon?.state) ||
+            daemon?.state?.phase === "uploading"
+          }
           updateState={updateState}
           tr={tr}
           onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
@@ -1157,10 +1270,11 @@ export function App() {
               refreshToken={refreshToken}
               locale={locale}
               tr={tr}
-              busy={{ initializing, syncing, snapshotting, daemonOp }}
+              busy={{ initializing, syncing, pulling, snapshotting, daemonOp }}
               onInitHuma={() => void handleInitHuma()}
               onSnapshotNow={() => void handleSnapshotAll()}
               onSyncNow={() => void handleSyncNow()}
+              onPullNow={() => void handlePull()}
               onTogglePauseDaemon={() => void handleTogglePauseDaemon()}
               onToggleRunDaemon={() => void handleToggleRunDaemon()}
               onNavigateRemotes={() => setNav("remotes")}
@@ -1168,6 +1282,12 @@ export function App() {
               onNavigateAgents={() => setNav("agents")}
               onOpenAgentSessions={(harness) => {
                 setSelectedAgent(harness);
+                setSelectedDeviceFilter("all");
+                setNav("sessions");
+              }}
+              onOpenRemoteSessions={(harness) => {
+                setSelectedAgent(harness ?? "all");
+                setSelectedDeviceFilter("remote");
                 setNav("sessions");
               }}
               onJumpToCommit={(sha) => {
@@ -1187,6 +1307,7 @@ export function App() {
               onRescanHarnesses={handleRescanHarnesses}
               onOpenAgentSessions={(harness) => {
                 setSelectedAgent(harness);
+                setSelectedDeviceFilter("all");
                 setNav("sessions");
               }}
             />
@@ -1198,9 +1319,13 @@ export function App() {
               harnesses={harnesses}
               selectedAgent={selectedAgent}
               selectedSessionKey={selectedSessionKey}
+              localDeviceId={config?.deviceId ?? status?.deviceId ?? null}
+              localDeviceName={config?.deviceName ?? null}
+              deviceFilter={selectedDeviceFilter}
               locale={locale}
               tr={tr}
               onSelectAgent={setSelectedAgent}
+              onSelectDeviceFilter={setSelectedDeviceFilter}
               onSelectSessionKey={setSelectedSessionKey}
               onJumpToCommit={(shaOrShort) => {
                 const match = commits.find(
@@ -1236,6 +1361,7 @@ export function App() {
               onLoadMore={handleLoadMoreCommits}
               onOpenSession={(projectFingerprint, sessionSlug) => {
                 setSelectedAgent("all");
+                setSelectedDeviceFilter("all");
                 setSelectedSessionKey(
                   projectFingerprint ? `${projectFingerprint}/${sessionSlug}` : sessionSlug,
                 );
@@ -1253,11 +1379,13 @@ export function App() {
               tools={tools}
               daemon={daemon}
               syncingRemoteName={syncingRemoteName}
+              pullingRemoteName={pullingRemoteName}
               cachedQuotas={remoteQuotas}
               locale={locale}
               tr={tr}
               onRefreshRemotes={refreshRemotes}
               onSyncRemote={(remoteName) => handleSyncNow(remoteName)}
+              onPullRemote={(remoteName) => handlePull(remoteName)}
               onQuotaUpdated={(remoteName, report) => {
                 setCachedRemoteQuota(remoteName, report);
                 setRemoteQuotas((prev) => ({ ...prev, [remoteName]: report }));
@@ -1322,7 +1450,9 @@ export function App() {
       <UpdateModal
         open={updateModalOpen}
         updateState={updateState}
-        daemonUploading={daemon?.state?.phase === "uploading"}
+        daemonUploading={
+          isDaemonPulling(daemon?.state) || daemon?.state?.phase === "uploading"
+        }
         locale={locale}
         tr={tr}
         onClose={() => setUpdateModalOpen(false)}

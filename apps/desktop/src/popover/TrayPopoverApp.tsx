@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AgentIcon } from "../components/AgentIcon.tsx";
 import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
   HumaBirdMark,
   IconAlert,
+  IconArrowDown,
+  IconArrowUp,
   IconBranch,
   IconChevronLeft,
+  IconChevronRight,
   IconChevronUp,
   IconCloudflare,
   IconEnterpriseServer,
@@ -19,15 +21,21 @@ import {
   IconSync,
   IconWebDavNas,
 } from "../components/Icons.tsx";
-import { formatCompactCount, type HeatmapMode } from "../lib/activity.ts";
+import type { HeatmapMode } from "../lib/activity.ts";
 import { filterConnectedAgents, filterDetectedAgents } from "../lib/agent-icons-data.ts";
-import { getHarnessMeta, getTranslations } from "../lib/i18n.ts";
+import { formatRelativeTime, getTranslations } from "../lib/i18n.ts";
 import { formatIpcError, humaApi, isTauriRuntime, stripAnsi, subscribeEvent } from "../lib/ipc.ts";
 import {
   computeHonestSyncCoverage,
+  computePullProgressPercent,
+  formatPopoverPullLaneText,
+  formatPopoverPullSummary,
+  formatPopoverUploadLaneText,
   formatQuotaBytes,
   getQuotaMeterSummary,
   invalidateCachedRemoteQuota,
+  isDaemonPulling,
+  isDaemonUploading,
   isQuotaSupportedRemote,
   resolveOverviewQuotaDisplay,
   resolvePopoverHeroMetric,
@@ -58,7 +66,6 @@ import type {
 } from "../lib/types.ts";
 import { buildUnifiedSessions, type UnifiedSessionRow } from "../views/SessionsView.tsx";
 import { ActivityHeatmap } from "./ActivityHeatmap.tsx";
-import { ActivityHistogram } from "./ActivityHistogram.tsx";
 import { ConcaveShell } from "./ConcaveShell.tsx";
 
 const HEATMAP_WINDOW_DAYS = 182;
@@ -462,6 +469,39 @@ export function TrayPopoverApp() {
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
+    let lastPulledRefreshAt = 0;
+    let pulledRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const triggerPulledRefresh = () => {
+      if (!active) return;
+      lastPulledRefreshAt = Date.now();
+      void humaApi
+        .listSessions({ includeLive: false })
+        .then((sess) => {
+          if (active) {
+            setSessionsData(sess);
+            setLastUpdatedAt(new Date());
+          }
+        })
+        .catch(() => {});
+      void fetchHeatmap(selectedHarnessRef.current);
+    };
+
+    const schedulePulledRefresh = () => {
+      const elapsed = Date.now() - lastPulledRefreshAt;
+      if (elapsed >= 1500) {
+        if (pulledRefreshTimer) {
+          clearTimeout(pulledRefreshTimer);
+          pulledRefreshTimer = null;
+        }
+        triggerPulledRefresh();
+      } else if (!pulledRefreshTimer) {
+        pulledRefreshTimer = setTimeout(() => {
+          pulledRefreshTimer = null;
+          triggerPulledRefresh();
+        }, 1500 - elapsed);
+      }
+    };
 
     const setup = async () => {
       const subs = await Promise.all([
@@ -506,6 +546,10 @@ export function TrayPopoverApp() {
             });
           }
         }),
+        subscribeEvent("sync:pulled", () => {
+          if (!active) return;
+          schedulePulledRefresh();
+        }),
       ]);
       if (!active) {
         for (const u of subs) u();
@@ -517,9 +561,13 @@ export function TrayPopoverApp() {
     void setup();
     return () => {
       active = false;
+      if (pulledRefreshTimer) {
+        clearTimeout(pulledRefreshTimer);
+        pulledRefreshTimer = null;
+      }
       for (const u of unlisteners) u();
     };
-  }, [loadPopoverData, refreshQuotaAsync]);
+  }, [fetchHeatmap, loadPopoverData, refreshQuotaAsync]);
 
   // Also refresh cached quota whenever `daemon.state.lastUploadAt` advances after mount
   useEffect(() => {
@@ -553,8 +601,8 @@ export function TrayPopoverApp() {
 
   // Derived sessions & agent filter list
   const unifiedSessions = useMemo(
-    () => buildUnifiedSessions(sessionsData),
-    [sessionsData],
+    () => buildUnifiedSessions(sessionsData, config?.deviceId, config?.deviceName),
+    [sessionsData, config?.deviceId, config?.deviceName],
   );
 
   const sessionCountsByHarness = useMemo(() => {
@@ -622,19 +670,17 @@ export function TrayPopoverApp() {
 
   const quotaDisplay = resolveOverviewQuotaDisplay(defaultRemote, quotaReport, quotaSummary, tr);
 
-  // Daemon & upload state derivation
+  // Daemon, pull & upload state derivation
   const isRunning = Boolean(daemon?.running);
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
   const cleanDaemonError = daemon?.state?.lastError
     ? stripAnsi(daemon.state.lastError).trim()
     : "";
   const isError = Boolean(daemon?.state?.phase === "error" || cleanDaemonError);
+  const pullProgress = daemon?.state?.pullProgress ?? null;
   const uploadProgress = daemon?.state?.uploadProgress ?? null;
-  const isUploading =
-    syncing ||
-    daemon?.state?.phase === "uploading" ||
-    daemon?.state?.phase === "snapshotting" ||
-    Boolean(uploadProgress && uploadProgress.totalObjects > 0);
+  const isPulling = isDaemonPulling(daemon?.state);
+  const isUploading = !isPulling && (syncing || isDaemonUploading(daemon?.state));
   const pendingUploadCommits = daemon?.state?.pendingUploadCommits ?? 0;
   const pendingUploadSessions = daemon?.state?.pendingUploadSessions ?? 0;
 
@@ -651,6 +697,14 @@ export function TrayPopoverApp() {
     () => scopedSessions.filter((s) => s.state === "synced").length,
     [scopedSessions],
   );
+  const scopedRemoteSessionsCount = useMemo(
+    () => scopedSessions.filter((s) => s.isCrossDevice).length,
+    [scopedSessions],
+  );
+  const remoteSessionsCount =
+    selectedHarness === "all"
+      ? Math.max(daemon?.state?.remoteSessionsCount ?? 0, scopedRemoteSessionsCount)
+      : scopedRemoteSessionsCount;
   const syncCoverage = useMemo(
     () =>
       computeHonestSyncCoverage({
@@ -671,16 +725,8 @@ export function TrayPopoverApp() {
     ],
   );
 
-  const selectedAgentInfo =
-    selectedHarness === "all"
-      ? null
-      : filterAgents.find((a) => a.harness === selectedHarness) ?? null;
-  const scopeTitle =
-    selectedHarness === "all"
-      ? tr.popover.allAgentsTitle
-      : selectedAgentInfo?.displayName || getHarnessMeta(selectedHarness).displayName;
-
-  const heroMetric = useMemo(
+  // Upload lane coverage (strictly monotonic via resolvePopoverHeroMetric; never divides wave objects)
+  const uploadMetric = useMemo(
     () =>
       resolvePopoverHeroMetric(
         {
@@ -688,11 +734,14 @@ export function TrayPopoverApp() {
           scopedTotal,
           isAllScope: selectedHarness === "all",
           isUploading,
+          isPulling: false,
           isError,
           uploadProgress,
+          pullProgress: null,
           pendingUploadSessions,
-          quotaSummary,
-          quotaSubtitle: quotaDisplay.subtitle,
+          remoteSessionsCount: 0,
+          quotaSummary: null,
+          quotaSubtitle: "",
         },
         tr,
       ),
@@ -704,67 +753,103 @@ export function TrayPopoverApp() {
       isError,
       uploadProgress,
       pendingUploadSessions,
-      quotaSummary,
-      quotaDisplay.subtitle,
       tr,
     ],
   );
 
-  // Right Cloud Remote card fields
-  const remoteTitle =
+  // Unified Local <-> Cloud Bidirectional Sync Card derived display
+  const remoteLabel =
     quotaDisplay.providerBadge?.label ?? (defaultRemote?.name || tr.popover.localMode);
 
-  const daemonLiveText =
-    isUploading && uploadProgress && uploadProgress.totalObjects > 0
-      ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
-      : isUploading
-        ? tr.popover.stateSyncing
-        : isError
-          ? tr.popover.daemonSyncError
-          : isPaused
-            ? tr.popover.statePaused
-            : isRunning && syncCoverage.hasCloudPending
-              ? tr.popover.daemonPendingUpload
-              : isRunning
-                ? tr.popover.daemonWatching
-                : tr.popover.stateStopped;
-
-  const daemonDotTone = isError
-    ? "danger"
-    : isUploading || isPaused || syncCoverage.hasCloudPending
-      ? "warn"
-      : isRunning
-        ? "healthy"
-        : "muted";
-
-  const transportBadge =
-    defaultRemote?.encTier === "enterprise-kms"
-      ? "KMS"
-      : defaultRemote?.hasEncryptionPassphrase || defaultRemote?.encTier === "e2ee-passphrase"
-        ? "E2EE"
-        : (quotaReport?.packfileCount ?? 0) > 0
-          ? tr.popover.packfileBadge
-          : "Zstd";
-
-  const remoteFooterStat = useMemo(() => {
-    if (quotaSummary?.capBytes) {
-      return {
-        label: tr.popover.cloudCapacityLabel,
-        value: formatQuotaBytes(quotaSummary.capBytes),
-      };
-    }
+  const singleStorageReadout = useMemo(() => {
+    if (!defaultRemote) return null;
+    if (quotaSummary?.compactLabel) return quotaSummary.compactLabel;
     if (quotaReport && quotaReport.totalUsedBytes > 0) {
-      return {
-        label: tr.popover.cloudCapacityLabel,
-        value: formatQuotaBytes(quotaReport.totalUsedBytes),
-      };
+      return formatQuotaBytes(quotaReport.totalUsedBytes);
     }
-    const count = Math.max(0, daemon?.state?.totalSyncs ?? effectiveHeatmap.todaySessions);
-    return {
-      label: tr.popover.todaySyncsLabel,
-      value: tr.popover.todaySyncsCount(count),
-    };
-  }, [quotaSummary, quotaReport, daemon, effectiveHeatmap.todaySessions, tr]);
+    return null;
+  }, [defaultRemote, quotaSummary, quotaReport]);
+
+  const statusPill = useMemo(() => {
+    if (!defaultRemote) {
+      return { label: tr.popover.statusNotConfigured, tone: "muted" as const, pulse: false };
+    }
+    if (isError) {
+      return { label: tr.popover.daemonSyncError, tone: "danger" as const, pulse: false };
+    }
+    if (isPulling) {
+      return { label: tr.popover.statePulling, tone: "pull" as const, pulse: true };
+    }
+    if (isUploading) {
+      return { label: tr.popover.stateSyncing, tone: "warn" as const, pulse: true };
+    }
+    if (isPaused) {
+      return { label: tr.popover.statePaused, tone: "warn" as const, pulse: false };
+    }
+    if (!isRunning) {
+      return { label: tr.popover.stateStopped, tone: "muted" as const, pulse: false };
+    }
+    if (syncCoverage.hasPendingWork) {
+      return { label: tr.popover.daemonPendingUpload, tone: "warn" as const, pulse: false };
+    }
+    return { label: tr.popover.syncedStatus, tone: "healthy" as const, pulse: false };
+  }, [
+    defaultRemote,
+    isError,
+    isPulling,
+    isUploading,
+    isPaused,
+    isRunning,
+    syncCoverage.hasPendingWork,
+    tr,
+  ]);
+
+  const uploadLaneText = useMemo(
+    () =>
+      formatPopoverUploadLaneText(
+        {
+          syncCoverage,
+          scopedTotal,
+          isAllScope: selectedHarness === "all",
+          hasCloudRemote: Boolean(defaultRemote),
+          isUploading,
+          uploadProgress,
+          pendingUploadSessions,
+        },
+        tr,
+      ),
+    [
+      syncCoverage,
+      scopedTotal,
+      selectedHarness,
+      defaultRemote,
+      isUploading,
+      uploadProgress,
+      pendingUploadSessions,
+      tr,
+    ],
+  );
+  const uploadLanePercent =
+    scopedTotal > 0 || syncCoverage.hasPendingWork || isUploading ? uploadMetric.percentText : "";
+
+  const pullPct = computePullProgressPercent(pullProgress);
+  const pullLaneText = useMemo(
+    () =>
+      formatPopoverPullLaneText(
+        {
+          isPulling,
+          pullProgress,
+          remoteSessionsCount,
+        },
+        tr,
+      ),
+    [isPulling, pullProgress, remoteSessionsCount, tr],
+  );
+  const lastPullRel = daemon?.state?.lastPullAt
+    ? formatRelativeTime(daemon.state.lastPullAt, locale)
+    : null;
+  const pullLaneValue = isPulling ? (pullPct !== null ? `${pullPct}%` : "") : (lastPullRel ?? "");
+  const hasPullHistory = Boolean(daemon?.state?.lastPullAt) || remoteSessionsCount > 0;
 
   const hasUpdate = Boolean(
     updateState &&
@@ -802,6 +887,9 @@ export function TrayPopoverApp() {
   };
 
   const footerStatusText = useMemo(() => {
+    if (isPulling) {
+      return formatPopoverPullSummary(pullProgress, tr);
+    }
     if (isUploading && uploadProgress && uploadProgress.totalObjects > 0) {
       return tr.popover.daemonUploading(
         uploadProgress.completedObjects,
@@ -810,7 +898,7 @@ export function TrayPopoverApp() {
     }
     if (isUploading) return tr.popover.syncingLive;
     return tr.popover.updatedAt(formatLocalHourMinute(lastUpdatedAt));
-  }, [isUploading, uploadProgress, lastUpdatedAt, tr]);
+  }, [isPulling, pullProgress, isUploading, uploadProgress, lastUpdatedAt, tr]);
 
   const needsSetup = Boolean(bootstrap && (!bootstrap.onboardingCompleted || !bootstrap.initialized));
 
@@ -954,135 +1042,185 @@ export function TrayPopoverApp() {
             </div>
           )}
 
-          {/* Row 3: Hero Dual-Column Section */}
-          <section className="pop-hero-grid" aria-label={scopeTitle}>
-            {/* Left Hero Column */}
-            <div className="pop-hero-left">
-              <div className="pop-scope-head">
-                <span className="pop-scope-icon" aria-hidden="true">
-                  {selectedHarness === "all" ? (
-                    <HumaBirdMark size={14} />
-                  ) : (
-                    <AgentIcon harness={selectedHarness} variant="bare" size={15} />
-                  )}
-                </span>
-                <span className="pop-scope-title truncate" title={scopeTitle}>
-                  {scopeTitle}
-                </span>
-              </div>
-
-              <div className="pop-metric-meta-row">
-                <span className="pop-metric-label truncate">{heroMetric.label}</span>
-                <span
-                  className="pop-metric-meta tabular truncate"
-                  title={quotaDisplay.subtitleTooltip || heroMetric.rightMeta}
+          {/* Centered Minimalist 2-Section Body: Bidirectional Sync Card + Activity Heatmap */}
+          <div className="pop-body-stack">
+            {/* Section 1: Unified Local <-> Cloud Bidirectional Sync Card */}
+            <section className="pop-sync-card" aria-label={tr.popover.syncCoverage}>
+              <div className="pop-sync-head">
+                <button
+                  type="button"
+                  className="pop-sync-remote-btn"
+                  title={quotaDisplay.subtitleTooltip || tr.popover.openRemotesTip}
+                  onClick={() => void openMainWindow("remotes")}
                 >
-                  {heroMetric.rightMeta}
-                </span>
-              </div>
+                  <span className="pop-sync-remote-icon" aria-hidden="true">
+                    {quotaDisplay.providerBadge ? (
+                      renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 13)
+                    ) : (
+                      <HumaBirdMark size={13} />
+                    )}
+                  </span>
+                  <span className="pop-sync-remote-meta">
+                    <span className="pop-sync-remote-name truncate">{remoteLabel}</span>
+                    {singleStorageReadout && (
+                      <span className="pop-sync-remote-quota tabular truncate">
+                        {singleStorageReadout}
+                      </span>
+                    )}
+                  </span>
+                </button>
 
-              <div className="pop-metric-value-row">
-                <div className="pop-metric-pct-group">
-                  <span className="pop-metric-pct tabular">{heroMetric.percentText}</span>
-                  <span className="pop-metric-status">{heroMetric.statusText}</span>
-                </div>
-                <span className="pop-metric-baseline tabular truncate">
-                  {heroMetric.baselineNote}
-                </span>
-              </div>
-
-              <div className="pop-progress-track" aria-hidden="true">
                 <span
-                  className={`pop-progress-fill tone-${heroMetric.tone}`}
-                  style={{ width: `${Math.min(100, Math.max(0, heroMetric.barPercent))}%` }}
-                />
-              </div>
-
-              <div className="pop-kpi-strip tabular">
-                <div className="pop-kpi-cell">
-                  <span className="pop-kpi-label truncate">{tr.popover.kpiTurns1d}</span>
-                  <span className="pop-kpi-value">
-                    {formatCompactCount(effectiveHeatmap.todayTurns)}
-                  </span>
-                </div>
-                <div className="pop-kpi-cell">
-                  <span className="pop-kpi-label truncate">{tr.popover.kpiSessions30d}</span>
-                  <span className="pop-kpi-value">
-                    {formatCompactCount(effectiveHeatmap.last30dSessions)}
-                  </span>
-                </div>
-                <div className="pop-kpi-cell">
-                  <span className="pop-kpi-label truncate">{tr.popover.kpiTotalTurns}</span>
-                  <span className="pop-kpi-value">
-                    {formatCompactCount(effectiveHeatmap.totalTurns)}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Right Elevated Frosted Glass Cloud Remote Card */}
-            <button
-              type="button"
-              className="pop-remote-card"
-              title={quotaDisplay.subtitleTooltip || tr.popover.openRemotesTip}
-              onClick={() => void openMainWindow("remotes")}
-            >
-              <div className="pop-remote-top">
-                <div className="pop-mini-head">
-                  <span className="pop-card-label">
-                    <span className="truncate">{tr.popover.cloudRemoteHeading}</span>
-                  </span>
-                </div>
-                <div className="pop-remote-name truncate" title={remoteTitle}>
-                  {remoteTitle}
-                </div>
-              </div>
-
-              <div className="pop-remote-mid">
-                <span className="pop-remote-state truncate" title={cleanDaemonError || daemonLiveText}>
-                  <span className={`pop-live-dot ${daemonDotTone}`} />
-                  <span className="truncate">{daemonLiveText}</span>
+                  className="pop-status-pill"
+                  title={cleanDaemonError || statusPill.label}
+                >
+                  <span
+                    className={`pop-live-dot ${statusPill.tone} ${statusPill.pulse ? "pulse" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>{statusPill.label}</span>
                 </span>
-                <span className="pop-remote-chip-pill">{transportBadge}</span>
               </div>
 
-              <div className="pop-remote-bottom">
-                <span className="pop-remote-emblem" aria-hidden="true">
-                  {quotaDisplay.providerBadge ? (
-                    renderPopoverProviderIcon(quotaDisplay.providerBadge.icon, 14)
-                  ) : (
-                    <HumaBirdMark size={13} />
+              {defaultRemote ? (
+                <div className="pop-sync-lanes">
+                  {/* Upload Lane (Local -> Cloud) */}
+                  <div className="pop-sync-lane">
+                    <div className="pop-lane-head">
+                      <span className="pop-lane-label">
+                        <IconArrowUp size={11} className="pop-lane-icon" />
+                        <span>{tr.popover.laneUpload}</span>
+                      </span>
+                      <span className="pop-lane-readout tabular">
+                        <span className="pop-lane-detail truncate" title={uploadLaneText}>
+                          {uploadLaneText}
+                        </span>
+                        {uploadLanePercent && (
+                          <span className="pop-lane-value">{uploadLanePercent}</span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="pop-progress-track" aria-hidden="true">
+                      <span
+                        className={`pop-progress-fill tone-${uploadMetric.tone}`}
+                        style={{
+                          width: `${Math.min(100, Math.max(0, uploadMetric.barPercent))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Download / Pull Lane (Cloud -> Local) */}
+                  <div className="pop-sync-lane">
+                    <div className="pop-lane-head">
+                      <span className="pop-lane-label">
+                        <IconArrowDown size={11} className="pop-lane-icon" />
+                        <span>{tr.popover.laneDownload}</span>
+                      </span>
+                      <span className="pop-lane-readout tabular">
+                        <span
+                          className="pop-lane-detail truncate"
+                          title={
+                            lastPullRel && !isPulling
+                              ? `${pullLaneText} · ${tr.daemon.lastPull} ${lastPullRel}`
+                              : pullLaneText
+                          }
+                        >
+                          {pullLaneText}
+                        </span>
+                        {pullLaneValue && (
+                          <span className={`pop-lane-value ${isPulling ? "" : "muted"}`}>
+                            {pullLaneValue}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="pop-progress-track" aria-hidden="true">
+                      <span
+                        className={`pop-progress-fill ${
+                          isPulling
+                            ? `tone-pull ${pullPct === null ? "is-indeterminate" : ""}`
+                            : isError
+                              ? "tone-danger"
+                              : hasPullHistory
+                                ? "tone-healthy"
+                                : "tone-idle"
+                        }`}
+                        style={
+                          isPulling
+                            ? pullPct !== null
+                              ? { width: `${Math.min(100, Math.max(2, pullPct))}%` }
+                              : undefined
+                            : { width: hasPullHistory ? "100%" : "0%" }
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  {cleanDaemonError && (
+                    <div className="pop-sync-error" role="alert" title={cleanDaemonError}>
+                      <IconAlert size={11} />
+                      <span className="truncate">{cleanDaemonError}</span>
+                    </div>
                   )}
-                </span>
-                <div className="pop-remote-stat tabular">
-                  <span className="pop-remote-stat-label truncate">{remoteFooterStat.label}</span>
-                  <span className="pop-remote-stat-val truncate">{remoteFooterStat.value}</span>
                 </div>
-              </div>
-            </button>
-          </section>
+              ) : (
+                <div className="pop-sync-lanes">
+                  <div className="pop-sync-lane">
+                    <div className="pop-lane-head">
+                      <span className="pop-lane-label">
+                        <IconArrowUp size={11} className="pop-lane-icon" />
+                        <span>{tr.popover.laneUpload}</span>
+                      </span>
+                      <span className="pop-lane-readout tabular">
+                        <span className="pop-lane-detail truncate">{uploadLaneText}</span>
+                        {uploadLanePercent && (
+                          <span className="pop-lane-value">{uploadLanePercent}</span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="pop-progress-track" aria-hidden="true">
+                      <span
+                        className={`pop-progress-fill tone-${uploadMetric.tone}`}
+                        style={{
+                          width: `${Math.min(100, Math.max(0, uploadMetric.barPercent))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
 
-          {/* Row 4: 30-Day Activity 24-Bar Monochrome Histogram Strip */}
-          <ActivityHistogram
-            days={effectiveHeatmap.days}
-            last30dTurns={effectiveHeatmap.last30dTurns}
-            todayTurns={effectiveHeatmap.todayTurns}
-            tr={tr}
-          />
+                  <button
+                    type="button"
+                    className="pop-local-cta"
+                    onClick={() => void openMainWindow("remotes")}
+                  >
+                    <span className="truncate">{tr.popover.configureRemoteCta}</span>
+                    <IconChevronRight size={12} />
+                  </button>
+                </div>
+              )}
+            </section>
 
-          {/* Row 5: Interactive 7x26 Session Activity Heatmap */}
-          <ActivityHeatmap
-            days={effectiveHeatmap.days}
-            mode={heatmapMode}
-            onModeChange={setHeatmapMode}
-            locale={locale}
-            tr={tr}
-          />
+            {/* Section 2: Interactive 7x26 Session Activity Heatmap */}
+            <div className="pop-heatmap-card">
+              <ActivityHeatmap
+                days={effectiveHeatmap.days}
+                mode={heatmapMode}
+                onModeChange={setHeatmapMode}
+                locale={locale}
+                tr={tr}
+              />
+            </div>
+          </div>
 
           {/* Row 6: Minimal Footer */}
           <footer className="pop-footer">
             <span className="pop-footer-status tabular truncate" title={footerStatusText}>
-              {isUploading && <span className="pop-live-dot warn pulse" aria-hidden="true" />}
+              {isPulling ? (
+                <span className="pop-live-dot pull pulse" aria-hidden="true" />
+              ) : isUploading ? (
+                <span className="pop-live-dot warn pulse" aria-hidden="true" />
+              ) : null}
               <span className="truncate">{footerStatusText}</span>
             </span>
 
@@ -1092,10 +1230,10 @@ export function TrayPopoverApp() {
                 className="pop-circle-btn"
                 title={tr.popover.syncNowTip}
                 aria-label={tr.popover.syncNowTip}
-                disabled={syncing}
+                disabled={syncing || isPulling}
                 onClick={() => void handleQuickSync()}
               >
-                <IconSync size={12} className={isUploading ? "spin" : undefined} />
+                <IconSync size={12} className={isPulling || isUploading ? "spin" : undefined} />
               </button>
               <button
                 type="button"

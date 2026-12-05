@@ -1,10 +1,15 @@
 import type { TranslationBundle } from "./i18n.ts";
 import type {
+  BidirectionalSyncResult,
   ConfiguredRemote,
+  DaemonState,
+  DaemonStatusReport,
+  PullProgressReport,
   RemoteQuotaExceedAction,
   RemoteQuotaPolicy,
   RemoteQuotaPreset,
   RemoteQuotaReport,
+  StorageSyncResult,
   UploadProgressReport,
 } from "./types.ts";
 
@@ -639,16 +644,361 @@ export function computeHonestSyncCoverage(
   };
 }
 
-export type PopoverHeroTone = "healthy" | "warn" | "danger";
+export type PopoverHeroTone = "healthy" | "warn" | "pull" | "danger";
+
+export function isDaemonPulling(
+  state: Pick<DaemonState, "phase" | "pullProgress"> | null | undefined,
+): boolean {
+  return Boolean(state && (state.phase === "pulling" || state.pullProgress));
+}
+
+export function isDaemonUploading(
+  state: Pick<DaemonState, "phase" | "uploadProgress" | "pullProgress"> | null | undefined,
+): boolean {
+  if (!state || isDaemonPulling(state)) return false;
+  return Boolean(
+    state.phase === "uploading" ||
+      state.phase === "snapshotting" ||
+      (state.uploadProgress && state.uploadProgress.totalObjects > 0),
+  );
+}
+
+/**
+ * Computes a determinate `2..100` pull progress percentage, or `null` when
+ * indeterminate (e.g. during initial remote listing before totals are known).
+ */
+export function computePullProgressPercent(
+  progress: PullProgressReport | null | undefined,
+): number | null {
+  if (!progress) return null;
+  if (progress.stage === "listing" && progress.totalWaves === 0 && progress.totalObjects === 0) {
+    return null;
+  }
+  if (progress.totalBytes > 0 && progress.downloadedBytes > 0) {
+    return Math.min(
+      100,
+      Math.max(2, Math.round((progress.downloadedBytes / progress.totalBytes) * 100)),
+    );
+  }
+  if (progress.totalObjects > 0 && progress.completedObjects > 0) {
+    return Math.min(
+      100,
+      Math.max(2, Math.round((progress.completedObjects / progress.totalObjects) * 100)),
+    );
+  }
+  if (progress.totalWaves > 0 && progress.completedWaves > 0) {
+    return Math.min(
+      100,
+      Math.max(2, Math.round((progress.completedWaves / progress.totalWaves) * 100)),
+    );
+  }
+  if (progress.totalObjects > 0 || progress.totalWaves > 0) {
+    return 2;
+  }
+  return null;
+}
+
+export function formatPullStageLabel(
+  stage: string | null | undefined,
+  tr: TranslationBundle,
+): string {
+  switch (stage) {
+    case "listing":
+      return tr.overview.pullStageListing;
+    case "downloading-wal":
+      return tr.overview.pullStageDownloadingWal;
+    case "applying":
+      return tr.overview.pullStageApplying;
+    case "downloading-packs":
+    default:
+      return tr.overview.pullStageDownloadingPacks;
+  }
+}
+
+/**
+ * Formats a compact, zero-overflow pull status string for the 368x452 Popover
+ * hero meta & footer (e.g. `拉取中 3/10 波 · +42 会话` or `正在检查云端更新…`).
+ */
+export function formatPopoverPullSummary(
+  progress: PullProgressReport | null | undefined,
+  tr: TranslationBundle,
+): string {
+  if (!progress) return tr.popover.pullCheckingLive;
+  if (progress.stage === "listing" && progress.totalWaves === 0 && progress.totalObjects === 0) {
+    return tr.popover.pullCheckingLive;
+  }
+  if (progress.totalWaves > 0) {
+    const wave = Math.min(progress.totalWaves, Math.max(1, progress.completedWaves || 1));
+    if (progress.pulledSessions > 0) {
+      return tr.popover.pullWavesWithSessions(wave, progress.totalWaves, progress.pulledSessions);
+    }
+    return tr.popover.pullWavesOnly(wave, progress.totalWaves);
+  }
+  if (progress.totalObjects > 0) {
+    return tr.popover.daemonPulling(progress.completedObjects, progress.totalObjects);
+  }
+  if (progress.pulledSessions > 0) {
+    return tr.popover.pullSessionsOnly(progress.pulledSessions);
+  }
+  return tr.popover.pullCheckingLive;
+}
+
+/**
+ * Formats the rich single-line desktop Pull Progress strip summary for Overview & Remotes:
+ * e.g. `正在从云端拉取 · 波次 3/10 · 48/120 对象 · 128 MB · 已入库 42 会话`.
+ */
+export function formatOverviewPullStripText(
+  progress: PullProgressReport | null | undefined,
+  tr: TranslationBundle,
+): string {
+  if (!progress) return tr.overview.pullStageListing;
+  const parts: string[] = [formatPullStageLabel(progress.stage, tr)];
+  if (progress.totalWaves > 0) {
+    const wave = Math.min(progress.totalWaves, Math.max(1, progress.completedWaves || 1));
+    parts.push(tr.remotes.uploadWaveLabel(wave, progress.totalWaves));
+  }
+  if (progress.totalObjects > 0) {
+    parts.push(tr.remotes.uploadObjectsCount(progress.completedObjects, progress.totalObjects));
+  }
+  if (progress.downloadedBytes > 0) {
+    if (progress.totalBytes > 0 && progress.totalBytes >= progress.downloadedBytes) {
+      parts.push(
+        `${formatQuotaBytes(progress.downloadedBytes)} / ${formatQuotaBytes(progress.totalBytes)}`,
+      );
+    } else {
+      parts.push(formatQuotaBytes(progress.downloadedBytes));
+    }
+  }
+  if (progress.pulledSessions > 0) {
+    parts.push(tr.overview.pullAppliedSessions(progress.pulledSessions));
+  }
+  return parts.join(" · ");
+}
+
+export interface PopoverUploadLaneInput {
+  syncCoverage: HonestSyncCoverageResult;
+  scopedTotal: number;
+  isAllScope: boolean;
+  hasCloudRemote: boolean;
+  isUploading: boolean;
+  uploadProgress:
+    | Pick<
+        UploadProgressReport,
+        "completedObjects" | "totalObjects" | "completedBytes" | "totalBytes" | "waveIndex" | "totalWaves"
+      >
+    | null
+    | undefined;
+  pendingUploadSessions: number;
+}
+
+/**
+ * Formats the concise single-line text for the Popover's Upload (`↑`) lane
+ * without repeating status words or truncating session counts.
+ */
+export function formatPopoverUploadLaneText(
+  input: PopoverUploadLaneInput,
+  tr: TranslationBundle,
+): string {
+  const {
+    syncCoverage,
+    scopedTotal,
+    isAllScope,
+    hasCloudRemote,
+    isUploading,
+    uploadProgress,
+    pendingUploadSessions,
+  } = input;
+
+  if (isUploading) {
+    if (uploadProgress && uploadProgress.totalWaves > 0 && uploadProgress.totalBytes > 0) {
+      const wave = Math.min(uploadProgress.totalWaves, Math.max(1, uploadProgress.waveIndex || 1));
+      return tr.popover.uploadLaneWavesBytes(
+        wave,
+        uploadProgress.totalWaves,
+        formatQuotaBytes(uploadProgress.completedBytes),
+        formatQuotaBytes(uploadProgress.totalBytes),
+      );
+    }
+    if (uploadProgress && uploadProgress.totalObjects > 0) {
+      return tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects);
+    }
+    if (pendingUploadSessions > 0) {
+      return tr.popover.pendingUploadSessionsCount(pendingUploadSessions);
+    }
+    return tr.popover.stateSyncing;
+  }
+
+  if (scopedTotal === 0) {
+    if (syncCoverage.hasCloudPending && pendingUploadSessions > 0) {
+      return tr.popover.pendingUploadSessionsCount(pendingUploadSessions);
+    }
+    return tr.popover.noSessionsYet;
+  }
+
+  if (syncCoverage.hasPendingWork) {
+    if (syncCoverage.hasCloudPending) {
+      return pendingUploadSessions > 0
+        ? tr.popover.pendingUploadSessionsCount(
+            isAllScope ? syncCoverage.cloudPendingSessions : pendingUploadSessions,
+          )
+        : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits);
+    }
+    return tr.popover.pendingCount(syncCoverage.localPendingSessions);
+  }
+
+  return hasCloudRemote
+    ? tr.popover.uploadedRatio(syncCoverage.syncedCount, syncCoverage.totalCount)
+    : tr.popover.localTrackedRatio(syncCoverage.syncedCount, syncCoverage.totalCount);
+}
+
+/**
+ * Formats the concise single-line text for the Popover's Download / Pull (`↓`) lane
+ * during live streaming pull waves or idle cross-device state.
+ */
+export function formatPopoverPullLaneText(
+  input: {
+    isPulling: boolean;
+    pullProgress: PullProgressReport | null | undefined;
+    remoteSessionsCount: number;
+  },
+  tr: TranslationBundle,
+): string {
+  const { isPulling, pullProgress, remoteSessionsCount } = input;
+  if (isPulling) {
+    if (!pullProgress) return tr.popover.pullCheckingLive;
+    if (pullProgress.stage === "listing" && pullProgress.totalWaves === 0 && pullProgress.totalObjects === 0) {
+      return tr.popover.pullCheckingLive;
+    }
+    if (pullProgress.totalWaves > 0) {
+      const wave = Math.min(pullProgress.totalWaves, Math.max(1, pullProgress.completedWaves || 1));
+      if (pullProgress.pulledSessions > 0) {
+        return tr.popover.pullLaneWavesSessions(
+          wave,
+          pullProgress.totalWaves,
+          pullProgress.pulledSessions,
+        );
+      }
+      if (pullProgress.totalBytes > 0 && pullProgress.downloadedBytes > 0) {
+        return tr.popover.pullLaneWavesBytes(
+          wave,
+          pullProgress.totalWaves,
+          formatQuotaBytes(pullProgress.downloadedBytes),
+          formatQuotaBytes(pullProgress.totalBytes),
+        );
+      }
+      return tr.popover.pullWavesOnly(wave, pullProgress.totalWaves);
+    }
+    if (pullProgress.totalObjects > 0) {
+      return tr.popover.daemonPulling(pullProgress.completedObjects, pullProgress.totalObjects);
+    }
+    return tr.popover.pullCheckingLive;
+  }
+
+  if (remoteSessionsCount > 0) {
+    return tr.popover.pullLaneRemoteSessions(remoteSessionsCount);
+  }
+  return tr.popover.pullLaneUpToDate;
+}
+
+export interface SyncOutcomeCounts {
+  pulledSessions: number;
+  pulledTurns: number;
+  pushedSessions: number;
+  anyPulled: boolean;
+  anyPushed: boolean;
+}
+
+/**
+ * Extracts honest pulled & pushed counts from an explicit `git_pull` / `git_sync` /
+ * `daemon_sync_now` response together with before/after daemon state snapshots.
+ */
+export function extractSyncOutcomeCounts(
+  res: Partial<StorageSyncResult & BidirectionalSyncResult> | null | undefined,
+  prevDaemon: DaemonStatusReport | null | undefined,
+  nextDaemon: DaemonStatusReport | null | undefined,
+  options?: { prevSessionCount?: number; nextSessionCount?: number },
+): SyncOutcomeCounts {
+  const prevPullAt = prevDaemon?.state?.lastPullAt ?? null;
+  const nextPullAt = nextDaemon?.state?.lastPullAt ?? null;
+  const pullAtAdvanced = Boolean(nextPullAt && nextPullAt !== prevPullAt);
+
+  const sessionDelta =
+    typeof options?.prevSessionCount === "number" && typeof options?.nextSessionCount === "number"
+      ? Math.max(0, options.nextSessionCount - options.prevSessionCount)
+      : 0;
+
+  let pulledSessions =
+    typeof res?.pulledSessions === "number" && res.pulledSessions >= 0
+      ? res.pulledSessions
+      : pullAtAdvanced && typeof nextDaemon?.state?.lastPullSessions === "number"
+        ? Math.max(0, nextDaemon.state.lastPullSessions)
+        : 0;
+
+  let pulledTurns =
+    typeof res?.pulledTurns === "number" && res.pulledTurns >= 0
+      ? res.pulledTurns
+      : typeof res?.turnsIndexed === "number" && res.turnsIndexed >= 0
+        ? res.turnsIndexed
+        : pullAtAdvanced && typeof nextDaemon?.state?.lastPullTurns === "number"
+          ? Math.max(0, nextDaemon.state.lastPullTurns)
+          : 0;
+
+  // Fallback to parsing structured backend message ("Pulled X events (Y turns, Z snapshots)")
+  if (pulledTurns === 0 && typeof res?.message === "string") {
+    const turnsMatch = /(\d+)\s+turns?\b/i.exec(res.message);
+    if (turnsMatch) {
+      pulledTurns = Number.parseInt(turnsMatch[1], 10) || 0;
+    }
+  }
+  if (pulledSessions === 0 && sessionDelta > 0 && (res?.pulled || res?.updated || pullAtAdvanced)) {
+    pulledSessions = sessionDelta;
+  }
+  if (pulledSessions === 0 && typeof res?.snapshotsIndexed === "number" && res.snapshotsIndexed > 0) {
+    pulledSessions = res.snapshotsIndexed;
+  }
+
+  const prevPendingSessions = prevDaemon?.state?.pendingUploadSessions ?? 0;
+  const nextPendingSessions = nextDaemon?.state?.pendingUploadSessions ?? 0;
+  const uploadedSessionDrop = Math.max(0, prevPendingSessions - nextPendingSessions);
+
+  let pushedSessions =
+    typeof res?.pushedSessions === "number" && res.pushedSessions >= 0
+      ? res.pushedSessions
+      : uploadedSessionDrop;
+  if (pushedSessions === 0 && res?.pushed) {
+    const syncSummary = nextDaemon?.state?.lastSync;
+    const syncedSessions =
+      (syncSummary?.ingestedCreated ?? 0) + (syncSummary?.ingestedUpdated ?? 0);
+    if (syncedSessions > 0) {
+      pushedSessions = syncedSessions;
+    }
+  }
+
+  const anyPulled = Boolean(
+    pulledSessions > 0 || pulledTurns > 0 || res?.pulled || res?.updated,
+  );
+  const anyPushed = Boolean(pushedSessions > 0 || res?.pushed);
+
+  return {
+    pulledSessions,
+    pulledTurns,
+    pushedSessions,
+    anyPulled,
+    anyPushed,
+  };
+}
 
 export interface PopoverHeroMetricInput {
   syncCoverage: HonestSyncCoverageResult;
   scopedTotal: number;
   isAllScope: boolean;
   isUploading: boolean;
+  isPulling?: boolean;
   isError: boolean;
   uploadProgress: Pick<UploadProgressReport, "completedObjects" | "totalObjects"> | null | undefined;
+  pullProgress?: PullProgressReport | null | undefined;
   pendingUploadSessions: number;
+  remoteSessionsCount?: number;
   quotaSummary: QuotaMeterSummary | null;
   quotaSubtitle: string;
 }
@@ -682,20 +1032,24 @@ export function resolvePopoverHeroMetric(
     scopedTotal,
     isAllScope,
     isUploading,
+    isPulling = false,
     isError,
     uploadProgress,
+    pullProgress = null,
     pendingUploadSessions,
+    remoteSessionsCount = 0,
     quotaSummary,
     quotaSubtitle,
   } = input;
 
   const hasActiveObjectProgress = Boolean(
-    isUploading && uploadProgress && uploadProgress.totalObjects > 0,
+    !isPulling && isUploading && uploadProgress && uploadProgress.totalObjects > 0,
   );
   const liveUploadMeta =
     hasActiveObjectProgress && uploadProgress
       ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
       : null;
+  const livePullMeta = isPulling ? formatPopoverPullSummary(pullProgress, tr) : null;
 
   if (scopedTotal > 0) {
     const pendingOrQuotaMeta = syncCoverage.hasCloudPending
@@ -706,22 +1060,47 @@ export function resolvePopoverHeroMetric(
         : tr.popover.pendingUploadItemsCount(syncCoverage.pendingUploadCommits)
       : syncCoverage.localPendingSessions > 0
         ? tr.popover.pendingCount(syncCoverage.localPendingSessions)
-        : isAllScope && quotaSummary
-          ? quotaSubtitle
-          : tr.popover.pendingCount(0);
+        : remoteSessionsCount > 0
+          ? tr.popover.remoteSessionsCompact(remoteSessionsCount)
+          : isAllScope && quotaSummary
+            ? quotaSubtitle
+            : tr.popover.pendingCount(0);
 
     return {
       label: tr.popover.syncCoverage,
-      rightMeta: liveUploadMeta ?? pendingOrQuotaMeta,
+      rightMeta: livePullMeta ?? liveUploadMeta ?? pendingOrQuotaMeta,
       percentText: `${syncCoverage.percent}%`,
-      statusText: isUploading ? tr.popover.stateSyncing : tr.popover.syncedStatus,
+      statusText: isPulling
+        ? tr.popover.statePulling
+        : isUploading
+          ? tr.popover.stateSyncing
+          : tr.popover.syncedStatus,
       baselineNote: tr.popover.syncedRatio(syncCoverage.syncedCount, syncCoverage.totalCount),
       barPercent: syncCoverage.percent,
       tone: isError
         ? "danger"
-        : isUploading || syncCoverage.hasPendingWork
-          ? "warn"
-          : "healthy",
+        : isPulling
+          ? "pull"
+          : isUploading || syncCoverage.hasPendingWork
+            ? "warn"
+            : "healthy",
+    };
+  }
+
+  if (isPulling) {
+    const pullPct = computePullProgressPercent(pullProgress);
+    const baseline =
+      pullProgress && pullProgress.pulledSessions > 0
+        ? tr.popover.pullBaselineSessions(pullProgress.pulledSessions)
+        : tr.popover.pullCheckingLive;
+    return {
+      label: tr.popover.syncCoverage,
+      rightMeta: livePullMeta ?? tr.popover.pullCheckingLive,
+      percentText: pullPct !== null ? `${pullPct}%` : "…",
+      statusText: tr.popover.statePulling,
+      baselineNote: baseline,
+      barPercent: pullPct ?? 18,
+      tone: isError ? "danger" : "pull",
     };
   }
 
