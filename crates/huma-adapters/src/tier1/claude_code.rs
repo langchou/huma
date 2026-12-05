@@ -251,10 +251,8 @@ pub fn parse_claude_session_file(
         let mut saw_tool_result = false;
 
         match msg.content {
-            Some(Value::String(s)) => {
-                if !s.trim().is_empty() {
-                    text_parts.push(s);
-                }
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                text_parts.push(s);
             }
             Some(Value::Array(blocks)) => {
                 for block in blocks {

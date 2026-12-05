@@ -13,6 +13,12 @@ pub mod proto_wire;
 pub mod summary_db;
 pub mod transcript;
 
+pub use native_mirror::{
+    is_antigravity_language_server_running, reconcile_antigravity_mirrored_summaries,
+    reconcile_antigravity_mirrored_summaries_in_dir,
+    reconcile_antigravity_mirrored_summaries_with_options, AntigravityProtoReconcileReport,
+};
+
 use crate::error::{AdapterError, AdapterResult};
 use crate::generic::handoff::create_handoff_restore;
 use crate::generic::triage::ResolvedTriagePolicy;

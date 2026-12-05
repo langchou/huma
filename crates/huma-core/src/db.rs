@@ -966,6 +966,15 @@ impl V2Database {
         self.with_read_connection(|conn| DbTx::new(conn).count_auto_mirrored_by_harness())
     }
 
+    pub fn list_auto_mirror_target_conversation_ids(
+        &self,
+        target_harness: &str,
+    ) -> CoreResult<Vec<String>> {
+        self.with_read_connection(|conn| {
+            DbTx::new(conn).list_auto_mirror_target_conversation_ids(target_harness)
+        })
+    }
+
     pub fn list_unmirrored_heads_for_target(
         &self,
         target_harness: &str,
@@ -974,12 +983,32 @@ impl V2Database {
         include_cross_agent: bool,
         limit: usize,
     ) -> CoreResult<Vec<AutoMirrorCandidate>> {
+        self.list_unmirrored_heads_for_target_filtered(
+            target_harness,
+            compatible_same_harnesses,
+            local_device_id,
+            include_cross_agent,
+            false,
+            limit,
+        )
+    }
+
+    pub fn list_unmirrored_heads_for_target_filtered(
+        &self,
+        target_harness: &str,
+        compatible_same_harnesses: &[&str],
+        local_device_id: &str,
+        include_cross_agent: bool,
+        require_native_mirror: bool,
+        limit: usize,
+    ) -> CoreResult<Vec<AutoMirrorCandidate>> {
         self.with_read_connection(|conn| {
-            DbTx::new(conn).list_unmirrored_heads_for_target(
+            DbTx::new(conn).list_unmirrored_heads_for_target_filtered(
                 target_harness,
                 compatible_same_harnesses,
                 local_device_id,
                 include_cross_agent,
+                require_native_mirror,
                 limit,
             )
         })
@@ -3339,12 +3368,56 @@ impl<'a> DbTx<'a> {
         Ok(counts)
     }
 
+    pub fn list_auto_mirror_target_conversation_ids(
+        &self,
+        target_harness: &str,
+    ) -> CoreResult<Vec<String>> {
+        let target_trimmed = target_harness.trim();
+        if target_trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT target_conversation_id
+             FROM auto_mirror_records
+             WHERE target_harness = ?1
+               AND target_conversation_id IS NOT NULL
+               AND TRIM(target_conversation_id) != ''
+             GROUP BY target_conversation_id
+             ORDER BY MAX(mirrored_at) DESC, target_conversation_id ASC",
+        )?;
+        let rows = stmt.query_map(params![target_trimmed], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
     pub fn list_unmirrored_heads_for_target(
         &self,
         target_harness: &str,
         compatible_same_harnesses: &[&str],
         local_device_id: &str,
         include_cross_agent: bool,
+        limit: usize,
+    ) -> CoreResult<Vec<AutoMirrorCandidate>> {
+        self.list_unmirrored_heads_for_target_filtered(
+            target_harness,
+            compatible_same_harnesses,
+            local_device_id,
+            include_cross_agent,
+            false,
+            limit,
+        )
+    }
+
+    pub fn list_unmirrored_heads_for_target_filtered(
+        &self,
+        target_harness: &str,
+        compatible_same_harnesses: &[&str],
+        local_device_id: &str,
+        include_cross_agent: bool,
+        require_native_mirror: bool,
         limit: usize,
     ) -> CoreResult<Vec<AutoMirrorCandidate>> {
         let target_trimmed = target_harness.trim();
@@ -3398,6 +3471,12 @@ impl<'a> DbTx<'a> {
             String::new()
         };
 
+        let native_mirror_clause = if require_native_mirror {
+            "\n               AND h.has_native_mirror = 1\n               AND h.native_mirror_redacted = 0"
+        } else {
+            ""
+        };
+
         let sql = format!(
             "SELECT
                 h.session_id,
@@ -3420,7 +3499,7 @@ impl<'a> DbTx<'a> {
              WHERE s.archived = 0
                AND h.status = 'active'
                AND h.head_snapshot_hash IS NOT NULL
-               AND TRIM(h.head_snapshot_hash) != ''
+               AND TRIM(h.head_snapshot_hash) != ''{native_mirror_clause}
                AND (amr.source_snapshot_hash IS NULL OR amr.source_snapshot_hash != h.head_snapshot_hash)
                AND NOT EXISTS (
                    SELECT 1
@@ -5991,5 +6070,150 @@ mod tests {
         assert!(gemini_sees_ag
             .iter()
             .any(|c| c.session_id == s_ag.session_id.to_string()));
+    }
+
+    #[test]
+    fn list_unmirrored_heads_filtered_eliminates_top_25_starvation() {
+        let db = V2Database::open_in_memory().unwrap();
+        let clock = HlcClock::for_device("pc-local");
+        let proj = sample_project(
+            &clock,
+            "git-dddd000011112222",
+            "rc4-starvation",
+            vec![HarnessId::Antigravity],
+        );
+        db.upsert_project(&proj).unwrap();
+
+        // 5 older eligible heads (`has_native_mirror = 1 AND native_mirror_redacted = 0`).
+        let mut eligible_session_ids: Vec<String> = Vec::new();
+        for i in 0..5u8 {
+            let s = sample_session(
+                &clock,
+                &proj.project_id,
+                &format!("Eligible Older AG #{i}"),
+                HarnessId::Antigravity,
+            );
+            db.upsert_session(&s).unwrap();
+            let mut h = make_auto_mirror_head(
+                s.session_id,
+                "pc-remote",
+                HarnessId::Antigravity,
+                "main",
+                Some(&format!("conv-eligible-{i}")),
+                Some(test_hash(0x40 + i)),
+                3,
+                Some(&format!("2026-12-05T10:0{i}:00Z")),
+                clock.tick(),
+            );
+            h.has_native_mirror = true;
+            h.native_mirror_redacted = false;
+            db.upsert_head(&h).unwrap();
+            eligible_session_ids.push(s.session_id.to_string());
+        }
+        // Newest-first expected order among eligible heads
+        eligible_session_ids.reverse();
+
+        // 30 newer unmirrorable heads: 15 with `has_native_mirror = 0` + 15 with `native_mirror_redacted = 1`.
+        for i in 0..30u8 {
+            let s = sample_session(
+                &clock,
+                &proj.project_id,
+                &format!("Unmirrorable Newer AG #{i}"),
+                HarnessId::Antigravity,
+            );
+            db.upsert_session(&s).unwrap();
+            let mut h = make_auto_mirror_head(
+                s.session_id,
+                "pc-remote",
+                HarnessId::Antigravity,
+                "main",
+                Some(&format!("conv-unmirrorable-{i}")),
+                Some(test_hash(0x60 + i)),
+                3,
+                Some(&format!("2026-12-05T11:{i:02}:00Z")),
+                clock.tick(),
+            );
+            if i < 15 {
+                h.has_native_mirror = false;
+                h.native_mirror_redacted = false;
+            } else {
+                h.has_native_mirror = true;
+                h.native_mirror_redacted = true;
+            }
+            db.upsert_head(&h).unwrap();
+        }
+
+        // Without SQL native-mirror filter, LIMIT 25 is completely starved by the 30 newer unmirrorable heads!
+        let unfiltered = db
+            .list_unmirrored_heads_for_target(
+                "antigravity",
+                &["antigravity", "agy-cli"],
+                "pc-local",
+                false,
+                25,
+            )
+            .unwrap();
+        assert_eq!(unfiltered.len(), 25);
+        assert!(
+            !unfiltered
+                .iter()
+                .any(|c| eligible_session_ids.contains(&c.session_id)),
+            "unfiltered LIMIT 25 reproduces top-25 starvation"
+        );
+
+        // With `require_native_mirror = true`, SQL filters unmirrorable heads BEFORE LIMIT 25
+        // and returns all 5 older eligible heads!
+        let filtered = db
+            .list_unmirrored_heads_for_target_filtered(
+                "antigravity",
+                &["antigravity", "agy-cli"],
+                "pc-local",
+                false,
+                true,
+                25,
+            )
+            .unwrap();
+        let filtered_ids: Vec<String> = filtered.into_iter().map(|c| c.session_id).collect();
+        assert_eq!(filtered_ids, eligible_session_ids);
+
+        // Verify `list_auto_mirror_target_conversation_ids` deduplicates & orders by latest mirrored_at.
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "antigravity".to_string(),
+            source_head_id: "h1".to_string(),
+            source_session_id: "s1".to_string(),
+            source_snapshot_hash: "snap1".to_string(),
+            target_conversation_id: "conv-a".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 1,
+            mirrored_at: "2026-12-05T10:00:00Z".to_string(),
+        })
+        .unwrap();
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "antigravity".to_string(),
+            source_head_id: "h2".to_string(),
+            source_session_id: "s2".to_string(),
+            source_snapshot_hash: "snap2".to_string(),
+            target_conversation_id: "conv-b".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 2,
+            mirrored_at: "2026-12-05T11:00:00Z".to_string(),
+        })
+        .unwrap();
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "codex".to_string(),
+            source_head_id: "h3".to_string(),
+            source_session_id: "s3".to_string(),
+            source_snapshot_hash: "snap3".to_string(),
+            target_conversation_id: "conv-codex".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 1,
+            mirrored_at: "2026-12-05T12:00:00Z".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            db.list_auto_mirror_target_conversation_ids("antigravity")
+                .unwrap(),
+            vec!["conv-b".to_string(), "conv-a".to_string()]
+        );
     }
 }

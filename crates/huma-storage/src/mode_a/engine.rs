@@ -2,11 +2,11 @@
 //! and [`HlcClock`] (`ARCHITECTURE_V2.md` §5.2, ADR-5, ADR-6).
 
 use crate::mode_a::catalog::{
-    infer_writer_from_event, normalize_loc_kind, ModeACatalog, PulledEventWithWriter,
-    PulledWalSegment,
+    infer_writer_from_event, normalize_loc_kind, MirrorPackfileFetchGroup, ModeACatalog,
+    PulledEventWithWriter, PulledWalSegment,
 };
 use crate::mode_a::layout::{self, EpochDocument};
-use crate::{PushBatch, StorageError, StorageResult, SyncCatalog, SyncCursorSet};
+use crate::{PushBatch, RemoteKind, StorageError, StorageResult, SyncCatalog, SyncCursorSet};
 use chrono::Utc;
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use huma_core::cas::{CasStore, LocalCasStore};
@@ -50,6 +50,10 @@ pub const DEFAULT_PULL_WAL_BATCH_COUNT: usize = 256;
 
 /// Soft event cap per committed pull wave so even metadata-only pulls checkpoint incrementally.
 const DEFAULT_PULL_WAVE_MAX_EVENTS: usize = 1024;
+
+/// Packfile size threshold (16 MiB) below which remote non-local `Mirror` `.hpak` files are
+/// batch-fetched whole via `ObjectStore::get_many` rather than chunk-by-chunk `get_range`.
+const MIRROR_BATCH_PACKFILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Controls whether large native binary mirror chunks (`.db` / `.pb`) are downloaded on pull
 /// (`ADR-6`).
@@ -1060,7 +1064,9 @@ impl ModeASyncEngine {
                             .into_iter()
                             .filter(|l| !cas.has_chunk(&l.object_hash))
                             .collect();
-                        if still_missing.len() == 1 {
+                        if still_missing.len() == 1
+                            && self.catalog.store().kind() != RemoteKind::Rclone
+                        {
                             single_chunk_locs.extend(still_missing);
                         } else if !still_missing.is_empty() {
                             multi_chunk_groups.push((pf_key, still_missing));
@@ -1366,10 +1372,14 @@ impl ModeASyncEngine {
     }
 
     /// Lazily fetches ONLY the missing chunks required by `(session_id, head_id)`'s latest
-    /// snapshot — using zero-read-amplification `ObjectStore::get_range` for `Mirror` packfiles,
-    /// single-GET cached unpack for `Text` packfiles, and seamless legacy fallback for loose
-    /// `v2/objects/chunks/` blobs — verifies SHA-256 integrity, persists them to `LocalCasStore`,
-    /// and marks `local_chunks.cached_locally = 1` and `session_heads.native_mirror_hydrated = 1`.
+    /// snapshot — batching whole `Mirror` `.hpak` packfiles via `ObjectStore::get_many` for
+    /// subprocess/high-latency stores (e.g. `rclone`) or multi-chunk / high-coverage packfiles,
+    /// falling back to `ObjectStore::get_range` for local stores or single tiny chunks in huge
+    /// S3/R2 packfiles, single-GET cached unpack for `Text` packfiles, and seamless legacy
+    /// fallback for loose `v2/objects/chunks/` blobs — verifies SHA-256 integrity, persists
+    /// unpacked chunks incrementally to `LocalCasStore` and SQLite as each packfile/wave
+    /// completes, and marks `local_chunks.cached_locally = 1` and
+    /// `session_heads.native_mirror_hydrated = 1`.
     pub async fn hydrate_head_on_demand(
         &self,
         db: &V2Database,
@@ -1425,11 +1435,11 @@ impl ModeASyncEngine {
         }
 
         let mut bytes_fetched = 0u64;
-        let mut persisted_chunks: Vec<(ContentHash, u64, u64)> = Vec::new();
+        let mut chunks_fetched = 0usize;
         if !missing.is_empty() {
             let mut text_packfile_targets: BTreeMap<String, (u64, HashSet<String>)> =
                 BTreeMap::new();
-            let mut mirror_range_targets: Vec<(String, u64, u32, String)> = Vec::new();
+            let mut mirror_groups: BTreeMap<String, Vec<PackObjectLoc>> = BTreeMap::new();
             let mut loose_targets: Vec<String> = Vec::new();
 
             for ch in &missing {
@@ -1446,7 +1456,19 @@ impl ModeASyncEngine {
                                 .1
                                 .insert(hash_str);
                         } else {
-                            mirror_range_targets.push((key, off, len, hash_str));
+                            let pack_class = rec.pack_class.unwrap_or(PackClass::Mirror);
+                            mirror_groups
+                                .entry(key.clone())
+                                .or_default()
+                                .push(PackObjectLoc {
+                                    object_kind: "chunk".to_string(),
+                                    object_hash: hash_str,
+                                    packfile_key: key,
+                                    offset: off,
+                                    length: len,
+                                    pack_class,
+                                    wire_bytes: rec.wire_bytes,
+                                });
                         }
                         continue;
                     }
@@ -1455,7 +1477,7 @@ impl ModeASyncEngine {
             }
 
             // 1. Fetch each distinct `Text` `.hpak` ONCE per call in bounded batch waves via
-            //    `ObjectStore::get_many`.
+            //    `ObjectStore::get_many`, persisting each wave incrementally to CAS + SQLite.
             if !text_packfile_targets.is_empty() {
                 let sized_keys: Vec<(String, u64)> = text_packfile_targets
                     .iter()
@@ -1468,6 +1490,7 @@ impl ModeASyncEngine {
                 );
                 for wave_keys in waves {
                     let unpacked = self.catalog.fetch_text_packfiles(&wave_keys).await?;
+                    let mut wave_persisted: Vec<(ContentHash, u64, u64)> = Vec::new();
                     for (pf_key, entries) in unpacked {
                         let Some((_, wanted)) = text_packfile_targets.get(&pf_key) else {
                             continue;
@@ -1480,8 +1503,9 @@ impl ModeASyncEngine {
                                 && !cas.has_chunk(&entry.hash)
                             {
                                 let rec = cas.put_chunk_wire(&entry.hash, &entry.bytes)?;
-                                bytes_fetched += rec.wire_bytes;
-                                persisted_chunks.push((
+                                bytes_fetched = bytes_fetched.saturating_add(rec.wire_bytes);
+                                chunks_fetched += 1;
+                                wave_persisted.push((
                                     rec.chunk_hash,
                                     rec.raw_bytes,
                                     rec.wire_bytes,
@@ -1489,27 +1513,180 @@ impl ModeASyncEngine {
                             }
                         }
                     }
+                    persist_hydrated_chunks_tx(db, remote_name, &wave_persisted)?;
                 }
             }
 
-            // 2. Fetch `Mirror` packfile chunks via true `ObjectStore::get_range` (ZERO full-pack download!).
-            if !mirror_range_targets.is_empty() {
-                let fetched_ranges: Vec<(String, Vec<u8>)> = stream::iter(mirror_range_targets)
-                    .map(|(pf_key, off, len, hash_str)| async move {
-                        let wire = self
-                            .catalog
-                            .fetch_mirror_chunk_range(&pf_key, off, len, &hash_str)
-                            .await?;
-                        Ok::<(String, Vec<u8>), StorageError>((hash_str, wire))
-                    })
-                    .buffer_unordered(self.catalog.effective_download_concurrency())
-                    .try_collect()
-                    .await?;
+            // 2. Hydrate `Mirror` packfile chunks grouped by `packfile_key`:
+            //    - `RemoteKind::Rclone`: always batch whole `.hpak`s via `ObjectStore::get_many`
+            //      (1 single `rclone copy --files-from-raw` subprocess instead of N cold
+            //      `rclone cat --offset` subprocesses!).
+            //    - Remote HTTP stores (`S3`, `CfR2`, `Oss`, `WebDav`, `GDrive`, etc.): batch whole
+            //      `.hpak`s whenever >= 2 chunks are needed, needed bytes >= 25% of pack, or pack
+            //      size <= 16 MiB; fall back to `get_range` only for a single small chunk in a
+            //      large packfile.
+            //    - `RemoteKind::Local`: native zero-overhead `get_range` (no subprocess or RTT).
+            if !mirror_groups.is_empty() {
+                let store_kind = self.catalog.store().kind();
+                let mut batch_groups: Vec<(MirrorPackfileFetchGroup, u64)> = Vec::new();
+                let mut range_targets: Vec<PackObjectLoc> = Vec::new();
 
-                for (chunk_hash_str, wire_bytes) in fetched_ranges {
-                    let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
-                    bytes_fetched += rec.wire_bytes;
-                    persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                for (pf_key, locs) in mirror_groups {
+                    let needed_bytes: u64 = locs.iter().map(|l| u64::from(l.length)).sum();
+                    let pack_objs = db.list_remote_objects_in_packfile(remote_name, &pf_key)?;
+                    let est_pack_bytes = pack_objs
+                        .iter()
+                        .filter_map(|r| {
+                            Some(r.pack_offset?.saturating_add(u64::from(r.pack_length?)))
+                        })
+                        .max()
+                        .unwrap_or_else(|| {
+                            locs.iter()
+                                .map(|l| l.offset.saturating_add(u64::from(l.length)))
+                                .max()
+                                .unwrap_or(0)
+                        });
+
+                    let use_batch_packfile = should_batch_fetch_mirror_packfile(
+                        store_kind,
+                        locs.len(),
+                        needed_bytes,
+                        est_pack_bytes,
+                    );
+
+                    if use_batch_packfile {
+                        let required_hashes: HashSet<&str> =
+                            locs.iter().map(|l| l.object_hash.as_str()).collect();
+                        let mut sibling_locs: Vec<PackObjectLoc> = Vec::new();
+                        for rec in pack_objs {
+                            if rec.object_kind != "chunk"
+                                || rec.pack_class != Some(PackClass::Mirror)
+                                || required_hashes.contains(rec.object_hash.as_str())
+                                || cas.has_chunk(&rec.object_hash)
+                            {
+                                continue;
+                            }
+                            if let (Some(off), Some(len)) = (rec.pack_offset, rec.pack_length) {
+                                sibling_locs.push(PackObjectLoc {
+                                    object_kind: "chunk".to_string(),
+                                    object_hash: rec.object_hash,
+                                    packfile_key: pf_key.clone(),
+                                    offset: off,
+                                    length: len,
+                                    pack_class: PackClass::Mirror,
+                                    wire_bytes: rec.wire_bytes,
+                                });
+                            }
+                        }
+                        batch_groups.push((
+                            MirrorPackfileFetchGroup {
+                                packfile_key: pf_key,
+                                required_locs: locs,
+                                sibling_locs,
+                            },
+                            est_pack_bytes,
+                        ));
+                    } else {
+                        range_targets.extend(locs);
+                    }
+                }
+
+                if !batch_groups.is_empty() {
+                    let mirror_waves = partition_mirror_fetch_waves(
+                        batch_groups,
+                        DEFAULT_PULL_PACKFILE_WAVE_COUNT,
+                        DEFAULT_PULL_PACKFILE_WAVE_BYTES,
+                    );
+                    for wave in mirror_waves {
+                        self.catalog
+                            .fetch_and_stream_mirror_packfiles_with_siblings(
+                                &wave,
+                                |_pf_key, req_chunks, sib_chunks, _wire_bytes| {
+                                    let mut pack_persisted: Vec<(ContentHash, u64, u64)> =
+                                        Vec::with_capacity(req_chunks.len() + sib_chunks.len());
+                                    for (chunk_hash_str, wire_bytes) in req_chunks {
+                                        if !cas.has_chunk(&chunk_hash_str) {
+                                            let rec =
+                                                cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
+                                            bytes_fetched =
+                                                bytes_fetched.saturating_add(rec.wire_bytes);
+                                            chunks_fetched += 1;
+                                            pack_persisted.push((
+                                                rec.chunk_hash,
+                                                rec.raw_bytes,
+                                                rec.wire_bytes,
+                                            ));
+                                        }
+                                    }
+                                    for (chunk_hash_str, wire_bytes) in sib_chunks {
+                                        if !cas.has_chunk(&chunk_hash_str) {
+                                            if let Ok(rec) =
+                                                cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)
+                                            {
+                                                pack_persisted.push((
+                                                    rec.chunk_hash,
+                                                    rec.raw_bytes,
+                                                    rec.wire_bytes,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    // Persist every unpacked packfile immediately so a timeout on
+                                    // a subsequent packfile/wave never discards completed work.
+                                    persist_hydrated_chunks_tx(db, remote_name, &pack_persisted)?;
+                                    Ok(())
+                                },
+                            )
+                            .await?;
+                    }
+                }
+
+                if !range_targets.is_empty() {
+                    // Persist each completed range chunk incrementally instead of buffering the
+                    // entire stream in `.try_collect()` before writing anything to CAS/SQLite.
+                    let mut range_stream = stream::iter(range_targets)
+                        .map(|loc| async move {
+                            let wire = self
+                                .catalog
+                                .fetch_mirror_chunk_range(
+                                    &loc.packfile_key,
+                                    loc.offset,
+                                    loc.length,
+                                    &loc.object_hash,
+                                )
+                                .await?;
+                            Ok::<(String, Vec<u8>), StorageError>((loc.object_hash, wire))
+                        })
+                        .buffer_unordered(self.catalog.effective_download_concurrency());
+
+                    let mut range_persisted: Vec<(ContentHash, u64, u64)> = Vec::new();
+                    let mut first_err: Option<StorageError> = None;
+                    while let Some(item) = range_stream.next().await {
+                        match item {
+                            Ok((chunk_hash_str, wire_bytes)) => {
+                                if !cas.has_chunk(&chunk_hash_str) {
+                                    let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
+                                    bytes_fetched = bytes_fetched.saturating_add(rec.wire_bytes);
+                                    chunks_fetched += 1;
+                                    range_persisted.push((
+                                        rec.chunk_hash,
+                                        rec.raw_bytes,
+                                        rec.wire_bytes,
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    persist_hydrated_chunks_tx(db, remote_name, &range_persisted)?;
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
                 }
             }
 
@@ -1523,13 +1700,17 @@ impl ModeASyncEngine {
             if !loose_targets.is_empty() {
                 for wave in loose_targets.chunks(DEFAULT_PULL_PACKFILE_WAVE_COUNT) {
                     let fetched = self.catalog.fetch_chunks(wave).await?;
+                    let mut wave_persisted: Vec<(ContentHash, u64, u64)> =
+                        Vec::with_capacity(fetched.len());
                     for (chunk_hash_str, wire_bytes) in fetched {
                         if !cas.has_chunk(&chunk_hash_str) {
                             let rec = cas.put_chunk_wire(&chunk_hash_str, &wire_bytes)?;
-                            bytes_fetched += rec.wire_bytes;
-                            persisted_chunks.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
+                            bytes_fetched = bytes_fetched.saturating_add(rec.wire_bytes);
+                            chunks_fetched += 1;
+                            wave_persisted.push((rec.chunk_hash, rec.raw_bytes, rec.wire_bytes));
                         }
                     }
+                    persist_hydrated_chunks_tx(db, remote_name, &wave_persisted)?;
                 }
             }
         }
@@ -1551,25 +1732,7 @@ impl ModeASyncEngine {
         head.has_native_mirror = has_native_mirror;
         head.native_mirror_hydrated = native_mirror_hydrated;
 
-        let now_iso = Utc::now().to_rfc3339();
         db.with_immediate_tx(|tx| {
-            for (chunk_hash, raw_bytes, wire_bytes) in &persisted_chunks {
-                tx.upsert_local_chunk(&LocalChunkRecord {
-                    chunk_hash: chunk_hash.clone(),
-                    raw_bytes: *raw_bytes,
-                    wire_bytes: *wire_bytes,
-                    cached_locally: true,
-                    last_accessed_at: now_iso.clone(),
-                    created_at: now_iso.clone(),
-                })?;
-                tx.upsert_remote_object(&RemoteObjectRecord::standalone(
-                    remote_name,
-                    "chunk",
-                    chunk_hash.to_string(),
-                    *wire_bytes,
-                    now_iso.clone(),
-                ))?;
-            }
             tx.upsert_head(&head)?;
             Ok(())
         })?;
@@ -1577,7 +1740,7 @@ impl ModeASyncEngine {
         Ok(HydrateHeadReport {
             session_id,
             head_id: head_id.clone(),
-            chunks_fetched: persisted_chunks.len(),
+            chunks_fetched,
             chunks_already_local,
             bytes_fetched,
             native_mirror_hydrated,
@@ -2421,6 +2584,93 @@ fn partition_packfile_waves(
     waves
 }
 
+fn should_batch_fetch_mirror_packfile(
+    store_kind: RemoteKind,
+    chunks_in_pack: usize,
+    needed_bytes: u64,
+    est_pack_bytes: u64,
+) -> bool {
+    match store_kind {
+        // Local/InMemory stores have zero subprocess or HTTP RTT cost for `get_range`,
+        // preserving true zero-read-amplification byte-range semantics.
+        RemoteKind::Local => false,
+        // Rclone's `get_range` spawns a cold `rclone cat --offset` subprocess per chunk,
+        // whereas `get_many` fetches all packfiles in a single `rclone copy --files-from-raw`.
+        RemoteKind::Rclone => true,
+        // Remote HTTP/cloud stores (S3, R2, OSS, WebDAV, GDrive, etc.):
+        // Batch-fetch whole `.hpak` whenever multiple chunks or >= 25% of the pack are needed,
+        // or the packfile is <= 16 MiB; fall back to `get_range` only for a single small chunk
+        // inside a huge (> 16 MiB) packfile.
+        _ => {
+            chunks_in_pack >= 2
+                || (est_pack_bytes > 0 && needed_bytes.saturating_mul(4) >= est_pack_bytes)
+                || (est_pack_bytes > 0 && est_pack_bytes <= MIRROR_BATCH_PACKFILE_MAX_BYTES)
+        }
+    }
+}
+
+fn persist_hydrated_chunks_tx(
+    db: &V2Database,
+    remote_name: &str,
+    persisted: &[(ContentHash, u64, u64)],
+) -> StorageResult<()> {
+    if persisted.is_empty() {
+        return Ok(());
+    }
+    let now_iso = Utc::now().to_rfc3339();
+    db.with_immediate_tx(|tx| {
+        for (chunk_hash, raw_bytes, wire_bytes) in persisted {
+            tx.upsert_local_chunk(&LocalChunkRecord {
+                chunk_hash: chunk_hash.clone(),
+                raw_bytes: *raw_bytes,
+                wire_bytes: *wire_bytes,
+                cached_locally: true,
+                last_accessed_at: now_iso.clone(),
+                created_at: now_iso.clone(),
+            })?;
+            tx.upsert_remote_object(&RemoteObjectRecord::standalone(
+                remote_name,
+                "chunk",
+                chunk_hash.to_string(),
+                *wire_bytes,
+                now_iso.clone(),
+            ))?;
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn partition_mirror_fetch_waves(
+    groups: Vec<(MirrorPackfileFetchGroup, u64)>,
+    max_count: usize,
+    max_bytes: u64,
+) -> Vec<Vec<MirrorPackfileFetchGroup>> {
+    let max_count = max_count.max(1);
+    let max_bytes = max_bytes.max(1);
+    let mut waves: Vec<Vec<MirrorPackfileFetchGroup>> = Vec::new();
+    let mut cur_wave: Vec<MirrorPackfileFetchGroup> = Vec::new();
+    let mut cur_bytes: u64 = 0;
+
+    for (group, est_bytes) in groups {
+        if !cur_wave.is_empty()
+            && (cur_wave.len() >= max_count
+                || (cur_bytes > 0
+                    && est_bytes > 0
+                    && cur_bytes.saturating_add(est_bytes) > max_bytes))
+        {
+            waves.push(std::mem::take(&mut cur_wave));
+            cur_bytes = 0;
+        }
+        cur_bytes = cur_bytes.saturating_add(est_bytes);
+        cur_wave.push(group);
+    }
+    if !cur_wave.is_empty() {
+        waves.push(cur_wave);
+    }
+    waves
+}
+
 fn partition_mirror_group_waves(
     groups: Vec<(String, Vec<PackObjectLoc>)>,
     max_count: usize,
@@ -2558,4 +2808,659 @@ fn build_replay_segments(events: Vec<PulledEventWithWriter>) -> StorageResult<Ve
     }
 
     Ok(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mode_a::layout::{VaultManifest, VAULT_MANIFEST_KEY, VAULT_PROTOCOL_VERSION};
+    use crate::stores::slice_range_bytes;
+    use crate::{ObjectMeta, ObjectPayload, ObjectStore, PutOptions, PutReceipt, VerifyReport};
+    use huma_core::cas::encode_hchk1;
+    use huma_core::hash::{hash_chunk, hash_snapshot, sha256_hex, SnapshotHashInput};
+    use huma_core::ids::HarnessId;
+    use huma_core::model::{
+        ArtifactEntry, HeadStatus, Project, ProjectKind, Session, SessionHead, SessionVisibility,
+        SnapshotKind, SnapshotObject,
+    };
+    use huma_core::packfile::{encode_mirror_packfile, PackfileEntryInput};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::RwLock as StdRwLock;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    struct CountingMockStore {
+        kind: RemoteKind,
+        objects: StdRwLock<BTreeMap<String, Vec<u8>>>,
+        get_many_calls: AtomicUsize,
+        get_many_keys_total: AtomicUsize,
+        get_range_calls: AtomicUsize,
+        vault_get_calls: AtomicUsize,
+        vault_delay: Duration,
+    }
+
+    impl CountingMockStore {
+        fn new(kind: RemoteKind) -> Self {
+            Self {
+                kind,
+                objects: StdRwLock::new(BTreeMap::new()),
+                get_many_calls: AtomicUsize::new(0),
+                get_many_keys_total: AtomicUsize::new(0),
+                get_range_calls: AtomicUsize::new(0),
+                vault_get_calls: AtomicUsize::new(0),
+                vault_delay: Duration::ZERO,
+            }
+        }
+
+        fn with_vault_delay(mut self, delay: Duration) -> Self {
+            self.vault_delay = delay;
+            self
+        }
+
+        fn insert_raw(&self, key: impl Into<String>, bytes: Vec<u8>) {
+            self.objects.write().unwrap().insert(key.into(), bytes);
+        }
+
+        fn remove_raw(&self, key: &str) -> Option<Vec<u8>> {
+            self.objects.write().unwrap().remove(key)
+        }
+
+        fn seed_plaintext_vault_manifest(&self) {
+            let manifest = VaultManifest {
+                protocol_version: VAULT_PROTOCOL_VERSION,
+                encrypted: false,
+                enc_tier: None,
+                key_id: None,
+                key_hint: None,
+                vault_keys: Vec::new(),
+                created_at: "2026-12-05T00:00:00Z".to_string(),
+            };
+            self.insert_raw(
+                VAULT_MANIFEST_KEY,
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            );
+        }
+
+        fn reset_counters(&self) {
+            self.get_many_calls.store(0, Ordering::SeqCst);
+            self.get_many_keys_total.store(0, Ordering::SeqCst);
+            self.get_range_calls.store(0, Ordering::SeqCst);
+            self.vault_get_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn get_many_calls(&self) -> usize {
+            self.get_many_calls.load(Ordering::SeqCst)
+        }
+
+        fn get_many_keys_total(&self) -> usize {
+            self.get_many_keys_total.load(Ordering::SeqCst)
+        }
+
+        fn get_range_calls(&self) -> usize {
+            self.get_range_calls.load(Ordering::SeqCst)
+        }
+
+        fn vault_get_calls(&self) -> usize {
+            self.vault_get_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingMockStore {
+        fn kind(&self) -> RemoteKind {
+            self.kind
+        }
+
+        fn supports_conditional_put(&self) -> bool {
+            false
+        }
+
+        async fn verify(&self) -> StorageResult<VerifyReport> {
+            Ok(VerifyReport {
+                ok: true,
+                kind: self.kind,
+                latency_ms: 0,
+                supports_conditional_put: false,
+                details: None,
+            })
+        }
+
+        async fn get(&self, key: &str) -> StorageResult<Option<ObjectPayload>> {
+            if key == VAULT_MANIFEST_KEY {
+                self.vault_get_calls.fetch_add(1, Ordering::SeqCst);
+                if !self.vault_delay.is_zero() {
+                    tokio::time::sleep(self.vault_delay).await;
+                }
+            }
+            let bytes = self.objects.read().unwrap().get(key).cloned();
+            Ok(bytes.map(|b| ObjectPayload {
+                bytes: b,
+                etag: None,
+                content_type: None,
+                last_modified: None,
+            }))
+        }
+
+        async fn get_many(
+            &self,
+            keys: &[String],
+            _concurrency: usize,
+        ) -> StorageResult<HashMap<String, Option<ObjectPayload>>> {
+            self.get_many_calls.fetch_add(1, Ordering::SeqCst);
+            self.get_many_keys_total
+                .fetch_add(keys.len(), Ordering::SeqCst);
+            let guard = self.objects.read().unwrap();
+            let mut out = HashMap::with_capacity(keys.len());
+            for key in keys {
+                let payload = guard.get(key).cloned().map(|b| ObjectPayload {
+                    bytes: b,
+                    etag: None,
+                    content_type: None,
+                    last_modified: None,
+                });
+                out.insert(key.clone(), payload);
+            }
+            Ok(out)
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: u64,
+        ) -> StorageResult<Option<Vec<u8>>> {
+            self.get_range_calls.fetch_add(1, Ordering::SeqCst);
+            let guard = self.objects.read().unwrap();
+            let Some(bytes) = guard.get(key) else {
+                return Ok(None);
+            };
+            Ok(Some(slice_range_bytes(bytes, offset, length)?))
+        }
+
+        async fn put(
+            &self,
+            key: &str,
+            bytes: Vec<u8>,
+            _opts: PutOptions,
+        ) -> StorageResult<PutReceipt> {
+            let len = bytes.len() as u64;
+            let existed = self
+                .objects
+                .write()
+                .unwrap()
+                .insert(key.to_string(), bytes)
+                .is_some();
+            Ok(PutReceipt {
+                key: key.to_string(),
+                etag: None,
+                bytes_written: len,
+                created: !existed,
+            })
+        }
+
+        async fn exists(&self, key: &str) -> StorageResult<bool> {
+            Ok(self.objects.read().unwrap().contains_key(key))
+        }
+
+        async fn list_prefix(&self, prefix: &str) -> StorageResult<Vec<ObjectMeta>> {
+            let guard = self.objects.read().unwrap();
+            Ok(guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| ObjectMeta {
+                    key: k.clone(),
+                    size_bytes: v.len() as u64,
+                    etag: None,
+                    last_modified: None,
+                })
+                .collect())
+        }
+
+        async fn delete(&self, key: &str) -> StorageResult<()> {
+            self.objects.write().unwrap().remove(key);
+            Ok(())
+        }
+    }
+
+    fn make_chunk_entry(seed: usize) -> (ContentHash, Vec<u8>, PackfileEntryInput) {
+        let mut raw = vec![0u8; 4096];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((seed * 37 + i * 13) & 0xff) as u8;
+        }
+        let hash = hash_chunk(&raw);
+        let wire = encode_hchk1(&raw, 1).unwrap();
+        let entry = PackfileEntryInput {
+            kind: PackObjectKind::Chunk,
+            hash: hash.to_string(),
+            raw_bytes: wire.len() as u64,
+            bytes: wire,
+        };
+        (hash, raw, entry)
+    }
+
+    fn seed_session_with_mirror_chunks(
+        db: &V2Database,
+        clock: &HlcClock,
+        project_id: &ProjectId,
+        conv_id: &str,
+        chunk_hashes: Vec<ContentHash>,
+        total_raw_bytes: u64,
+    ) -> (SessionId, HeadId) {
+        let session_id = SessionId::new_random_v7();
+        let head_id = HeadId::new("pc-remote", HarnessId::Antigravity, "main");
+        let created_at = "2026-12-05T08:00:00Z".to_string();
+        let content_sha256 = hash_chunk(conv_id.as_bytes());
+
+        let artifacts = vec![ArtifactEntry {
+            relative_path: ".huma-native/antigravity/conversation.db".to_string(),
+            artifact_kind: ArtifactKind::NativeMirror,
+            content_sha256,
+            size_bytes: total_raw_bytes,
+            mime_type: Some("application/vnd.sqlite3".to_string()),
+            chunk_hashes,
+            dlp_status: DlpStatus::Clean,
+        }];
+        let snap_hash = hash_snapshot(&SnapshotHashInput {
+            session_id,
+            head_id: head_id.clone(),
+            parent_snapshot_hash: None,
+            tip_turn_hash: None,
+            snapshot_kind: SnapshotKind::HeadLatest,
+            checkpoint_name: None,
+            context_blob_sha256: None,
+            artifacts: artifacts.clone(),
+            created_at: created_at.clone(),
+        })
+        .unwrap();
+
+        let snap_hlc = clock.tick();
+        let snapshot = SnapshotObject {
+            snapshot_hash: snap_hash.clone(),
+            session_id,
+            head_id: head_id.clone(),
+            parent_snapshot_hash: None,
+            tip_turn_hash: None,
+            snapshot_kind: SnapshotKind::HeadLatest,
+            checkpoint_name: None,
+            context_blob_sha256: None,
+            artifacts,
+            pack_hash: None,
+            created_at: created_at.clone(),
+            hlc: snap_hlc,
+        };
+
+        let sess_hlc = clock.tick();
+        let session = Session {
+            session_id,
+            org_id: huma_core::ids::OrgId::local(),
+            project_id: project_id.clone(),
+            display_slug: conv_id.to_string(),
+            title: format!("Session {conv_id}"),
+            title_hlc: sess_hlc,
+            origin_harness: HarnessId::Antigravity,
+            origin_conversation_id: Some(conv_id.to_string()),
+            origin_device_id: "pc-remote".to_string(),
+            visibility: SessionVisibility::Private,
+            visibility_hlc: sess_hlc,
+            archived: false,
+            archived_hlc: sess_hlc,
+            created_at: created_at.clone(),
+            updated_hlc: sess_hlc,
+        };
+        let head = SessionHead {
+            session_id,
+            head_id: head_id.clone(),
+            owner_device_id: "pc-remote".to_string(),
+            owner_actor_id: None,
+            harness: HarnessId::Antigravity,
+            source_conversation_id: Some(conv_id.to_string()),
+            head_snapshot_hash: Some(snap_hash),
+            tip_turn_hash: None,
+            forked_from: None,
+            status: HeadStatus::Active,
+            turn_count: 1,
+            artifact_count: 1,
+            has_native_mirror: true,
+            native_mirror_hydrated: false,
+            native_mirror_redacted: false,
+            last_turn_at: Some(created_at),
+            updated_hlc: clock.tick(),
+        };
+
+        db.upsert_session(&session).unwrap();
+        db.insert_snapshot(&snapshot).unwrap();
+        db.upsert_head(&head).unwrap();
+        (session_id, head_id)
+    }
+
+    fn seed_test_project(db: &V2Database, clock: &HlcClock) -> ProjectId {
+        let project_id = ProjectId::new("git-aaaa111122223333").unwrap();
+        let hlc = clock.tick();
+        db.upsert_project(&Project {
+            project_id: project_id.clone(),
+            org_id: huma_core::ids::OrgId::local(),
+            name: "rc1-test-proj".to_string(),
+            name_hlc: hlc,
+            kind: ProjectKind::Git,
+            git_root_commit: Some("1111111111111111111111111111111111111111".to_string()),
+            git_remote_url: None,
+            harnesses: vec![HarnessId::Antigravity],
+            created_at: "2026-12-05T08:00:00Z".to_string(),
+            updated_hlc: hlc,
+        })
+        .unwrap();
+        project_id
+    }
+
+    fn register_mirror_packfile(
+        store: &CountingMockStore,
+        db: &V2Database,
+        remote_name: &str,
+        clock: &HlcClock,
+        entries: &[PackfileEntryInput],
+    ) -> String {
+        let encoded = encode_mirror_packfile(entries).unwrap();
+        let pf_hash = sha256_hex(&encoded.bytes);
+        let pf_key =
+            layout::packfile_key("pc-remote", PackClass::Mirror, clock.tick(), &pf_hash).unwrap();
+        store.insert_raw(pf_key.clone(), encoded.bytes);
+        let now = "2026-12-05T08:00:00Z";
+        for span in &encoded.spans {
+            let loc = PackObjectLoc {
+                object_kind: "chunk".to_string(),
+                object_hash: span.hash.clone(),
+                packfile_key: pf_key.clone(),
+                offset: span.offset,
+                length: span.length,
+                pack_class: PackClass::Mirror,
+                wire_bytes: u64::from(span.length),
+            };
+            db.upsert_remote_object(&RemoteObjectRecord::from_pack_loc(remote_name, &loc, now))
+                .unwrap();
+        }
+        pf_key
+    }
+
+    #[tokio::test]
+    async fn rclone_hydrate_head_batches_20_chunks_across_2_hpaks_in_single_get_many() {
+        let tmp = TempDir::new().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path()).unwrap();
+        let clock = HlcClock::for_device("pc-local");
+        let project_id = seed_test_project(&db, &clock);
+
+        let store = Arc::new(CountingMockStore::new(RemoteKind::Rclone));
+        store.seed_plaintext_vault_manifest();
+
+        // Build 20 chunks for Session A across 2 `.hpak` files (10 each) + 2 sibling chunks in pack 1.
+        let mut pack1_entries = Vec::new();
+        let mut pack2_entries = Vec::new();
+        let mut expected_a: Vec<(ContentHash, Vec<u8>)> = Vec::new();
+        let mut expected_sibling: Vec<(ContentHash, Vec<u8>)> = Vec::new();
+
+        for idx in 0..10usize {
+            let (hash, raw, entry) = make_chunk_entry(idx);
+            expected_a.push((hash, raw));
+            pack1_entries.push(entry);
+        }
+        for idx in 100..102usize {
+            let (hash, raw, entry) = make_chunk_entry(idx);
+            expected_sibling.push((hash, raw));
+            pack1_entries.push(entry);
+        }
+        for idx in 10..20usize {
+            let (hash, raw, entry) = make_chunk_entry(idx);
+            expected_a.push((hash, raw));
+            pack2_entries.push(entry);
+        }
+
+        let _pf1 = register_mirror_packfile(&store, &db, "origin", &clock, &pack1_entries);
+        let _pf2 = register_mirror_packfile(&store, &db, "origin", &clock, &pack2_entries);
+
+        let session_a_hashes: Vec<ContentHash> =
+            expected_a.iter().map(|(h, _)| h.clone()).collect();
+        let (sid_a, hid_a) = seed_session_with_mirror_chunks(
+            &db,
+            &clock,
+            &project_id,
+            "conv-rclone-20-chunks",
+            session_a_hashes,
+            (expected_a.len() * 4096) as u64,
+        );
+
+        let sibling_hashes: Vec<ContentHash> =
+            expected_sibling.iter().map(|(h, _)| h.clone()).collect();
+        let (sid_b, hid_b) = seed_session_with_mirror_chunks(
+            &db,
+            &clock,
+            &project_id,
+            "conv-rclone-sibling",
+            sibling_hashes,
+            (expected_sibling.len() * 4096) as u64,
+        );
+
+        let catalog = Arc::new(ModeACatalog::new(store.clone()));
+        let engine = ModeASyncEngine::new(catalog);
+
+        store.reset_counters();
+        let rep = engine
+            .hydrate_head_on_demand(&db, &cas, "origin", sid_a, &hid_a)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.get_many_calls(),
+            1,
+            "Rclone hydration across 2 Mirror .hpak files MUST issue exactly 1 get_many call"
+        );
+        assert_eq!(store.get_many_keys_total(), 2);
+        assert_eq!(
+            store.get_range_calls(),
+            0,
+            "Rclone hydration MUST NOT spawn per-chunk get_range subprocesses"
+        );
+        assert_eq!(store.vault_get_calls(), 1);
+        assert_eq!(rep.chunks_fetched, 20);
+        assert_eq!(rep.chunks_already_local, 0);
+        assert!(rep.native_mirror_hydrated);
+
+        // Verify all 20 chunks exist in CAS and match exact SHA-256 + raw bytes.
+        for (hash, expected_raw) in &expected_a {
+            let actual_raw = cas.read_chunk_raw(hash.as_str()).unwrap().unwrap();
+            assert_eq!(&actual_raw, expected_raw);
+            assert_eq!(hash_chunk(&actual_raw), *hash);
+            let local_rec = db.get_local_chunk(hash).unwrap().unwrap();
+            assert!(local_rec.cached_locally);
+        }
+
+        // Bonus: sibling chunks in pack 1 were opportunistically verified & cached, so
+        // hydrating Session B next requires ZERO network calls!
+        store.reset_counters();
+        let rep_b = engine
+            .hydrate_head_on_demand(&db, &cas, "origin", sid_b, &hid_b)
+            .await
+            .unwrap();
+        assert_eq!(store.get_many_calls(), 0);
+        assert_eq!(store.get_range_calls(), 0);
+        assert_eq!(rep_b.chunks_fetched, 0);
+        assert_eq!(rep_b.chunks_already_local, 2);
+        assert!(rep_b.native_mirror_hydrated);
+        for (hash, expected_raw) in &expected_sibling {
+            let actual_raw = cas.read_chunk_raw(hash.as_str()).unwrap().unwrap();
+            assert_eq!(&actual_raw, expected_raw);
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_vault_manifest_singleflight_coalesces_concurrent_fetches() {
+        let store = Arc::new(
+            CountingMockStore::new(RemoteKind::Rclone).with_vault_delay(Duration::from_millis(40)),
+        );
+        store.seed_plaintext_vault_manifest();
+
+        let (hash, _raw, entry) = make_chunk_entry(77);
+        let encoded = encode_mirror_packfile(&[entry]).unwrap();
+        let pf_key = "v2/packfiles/pc-remote/mirror-0001.hpak".to_string();
+        let span = encoded.spans[0].clone();
+        store.insert_raw(pf_key.clone(), encoded.bytes);
+
+        let catalog = Arc::new(ModeACatalog::new(store.clone()));
+        store.reset_counters();
+
+        // Fire 8 concurrent cold range fetches; singleflight guard must coalesce all of them
+        // into a single `v2/vault.json` GET!
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let cat = catalog.clone();
+            let key = pf_key.clone();
+            let h = hash.to_string();
+            let off = span.offset;
+            let len = span.length;
+            tasks.push(tokio::spawn(async move {
+                cat.fetch_mirror_chunk_range(&key, off, len, &h).await
+            }));
+        }
+        for handle in tasks {
+            handle.await.unwrap().unwrap();
+        }
+
+        assert_eq!(
+            store.vault_get_calls(),
+            1,
+            "concurrent cold calls must fetch v2/vault.json exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn hydrate_head_persists_completed_packfile_incrementally_before_later_error() {
+        let tmp = TempDir::new().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path()).unwrap();
+        let clock = HlcClock::for_device("pc-local");
+        let project_id = seed_test_project(&db, &clock);
+
+        let store = Arc::new(CountingMockStore::new(RemoteKind::Rclone));
+        store.seed_plaintext_vault_manifest();
+
+        let mut pack1_entries = Vec::new();
+        let mut pack2_entries = Vec::new();
+        let mut all_hashes = Vec::new();
+        let mut pack1_hashes = Vec::new();
+        for idx in 0..5usize {
+            let (h, _, e) = make_chunk_entry(200 + idx);
+            all_hashes.push(h.clone());
+            pack1_hashes.push(h);
+            pack1_entries.push(e);
+        }
+        for idx in 5..10usize {
+            let (h, _, e) = make_chunk_entry(200 + idx);
+            all_hashes.push(h);
+            pack2_entries.push(e);
+        }
+
+        let pf1 = register_mirror_packfile(&store, &db, "origin", &clock, &pack1_entries);
+        let pf2 = register_mirror_packfile(&store, &db, "origin", &clock, &pack2_entries);
+        // Ensure deterministic order: pf1 < pf2 (since clock ticked monotonically).
+        assert!(pf1 < pf2);
+
+        let (sid, hid) = seed_session_with_mirror_chunks(
+            &db,
+            &clock,
+            &project_id,
+            "conv-incremental-recovery",
+            all_hashes,
+            10 * 4096,
+        );
+
+        // Simulate packfile #2 failing/missing on attempt #1.
+        let saved_pf2 = store.remove_raw(&pf2).unwrap();
+
+        let catalog = Arc::new(ModeACatalog::new(store.clone()));
+        let engine = ModeASyncEngine::new(catalog);
+
+        let err = engine
+            .hydrate_head_on_demand(&db, &cas, "origin", sid, &hid)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::NotFound { .. }));
+
+        // Packfile #1's 5 chunks MUST already be durably persisted in CAS and SQLite!
+        for h in &pack1_hashes {
+            assert!(cas.has_chunk(h.as_str()));
+            let rec = db.get_local_chunk(h).unwrap().unwrap();
+            assert!(rec.cached_locally);
+        }
+
+        // Restore packfile #2 and retry: only packfile #2 is fetched (1 key in get_many)!
+        store.insert_raw(pf2, saved_pf2);
+        store.reset_counters();
+        let rep = engine
+            .hydrate_head_on_demand(&db, &cas, "origin", sid, &hid)
+            .await
+            .unwrap();
+        assert_eq!(store.get_many_calls(), 1);
+        assert_eq!(store.get_many_keys_total(), 1);
+        assert_eq!(rep.chunks_already_local, 5);
+        assert_eq!(rep.chunks_fetched, 5);
+        assert!(rep.native_mirror_hydrated);
+    }
+
+    #[tokio::test]
+    async fn s3_single_tiny_chunk_in_huge_packfile_uses_get_range_fallback() {
+        let tmp = TempDir::new().unwrap();
+        let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+        let cas = LocalCasStore::open(tmp.path()).unwrap();
+        let clock = HlcClock::for_device("pc-local");
+        let project_id = seed_test_project(&db, &clock);
+
+        let store = Arc::new(CountingMockStore::new(RemoteKind::S3));
+        store.seed_plaintext_vault_manifest();
+
+        let (target_hash, target_raw, entry) = make_chunk_entry(300);
+        let pf_key = register_mirror_packfile(&store, &db, "origin", &clock, &[entry]);
+
+        // Add a sibling remote_object locator at offset 20 MiB so estimated packfile size > 16 MiB.
+        let fake_sibling_hash = hash_chunk(b"huge-pack-sentinel");
+        db.upsert_remote_object(&RemoteObjectRecord::from_pack_loc(
+            "origin",
+            &PackObjectLoc {
+                object_kind: "chunk".to_string(),
+                object_hash: fake_sibling_hash.to_string(),
+                packfile_key: pf_key,
+                offset: 20 * 1024 * 1024,
+                length: 4096,
+                pack_class: PackClass::Mirror,
+                wire_bytes: 4096,
+            },
+            "2026-12-05T08:00:00Z",
+        ))
+        .unwrap();
+
+        let (sid, hid) = seed_session_with_mirror_chunks(
+            &db,
+            &clock,
+            &project_id,
+            "conv-s3-tiny-range",
+            vec![target_hash.clone()],
+            4096,
+        );
+
+        let catalog = Arc::new(ModeACatalog::new(store.clone()));
+        let engine = ModeASyncEngine::new(catalog);
+
+        store.reset_counters();
+        let rep = engine
+            .hydrate_head_on_demand(&db, &cas, "origin", sid, &hid)
+            .await
+            .unwrap();
+
+        assert_eq!(store.get_range_calls(), 1);
+        assert_eq!(store.get_many_calls(), 0);
+        assert_eq!(rep.chunks_fetched, 1);
+        assert!(rep.native_mirror_hydrated);
+        assert_eq!(
+            cas.read_chunk_raw(target_hash.as_str()).unwrap().unwrap(),
+            target_raw
+        );
+    }
 }

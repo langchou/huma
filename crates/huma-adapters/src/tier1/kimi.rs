@@ -942,32 +942,30 @@ pub fn parse_kimi_session_dir(
         };
 
         match role {
-            "_system_prompt" => {
-                if opts.include_system_messages {
-                    if let Some(s) = entry
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        seq += 1;
-                        turns.push(ExportedTurn {
-                            step_index: Some(seq),
-                            role: TurnRole::System,
-                            turn_type: TurnType::SystemEvent,
-                            content: s.to_string(),
-                            thinking: None,
-                            tool_calls: Vec::new(),
-                            model: None,
-                            status: TurnStatus::Completed,
-                            usage: None,
-                            code_provenance: None,
-                            created_at: current_turn_iso.clone(),
-                            native_turn_id: None,
-                            native_parent_turn_id: None,
-                            metadata: None,
-                        });
-                    }
+            "_system_prompt" if opts.include_system_messages => {
+                if let Some(s) = entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    seq += 1;
+                    turns.push(ExportedTurn {
+                        step_index: Some(seq),
+                        role: TurnRole::System,
+                        turn_type: TurnType::SystemEvent,
+                        content: s.to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: current_turn_iso.clone(),
+                        native_turn_id: None,
+                        native_parent_turn_id: None,
+                        metadata: None,
+                    });
                 }
             }
             "_checkpoint" => {}

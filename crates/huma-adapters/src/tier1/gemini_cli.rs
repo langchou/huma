@@ -126,10 +126,8 @@ fn extract_gemini_thoughts(raw: &Map<String, Value>) -> Option<String> {
         }
     }
     match raw.get("thoughts") {
-        Some(Value::String(s)) => {
-            if !s.trim().is_empty() {
-                parts.push(s.trim().to_string());
-            }
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            parts.push(s.trim().to_string());
         }
         Some(Value::Array(items)) => {
             for item in items {

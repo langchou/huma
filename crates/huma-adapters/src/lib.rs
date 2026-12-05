@@ -24,6 +24,11 @@ pub use bridge::{
 };
 pub use error::{AdapterError, AdapterResult};
 pub use registry::AdapterRegistry;
+pub use tier1::antigravity::{
+    is_antigravity_language_server_running, reconcile_antigravity_mirrored_summaries,
+    reconcile_antigravity_mirrored_summaries_in_dir,
+    reconcile_antigravity_mirrored_summaries_with_options, AntigravityProtoReconcileReport,
+};
 pub use types::{
     AdapterEnv, ExportOptions, ExportedArtifact, ExportedSession, ExportedTurn, HarnessAdapter,
     HarnessDetection, HydratedArtifact, HydratedBranchHead, HydratedHeadSnapshot, ListFilter,

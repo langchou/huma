@@ -666,10 +666,8 @@ fn parse_pi_desktop_jsonl_file(
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
 
                 match msg.get("content") {
-                    Some(Value::String(s)) => {
-                        if !s.trim().is_empty() {
-                            text_parts.push(s.trim().to_string());
-                        }
+                    Some(Value::String(s)) if !s.trim().is_empty() => {
+                        text_parts.push(s.trim().to_string());
                     }
                     Some(Value::Array(blocks)) => {
                         for block in blocks {

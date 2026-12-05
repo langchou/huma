@@ -831,8 +831,9 @@ pub struct UpsertSummariesStateEntry<'a> {
     pub conversation_id: &'a str,
     pub raw_summary: &'a [u8],
     pub mod_time_unix_sec: Option<u64>,
-    /// Desktop (`agyhub_summaries_proto.pb`) uses `true` (field 1 + field 2);
-    /// CLI (`jetbox_summaries_proto.pb`) uses `false` (field 1 ONLY).
+    /// Antigravity Desktop 2.38.0 (`agyhub_summaries_proto.pb`) stores field 1 ONLY for Desktop
+    /// entries (`false`) and uses field 2 (`true`) only for CLI entries mirrored into Desktop;
+    /// CLI (`jetbox_summaries_proto.pb`) uses field 1 ONLY (`false`).
     pub include_mod_time_map: bool,
 }
 

@@ -35,7 +35,7 @@ use huma_core::packfile::{
 use huma_core::wal::{deserialize_hwal_segment, serialize_hwal_segment};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 const DEFAULT_CONCURRENCY: usize = 8;
@@ -121,12 +121,24 @@ pub struct DetailedPushAck {
     pub uploaded_locations: Vec<PackObjectLoc>,
 }
 
+/// Packfile fetch descriptor pairing strictly required chunk locators with optional sibling
+/// chunks residing in the same immutable [`PackClass::Mirror`] `.hpak` for opportunistic caching.
+#[derive(Debug, Clone)]
+pub struct MirrorPackfileFetchGroup {
+    pub packfile_key: String,
+    pub required_locs: Vec<PackObjectLoc>,
+    pub sibling_locs: Vec<PackObjectLoc>,
+}
+
 /// Mode A Zero-Server Per-Writer WAL [`SyncCatalog`] backed by any [`ObjectStore`].
 pub struct ModeACatalog {
     store: Arc<dyn ObjectStore>,
     encryption: VaultEncryptionConfig,
     options: ModeACatalogOptions,
     verified_vault: RwLock<Option<VaultManifest>>,
+    /// Singleflight guard ensuring concurrent cold calls to `ensure_vault_manifest` issue at
+    /// most one `v2/vault.json` remote read/write instead of spawning N parallel subprocesses.
+    vault_verify_lock: Mutex<()>,
     /// In-memory set of object keys known to exist on the remote (avoids redundant uploads
     /// without ever issuing remote `exists()` calls).
     known_remote_keys: RwLock<HashSet<String>>,
@@ -167,6 +179,7 @@ impl ModeACatalog {
             encryption,
             options,
             verified_vault: RwLock::new(None),
+            vault_verify_lock: Mutex::new(()),
             known_remote_keys: RwLock::new(HashSet::new()),
         }
     }
@@ -224,7 +237,15 @@ impl ModeACatalog {
     /// Ensures `v2/vault.json` matches this client's encryption mode (creating it on first push
     /// when `allow_create == true`). Prevents plaintext leakage into encrypted vaults and catches
     /// wrong passphrases/keys immediately before any objects are written or read.
+    ///
+    /// Serialized via `vault_verify_lock` (singleflight) so concurrent operations on a cold
+    /// `ModeACatalog` never spawn duplicate parallel `v2/vault.json` fetches.
     async fn ensure_vault_manifest(&self, allow_create: bool) -> StorageResult<Option<VaultManifest>> {
+        if let Some(cached) = self.verified_vault.read().await.clone() {
+            return Ok(Some(cached));
+        }
+
+        let _verify_guard = self.vault_verify_lock.lock().await;
         if let Some(cached) = self.verified_vault.read().await.clone() {
             return Ok(Some(cached));
         }
@@ -1078,6 +1099,123 @@ impl ModeACatalog {
                 on_chunk(loc.object_hash, plain_wire)?;
             }
             // `payload` drops here before moving to the next mirror packfile.
+        }
+
+        if !verified_keys.is_empty() {
+            let mut known = self.known_remote_keys.write().await;
+            known.extend(verified_keys);
+        }
+        Ok(total_wire_bytes)
+    }
+
+    /// Batch-fetches whole [`PackClass::Mirror`] `HPAK1` packfiles via [`ObjectStore::get_many`],
+    /// unpacks and SHA-256-verifies all required chunks (strict) plus optional sibling chunks
+    /// (best-effort, skipping invalid sibling locators without aborting the requested head), and
+    /// invokes `on_packfile` once per packfile after dropping the raw packfile buffer so callers
+    /// can persist unpacked chunks incrementally to CAS and SQLite.
+    ///
+    /// Returns total remote wire bytes fetched across the batch.
+    pub async fn fetch_and_stream_mirror_packfiles_with_siblings<F>(
+        &self,
+        groups: &[MirrorPackfileFetchGroup],
+        mut on_packfile: F,
+    ) -> StorageResult<u64>
+    where
+        F: FnMut(String, Vec<(String, Vec<u8>)>, Vec<(String, Vec<u8>)>, u64) -> StorageResult<()>,
+    {
+        self.ensure_vault_manifest(false).await?;
+        let mut grouped_order: Vec<String> = Vec::with_capacity(groups.len());
+        let mut grouped_required: HashMap<String, Vec<PackObjectLoc>> =
+            HashMap::with_capacity(groups.len());
+        let mut grouped_siblings: HashMap<String, Vec<PackObjectLoc>> =
+            HashMap::with_capacity(groups.len());
+        for g in groups {
+            if g.required_locs.is_empty() && g.sibling_locs.is_empty() {
+                continue;
+            }
+            if !grouped_required.contains_key(&g.packfile_key) {
+                grouped_order.push(g.packfile_key.clone());
+                grouped_required.insert(g.packfile_key.clone(), Vec::new());
+                grouped_siblings.insert(g.packfile_key.clone(), Vec::new());
+            }
+            if let Some(req) = grouped_required.get_mut(&g.packfile_key) {
+                req.extend(g.required_locs.iter().cloned());
+            }
+            if let Some(sib) = grouped_siblings.get_mut(&g.packfile_key) {
+                sib.extend(g.sibling_locs.iter().cloned());
+            }
+        }
+        if grouped_order.is_empty() {
+            return Ok(0);
+        }
+
+        let mut raw_map = self
+            .store
+            .get_many(&grouped_order, self.effective_download_concurrency())
+            .await?;
+
+        let mut verified_keys = Vec::new();
+        let mut total_wire_bytes = 0u64;
+        for packfile_key in grouped_order {
+            let req_locs = grouped_required.remove(&packfile_key).unwrap_or_default();
+            let sib_locs = grouped_siblings.remove(&packfile_key).unwrap_or_default();
+            let Some(payload) = raw_map.remove(&packfile_key).flatten() else {
+                return Err(StorageError::NotFound { key: packfile_key });
+            };
+            let wire_bytes = payload.bytes.len() as u64;
+            total_wire_bytes = total_wire_bytes.saturating_add(wire_bytes);
+
+            let mut seen_hashes: HashSet<String> =
+                HashSet::with_capacity(req_locs.len() + sib_locs.len());
+            let mut req_out: Vec<(String, Vec<u8>)> = Vec::with_capacity(req_locs.len());
+            for loc in req_locs {
+                if !seen_hashes.insert(loc.object_hash.clone()) {
+                    continue;
+                }
+                let expected = ContentHash::parse(&loc.object_hash)?;
+                let enc_slice =
+                    extract_mirror_entry_slice(&payload.bytes, loc.offset, loc.length)?;
+                let plain_wire = self.encryption.decode_cas_object(&enc_slice).await?;
+                let raw = decode_hchk1(&plain_wire)?;
+                let actual = hash_chunk(&raw);
+                if actual != expected {
+                    return Err(StorageError::Core(CoreError::CasCorrupt {
+                        expected: expected.to_string(),
+                        actual: actual.to_string(),
+                    }));
+                }
+                verified_keys.push(layout::chunk_key(&expected));
+                req_out.push((loc.object_hash, plain_wire));
+            }
+
+            let mut sib_out: Vec<(String, Vec<u8>)> = Vec::new();
+            for loc in sib_locs {
+                if !seen_hashes.insert(loc.object_hash.clone()) {
+                    continue;
+                }
+                let Ok(expected) = ContentHash::parse(&loc.object_hash) else {
+                    continue;
+                };
+                let Ok(enc_slice) =
+                    extract_mirror_entry_slice(&payload.bytes, loc.offset, loc.length)
+                else {
+                    continue;
+                };
+                let Ok(plain_wire) = self.encryption.decode_cas_object(&enc_slice).await else {
+                    continue;
+                };
+                let Ok(raw) = decode_hchk1(&plain_wire) else {
+                    continue;
+                };
+                if hash_chunk(&raw) != expected {
+                    continue;
+                }
+                verified_keys.push(layout::chunk_key(&expected));
+                sib_out.push((loc.object_hash, plain_wire));
+            }
+
+            drop(payload);
+            on_packfile(packfile_key, req_out, sib_out, wire_bytes)?;
         }
 
         if !verified_keys.is_empty() {
