@@ -1,7 +1,7 @@
 {
   "name": "huma",
   "private": true,
-  "version": "2.3.2",
+  "version": "2.3.3",
   "description": "Pure-Rust Multi-Harness AI Coding Session Asset Manager & High-Concurrency Sync Engine",
   "scripts": {
     "desktop:dev": "cd apps/desktop && bun x tauri dev",

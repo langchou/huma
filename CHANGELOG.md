@@ -2,6 +2,26 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.3.3] - 2026-12-05
+
+<!-- lang:en -->
+### Antigravity Stub Quarantine, Safe Mirror Cleanup & Clean Documentation
+
+- **Antigravity `Untitled Conversation` & Empty CLI Stub Fix**: Expanded dual-mirror CLI overlap detection to quarantine all `agy-cli` + `antigravity` duplicate `.db` files (preventing re-clobbering to `Untitled Conversation` on restart while leaving genuine local CLI sessions untouched), filtered 0-user-turn `agy-cli` and 0-step `.db` stubs out of auto-mirroring (keeping encrypted `.pb` mirrors safe), stopped writing generic placeholder titles (`Antigravity[ CLI] Session <8hex>`) into `annotations/<id>.pbtxt`, `conversation_summaries.db`, and synthesized `raw_summary`, and added safe reconciler quarantine of existing 0-step empty mirrored `.db` stubs into `.huma-backups/empty-stub-quarantine/` with `conversation_summaries.db` and `agyhub_summaries_proto.pb` `f1`/`f2` pruning when `language_server` is stopped.
+- **Safe Per-Agent Clean Mirrors Action (`AgentsView`)**: Retains the `Mirrored N` badge and calm hint even after turning Auto-Mirror off, and adds an inline two-step Liquid Glass `Clean Mirrors` control backed by `clear_harness_auto_mirrors` — removing only verified unmodified mirrored files (plus `brain/<id>/` cleanup to prevent echo re-ingestion, strict symlink/containment guards, atomic scoped binding deletion, and `antigravityRunning` protection) while preserving all native sessions and any mirrored session you continued.
+- **Cleaner, Accurate Documentation**: Rewrote `README.md` and `README.zh-CN.md` cleanly as **Huma**, removing legacy `Huma v2` labels and inaccurate or defensive "zero Git / CLI / rclone / server" claims in favor of real user-facing capabilities and accurate `rclone` documentation.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### Antigravity 空存根隔离、安全清理镜像与文档重写
+
+- **修复 Antigravity `Untitled Conversation` 与空 CLI 存根问题**：扩展双重镜像 CLI 重叠检测，隔离所有 `agy-cli` 与 `antigravity` 重复的 `.db` 文件（避免重启时被再次覆盖为 `Untitled Conversation`，同时保留真实本地 CLI 会话）；在自动镜像阶段过滤零用户轮次的 `agy-cli` 与 0 步 `.db` 空存根（确保加密 `.pb` 镜像不受影响）；停止向 `annotations/<id>.pbtxt`、`conversation_summaries.db` 及合成 `raw_summary` 写入通用占位标题（`Antigravity[ CLI] Session <8hex>`）；并在 `language_server` 停止时由对账器安全隔离既有 0 步空镜像 `.db` 存根至 `.huma-backups/empty-stub-quarantine/`，同步清理 `conversation_summaries.db` 与 `agyhub_summaries_proto.pb` 的 `f1`/`f2` 条目。
+- **按 Agent 安全清理镜像（`AgentsView`）**：即使关闭自动镜像后仍保留 `已镜像 N` 徽标与温和提示，并新增内联两步确认 Liquid Glass `清理镜像` 控件（由 `clear_harness_auto_mirrors` 驱动）——仅删除经校验未修改的镜像文件（含 `brain/<id>/` 清理以防回声重新采集、严格符号链接与目录边界校验、原子化限定范围绑定删除及 `antigravityRunning` 运行态保护），完整保留所有原生会话与你继续过的镜像会话。
+- **更简洁准确的文档**：以 **Huma** 身份全新重写 `README.md` 与 `README.zh-CN.md`，移除遗留的 `Huma v2` 标识及不准确/防御性的“零 Git / CLI / rclone / 服务端”表述，改为聚焦真实面向用户的能力与准确的 `rclone` 说明。
+<!-- /lang:zh-CN -->
+
 ## [v2.3.2] - 2026-12-05
 
 <!-- lang:en -->
