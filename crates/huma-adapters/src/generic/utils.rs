@@ -538,6 +538,118 @@ pub fn derive_session_title(
     format!("{fallback_prefix} Session {short}")
 }
 
+fn is_iso_calendar_date(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_hex_id_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if is_valid_uuid(token) {
+        return true;
+    }
+    if is_iso_calendar_date(token)
+        || token.starts_with('-')
+        || token.ends_with('-')
+        || token.contains("--")
+    {
+        return false;
+    }
+    let mut hex_count = 0usize;
+    let mut has_digit = false;
+    for b in token.bytes() {
+        if b.is_ascii_hexdigit() {
+            hex_count += 1;
+            if b.is_ascii_digit() {
+                has_digit = true;
+            }
+        } else if b != b'-' {
+            return false;
+        }
+    }
+    hex_count >= 8 || (hex_count >= 6 && has_digit)
+}
+
+fn is_harness_label_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'+' | b'(' | b')')
+        })
+}
+
+fn strip_trailing_ellipsis(s: &str) -> &str {
+    let mut cur = s.trim();
+    loop {
+        if let Some(rest) = cur.strip_suffix('…') {
+            cur = rest.trim_end();
+        } else if let Some(rest) = cur.strip_suffix("...") {
+            cur = rest.trim_end();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Returns `true` when `title` is empty/whitespace, a raw UUID/hex identifier, or a synthetic
+/// fallback label of the form `<Any Harness Label> Session <hex-id>` (case-insensitive).
+pub fn is_generic_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if is_valid_uuid(trimmed) {
+        return true;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() == 1 {
+        return is_hex_id_token(tokens[0]);
+    }
+    if tokens.len() >= 2
+        && tokens[tokens.len() - 2].eq_ignore_ascii_case("session")
+        && is_hex_id_token(tokens[tokens.len() - 1])
+    {
+        let prefix = &tokens[..tokens.len() - 2];
+        return prefix.len() <= 4 && prefix.iter().all(|tok| is_harness_label_token(tok));
+    }
+    false
+}
+
+/// Normalizes whitespace and trims trailing `...`/`…` on `title`; returns `true` when the
+/// non-empty normalized `title` is a case-insensitive exact match or prefix of the normalized
+/// `first_user_message` (length >= 8 chars or exact match).
+pub fn is_redundant_prefix_title(title: &str, first_user_message: &str) -> bool {
+    let norm_title_raw = collapse_whitespace(title);
+    let norm_user = collapse_whitespace(first_user_message);
+    if norm_title_raw.is_empty() || norm_user.is_empty() {
+        return false;
+    }
+
+    let norm_user_lower = norm_user.to_lowercase();
+    let norm_title_raw_lower = norm_title_raw.to_lowercase();
+    if norm_title_raw_lower == norm_user_lower {
+        return true;
+    }
+
+    let stripped = strip_trailing_ellipsis(&norm_title_raw);
+    if stripped.is_empty() {
+        return false;
+    }
+    let stripped_lower = stripped.to_lowercase();
+    if stripped_lower == norm_user_lower {
+        return true;
+    }
+
+    stripped.chars().count() >= 8 && norm_user_lower.starts_with(&stripped_lower)
+}
+
 /// Char-safe truncation of a string to `max_chars` characters with `"…[+N chars]"` suffix.
 pub fn truncate_with_char_count_suffix(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
@@ -1131,6 +1243,72 @@ mod tests {
 
         let fallback = derive_session_title(&[None, Some("   \n  ")], "Claude Code", "1234567890");
         assert_eq!(fallback, "Claude Code Session 12345678");
+    }
+
+    #[test]
+    fn placeholder_and_redundant_prefix_title_helpers_classify_accurately() {
+        // Generic placeholder titles -> true
+        assert!(is_generic_placeholder_title(""));
+        assert!(is_generic_placeholder_title("   \t\n  "));
+        assert!(is_generic_placeholder_title(
+            "c28ef28c-1234-5678-9abc-def012345678"
+        ));
+        assert!(is_generic_placeholder_title("c28ef28c"));
+        assert!(is_generic_placeholder_title("deadbeef"));
+        assert!(is_generic_placeholder_title("a1b2c3"));
+        assert!(is_generic_placeholder_title("Antigravity Session c28ef28c"));
+        assert!(is_generic_placeholder_title(
+            "antigravity cli session 0cb668c4"
+        ));
+        assert!(is_generic_placeholder_title(
+            "Antigravity CLI Session 0cb668c4"
+        ));
+        assert!(is_generic_placeholder_title("Claude Code Session deadbeef"));
+        assert!(is_generic_placeholder_title("Session a1b2c3d4"));
+        assert!(is_generic_placeholder_title("Codex Session 1234abcd"));
+        assert!(is_generic_placeholder_title("Pi Desktop Session 863d58a8"));
+        assert!(is_generic_placeholder_title(
+            "OpenCode Session c28ef28c-1234-5678-9abc-def012345678"
+        ));
+
+        // Real titles -> false
+        assert!(!is_generic_placeholder_title("Fix Antigravity Session Sync"));
+        assert!(!is_generic_placeholder_title(
+            "Initialize Sgit Project Phase 1"
+        ));
+        assert!(!is_generic_placeholder_title(
+            "[huma] Initialize Sgit Project Phase 1"
+        ));
+        assert!(!is_generic_placeholder_title("facade"));
+        assert!(!is_generic_placeholder_title("decade"));
+        assert!(!is_generic_placeholder_title("Session 2026-12-05"));
+        assert!(!is_generic_placeholder_title("Antigravity Session 1"));
+
+        // Redundant prefix titles
+        assert!(is_redundant_prefix_title("Hello", "  hello  "));
+        assert!(is_redundant_prefix_title("wait...", "wait..."));
+        assert!(is_redundant_prefix_title(
+            "Refactor auth middleware to use PKCE…",
+            "refactor   auth\nmiddleware to use PKCE and add tests"
+        ));
+        assert!(is_redundant_prefix_title(
+            "Refactor auth middleware...",
+            "Refactor auth middleware across all routes"
+        ));
+        assert!(is_redundant_prefix_title(
+            "帮我重构支付模块并解决死锁…",
+            "帮我重构支付模块并解决死锁问题并补充单测"
+        ));
+
+        // Non-redundant titles
+        assert!(!is_redundant_prefix_title("", "hello world"));
+        assert!(!is_redundant_prefix_title("...", "hello world"));
+        assert!(!is_redundant_prefix_title("Fix", "Fix the lock ordering"));
+        assert!(!is_redundant_prefix_title("hello...", "hello world today"));
+        assert!(!is_redundant_prefix_title(
+            "Auth PKCE Design",
+            "Please inspect login.rs and help me add PKCE"
+        ));
     }
 
     #[test]

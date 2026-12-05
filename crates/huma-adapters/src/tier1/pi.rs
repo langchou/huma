@@ -19,9 +19,10 @@ use crate::generic::handoff::{create_handoff_restore, materialize_handoff_bundle
 use crate::generic::jsonl_driver::should_skip_by_mtime;
 use crate::generic::utils::{
     atomic_write_file, derive_session_title, extract_text_from_json, filter_turns_since_step,
-    is_valid_uuid, normalize_timestamp, normalize_timestamp_str, now_iso, parse_timestamp_ms,
-    paths_match_project, resolve_path_lexical, safe_stat_mtime_iso, safe_stat_mtime_ms,
-    sanitize_safe_id, shell_quote_double, synthesize_markdown_context, walk_files,
+    is_generic_placeholder_title, is_redundant_prefix_title, is_valid_uuid, normalize_timestamp,
+    normalize_timestamp_str, now_iso, parse_timestamp_ms, paths_match_project,
+    resolve_path_lexical, safe_stat_mtime_iso, safe_stat_mtime_ms, sanitize_safe_id,
+    shell_quote_double, synthesize_markdown_context, walk_files,
 };
 use crate::types::{
     AdapterEnv, ExportOptions, ExportedSession, ExportedTurn, HarnessAdapter, HarnessDetection,
@@ -992,9 +993,18 @@ pub fn write_pi_native_jsonl(
         "cwd": target_cwd,
     }))?);
 
-    let mut tree_root_id: Option<String> = None;
+    let first_user_text = snapshot
+        .turns
+        .iter()
+        .find(|t| t.role == TurnRole::User && !t.content.trim().is_empty())
+        .map(|t| t.content.as_str());
     let trimmed_title = snapshot.session.title.trim();
-    if !trimmed_title.is_empty() {
+    let should_emit_session_info = !trimmed_title.is_empty()
+        && !is_generic_placeholder_title(trimmed_title)
+        && !first_user_text.is_some_and(|u| is_redundant_prefix_title(trimmed_title, u));
+
+    let mut tree_root_id: Option<String> = None;
+    if should_emit_session_info {
         let info_id = fresh_short_tree_id(&mut used_ids);
         lines.push(serde_json::to_string(&json!({
             "type": "session_info",
@@ -1135,13 +1145,16 @@ pub fn write_pi_native_jsonl(
                 .is_empty()
                 .then(now_iso)
                 .unwrap_or_else(|| snapshot.snapshot.created_at.clone());
-            lines.push(serde_json::to_string(&json!({
+            let mut anchor = json!({
                 "type": "session_info",
                 "id": anchor_id,
                 "parentId": primary_cursor,
                 "timestamp": anchor_ts,
-                "name": if trimmed_title.is_empty() { "Session" } else { trimmed_title },
-            }))?);
+            });
+            if should_emit_session_info {
+                anchor["name"] = Value::String(trimmed_title.to_string());
+            }
+            lines.push(serde_json::to_string(&anchor)?);
         }
     }
 
@@ -1459,5 +1472,178 @@ impl HarnessAdapter for PiAdapter {
             instructions,
             warnings: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use huma_core::hlc::Hlc;
+    use huma_core::ids::{HeadId, OrgId, ProjectId, SessionId};
+    use huma_core::model::{
+        HeadStatus, Session, SessionHead, SessionVisibility, SnapshotKind, SnapshotObject,
+    };
+    use tempfile::TempDir;
+
+    fn make_pi_test_snapshot(title: &str, user_text: &str) -> HydratedHeadSnapshot {
+        let session_id = SessionId::new_random_v7();
+        let head_id = HeadId::new("pc-a", HarnessId::Antigravity, "main");
+        let snap_hash = ContentHash::parse("a".repeat(64)).unwrap();
+        let created_at = "2026-12-05T10:00:00.000Z".to_string();
+        let hlc = Hlc::zero([0u8; 8]);
+        let mut turns = Vec::new();
+        if !user_text.is_empty() {
+            turns.push(TurnObject {
+                turn_hash: ContentHash::parse("b".repeat(64)).unwrap(),
+                session_id,
+                parent_turn_ids: Vec::new(),
+                seq_hint: 0,
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                source_harness: HarnessId::Antigravity,
+                source_device: "pc-a".to_string(),
+                model: None,
+                status: TurnStatus::Completed,
+                code_provenance: None,
+                usage: None,
+                content: user_text.to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                pack_hash: None,
+                dlp_redactions: 0,
+                created_at: created_at.clone(),
+                hlc,
+                metadata: None,
+            });
+        }
+        HydratedHeadSnapshot {
+            session: Session {
+                session_id,
+                org_id: OrgId::local(),
+                project_id: ProjectId::new("git-1111222233334444").unwrap(),
+                display_slug: "test-session".to_string(),
+                title: title.to_string(),
+                title_hlc: hlc,
+                origin_harness: HarnessId::Antigravity,
+                origin_conversation_id: Some("863d58a8-1111-2222-3333-444455556666".to_string()),
+                origin_device_id: "pc-a".to_string(),
+                visibility: SessionVisibility::Private,
+                visibility_hlc: hlc,
+                archived: false,
+                archived_hlc: hlc,
+                created_at: created_at.clone(),
+                updated_hlc: hlc,
+            },
+            head: SessionHead {
+                session_id,
+                head_id: head_id.clone(),
+                owner_device_id: "pc-a".to_string(),
+                owner_actor_id: None,
+                harness: HarnessId::Antigravity,
+                source_conversation_id: Some("863d58a8-1111-2222-3333-444455556666".to_string()),
+                head_snapshot_hash: Some(snap_hash.clone()),
+                tip_turn_hash: None,
+                forked_from: None,
+                status: HeadStatus::Active,
+                turn_count: turns.len() as u64,
+                artifact_count: 0,
+                has_native_mirror: false,
+                native_mirror_hydrated: false,
+                native_mirror_redacted: false,
+                last_turn_at: Some(created_at.clone()),
+                updated_hlc: hlc,
+            },
+            snapshot: SnapshotObject {
+                snapshot_hash: snap_hash,
+                session_id,
+                head_id,
+                parent_snapshot_hash: None,
+                tip_turn_hash: None,
+                snapshot_kind: SnapshotKind::HeadLatest,
+                checkpoint_name: None,
+                context_blob_sha256: None,
+                artifacts: Vec::new(),
+                pack_hash: None,
+                created_at,
+                hlc,
+            },
+            turns,
+            artifacts: Vec::new(),
+            context_markdown: None,
+            extra_heads: Vec::new(),
+        }
+    }
+
+    fn read_jsonl_values(path: &Path) -> Vec<Value> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn write_pi_native_jsonl_omits_session_info_for_placeholder_and_prefix_titles() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Generic placeholder title -> omit session_info
+        let placeholder_file = tmp.path().join("placeholder.jsonl");
+        let snap_placeholder = make_pi_test_snapshot(
+            "Antigravity Session 863d58a8",
+            "Investigate SQLite lock timeout in sync worker",
+        );
+        write_pi_native_jsonl(&placeholder_file, "sid-1", "/tmp/proj", &snap_placeholder).unwrap();
+        let placeholder_rows = read_jsonl_values(&placeholder_file);
+        assert!(
+            !placeholder_rows
+                .iter()
+                .any(|v| v.get("type").and_then(Value::as_str) == Some("session_info")),
+            "placeholder title must omit session_info: {placeholder_rows:?}"
+        );
+        assert_eq!(placeholder_rows[1]["parentId"], Value::Null);
+
+        // 2. Redundant first-user-message prefix title (with ellipsis) -> omit session_info
+        let prefix_file = tmp.path().join("prefix.jsonl");
+        let snap_prefix = make_pi_test_snapshot(
+            "Investigate SQLite lock timeout…",
+            "Investigate   SQLite\nlock timeout in sync worker",
+        );
+        write_pi_native_jsonl(&prefix_file, "sid-2", "/tmp/proj", &snap_prefix).unwrap();
+        let prefix_rows = read_jsonl_values(&prefix_file);
+        assert!(
+            !prefix_rows
+                .iter()
+                .any(|v| v.get("type").and_then(Value::as_str) == Some("session_info")),
+            "redundant prefix title must omit session_info: {prefix_rows:?}"
+        );
+
+        // 3. Empty title -> omit session_info
+        let empty_file = tmp.path().join("empty.jsonl");
+        let snap_empty = make_pi_test_snapshot("   ", "Hello Pi");
+        write_pi_native_jsonl(&empty_file, "sid-3", "/tmp/proj", &snap_empty).unwrap();
+        let empty_rows = read_jsonl_values(&empty_file);
+        assert!(!empty_rows
+            .iter()
+            .any(|v| v.get("type").and_then(Value::as_str) == Some("session_info")));
+
+        // 4. Genuine distinct explicit/summary title -> emit session_info with `name`
+        let distinct_file = tmp.path().join("distinct.jsonl");
+        let snap_distinct = make_pi_test_snapshot(
+            "Fix Antigravity Session Sync",
+            "Please check why mirrored conversations disappear after restart",
+        );
+        write_pi_native_jsonl(&distinct_file, "sid-4", "/tmp/proj", &snap_distinct).unwrap();
+        let distinct_rows = read_jsonl_values(&distinct_file);
+        let info = distinct_rows
+            .iter()
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("session_info"))
+            .expect("distinct explicit title must emit session_info");
+        assert_eq!(
+            info.get("name").and_then(Value::as_str),
+            Some("Fix Antigravity Session Sync")
+        );
+        assert_eq!(distinct_rows[2]["parentId"], info["id"]);
     }
 }

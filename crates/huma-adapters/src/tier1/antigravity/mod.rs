@@ -15,8 +15,12 @@ pub mod transcript;
 
 pub use native_mirror::{
     is_antigravity_language_server_running, reconcile_antigravity_mirrored_summaries,
+    reconcile_antigravity_mirrored_summaries_full,
+    reconcile_antigravity_mirrored_summaries_full_in_dirs,
+    reconcile_antigravity_mirrored_summaries_full_with_options,
     reconcile_antigravity_mirrored_summaries_in_dir,
     reconcile_antigravity_mirrored_summaries_with_options, AntigravityProtoReconcileReport,
+    AntigravityReconcileInput,
 };
 
 use crate::error::{AdapterError, AdapterResult};
@@ -49,7 +53,73 @@ use huma_core::ids::HarnessId;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+
+#[derive(serde::Deserialize)]
+struct TranscriptUserInputProbe {
+    #[serde(rename = "type", default)]
+    entry_type: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|win| win.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Fast streaming scan checking whether an Antigravity / `agy-cli` transcript JSONL file
+/// contains at least one real `USER_INPUT` / `USER_EXPLICIT` entry (returns `false` for
+/// spawning swarm workers / subagents containing only `SYSTEM_MESSAGE` / planner tool traffic).
+/// Reuses a single byte buffer so malformed or non-UTF-8 lines never abort scanning and avoids
+/// per-line `serde_json::Value` DOM allocation on large transcripts.
+pub(crate) fn transcript_has_user_input(transcript_path: &Path) -> bool {
+    let Ok(file) = fs::File::open(transcript_path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if !contains_ascii_ignore_case(&buf, b"user_input")
+            && !contains_ascii_ignore_case(&buf, b"user_explicit")
+        {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(probe) = serde_json::from_str::<TranscriptUserInputProbe>(trimmed) else {
+            continue;
+        };
+        let is_user_input = probe
+            .entry_type
+            .as_deref()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("USER_INPUT"));
+        let is_user_explicit = probe
+            .source
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("USER_EXPLICIT"));
+        if is_user_input || is_user_explicit {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AntigravityAdapter {
@@ -232,16 +302,30 @@ impl AntigravityAdapter {
                 }
             }
 
-            // Subagent filter
+            // Subagent filter (also closes the live v2 subagent race when `transcript.jsonl` appears
+            // on disk before `conversation_summaries.db` records `parent_conversation_id`/`nesting_depth`).
             if !filter.include_subagents {
                 if let Some(row) = db_row {
                     if row.nesting_depth > 0 || !row.parent_conversation_id.trim().is_empty() {
+                        continue;
+                    }
+                } else if let Some(tp) = brain_info.and_then(|b| b.transcript_path.as_ref()) {
+                    if !transcript_has_user_input(tp) {
                         continue;
                     }
                 }
             }
 
             let has_transcript = brain_info.and_then(|b| b.transcript_path.as_ref()).is_some();
+            if let Some(row) = db_row {
+                if row.step_count == 0
+                    && !has_transcript
+                    && row.title.trim().is_empty()
+                    && row.preview.trim().is_empty()
+                {
+                    continue;
+                }
+            }
             if !has_transcript && !has_native_store && db_row.is_none_or(|r| r.step_count == 0) {
                 continue;
             }
@@ -286,7 +370,10 @@ impl AntigravityAdapter {
             }
 
             let title = derive_session_title(
-                &[db_row.map(|r| r.title.as_str())],
+                &[
+                    db_row.map(|r| r.title.as_str()),
+                    db_row.map(|r| r.preview.as_str()),
+                ],
                 "Antigravity",
                 &conv_id,
             );
@@ -463,6 +550,7 @@ impl HarnessAdapter for AntigravityAdapter {
         let title = derive_session_title(
             &[
                 db_row.as_ref().map(|r| r.title.as_str()),
+                db_row.as_ref().map(|r| r.preview.as_str()),
                 transcript.first_user_prompt.as_deref(),
             ],
             "Antigravity",
@@ -629,5 +717,198 @@ impl HarnessAdapter for AntigravityAdapter {
                 message: "ConversationService HTTP restore is not available offline; use RestoreMode::Native or RestoreMode::Handoff.".to_string(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn list_and_export_skip_subagent_race_empty_stubs_and_fallback_to_preview() {
+        let tmp = TempDir::new().unwrap();
+        let env = AdapterEnv::with_home(tmp.path());
+        let agy_dir = tmp.path().join(".gemini/antigravity");
+        fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+
+        // 1. Live v2 subagent race: `db_row == None`, transcript contains ONLY `SYSTEM_MESSAGE`
+        //    and swarm board tool call (no `USER_INPUT`) -> MUST be skipped when `!include_subagents`!
+        let race_subagent_id = "subrace1-1111-2222-3333-444455556666";
+        let race_logs = agy_dir
+            .join("brain")
+            .join(race_subagent_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&race_logs).unwrap();
+        fs::write(
+            race_logs.join("transcript.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-05T10:00:00Z",
+                    "content": "You are a swarm worker assigned #132"
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-05T10:00:01Z",
+                    "content": "",
+                    "tool_calls": [{ "name": "read_board", "args": {} }]
+                })
+            ),
+        )
+        .unwrap();
+
+        // 2. Real brand-new user conversation racing ahead of `conversation_summaries.db`
+        //    (`db_row == None`, has `USER_INPUT`) -> MUST be included!
+        let race_user_id = "userrace-1111-2222-3333-444455556666";
+        let user_logs = agy_dir
+            .join("brain")
+            .join(race_user_id)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&user_logs).unwrap();
+        fs::write(
+            user_logs.join("transcript.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "created_at": "2026-12-05T10:01:00Z",
+                    "content": "<USER_REQUEST>Build release binary</USER_REQUEST>"
+                })
+            ),
+        )
+        .unwrap();
+
+        // 3. Empty 0-step ghost stub (`0001-01-01`, has `.db` file, `step_count=0`, `title=""`, `preview=""`, no transcript) -> SKIP!
+        let empty_stub_id = "emptystb-1111-2222-3333-444455556666";
+        fs::write(
+            agy_dir
+                .join("conversations")
+                .join(format!("{empty_stub_id}.db")),
+            b"stub",
+        )
+        .unwrap();
+
+        // 4. Empty-title row with real `preview` -> KEEP and recover title from `preview`!
+        let preview_id = "preview1-1111-2222-3333-444455556666";
+        fs::write(
+            agy_dir
+                .join("conversations")
+                .join(format!("{preview_id}.db")),
+            b"stub-with-preview",
+        )
+        .unwrap();
+
+        {
+            let conn = Connection::open(agy_dir.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time DATETIME,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    source TEXT,
+                    project_id TEXT,
+                    agent_name TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    app_data_dir TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', 0, '0001-01-01 00:00:00+00:00', '', 'IDLE', '', '', '', '', 0, 'antigravity')",
+                [empty_stub_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', 'Recover title from summary preview', 0, '2026-12-05T10:02:00Z', '[]', 'IDLE', '', '', '', '', 0, 'antigravity')",
+                [preview_id],
+            )
+            .unwrap();
+        }
+
+        let adapter = AntigravityAdapter::new();
+        let listed = adapter
+            .list_sessions(&ListFilter {
+                env: Some(env.clone()),
+                include_subagents: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let listed_ids: HashSet<&str> = listed.iter().map(|s| s.conversation_id.as_str()).collect();
+        assert!(
+            !listed_ids.contains(race_subagent_id),
+            "subagent race without USER_INPUT must be skipped: {listed_ids:?}"
+        );
+        assert!(
+            !listed_ids.contains(empty_stub_id),
+            "empty 0-step stub must be skipped: {listed_ids:?}"
+        );
+        assert!(listed_ids.contains(race_user_id));
+        let preview_summary = listed
+            .iter()
+            .find(|s| s.conversation_id == preview_id)
+            .expect("row with non-empty preview must be kept");
+        assert_eq!(preview_summary.title, "Recover title from summary preview");
+
+        let exported = adapter
+            .export_session(
+                preview_id,
+                &ExportOptions {
+                    env: Some(env.clone()),
+                    include_native_mirror: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.title, "Recover title from summary preview");
+
+        // When `include_subagents: true`, the spawning subagent IS visible.
+        let with_subagents = adapter
+            .list_sessions(&ListFilter {
+                env: Some(env),
+                include_subagents: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(with_subagents
+            .iter()
+            .any(|s| s.conversation_id == race_subagent_id));
+        assert!(!with_subagents
+            .iter()
+            .any(|s| s.conversation_id == empty_stub_id));
+
+        // Streaming byte-buffer scanner skips invalid UTF-8 lines without aborting and still finds
+        // subsequent USER_INPUT lines, while rejecting lines that only mention `user_input` inside text.
+        let tricky_path = tmp.path().join("tricky.jsonl");
+        let mut tricky_bytes = Vec::new();
+        tricky_bytes.extend_from_slice(b"\xff\xfe invalid utf8 line\n");
+        tricky_bytes.extend_from_slice(
+            br#"{"type":"SYSTEM_MESSAGE","content":"mentions user_input in body only"}"#,
+        );
+        tricky_bytes.push(b'\n');
+        fs::write(&tricky_path, &tricky_bytes).unwrap();
+        assert!(!transcript_has_user_input(&tricky_path));
+
+        tricky_bytes.extend_from_slice(
+            br#"{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"hello"}"#,
+        );
+        tricky_bytes.push(b'\n');
+        fs::write(&tricky_path, &tricky_bytes).unwrap();
+        assert!(transcript_has_user_input(&tricky_path));
     }
 }

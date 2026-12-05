@@ -19,9 +19,10 @@ use crate::generic::sqlite_driver::{
 };
 use crate::generic::utils::{
     atomic_write_file, backup_existing_file, derive_session_title, extract_text_from_json,
-    filter_turns_since_step, is_valid_uuid, normalize_timestamp, now_iso, parse_timestamp_ms,
-    paths_match_project, resolve_path_lexical, safe_stat_mtime_iso, safe_stat_mtime_ms,
-    sanitize_safe_id, shell_quote_double, synthesize_markdown_context,
+    filter_turns_since_step, is_generic_placeholder_title, is_redundant_prefix_title,
+    is_valid_uuid, normalize_timestamp, now_iso, parse_timestamp_ms, paths_match_project,
+    resolve_path_lexical, safe_stat_mtime_iso, safe_stat_mtime_ms, sanitize_safe_id,
+    shell_quote_double, synthesize_markdown_context,
 };
 use crate::types::{
     AdapterEnv, ExportOptions, ExportedSession, ExportedTurn, HarnessAdapter, HarnessDetection,
@@ -1610,11 +1611,26 @@ fn write_pi_desktop_native_session(
         )
         .ok();
 
+    let first_user_text = snapshot
+        .turns
+        .iter()
+        .find(|t| t.role == TurnRole::User && !t.content.trim().is_empty())
+        .map(|t| t.content.as_str());
+    let trimmed_title = snapshot.session.title.trim();
+    let explicit_session_title = if trimmed_title.is_empty()
+        || is_generic_placeholder_title(trimmed_title)
+        || first_user_text.is_some_and(|u| is_redundant_prefix_title(trimmed_title, u))
+    {
+        String::new()
+    } else {
+        trimmed_title.to_string()
+    };
+
     let candidates: [(&str, rusqlite::types::Value); 12] = [
         ("id", rusqlite::types::Value::Text(session_id.to_string())),
         (
             "title",
-            rusqlite::types::Value::Text(snapshot.session.title.clone()),
+            rusqlite::types::Value::Text(explicit_session_title),
         ),
         (
             "project_id",
@@ -2144,5 +2160,155 @@ impl HarnessAdapter for PiDesktopAdapter {
             instructions: instr_lines.join("\n"),
             warnings: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use huma_core::hlc::Hlc;
+    use huma_core::ids::{ContentHash, HeadId, OrgId, ProjectId, SessionId};
+    use huma_core::model::{
+        HeadStatus, Session, SessionHead, SessionVisibility, SnapshotKind, SnapshotObject,
+        TurnObject,
+    };
+    use tempfile::TempDir;
+
+    fn make_pi_desktop_snapshot(title: &str, user_text: &str) -> HydratedHeadSnapshot {
+        let session_id = SessionId::new_random_v7();
+        let head_id = HeadId::new("pc-a", HarnessId::Antigravity, "main");
+        let snap_hash = ContentHash::parse("a".repeat(64)).unwrap();
+        let created_at = "2026-12-05T10:00:00.000Z".to_string();
+        let hlc = Hlc::zero([0u8; 8]);
+        HydratedHeadSnapshot {
+            session: Session {
+                session_id,
+                org_id: OrgId::local(),
+                project_id: ProjectId::new("git-1111222233334444").unwrap(),
+                display_slug: "pd-test".to_string(),
+                title: title.to_string(),
+                title_hlc: hlc,
+                origin_harness: HarnessId::Antigravity,
+                origin_conversation_id: Some("863d58a8-1111-2222-3333-444455556666".to_string()),
+                origin_device_id: "pc-a".to_string(),
+                visibility: SessionVisibility::Private,
+                visibility_hlc: hlc,
+                archived: false,
+                archived_hlc: hlc,
+                created_at: created_at.clone(),
+                updated_hlc: hlc,
+            },
+            head: SessionHead {
+                session_id,
+                head_id: head_id.clone(),
+                owner_device_id: "pc-a".to_string(),
+                owner_actor_id: None,
+                harness: HarnessId::Antigravity,
+                source_conversation_id: Some("863d58a8-1111-2222-3333-444455556666".to_string()),
+                head_snapshot_hash: Some(snap_hash.clone()),
+                tip_turn_hash: None,
+                forked_from: None,
+                status: HeadStatus::Active,
+                turn_count: 1,
+                artifact_count: 0,
+                has_native_mirror: false,
+                native_mirror_hydrated: false,
+                native_mirror_redacted: false,
+                last_turn_at: Some(created_at.clone()),
+                updated_hlc: hlc,
+            },
+            snapshot: SnapshotObject {
+                snapshot_hash: snap_hash,
+                session_id,
+                head_id,
+                parent_snapshot_hash: None,
+                tip_turn_hash: None,
+                snapshot_kind: SnapshotKind::HeadLatest,
+                checkpoint_name: None,
+                context_blob_sha256: None,
+                artifacts: Vec::new(),
+                pack_hash: None,
+                created_at: created_at.clone(),
+                hlc,
+            },
+            turns: vec![TurnObject {
+                turn_hash: ContentHash::parse("b".repeat(64)).unwrap(),
+                session_id,
+                parent_turn_ids: Vec::new(),
+                seq_hint: 0,
+                step_index: Some(0),
+                role: TurnRole::User,
+                turn_type: TurnType::Message,
+                source_harness: HarnessId::Antigravity,
+                source_device: "pc-a".to_string(),
+                model: None,
+                status: TurnStatus::Completed,
+                code_provenance: None,
+                usage: None,
+                content: user_text.to_string(),
+                thinking: None,
+                tool_calls: Vec::new(),
+                pack_hash: None,
+                dlp_redactions: 0,
+                created_at,
+                hlc,
+                metadata: None,
+            }],
+            artifacts: Vec::new(),
+            context_markdown: None,
+            extra_heads: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn write_pi_desktop_omits_placeholder_and_prefix_titles_and_never_emits_placeholder_session_info()
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("pi-desktop");
+        let db_path = root.join("pi.sqlite");
+        let sessions_dir = root.join("sessions");
+
+        let cases = [
+            (
+                "pd-placeholder",
+                "Antigravity Session 863d58a8",
+                "Explain WAL checkpoints in SQLite",
+                "",
+            ),
+            (
+                "pd-prefix",
+                "Explain WAL checkpoints…",
+                "Explain WAL checkpoints in SQLite",
+                "",
+            ),
+            (
+                "pd-distinct",
+                "SQLite WAL Deep Dive",
+                "Explain WAL checkpoints in SQLite",
+                "SQLite WAL Deep Dive",
+            ),
+        ];
+
+        for (sid, title, user_text, expected_db_title) in cases {
+            let snap = make_pi_desktop_snapshot(title, user_text);
+            let (jsonl_path, _) = write_pi_desktop_native_session(
+                &root,
+                &db_path,
+                &sessions_dir,
+                sid,
+                "/tmp/proj",
+                &snap,
+            )
+            .unwrap();
+            let raw_jsonl = fs::read_to_string(&jsonl_path).unwrap();
+            assert!(!raw_jsonl.contains("\"session_info\""));
+            let conn = Connection::open(&db_path).unwrap();
+            let stored_title: String = conn
+                .query_row("SELECT title FROM sessions WHERE id = ?1", [sid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored_title, expected_db_title);
+        }
     }
 }

@@ -477,6 +477,93 @@ pub fn patch_trajectory_metadata_blob(
     encode_proto_fields(&out)
 }
 
+/// Protobuf enum value for `CORTEX_TRAJECTORY_SOURCE_CLI` in `CascadeTrajectorySummary` field `#20`.
+pub const CORTEX_TRAJECTORY_SOURCE_CLI_ENUM: u64 = 17;
+
+/// Extracts deduplicated workspace URIs (from repeated `Workspace` field `#1.#1` and repeated
+/// string field `#7`) and `project_id` (field `#18`) from a `TrajectoryMetadata` protobuf blob.
+pub fn extract_trajectory_metadata_workspaces_and_project(
+    blob_bytes: &[u8],
+) -> (Vec<String>, Option<String>) {
+    if blob_bytes.is_empty() {
+        return (Vec::new(), None);
+    }
+    let Ok(fields) = parse_proto_fields(blob_bytes) else {
+        return (Vec::new(), None);
+    };
+    let mut workspace_uris: Vec<String> = Vec::new();
+    let mut push_unique = |raw: String| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !workspace_uris.iter().any(|existing| existing == trimmed) {
+            workspace_uris.push(trimmed.to_string());
+        }
+    };
+    for field in &fields {
+        if field.field_number == 1 && field.wire_type == 2 {
+            if let Some(ws_bytes) = field.bytes.as_deref() {
+                if let Ok(ws_fields) = parse_proto_fields(ws_bytes) {
+                    if let Some(uri) = read_string_field(&ws_fields, 1) {
+                        push_unique(uri);
+                    }
+                }
+            }
+        } else if field.field_number == 7 && field.wire_type == 2 {
+            if let Some(raw) = field.bytes.as_deref() {
+                push_unique(String::from_utf8_lossy(raw).into_owned());
+            }
+        }
+    }
+    let project_id = read_string_field(&fields, 18)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (workspace_uris, project_id)
+}
+
+/// Returns `true` when a `CascadeTrajectorySummary` protobuf blob carries field `#20` set to
+/// `CORTEX_TRAJECTORY_SOURCE_CLI` (`17`).
+pub fn cascade_summary_has_cli_source(raw_summary_bytes: &[u8]) -> bool {
+    if raw_summary_bytes.is_empty() {
+        return false;
+    }
+    let Ok(fields) = parse_proto_fields(raw_summary_bytes) else {
+        return false;
+    };
+    fields.iter().any(|f| {
+        f.field_number == 20
+            && f.wire_type == 0
+            && f.varint == Some(CORTEX_TRAJECTORY_SOURCE_CLI_ENUM)
+    })
+}
+
+fn patch_summary_annotations_title(
+    existing_bytes: &[u8],
+    title: &str,
+    force_title: bool,
+) -> Option<Vec<u8>> {
+    let ann_fields = parse_proto_fields(existing_bytes).ok()?;
+    let has_existing_title =
+        read_string_field(&ann_fields, 1).is_some_and(|s| !s.trim().is_empty());
+    if has_existing_title && !force_title {
+        return None;
+    }
+    let mut out = Vec::with_capacity(ann_fields.len() + 1);
+    let mut emitted = false;
+    for f in ann_fields {
+        if f.field_number == 1 && f.wire_type == 2 {
+            if !emitted {
+                out.push(string_field(1, title));
+                emitted = true;
+            }
+            continue;
+        }
+        out.push(f);
+    }
+    if !emitted {
+        out.insert(0, string_field(1, title));
+    }
+    encode_proto_fields(&out).ok()
+}
+
 /// Strips heavy opaque field `#15` from a `TrajectoryMetadata` blob before embedding it inside
 /// `CascadeTrajectorySummary.#17`, matching Antigravity Desktop's compact summary layout.
 pub fn strip_opaque_fields_for_summary_metadata(metadata_bytes: &[u8]) -> Vec<u8> {
@@ -504,6 +591,10 @@ pub struct PatchCascadeSummaryOptions<'a> {
     pub force_trajectory_id: Option<&'a str>,
     /// When `Some`, forces rewriting `#17.#6` (`cascade_id`) for multi-head coexistence.
     pub force_cascade_id: Option<&'a str>,
+    /// When `true`, strips field `#20` (`source`, e.g. `CORTEX_TRAJECTORY_SOURCE_CLI = 17`).
+    pub strip_source_field: bool,
+    /// When `true` and `title` is non-empty, replaces existing `#1` title and `#15.#1` annotation title.
+    pub force_title: bool,
 }
 
 /// Wire-safely patches an existing `CascadeTrajectorySummary` protobuf (`raw_summary`),
@@ -539,18 +630,51 @@ pub fn patch_cascade_trajectory_summary(
     let mut has_title_field = false;
     let mut has_annotations_field = false;
 
+    let trimmed_title = options.title.map(str::trim).filter(|s| !s.is_empty());
+
     for field in fields {
-        if field.field_number == 1
-            && field.wire_type == 2
-            && field.bytes.as_ref().is_some_and(|b| !b.is_empty())
-        {
-            has_title_field = true;
+        if options.strip_source_field && field.field_number == 20 && field.wire_type == 0 {
+            continue;
         }
-        if field.field_number == 15
-            && field.wire_type == 2
-            && field.bytes.as_ref().is_some_and(|b| !b.is_empty())
-        {
-            has_annotations_field = true;
+
+        if field.field_number == 1 && field.wire_type == 2 {
+            let is_non_empty = field.bytes.as_deref().is_some_and(|b| !b.is_empty());
+            if options.force_title {
+                if let Some(title) = trimmed_title {
+                    if !has_title_field {
+                        out.push(string_field(1, title));
+                        has_title_field = true;
+                    }
+                    continue;
+                }
+            } else if !is_non_empty && trimmed_title.is_some() {
+                continue;
+            }
+            if is_non_empty {
+                has_title_field = true;
+            }
+        }
+        if field.field_number == 15 && field.wire_type == 2 {
+            if let Some(title) = trimmed_title {
+                match field.bytes.as_deref() {
+                    Some([]) => continue,
+                    Some(ann_bytes) => {
+                        if let Some(patched_ann) =
+                            patch_summary_annotations_title(ann_bytes, title, options.force_title)
+                        {
+                            if !has_annotations_field {
+                                out.push(bytes_field(15, patched_ann));
+                                has_annotations_field = true;
+                            }
+                            continue;
+                        }
+                    }
+                    None => continue,
+                }
+            }
+            if field.bytes.as_ref().is_some_and(|b| !b.is_empty()) {
+                has_annotations_field = true;
+            }
         }
 
         if let Some(tid) = options.force_trajectory_id {
@@ -804,13 +928,25 @@ pub fn extract_raw_summary_from_summaries_proto(
 
 /// Lists all `conversation_id` keys present in `SummariesState` field 1.
 pub fn list_summaries_state_conversation_ids(proto_bytes: &[u8]) -> AdapterResult<Vec<String>> {
+    list_summaries_state_map_keys(proto_bytes, 1)
+}
+
+/// Lists all `conversation_id` keys present in `SummariesState` field 2 (`file_mod_times`).
+pub fn list_summaries_state_mod_time_ids(proto_bytes: &[u8]) -> AdapterResult<Vec<String>> {
+    list_summaries_state_map_keys(proto_bytes, 2)
+}
+
+fn list_summaries_state_map_keys(
+    proto_bytes: &[u8],
+    map_field_number: u32,
+) -> AdapterResult<Vec<String>> {
     if proto_bytes.is_empty() {
         return Ok(Vec::new());
     }
     let top_fields = parse_proto_fields(proto_bytes)?;
     let mut ids = Vec::new();
     for field in &top_fields {
-        if field.field_number != 1 || field.wire_type != 2 {
+        if field.field_number != map_field_number || field.wire_type != 2 {
             continue;
         }
         let Some(entry_bytes) = field.bytes.as_deref() else {
@@ -972,6 +1108,8 @@ mod tests {
                 status_enum: Some(1),
                 force_trajectory_id: Some("fork-conv-id"),
                 force_cascade_id: Some("fork-conv-id"),
+                strip_source_field: false,
+                force_title: false,
             },
         )
         .unwrap();

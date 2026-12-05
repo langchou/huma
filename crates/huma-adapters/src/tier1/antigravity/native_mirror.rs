@@ -5,17 +5,19 @@ use crate::generic::sqlite_driver::{
 };
 use crate::generic::triage::{should_include_artifact, ResolvedTriagePolicy};
 use crate::generic::utils::{
-    atomic_write_file, backup_existing_file, canonicalize_path, collapse_whitespace,
-    file_url_to_path, format_sqlite_timestamp, normalize_safe_relative_path,
-    normalize_timestamp_str, now_iso, path_to_file_url, resolve_path_lexical, safe_stat_mtime_ms,
-    sanitize_safe_id,
+    append_path_suffix, atomic_write_file, backup_existing_file, canonicalize_path,
+    collapse_whitespace, file_url_to_path, format_sqlite_timestamp, is_generic_placeholder_title,
+    normalize_safe_relative_path, normalize_timestamp_str, now_iso, path_to_file_url,
+    resolve_path_lexical, safe_stat_mtime_ms, sanitize_safe_id,
 };
 use crate::tier1::antigravity::proto_wire::{
-    extract_raw_summary_from_summaries_proto, list_summaries_state_conversation_ids,
-    parse_proto_fields, patch_cascade_trajectory_summary, patch_trajectory_metadata_blob,
-    read_bytes_field, read_string_field, synthesize_cascade_trajectory_summary,
-    upsert_summaries_state_proto, PatchCascadeSummaryOptions, PatchTrajectoryMetadataOptions,
-    SynthesizeCascadeSummaryInput, UpsertSummariesStateEntry,
+    cascade_summary_has_cli_source, extract_raw_summary_from_summaries_proto,
+    extract_trajectory_metadata_workspaces_and_project, list_summaries_state_conversation_ids,
+    list_summaries_state_mod_time_ids, parse_proto_fields, patch_cascade_trajectory_summary,
+    patch_trajectory_metadata_blob, read_bytes_field, read_string_field,
+    synthesize_cascade_trajectory_summary, upsert_summaries_state_proto,
+    PatchCascadeSummaryOptions, PatchTrajectoryMetadataOptions, SynthesizeCascadeSummaryInput,
+    UpsertSummariesStateEntry,
 };
 use crate::tier1::antigravity::summary_db::{
     parse_workspace_uris, read_conversation_raw_summary_blob, AntigravitySummaryRow,
@@ -29,12 +31,13 @@ use huma_core::model::{ArtifactKind, TurnRole};
 use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
+use uuid::Uuid;
 
 pub const ANTIGRAVITY_NATIVE_PREFIX: &str = ".huma-native/antigravity";
 pub const ANTIGRAVITY_NATIVE_DB_KEY: &str = ".huma-native/antigravity/conversation.db";
@@ -625,6 +628,8 @@ pub fn build_final_raw_summary_bytes(
                 status_enum: Some(1),
                 force_trajectory_id: input.force_rewrite_ids.then_some(input.trajectory_id),
                 force_cascade_id: input.force_rewrite_ids.then_some(input.cascade_id),
+                strip_source_field: false,
+                force_title: false,
             },
         ) {
             return Ok(patched);
@@ -696,15 +701,26 @@ pub fn is_antigravity_language_server_running() -> bool {
     detect_running_antigravity_language_server(&env, &agy_dir, None).0
 }
 
-/// Summary returned by [`reconcile_antigravity_mirrored_summaries`] and
-/// [`reconcile_antigravity_mirrored_summaries_in_dir`].
+/// Summary returned by [`reconcile_antigravity_mirrored_summaries`],
+/// [`reconcile_antigravity_mirrored_summaries_in_dir`], and
+/// [`reconcile_antigravity_mirrored_summaries_full`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravityProtoReconcileReport {
     pub checked: usize,
     pub reinjected: usize,
     pub project_ids_repaired: usize,
+    pub cli_clobbers_healed: usize,
     pub language_server_running: bool,
+}
+
+/// Input parameters for [`reconcile_antigravity_mirrored_summaries_full`] and its testable variants.
+#[derive(Debug, Clone)]
+pub struct AntigravityReconcileInput<'a> {
+    pub conversation_ids: &'a [String],
+    pub title_hints: &'a HashMap<String, String>,
+    pub huma_mirrored_cli_ids: &'a [String],
+    pub skip_if_ls_running: bool,
 }
 
 struct ReconcileSummaryRow {
@@ -723,30 +739,252 @@ struct ReconcileSummaryRow {
     was_repaired: bool,
 }
 
+struct ReconcileDbUpdate {
+    conversation_id: String,
+    project_id: String,
+    source: Option<String>,
+    app_data_dir: Option<String>,
+    title: Option<String>,
+    workspace_uris: Option<String>,
+    raw_summary: Vec<u8>,
+}
+
+fn is_generic_home_dir_path(env: &AdapterEnv, raw_path: &str) -> bool {
+    let decoded = file_url_to_path(raw_path);
+    let trimmed = decoded.trim().replace('\\', "/");
+    let norm = trimmed.trim_end_matches('/');
+    if norm.is_empty()
+        || norm == "/"
+        || (norm.len() == 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':')
+    {
+        return true;
+    }
+    let env_home = resolve_path_lexical(env, &env.home_dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let env_home_norm = env_home.trim_end_matches('/');
+    let matches_env_home = if env.is_windows {
+        norm.eq_ignore_ascii_case(env_home_norm)
+    } else {
+        norm == env_home_norm
+    };
+    if matches_env_home {
+        return true;
+    }
+    let segs: Vec<&str> = norm.trim_start_matches('/').split('/').collect();
+    if segs.len() == 2 && matches!(segs[0], "Users" | "home") && !segs[1].is_empty() {
+        return true;
+    }
+    // Windows home root: `C:/Users/<user>` (or `/C:/Users/<user>`)
+    segs.len() == 3
+        && segs[0].len() == 2
+        && segs[0].as_bytes()[0].is_ascii_alphabetic()
+        && segs[0].as_bytes()[1] == b':'
+        && segs[1].eq_ignore_ascii_case("users")
+        && !segs[2].is_empty()
+}
+
+fn resolve_default_antigravity_cli_dir(env: &AdapterEnv) -> PathBuf {
+    if let Some(env_home) = env.env_var("ANTIGRAVITY_CLI_HOME") {
+        return resolve_path_lexical(env, env_home);
+    }
+    env.home_dir.join(".gemini").join("antigravity-cli")
+}
+
+fn is_project_id_registered_in_projects_dir(
+    env: &AdapterEnv,
+    projects_config_dir: &Path,
+    candidate_project_id: &str,
+) -> bool {
+    let want = candidate_project_id.trim();
+    if want.is_empty() || want == "outside-of-project" || want == "default-cli-project" {
+        return false;
+    }
+    if env.is_tcc_protected(projects_config_dir) || !projects_config_dir.is_dir() {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(projects_config_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let abs_path = entry.path();
+        if abs_path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&abs_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let fallback_name = abs_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let pid = parsed
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_name.as_str());
+        if pid == want {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_desktop_conv_db_metadata(conv_db_path: &Path) -> (Vec<String>, Option<String>) {
+    if !conv_db_path.is_file() {
+        return (Vec::new(), None);
+    }
+    let conv_bytes =
+        try_snapshot_sqlite_db_bytes(conv_db_path).or_else(|| fs::read(conv_db_path).ok());
+    let Some(raw_db_bytes) = conv_bytes.filter(|b| is_valid_sqlite_bytes(b)) else {
+        return (Vec::new(), None);
+    };
+    let Ok(tmp_dir) = TempDir::new() else {
+        return (Vec::new(), None);
+    };
+    let staged = tmp_dir.path().join("meta.db");
+    if fs::write(&staged, &raw_db_bytes).is_err() {
+        return (Vec::new(), None);
+    }
+    let Ok(conn) = Connection::open_with_flags(
+        &staged,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return (Vec::new(), None);
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(3000));
+    if !list_sqlite_tables(&conn).contains("trajectory_metadata_blob") {
+        return (Vec::new(), None);
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT data FROM trajectory_metadata_blob
+         ORDER BY CASE WHEN id = 'main' THEN 0 ELSE 1 END ASC, id ASC",
+    ) else {
+        return (Vec::new(), None);
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, Option<Vec<u8>>>(0)) else {
+        return (Vec::new(), None);
+    };
+    for data in rows.flatten().flatten() {
+        if data.is_empty() {
+            continue;
+        }
+        let (ws, pid) = extract_trajectory_metadata_workspaces_and_project(&data);
+        if !ws.is_empty() || pid.is_some() {
+            return (ws, pid);
+        }
+    }
+    (Vec::new(), None)
+}
+
+fn move_file_preserving_data(src: &Path, dst: &Path) -> AdapterResult<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dst)?;
+            if let Err(err) = fs::remove_file(src) {
+                let _ = fs::remove_file(dst);
+                return Err(AdapterError::Io(err));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn quarantine_huma_cli_duplicates(
+    env: &AdapterEnv,
+    base_dir: &Path,
+    cli_dir: &Path,
+    desktop_conv_id_set: &HashSet<&str>,
+    huma_mirrored_cli_ids: &[String],
+) -> AdapterResult<()> {
+    if huma_mirrored_cli_ids.is_empty() || env.is_tcc_protected(cli_dir) {
+        return Ok(());
+    }
+    let cli_conversations_dir = cli_dir.join("conversations");
+    if !cli_conversations_dir.is_dir() {
+        return Ok(());
+    }
+    let quarantine_dir = base_dir
+        .join(".huma-backups")
+        .join("cli-clobber-quarantine");
+    let mut seen_cli: HashSet<String> = HashSet::with_capacity(huma_mirrored_cli_ids.len());
+
+    for raw_id in huma_mirrored_cli_ids {
+        let Ok(safe_id) = sanitize_safe_id(raw_id) else {
+            continue;
+        };
+        if !desktop_conv_id_set.contains(safe_id.as_str()) || !seen_cli.insert(safe_id.clone()) {
+            continue;
+        }
+        for ext in [".db", ".pb"] {
+            let src = cli_conversations_dir.join(format!("{safe_id}{ext}"));
+            if !src.is_file() {
+                continue;
+            }
+            if fs::create_dir_all(&quarantine_dir).is_err() {
+                continue;
+            }
+            let mut dst = quarantine_dir.join(format!("{safe_id}{ext}"));
+            if dst.exists() {
+                let stamp = now_iso().replace([':', '.'], "-");
+                let nonce = &Uuid::new_v4().simple().to_string()[..8];
+                dst = quarantine_dir.join(format!("{safe_id}.{stamp}-{nonce}{ext}"));
+            }
+            if move_file_preserving_data(&src, &dst).is_err() {
+                continue;
+            }
+            if ext == ".db" {
+                for suffix in ["-wal", "-shm"] {
+                    let src_sidecar = append_path_suffix(&src, suffix);
+                    if src_sidecar.is_file() {
+                        let dst_sidecar = append_path_suffix(&dst, suffix);
+                        let _ = move_file_preserving_data(&src_sidecar, &dst_sidecar);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reconciles mirrored Antigravity conversations against the host's default
-/// `~/.gemini/antigravity` directory and `~/.gemini/config/projects` registry:
-/// 1. Repairs any `project_id == "outside-of-project"` (or empty) rows in
-///    `conversation_summaries.db` (plus their `raw_summary` and `conversations/<id>.db`
-///    `trajectory_metadata_blob`) when `workspace_uris` matches a Machine B project.
-/// 2. Checks whether any of `conversation_ids` present in `conversation_summaries.db` are
-///    missing from `agyhub_summaries_proto.pb` field 1 (e.g., overwritten when Antigravity's
-///    `language_server` flushed RAM on idle or quit).
-/// 3. If any are missing (or had their `project_id` repaired) and
-///    `!skip_if_ls_running || !language_server_running`, atomically re-injects all missing
-///    summaries into `agyhub_summaries_proto.pb` in a single atomic write.
+/// `~/.gemini/antigravity` directory and `~/.gemini/config/projects` registry.
 pub fn reconcile_antigravity_mirrored_summaries(
     conversation_ids: &[String],
     skip_if_ls_running: bool,
 ) -> Result<AntigravityProtoReconcileReport, AdapterError> {
+    let empty_hints = HashMap::new();
+    reconcile_antigravity_mirrored_summaries_full(&AntigravityReconcileInput {
+        conversation_ids,
+        title_hints: &empty_hints,
+        huma_mirrored_cli_ids: &[],
+        skip_if_ls_running,
+    })
+}
+
+/// Full reconciler addressing CLI auto-import clobbers, duplicate Huma-created CLI mirror
+/// quarantine, `outside-of-project` / `default-cli-project` `project_id` repair, missing title
+/// recovery, `agyhub_summaries_proto.pb` field-2 cleanup, and field-1 re-injection.
+pub fn reconcile_antigravity_mirrored_summaries_full(
+    input: &AntigravityReconcileInput<'_>,
+) -> Result<AntigravityProtoReconcileReport, AdapterError> {
     let env = AdapterEnv::current();
     let base_dir = env.home_dir.join(".gemini").join("antigravity");
+    let cli_dir = resolve_default_antigravity_cli_dir(&env);
     let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
-    reconcile_antigravity_mirrored_summaries_with_options(
+    reconcile_antigravity_mirrored_summaries_full_with_options(
         &env,
         &base_dir,
+        &cli_dir,
         &projects_dir,
-        conversation_ids,
-        skip_if_ls_running,
+        input,
         None,
     )
 }
@@ -758,17 +996,42 @@ pub fn reconcile_antigravity_mirrored_summaries_in_dir(
     conversation_ids: &[String],
     skip_if_ls_running: bool,
 ) -> Result<AntigravityProtoReconcileReport, AdapterError> {
+    let cli_dir = base_dir
+        .parent()
+        .unwrap_or(base_dir)
+        .join("antigravity-cli");
+    let empty_hints = HashMap::new();
+    reconcile_antigravity_mirrored_summaries_full_in_dirs(
+        base_dir,
+        &cli_dir,
+        projects_dir,
+        &AntigravityReconcileInput {
+            conversation_ids,
+            title_hints: &empty_hints,
+            huma_mirrored_cli_ids: &[],
+            skip_if_ls_running,
+        },
+    )
+}
+
+/// Testable directory-scoped variant of [`reconcile_antigravity_mirrored_summaries_full`].
+pub fn reconcile_antigravity_mirrored_summaries_full_in_dirs(
+    base_dir: &Path,
+    cli_dir: &Path,
+    projects_dir: &Path,
+    input: &AntigravityReconcileInput<'_>,
+) -> Result<AntigravityProtoReconcileReport, AdapterError> {
     let home = base_dir
         .parent()
         .and_then(Path::parent)
         .unwrap_or(base_dir);
     let env = AdapterEnv::with_home(home);
-    reconcile_antigravity_mirrored_summaries_with_options(
+    reconcile_antigravity_mirrored_summaries_full_with_options(
         &env,
         base_dir,
+        cli_dir,
         projects_dir,
-        conversation_ids,
-        skip_if_ls_running,
+        input,
         None,
     )
 }
@@ -783,6 +1046,36 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
     skip_if_ls_running: bool,
     language_server_running_override: Option<bool>,
 ) -> Result<AntigravityProtoReconcileReport, AdapterError> {
+    let cli_dir = base_dir
+        .parent()
+        .unwrap_or(base_dir)
+        .join("antigravity-cli");
+    let empty_hints = HashMap::new();
+    reconcile_antigravity_mirrored_summaries_full_with_options(
+        env,
+        base_dir,
+        &cli_dir,
+        projects_dir,
+        &AntigravityReconcileInput {
+            conversation_ids,
+            title_hints: &empty_hints,
+            huma_mirrored_cli_ids: &[],
+            skip_if_ls_running,
+        },
+        language_server_running_override,
+    )
+}
+
+/// Full-control variant of [`reconcile_antigravity_mirrored_summaries_full`] accepting explicit
+/// [`AdapterEnv`], Desktop/CLI/projects directories, and optional `language_server_running_override`.
+pub fn reconcile_antigravity_mirrored_summaries_full_with_options(
+    env: &AdapterEnv,
+    base_dir: &Path,
+    cli_dir: &Path,
+    projects_dir: &Path,
+    input: &AntigravityReconcileInput<'_>,
+    language_server_running_override: Option<bool>,
+) -> Result<AntigravityProtoReconcileReport, AdapterError> {
     if env.is_tcc_protected(base_dir) {
         return Err(AdapterError::TccProtectedPath {
             path: base_dir.display().to_string(),
@@ -792,9 +1085,9 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
     let language_server_running = language_server_running_override
         .unwrap_or_else(|| detect_running_antigravity_language_server(env, base_dir, None).0);
 
-    let mut unique_ids: Vec<String> = Vec::with_capacity(conversation_ids.len());
-    let mut seen_ids: HashSet<String> = HashSet::with_capacity(conversation_ids.len());
-    for raw_id in conversation_ids {
+    let mut unique_ids: Vec<String> = Vec::with_capacity(input.conversation_ids.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(input.conversation_ids.len());
+    for raw_id in input.conversation_ids {
         let Ok(safe_id) = sanitize_safe_id(raw_id) else {
             continue;
         };
@@ -807,12 +1100,24 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
         checked: 0,
         reinjected: 0,
         project_ids_repaired: 0,
+        cli_clobbers_healed: 0,
         language_server_running,
     };
 
     if unique_ids.is_empty() {
         return Ok(report);
     }
+
+    // 1. Quarantine Huma-created duplicate CLI `.db`/`.pb` copies of Desktop Antigravity sessions
+    //    BEFORE Antigravity LS restarts so LS cannot re-import & re-clobber Desktop rows on reboot.
+    let desktop_id_set: HashSet<&str> = unique_ids.iter().map(String::as_str).collect();
+    quarantine_huma_cli_duplicates(
+        env,
+        base_dir,
+        cli_dir,
+        &desktop_id_set,
+        input.huma_mirrored_cli_ids,
+    )?;
 
     let summaries_db_path = base_dir.join("conversation_summaries.db");
     if !summaries_db_path.is_file() {
@@ -822,6 +1127,10 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
     let mut found_rows: Vec<ReconcileSummaryRow> = Vec::new();
     let has_raw_summary_col: bool;
     let has_project_id_col: bool;
+    let has_source_col: bool;
+    let has_title_col: bool;
+    let has_workspace_uris_col: bool;
+    let has_app_data_dir_col: bool;
     {
         let conn = Connection::open_with_flags(
             &summaries_db_path,
@@ -834,6 +1143,10 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
         }
         has_raw_summary_col = cols.contains("raw_summary");
         has_project_id_col = cols.contains("project_id");
+        has_source_col = cols.contains("source");
+        has_title_col = cols.contains("title");
+        has_workspace_uris_col = cols.contains("workspace_uris");
+        has_app_data_dir_col = cols.contains("app_data_dir");
 
         let sel_col = |name: &str, default_expr: &str| -> String {
             if cols.contains(name) {
@@ -921,41 +1234,140 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
         return Ok(report);
     }
 
-    // 1. Repair any `project_id == "outside-of-project"` (or empty) rows whose `workspace_uris`
-    //    now resolve to a registered project in `projects_dir`.
-    let mut db_updates: Vec<(String, String, Vec<u8>)> = Vec::new();
+    // 2. Heal CLI-clobbered rows (`source == "CORTEX_TRAJECTORY_SOURCE_CLI"`,
+    //    `project_id == "default-cli-project"`, or `raw_summary` field #20 == 17), repair
+    //    `outside-of-project`/empty `project_id` rows, and restore missing/placeholder titles
+    //    from non-placeholder `title_hints`.
+    let mut db_updates: Vec<ReconcileDbUpdate> = Vec::new();
+    let mut repaired_project_id_count = 0usize;
+    let mut healed_cli_clobber_count = 0usize;
+
     for row in &mut found_rows {
+        let cur_source = row.source.trim();
         let cur_pid = row.project_id.trim();
-        if !cur_pid.is_empty() && cur_pid != "outside-of-project" {
-            continue;
-        }
-        let ws_paths = parse_workspace_uris(Some(&row.workspace_uris_raw));
-        if ws_paths.is_empty() {
-            continue;
-        }
-        let candidates: Vec<PathBuf> = ws_paths.iter().map(PathBuf::from).collect();
-        let repaired_pid = resolve_antigravity_project_id_from_candidates(
-            env,
-            projects_dir,
-            &candidates,
-            "outside-of-project",
-        );
-        if repaired_pid == "outside-of-project" {
-            continue;
-        }
+        let cur_title = row.title.trim();
+        let raw_has_cli_source = row
+            .raw_summary
+            .as_deref()
+            .is_some_and(cascade_summary_has_cli_source);
+        let is_cli_clobbered = cur_source == "CORTEX_TRAJECTORY_SOURCE_CLI"
+            || cur_pid == "default-cli-project"
+            || raw_has_cli_source;
+        let needs_pid_repair =
+            cur_pid.is_empty() || cur_pid == "outside-of-project" || cur_pid == "default-cli-project";
+        let title_hint = input
+            .title_hints
+            .get(&row.conversation_id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_generic_placeholder_title(s));
+        let needs_title_restore = (cur_title.is_empty() || is_generic_placeholder_title(cur_title))
+            && title_hint.is_some();
 
-        let target_workspace_uris: Vec<String> = ws_paths
-            .iter()
-            .map(|p| path_to_file_url(&resolve_path_lexical(env, p)))
-            .collect();
-
-        let mut trajectory_id = row.conversation_id.clone();
-        let mut patched_trajectory_metadata: Option<Vec<u8>> = None;
+        if !is_cli_clobbered && !needs_pid_repair && !needs_title_restore {
+            continue;
+        }
 
         let conv_db_path = base_dir
             .join("conversations")
             .join(format!("{}.db", row.conversation_id));
-        if conv_db_path.is_file() {
+
+        let db_ws_paths = parse_workspace_uris(Some(&row.workspace_uris_raw));
+        let (recovered_ws_uris, recovered_pid) = if is_cli_clobbered || needs_pid_repair {
+            read_desktop_conv_db_metadata(&conv_db_path)
+        } else {
+            (Vec::new(), None)
+        };
+        let mut recovered_ws_paths: Vec<String> = Vec::new();
+        for uri in &recovered_ws_uris {
+            let local = file_url_to_path(uri);
+            let trimmed = local.trim();
+            if !trimmed.is_empty() && !recovered_ws_paths.iter().any(|p| p == trimmed) {
+                recovered_ws_paths.push(trimmed.to_string());
+            }
+        }
+
+        let recovered_non_home: Vec<String> = recovered_ws_paths
+            .iter()
+            .filter(|p| !is_generic_home_dir_path(env, p))
+            .cloned()
+            .collect();
+        let db_non_home: Vec<String> = db_ws_paths
+            .iter()
+            .filter(|p| !is_generic_home_dir_path(env, p))
+            .cloned()
+            .collect();
+
+        let effective_ws_paths: Vec<String> = if !recovered_non_home.is_empty() {
+            recovered_non_home.clone()
+        } else if !db_non_home.is_empty() {
+            db_non_home.clone()
+        } else if !recovered_ws_paths.is_empty() {
+            recovered_ws_paths.clone()
+        } else {
+            db_ws_paths.clone()
+        };
+
+        let mut pid_candidates: Vec<PathBuf> = Vec::new();
+        for p in recovered_non_home.iter().chain(db_non_home.iter()) {
+            let pb = PathBuf::from(p);
+            if !pid_candidates.contains(&pb) {
+                pid_candidates.push(pb);
+            }
+        }
+
+        let new_pid = if is_cli_clobbered || needs_pid_repair {
+            let resolved = resolve_antigravity_project_id_from_candidates(
+                env,
+                projects_dir,
+                &pid_candidates,
+                "outside-of-project",
+            );
+            if resolved != "outside-of-project" {
+                resolved
+            } else if let Some(ref rec_pid) = recovered_pid {
+                if is_project_id_registered_in_projects_dir(env, projects_dir, rec_pid) {
+                    rec_pid.clone()
+                } else {
+                    "outside-of-project".to_string()
+                }
+            } else if !is_cli_clobbered && !cur_pid.is_empty() {
+                cur_pid.to_string()
+            } else {
+                "outside-of-project".to_string()
+            }
+        } else {
+            cur_pid.to_string()
+        };
+
+        let pid_repaired = new_pid != cur_pid && new_pid != "outside-of-project";
+        let pid_changed = new_pid != cur_pid;
+        let ws_changed = !recovered_non_home.is_empty() && effective_ws_paths != db_ws_paths;
+        let new_title = if needs_title_restore {
+            title_hint.unwrap_or(cur_title).to_string()
+        } else {
+            row.title.clone()
+        };
+        let title_changed = needs_title_restore && new_title != row.title;
+
+        if !is_cli_clobbered && !pid_repaired && !ws_changed && !title_changed {
+            continue;
+        }
+
+        let target_workspace_uris: Vec<String> = effective_ws_paths
+            .iter()
+            .map(|p| path_to_file_url(&resolve_path_lexical(env, p)))
+            .collect();
+        let next_workspace_uris_json = if ws_changed {
+            serde_json::to_string(&target_workspace_uris).ok()
+        } else {
+            None
+        };
+
+        let mut trajectory_id = row.conversation_id.clone();
+        let mut patched_trajectory_metadata: Option<Vec<u8>> = None;
+
+        if (is_cli_clobbered || pid_changed || ws_changed) && conv_db_path.is_file() {
             let conv_bytes =
                 try_snapshot_sqlite_db_bytes(&conv_db_path).or_else(|| fs::read(&conv_db_path).ok());
             if let Some(raw_db_bytes) = conv_bytes.filter(|b| is_valid_sqlite_bytes(b)) {
@@ -964,7 +1376,7 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
                     &PrepareConversationDbOptions {
                         conversation_id: &row.conversation_id,
                         workspace_uris: &target_workspace_uris,
-                        project_id: &repaired_pid,
+                        project_id: &new_pid,
                         created_at_iso: Some(&row.last_modified_time),
                         force_rewrite_ids: false,
                     },
@@ -981,36 +1393,91 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
             }
         }
 
-        let repaired_raw_summary = build_final_raw_summary_bytes(&BuildFinalRawSummaryInput {
-            captured_raw_summary_bytes: row.raw_summary.as_deref(),
-            title: &row.title,
-            step_count: row.step_count,
-            trajectory_id: &trajectory_id,
-            cascade_id: &row.conversation_id,
-            created_at_iso: &row.last_modified_time,
-            last_modified_iso: &row.last_modified_time,
-            last_user_input_iso: row.last_user_input_time.as_deref(),
-            last_user_input_step_index: row.last_user_input_step_index,
-            status: (!row.status.trim().is_empty())
-                .then_some(row.status.as_str())
-                .or(Some("CASCADE_RUN_STATUS_IDLE")),
-            workspace_uris: &target_workspace_uris,
-            project_id: &repaired_pid,
-            patched_trajectory_metadata: patched_trajectory_metadata.as_deref(),
-            force_rewrite_ids: false,
-        })?;
+        let repaired_raw_summary = if let Some(captured) =
+            row.raw_summary.as_deref().filter(|b| !b.is_empty())
+        {
+            patch_cascade_trajectory_summary(
+                captured,
+                &PatchCascadeSummaryOptions {
+                    title: (!new_title.trim().is_empty()).then_some(new_title.as_str()),
+                    workspace_uris: (!target_workspace_uris.is_empty())
+                        .then_some(target_workspace_uris.as_slice()),
+                    project_id: Some(&new_pid),
+                    patched_trajectory_metadata: patched_trajectory_metadata.as_deref(),
+                    status_enum: Some(1),
+                    force_trajectory_id: None,
+                    force_cascade_id: None,
+                    strip_source_field: is_cli_clobbered,
+                    force_title: title_changed,
+                },
+            )
+            .or_else(|_| {
+                synthesize_cascade_trajectory_summary(&SynthesizeCascadeSummaryInput {
+                    title: &new_title,
+                    step_count: row.step_count,
+                    trajectory_id: &trajectory_id,
+                    cascade_id: &row.conversation_id,
+                    created_at_iso: &row.last_modified_time,
+                    last_modified_iso: &row.last_modified_time,
+                    last_user_input_iso: row.last_user_input_time.as_deref(),
+                    last_user_input_step_index: row.last_user_input_step_index,
+                    status: (!row.status.trim().is_empty())
+                        .then_some(row.status.as_str())
+                        .or(Some("CASCADE_RUN_STATUS_IDLE")),
+                    workspace_uris: &target_workspace_uris,
+                    project_id: &new_pid,
+                    patched_trajectory_metadata: patched_trajectory_metadata.as_deref(),
+                })
+            })?
+        } else {
+            synthesize_cascade_trajectory_summary(&SynthesizeCascadeSummaryInput {
+                title: &new_title,
+                step_count: row.step_count,
+                trajectory_id: &trajectory_id,
+                cascade_id: &row.conversation_id,
+                created_at_iso: &row.last_modified_time,
+                last_modified_iso: &row.last_modified_time,
+                last_user_input_iso: row.last_user_input_time.as_deref(),
+                last_user_input_step_index: row.last_user_input_step_index,
+                status: (!row.status.trim().is_empty())
+                    .then_some(row.status.as_str())
+                    .or(Some("CASCADE_RUN_STATUS_IDLE")),
+                workspace_uris: &target_workspace_uris,
+                project_id: &new_pid,
+                patched_trajectory_metadata: patched_trajectory_metadata.as_deref(),
+            })?
+        };
 
-        row.project_id = repaired_pid.clone();
+        row.project_id = new_pid.clone();
+        if is_cli_clobbered {
+            row.source.clear();
+            row.app_data_dir = "antigravity".to_string();
+            healed_cli_clobber_count += 1;
+        }
+        if pid_repaired {
+            repaired_project_id_count += 1;
+        }
+        if title_changed {
+            row.title = new_title.clone();
+        }
+        if let Some(ref next_ws_json) = next_workspace_uris_json {
+            row.workspace_uris_raw = next_ws_json.clone();
+        }
         row.raw_summary = Some(repaired_raw_summary.clone());
         row.was_repaired = true;
-        db_updates.push((
-            row.conversation_id.clone(),
-            repaired_pid,
-            repaired_raw_summary,
-        ));
+
+        db_updates.push(ReconcileDbUpdate {
+            conversation_id: row.conversation_id.clone(),
+            project_id: new_pid,
+            source: is_cli_clobbered.then(String::new),
+            app_data_dir: is_cli_clobbered.then(|| "antigravity".to_string()),
+            title: title_changed.then_some(new_title),
+            workspace_uris: next_workspace_uris_json,
+            raw_summary: repaired_raw_summary,
+        });
     }
 
-    if !db_updates.is_empty() && has_project_id_col {
+    if !db_updates.is_empty() {
         let _ = backup_existing_file_rate_limited(
             base_dir,
             &summaries_db_path,
@@ -1020,24 +1487,58 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
         )?;
         let conn = Connection::open(&summaries_db_path)?;
         let _ = conn.busy_timeout(Duration::from_millis(3000));
-        for (conv_id, repaired_pid, repaired_raw_summary) in &db_updates {
-            if has_raw_summary_col {
-                conn.execute(
-                    "UPDATE conversation_summaries SET project_id = ?1, raw_summary = ?2 WHERE conversation_id = ?3",
-                    rusqlite::params![repaired_pid, repaired_raw_summary, conv_id],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE conversation_summaries SET project_id = ?1 WHERE conversation_id = ?2",
-                    rusqlite::params![repaired_pid, conv_id],
-                )?;
+        for upd in &db_updates {
+            let mut set_clauses: Vec<&str> = Vec::new();
+            let mut vals: Vec<SqlValue> = Vec::new();
+            if has_project_id_col {
+                set_clauses.push("project_id = ?");
+                vals.push(SqlValue::Text(upd.project_id.clone()));
             }
+            if has_source_col {
+                if let Some(ref src) = upd.source {
+                    set_clauses.push("source = ?");
+                    vals.push(SqlValue::Text(src.clone()));
+                }
+            }
+            if has_app_data_dir_col {
+                if let Some(ref app_dir) = upd.app_data_dir {
+                    set_clauses.push("app_data_dir = ?");
+                    vals.push(SqlValue::Text(app_dir.clone()));
+                }
+            }
+            if has_title_col {
+                if let Some(ref title) = upd.title {
+                    set_clauses.push("title = ?");
+                    vals.push(SqlValue::Text(title.clone()));
+                }
+            }
+            if has_workspace_uris_col {
+                if let Some(ref ws) = upd.workspace_uris {
+                    set_clauses.push("workspace_uris = ?");
+                    vals.push(SqlValue::Text(ws.clone()));
+                }
+            }
+            if has_raw_summary_col {
+                set_clauses.push("raw_summary = ?");
+                vals.push(SqlValue::Blob(upd.raw_summary.clone()));
+            }
+            if set_clauses.is_empty() {
+                continue;
+            }
+            vals.push(SqlValue::Text(upd.conversation_id.clone()));
+            let sql = format!(
+                "UPDATE conversation_summaries SET {} WHERE conversation_id = ?",
+                set_clauses.join(", ")
+            );
+            conn.execute(&sql, params_from_iter(vals))?;
         }
-        report.project_ids_repaired = db_updates.len();
+        report.project_ids_repaired = repaired_project_id_count;
+        report.cli_clobbers_healed = healed_cli_clobber_count;
     }
 
-    // 2. Check `agyhub_summaries_proto.pb` field 1 for missing (or freshly repaired) conversations
-    //    and atomically re-inject them when safe (`!skip_if_ls_running || !language_server_running`).
+    // 3. Clean Desktop mirrored entries out of `agyhub_summaries_proto.pb` field 2 (preserving all
+    //    genuine CLI entries in field 2) and re-inject/update field 1 when missing, repaired, or
+    //    stale (`!skip_if_ls_running || !language_server_running`).
     let proto_path = base_dir.join(DESKTOP_SUMMARIES_PROTO_FILENAME);
     let existing_proto_bytes = if proto_path.is_file() {
         fs::read(&proto_path).ok()
@@ -1049,25 +1550,34 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
         .and_then(|b| list_summaries_state_conversation_ids(b).ok())
         .map(|ids| ids.into_iter().collect())
         .unwrap_or_default();
+    let existing_mod_time_ids: HashSet<String> = existing_proto_bytes
+        .as_deref()
+        .and_then(|b| list_summaries_state_mod_time_ids(b).ok())
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default();
 
     let mut missing_count = 0usize;
     let mut stale_updated_count = 0usize;
     let mut rows_to_upsert: Vec<&ReconcileSummaryRow> = Vec::new();
     for row in &found_rows {
+        let is_cli_entry = row.source.trim() == "CORTEX_TRAJECTORY_SOURCE_CLI"
+            || row.app_data_dir.trim() == "antigravity-cli";
         let is_missing = !existing_proto_ids.contains(&row.conversation_id);
+        let in_f2_needs_strip = !is_cli_entry && existing_mod_time_ids.contains(&row.conversation_id);
         if is_missing {
             missing_count += 1;
             rows_to_upsert.push(row);
-        } else if row.was_repaired {
+        } else if row.was_repaired || in_f2_needs_strip {
+            stale_updated_count += 1;
             rows_to_upsert.push(row);
         } else {
-            // Also detect stale proto entries whose raw bytes or embedded `project_id` differ
-            // from `conversation_summaries.db` (e.g., if `project_id` was repaired in SQLite
-            // during an earlier pass while LS was running and LS exited without deleting the entry).
             let proto_entry_stale = existing_proto_bytes
                 .as_deref()
                 .and_then(|b| extract_raw_summary_from_summaries_proto(b, &row.conversation_id))
                 .is_some_and(|proto_raw| {
+                    if !is_cli_entry && cascade_summary_has_cli_source(&proto_raw) {
+                        return true;
+                    }
                     if let Some(db_raw) = row.raw_summary.as_deref().filter(|r| !r.is_empty()) {
                         if proto_raw.as_slice() != db_raw {
                             return true;
@@ -1093,7 +1603,7 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
         }
     }
 
-    if !rows_to_upsert.is_empty() && (!skip_if_ls_running || !language_server_running) {
+    if !rows_to_upsert.is_empty() && (!input.skip_if_ls_running || !language_server_running) {
         let _ = backup_existing_file_rate_limited(
             base_dir,
             &proto_path,
@@ -1136,8 +1646,8 @@ pub fn reconcile_antigravity_mirrored_summaries_with_options(
                 }
             };
 
-            let is_cli_entry = row.source == "CORTEX_TRAJECTORY_SOURCE_CLI"
-                || row.app_data_dir == "antigravity-cli";
+            let is_cli_entry = row.source.trim() == "CORTEX_TRAJECTORY_SOURCE_CLI"
+                || row.app_data_dir.trim() == "antigravity-cli";
             let conv_mod_sec = if is_cli_entry {
                 let db_p = base_dir
                     .join("conversations")
@@ -2662,6 +3172,313 @@ mod tests {
             proto_backups.len(),
             1,
             "10 restores in a row must create only 1 agyhub_summaries_proto.pb backup, got {proto_backups:?}"
+        );
+    }
+
+    #[test]
+    fn v231_reconciler_heals_cli_auto_import_clobber_strips_f2_and_quarantines_duplicate_cli_db() {
+        use crate::tier1::antigravity::proto_wire::{
+            build_workspace_message, read_varint_field, CORTEX_TRAJECTORY_SOURCE_CLI_ENUM,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let agy_dir = tmp.path().join(".gemini/antigravity");
+        let cli_dir = tmp.path().join(".gemini/antigravity-cli");
+        let projects_dir = tmp.path().join(".gemini/config/projects");
+        let local_huma = tmp.path().join("code/huma");
+        fs::create_dir_all(agy_dir.join("conversations")).unwrap();
+        fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+        fs::create_dir_all(&local_huma).unwrap();
+
+        let huma_uuid = "2736b478-60f6-42b0-9763-133a4062d095";
+        let huma_uri = path_to_file_url(&local_huma);
+        write_project_json(&projects_dir, "huma.json", huma_uuid, &huma_uri);
+
+        // Simulate exact live clobber (`23ff7628`/`f36796d1`):
+        // - Desktop `conversations/<id>.db` still holds un-clobbered `workspace_uris = [huma_uri]`
+        // - `conversation_summaries.db` was clobbered by LS CLI auto-import:
+        //   `source = "CORTEX_TRAJECTORY_SOURCE_CLI"`, `project_id = "default-cli-project"`,
+        //   `title = ""`, `workspace_uris = ["file:///Users/jonty"]`, `raw_summary` with `f20 = 17`
+        //   and `f17.f18 = "default-cli-project"` and no `f15`
+        // - `agyhub_summaries_proto.pb` has `clobbered_id` in BOTH field 1 and field 2 (`in_f2 = true`)
+        // - `antigravity-cli/conversations/<clobbered_id>.db` (+ `-wal`) exists as Huma-created dup
+        // - `antigravity-cli/conversations/<genuine_cli_id>.db` exists as an unrelated genuine CLI session!
+        let clobbered_id = "23ff7628-aaaa-bbbb-cccc-111122223333";
+        let genuine_cli_id = "99999999-aaaa-bbbb-cccc-444455556666";
+        let real_title = "Implement Antigravity Native Sync v2.3";
+
+        let desktop_db_path = agy_dir
+            .join("conversations")
+            .join(format!("{clobbered_id}.db"));
+        {
+            let conn = Connection::open(&desktop_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT);
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_meta (cascade_id, trajectory_id) VALUES (?1, ?1)",
+                [clobbered_id],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO steps (idx, step_type) VALUES (0, 'USER_INPUT')", [])
+                .unwrap();
+            let intact_meta = encode_proto_fields(&[
+                bytes_field(1, build_workspace_message(&huma_uri)),
+                string_field(6, clobbered_id),
+                string_field(7, &huma_uri),
+                string_field(18, "outside-of-project"),
+                bytes_field(15, b"opaque-desktop-blob".to_vec()),
+            ])
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                [&intact_meta],
+            )
+            .unwrap();
+        }
+
+        // Duplicate CLI `.db` + `-wal` (Huma-mirrored) AND unrelated genuine CLI `.db`
+        let dup_cli_db = cli_dir
+            .join("conversations")
+            .join(format!("{clobbered_id}.db"));
+        let dup_cli_wal = append_path_suffix(&dup_cli_db, "-wal");
+        fs::write(&dup_cli_db, b"huma-duplicate-cli-db").unwrap();
+        fs::write(&dup_cli_wal, b"huma-duplicate-cli-wal").unwrap();
+        let genuine_cli_db = cli_dir
+            .join("conversations")
+            .join(format!("{genuine_cli_id}.db"));
+        fs::write(&genuine_cli_db, b"genuine-cli-db-keep-me").unwrap();
+
+        let clobbered_raw = encode_proto_fields(&[
+            string_field(1, ""),
+            varint_field(2, 1667),
+            string_field(4, clobbered_id),
+            varint_field(5, 1),
+            bytes_field(9, build_workspace_message("file:///Users/jonty")),
+            bytes_field(
+                17,
+                encode_proto_fields(&[
+                    bytes_field(1, build_workspace_message("file:///Users/jonty")),
+                    string_field(6, clobbered_id),
+                    string_field(7, "file:///Users/jonty"),
+                    string_field(18, "default-cli-project"),
+                ])
+                .unwrap(),
+            ),
+            varint_field(20, CORTEX_TRAJECTORY_SOURCE_CLI_ENUM),
+            varint_field(22, 42),
+        ])
+        .unwrap();
+
+        upsert_conversation_summary_row(
+            &agy_dir.join("conversation_summaries.db"),
+            &UpsertConversationSummaryRowInput {
+                conversation_id: clobbered_id,
+                title: "",
+                preview: "sync preview",
+                step_count: 1667,
+                last_modified_time: "2026-12-05T09:15:50Z",
+                last_user_input_time: Some("2026-12-05T09:15:50Z"),
+                last_user_input_step_index: Some(1660),
+                workspace_uris: r#"["file:///Users/jonty"]"#,
+                status: "CASCADE_RUN_STATUS_IDLE",
+                source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+                project_id: "default-cli-project",
+                agent_name: "",
+                parent_conversation_id: "",
+                nesting_depth: 0,
+                app_data_dir: "antigravity-cli",
+                raw_summary: &clobbered_raw,
+                group_id: "",
+            },
+        )
+        .unwrap();
+
+        let genuine_cli_raw = encode_proto_fields(&[
+            string_field(1, "Genuine CLI Session"),
+            varint_field(20, CORTEX_TRAJECTORY_SOURCE_CLI_ENUM),
+        ])
+        .unwrap();
+        let proto_with_cli = upsert_summaries_state_proto(
+            None,
+            &UpsertSummariesStateEntry {
+                conversation_id: genuine_cli_id,
+                raw_summary: &genuine_cli_raw,
+                mod_time_unix_sec: Some(1_764_925_000),
+                include_mod_time_map: true,
+            },
+        )
+        .unwrap();
+        let clobbered_proto = upsert_summaries_state_proto(
+            Some(&proto_with_cli),
+            &UpsertSummariesStateEntry {
+                conversation_id: clobbered_id,
+                raw_summary: &clobbered_raw,
+                mod_time_unix_sec: Some(1_764_926_577),
+                include_mod_time_map: true,
+            },
+        )
+        .unwrap();
+        fs::write(
+            agy_dir.join(DESKTOP_SUMMARIES_PROTO_FILENAME),
+            &clobbered_proto,
+        )
+        .unwrap();
+
+        let mut title_hints = HashMap::new();
+        title_hints.insert(clobbered_id.to_string(), real_title.to_string());
+
+        let rep = reconcile_antigravity_mirrored_summaries_full_in_dirs(
+            &agy_dir,
+            &cli_dir,
+            &projects_dir,
+            &AntigravityReconcileInput {
+                conversation_ids: &[clobbered_id.to_string()],
+                title_hints: &title_hints,
+                huma_mirrored_cli_ids: &[clobbered_id.to_string()],
+                skip_if_ls_running: true,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.checked, 1);
+        assert_eq!(rep.cli_clobbers_healed, 1);
+        assert_eq!(rep.project_ids_repaired, 1);
+        assert_eq!(rep.reinjected, 1);
+        assert!(!rep.language_server_running);
+
+        // 1. Duplicate CLI `.db` & `-wal` quarantined (moved, NOT deleted); genuine CLI `.db` untouched!
+        assert!(!dup_cli_db.exists());
+        assert!(!dup_cli_wal.exists());
+        let quarantine_dir = agy_dir.join(".huma-backups/cli-clobber-quarantine");
+        assert_eq!(
+            fs::read(quarantine_dir.join(format!("{clobbered_id}.db"))).unwrap(),
+            b"huma-duplicate-cli-db"
+        );
+        assert_eq!(
+            fs::read(quarantine_dir.join(format!("{clobbered_id}.db-wal"))).unwrap(),
+            b"huma-duplicate-cli-wal"
+        );
+        assert_eq!(fs::read(&genuine_cli_db).unwrap(), b"genuine-cli-db-keep-me");
+
+        // 2. `conversation_summaries.db` fully healed
+        let (db_source, db_pid, db_title, db_ws, db_app_dir, db_raw): (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Vec<u8>,
+        ) = {
+            let conn = Connection::open(agy_dir.join("conversation_summaries.db")).unwrap();
+            conn.query_row(
+                "SELECT source, project_id, title, workspace_uris, app_data_dir, raw_summary
+                 FROM conversation_summaries WHERE conversation_id = ?1",
+                [clobbered_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(db_source, "");
+        assert_eq!(db_pid, huma_uuid);
+        assert_eq!(db_title, real_title);
+        assert_eq!(db_app_dir, "antigravity");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&db_ws).unwrap(),
+            vec![huma_uri.clone()]
+        );
+
+        let sum_fields = parse_proto_fields(&db_raw).unwrap();
+        assert_eq!(read_string_field(&sum_fields, 1).as_deref(), Some(real_title));
+        assert!(
+            read_varint_field(&sum_fields, 20).is_none(),
+            "field 20 (CORTEX_TRAJECTORY_SOURCE_CLI) must be stripped from raw_summary"
+        );
+        assert_eq!(read_varint_field(&sum_fields, 22), Some(42));
+        let f15 = parse_proto_fields(read_bytes_field(&sum_fields, 15).unwrap()).unwrap();
+        assert_eq!(read_string_field(&f15, 1).as_deref(), Some(real_title));
+        let f17 = parse_proto_fields(read_bytes_field(&sum_fields, 17).unwrap()).unwrap();
+        assert_eq!(read_string_field(&f17, 18).as_deref(), Some(huma_uuid));
+
+        // 3. Desktop `conversations/<id>.db` metadata updated & opaque f15 preserved
+        let conv_meta_blob: Vec<u8> = {
+            let conn = Connection::open(&desktop_db_path).unwrap();
+            conn.query_row(
+                "SELECT data FROM trajectory_metadata_blob WHERE id = 'main'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let conv_meta_fields = parse_proto_fields(&conv_meta_blob).unwrap();
+        assert_eq!(
+            read_string_field(&conv_meta_fields, 18).as_deref(),
+            Some(huma_uuid)
+        );
+        assert_eq!(
+            read_bytes_field(&conv_meta_fields, 15),
+            Some(b"opaque-desktop-blob".as_slice())
+        );
+
+        // 4. `agyhub_summaries_proto.pb`: clobbered_id in f1, NOT in f2; genuine_cli_id in BOTH f1 and f2!
+        let proto_after = fs::read(agy_dir.join(DESKTOP_SUMMARIES_PROTO_FILENAME)).unwrap();
+        let f1_ids = list_summaries_state_conversation_ids(&proto_after).unwrap();
+        let f2_ids = list_summaries_state_mod_time_ids(&proto_after).unwrap();
+        assert!(f1_ids.contains(&clobbered_id.to_string()));
+        assert!(f1_ids.contains(&genuine_cli_id.to_string()));
+        assert!(
+            !f2_ids.contains(&clobbered_id.to_string()),
+            "healed Desktop conversation must be stripped from field 2: {f2_ids:?}"
+        );
+        assert!(
+            f2_ids.contains(&genuine_cli_id.to_string()),
+            "genuine CLI conversation must remain in field 2: {f2_ids:?}"
+        );
+        let proto_healed_raw =
+            extract_raw_summary_from_summaries_proto(&proto_after, clobbered_id).unwrap();
+        assert!(!cascade_summary_has_cli_source(&proto_healed_raw));
+        assert_eq!(proto_healed_raw, db_raw);
+
+        // 5. Idempotent second run -> zero edits!
+        let rep2 = reconcile_antigravity_mirrored_summaries_full_in_dirs(
+            &agy_dir,
+            &cli_dir,
+            &projects_dir,
+            &AntigravityReconcileInput {
+                conversation_ids: &[clobbered_id.to_string()],
+                title_hints: &title_hints,
+                huma_mirrored_cli_ids: &[clobbered_id.to_string()],
+                skip_if_ls_running: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep2.checked, 1);
+        assert_eq!(rep2.cli_clobbers_healed, 0);
+        assert_eq!(rep2.project_ids_repaired, 0);
+        assert_eq!(rep2.reinjected, 0);
+
+        // 6. Verify Windows home path recognition & ANTIGRAVITY_CLI_HOME resolution helper
+        let win_env = AdapterEnv::with_home(Path::new("C:/Users/Alice"))
+            .with_windows(true)
+            .with_env("ANTIGRAVITY_CLI_HOME", tmp.path().join("custom-cli").to_string_lossy());
+        assert!(is_generic_home_dir_path(&win_env, "file:///C:/Users/Bob"));
+        assert!(is_generic_home_dir_path(&win_env, "c:\\users\\alice\\"));
+        assert!(!is_generic_home_dir_path(&win_env, "file:///C:/Users/Bob/code/huma"));
+        assert_eq!(
+            resolve_default_antigravity_cli_dir(&win_env),
+            resolve_path_lexical(&win_env, tmp.path().join("custom-cli"))
         );
     }
 }

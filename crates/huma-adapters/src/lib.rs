@@ -23,11 +23,16 @@ pub use bridge::{
     META_NATIVE_TURN_ID_KEY, META_SESSION_METADATA_KEY,
 };
 pub use error::{AdapterError, AdapterResult};
+pub use generic::utils::{is_generic_placeholder_title, is_redundant_prefix_title};
 pub use registry::AdapterRegistry;
 pub use tier1::antigravity::{
     is_antigravity_language_server_running, reconcile_antigravity_mirrored_summaries,
+    reconcile_antigravity_mirrored_summaries_full,
+    reconcile_antigravity_mirrored_summaries_full_in_dirs,
+    reconcile_antigravity_mirrored_summaries_full_with_options,
     reconcile_antigravity_mirrored_summaries_in_dir,
     reconcile_antigravity_mirrored_summaries_with_options, AntigravityProtoReconcileReport,
+    AntigravityReconcileInput,
 };
 pub use types::{
     AdapterEnv, ExportOptions, ExportedArtifact, ExportedSession, ExportedTurn, HarnessAdapter,

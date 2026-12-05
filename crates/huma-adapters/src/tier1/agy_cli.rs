@@ -42,6 +42,7 @@ use crate::tier1::antigravity::transcript::{
     collect_antigravity_artifacts, parse_antigravity_transcript_files,
     serialize_turns_to_antigravity_jsonl, synthesize_antigravity_context,
 };
+use crate::tier1::antigravity::transcript_has_user_input;
 use crate::types::{
     AdapterEnv, ExportOptions, ExportedArtifact, ExportedSession, HarnessAdapter,
     HarnessDetection, HydratedHeadSnapshot, ListFilter, LiveSessionSummary, RestoreMode,
@@ -472,12 +473,25 @@ impl HarnessAdapter for AgyCliAdapter {
                     r.nesting_depth > 0 || !r.parent_conversation_id.trim().is_empty()
                 });
                 let is_internal = meta_entry.is_some_and(|m| m.is_internal);
-                if is_subagent || is_internal {
+                let is_racing_subagent = db_row.is_none()
+                    && brain_info
+                        .and_then(|b| b.transcript_path.as_ref())
+                        .is_some_and(|tp| !transcript_has_user_input(tp));
+                if is_subagent || is_internal || is_racing_subagent {
                     continue;
                 }
             }
 
             let has_transcript = brain_info.and_then(|b| b.transcript_path.as_ref()).is_some();
+            if let Some(row) = db_row {
+                if row.step_count == 0
+                    && !has_transcript
+                    && row.title.trim().is_empty()
+                    && row.preview.trim().is_empty()
+                {
+                    continue;
+                }
+            }
             if !has_transcript && !has_native_store && db_row.is_none_or(|r| r.step_count == 0) {
                 continue;
             }
@@ -499,7 +513,7 @@ impl HarnessAdapter for AgyCliAdapter {
             }
 
             let mut fallback_prompt: Option<String> = None;
-            if db_row.is_none_or(|r| r.title.trim().is_empty()) {
+            if db_row.is_none_or(|r| r.title.trim().is_empty() && r.preview.trim().is_empty()) {
                 if let Some(b) = brain_info {
                     let parsed = parse_antigravity_transcript_files(
                         &b.dir_path,
@@ -514,6 +528,7 @@ impl HarnessAdapter for AgyCliAdapter {
             let title = derive_session_title(
                 &[
                     db_row.map(|r| r.title.as_str()),
+                    db_row.map(|r| r.preview.as_str()),
                     fallback_prompt.as_deref(),
                 ],
                 "Antigravity CLI",
@@ -656,6 +671,7 @@ impl HarnessAdapter for AgyCliAdapter {
         let title = derive_session_title(
             &[
                 db_row.as_ref().map(|r| r.title.as_str()),
+                db_row.as_ref().map(|r| r.preview.as_str()),
                 parsed.first_user_prompt.as_deref(),
             ],
             "Antigravity CLI",
@@ -1178,5 +1194,120 @@ impl HarnessAdapter for AgyCliAdapter {
             instructions,
             warnings: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn agy_cli_skips_subagent_race_empty_stubs_and_falls_back_to_preview() {
+        let tmp = TempDir::new().unwrap();
+        let env = AdapterEnv::with_home(tmp.path());
+        let cli_dir = tmp.path().join(".gemini/antigravity-cli");
+        fs::create_dir_all(cli_dir.join("conversations")).unwrap();
+
+        // 1. Subagent race (`db_row == None`, transcript has only SYSTEM_MESSAGE) -> skip
+        let race_subagent = "clirace1-1111-2222-3333-444455556666";
+        let logs = cli_dir
+            .join("brain")
+            .join(race_subagent)
+            .join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript.jsonl"),
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "created_at": "2026-12-05T10:00:00Z",
+                    "content": "swarm assignment"
+                })
+            ),
+        )
+        .unwrap();
+
+        // 2. Empty 0-step `0001-01-01` `.db` ghost stub -> skip
+        let empty_stub = "clistub1-1111-2222-3333-444455556666";
+        fs::write(
+            cli_dir
+                .join("conversations")
+                .join(format!("{empty_stub}.db")),
+            b"empty-db-stub",
+        )
+        .unwrap();
+
+        // 3. Row with empty `title` and non-empty `preview` -> keep & use preview title
+        let preview_id = "cliprev1-1111-2222-3333-444455556666";
+        fs::write(
+            cli_dir
+                .join("conversations")
+                .join(format!("{preview_id}.db")),
+            b"preview-db",
+        )
+        .unwrap();
+
+        {
+            let conn = Connection::open(cli_dir.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    step_count INTEGER,
+                    last_modified_time DATETIME,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    source TEXT,
+                    project_id TEXT,
+                    agent_name TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    app_data_dir TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', 0, '0001-01-01 00:00:00+00:00', '', 'IDLE', '', 'default-cli-project', '', '', 0, 'antigravity-cli')",
+                [empty_stub],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', 'CLI preview recovered title', 2, '2026-12-05T10:05:00Z', '[]', 'IDLE', '', 'default-cli-project', '', '', 0, 'antigravity-cli')",
+                [preview_id],
+            )
+            .unwrap();
+        }
+
+        let adapter = AgyCliAdapter::new();
+        let listed = adapter
+            .list_sessions(&ListFilter {
+                env: Some(env.clone()),
+                include_subagents: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].conversation_id, preview_id);
+        assert_eq!(listed[0].title, "CLI preview recovered title");
+
+        let exported = adapter
+            .export_session(
+                preview_id,
+                &ExportOptions {
+                    env: Some(env),
+                    include_native_mirror: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exported.title, "CLI preview recovered title");
     }
 }
