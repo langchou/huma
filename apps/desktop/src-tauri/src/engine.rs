@@ -49,7 +49,7 @@ use huma_core::migrate::{migrate_v1_repo, MigrationOptions, MigrationReport};
 use huma_core::model::{
     ArtifactKind, DlpActionTaken, DlpAuditEvent, DlpStatus, DlpTargetKind, ForkReason, HeadStatus,
     HwalEvent, HwalEventPayload, LocalHeadBinding, Project, Session, SessionHead, SnapshotKind,
-    SnapshotObject, TurnObject,
+    SnapshotObject, TurnObject, TurnRole,
 };
 use huma_core::tcc::is_macos_tcc_protected_path_for;
 use huma_core::traits::{DlpBinaryAction, DlpPolicy};
@@ -1539,10 +1539,15 @@ impl V2Engine {
 
             // Conservative mtime fast-skip unless explicitly forced or checkpoint requested.
             // - For binary-mirror harnesses (`antigravity`, `agy-cli`), perform an automatic
-            //   one-time backfill whenever an existing local head has `has_native_mirror == false`
-            //   and `native_mirror_redacted == false` while a live `.db`/`.pb` exists on disk.
+            //   one-time backfill whenever a live `.db`/`.pb` exists on disk and either:
+            //   (a) an existing local head has `has_native_mirror == false && native_mirror_redacted == false`, or
+            //   (b) under personal default `DlpBinaryAction::AllowWithWarning`, an older local head
+            //       was previously stripped (`native_mirror_redacted == true`).
             // - For auto-mirrored targets, never fast-skip when `step_count` exceeds the mirrored
             //   turn watermark so same-millisecond user continuations are always inspected.
+            let allow_redacted_backfill =
+                dlp_policy.binary_action == DlpBinaryAction::AllowWithWarning;
+            let mut is_native_mirror_backfill = false;
             if !params.force && params.checkpoint_name.is_none() {
                 if let Some(b) = existing_binding {
                     let needs_native_mirror_backfill = needs_binary_mirror
@@ -1551,8 +1556,12 @@ impl V2Engine {
                             .get_head(b.session_id, &b.head_id)
                             .ok()
                             .flatten()
-                            .is_some_and(|h| !h.has_native_mirror && !h.native_mirror_redacted)
+                            .is_some_and(|h| {
+                                (!h.has_native_mirror && !h.native_mirror_redacted)
+                                    || (allow_redacted_backfill && h.native_mirror_redacted)
+                            })
                         && binary_mirror_local_mtime_ms(&env, live.harness, &conv_id).is_some();
+                    is_native_mirror_backfill = needs_native_mirror_backfill;
                     let mirror_may_have_continued = auto_mirror_rec.as_ref().is_some_and(|rec| {
                         live.step_count
                             .is_some_and(|sc| (sc as usize) > rec.target_turn_count)
@@ -1620,12 +1629,65 @@ impl V2Engine {
             };
 
             // Echo-loop guard: if this live conversation was created by Huma auto-mirroring
-            // and the user has NOT added newer turns beyond the mirrored turn count, skip
-            // re-ingesting completely (0 duplicate sessions, 0 redundant outbox events).
+            // and the user has NOT added a real non-empty `TurnRole::User` turn beyond the
+            // mirrored turn count, skip re-ingesting (0 duplicate sessions, 0 spurious forks when
+            // Antigravity LS appends internal checkpoint/system/assistant steps, 0 outbox churn).
             let exported_turn_count = exported.turns.len();
             let continuation_mirror: Option<AutoMirrorRecord> =
                 if let Some(ref rec) = auto_mirror_rec {
                     if exported_turn_count <= rec.target_turn_count {
+                        summary.unchanged += 1;
+                        continue;
+                    }
+                    let already_forked_locally = existing_binding
+                        .and_then(|b| {
+                            let src_sid = SessionId::from_str(&rec.source_session_id).ok()?;
+                            let src_hid = HeadId::parse(&rec.source_head_id).ok()?;
+                            if b.session_id == src_sid && b.head_id != src_hid {
+                                db.get_head(src_sid, &b.head_id).ok().flatten()
+                            } else {
+                                None
+                            }
+                        })
+                        .is_some_and(|h| h.harness == live.harness && h.owner_device_id == device_id);
+                    let has_new_user_turn = exported
+                        .turns
+                        .get(rec.target_turn_count..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|t| matches!(t.role, TurnRole::User) && !t.content.trim().is_empty());
+                    if !already_forked_locally && !has_new_user_turn {
+                        // Advance watermarks for internal non-user steps so subsequent daemon
+                        // ticks stay cleanly synced without re-checking or spawning empty forks.
+                        let _ingest_guard = self
+                            .maintenance_lock
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut updated_rec = rec.clone();
+                        updated_rec.target_turn_count = exported_turn_count;
+                        if let Some(mtime) = live.updated_mtime_ms {
+                            updated_rec.target_file_mtime_ms = Some(
+                                updated_rec
+                                    .target_file_mtime_ms
+                                    .map_or(mtime, |prev| prev.max(mtime)),
+                            );
+                        }
+                        let _ = db.upsert_auto_mirror_record(&updated_rec);
+                        if let Some(b) = existing_binding {
+                            let mut updated_binding = b.clone();
+                            if let Some(mtime) = live.updated_mtime_ms {
+                                updated_binding.last_ingested_mtime_ms = Some(
+                                    updated_binding
+                                        .last_ingested_mtime_ms
+                                        .map_or(mtime, |prev| prev.max(mtime)),
+                                );
+                            }
+                            updated_binding.last_ingested_turn_cnt = updated_binding
+                                .last_ingested_turn_cnt
+                                .max(exported_turn_count as u64)
+                                .max(live.step_count.unwrap_or(0));
+                            let _ = db.upsert_binding(&updated_binding);
+                        }
                         summary.unchanged += 1;
                         continue;
                     }
@@ -1857,6 +1919,41 @@ impl V2Engine {
                     continue;
                 }
             };
+
+            if needs_binary_mirror && continuation_mirror.is_none() {
+                let _ingest_guard = self
+                    .maintenance_lock
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                // Guard against inconsistent prior head rows where `native_mirror_redacted` stayed
+                // `true` even though the re-ingest returned unredacted via the zero-noop path.
+                if is_native_mirror_backfill && !outcome.native_mirror_redacted {
+                    if let Ok(Some(mut h)) = db.get_head(outcome.session_id, &outcome.head_id) {
+                        if h.native_mirror_redacted {
+                            h.native_mirror_redacted = false;
+                            let _ = db.upsert_head(&h);
+                        }
+                    }
+                }
+                // For Antigravity / Agy-CLI, `live.step_count` counts raw steps (which often
+                // exceed `exported.turns.len()`). Recording `max(turn_cnt, step_count)` prevents
+                // subsequent daemon ticks from repeatedly bypassing the mtime fast-skip and
+                // re-triggering `AllowWithWarning` binary DLP warnings in an infinite loop.
+                if let Some(sc) = live.step_count {
+                    if let Ok(Some(mut b)) = db.find_binding(live.harness, &conv_id) {
+                        if sc > b.last_ingested_turn_cnt {
+                            b.last_ingested_turn_cnt = sc;
+                            if let Some(mtime) = live.updated_mtime_ms {
+                                b.last_ingested_mtime_ms = Some(
+                                    b.last_ingested_mtime_ms
+                                        .map_or(mtime, |prev| prev.max(mtime)),
+                                );
+                            }
+                            let _ = db.upsert_binding(&b);
+                        }
+                    }
+                }
+            }
 
             if outcome.created_new_session {
                 summary.created += 1;
@@ -2431,14 +2528,33 @@ impl V2Engine {
         }
 
         let (db, _, _) = self.open_store().map_err(|e| e.message)?;
-        let conv_ids = db
-            .list_auto_mirror_target_conversation_ids("antigravity")
+        let targets = db
+            .list_auto_mirror_reconcile_targets("antigravity")
             .map_err(|e| e.to_string())?;
-        if conv_ids.is_empty() {
+        if targets.is_empty() {
             self.antigravity_proto_reconcile_pending
                 .store(false, AtomicOrdering::SeqCst);
             return Ok(huma_adapters::AntigravityProtoReconcileReport::default());
         }
+
+        let mut conversation_ids = Vec::with_capacity(targets.len());
+        let mut title_hints: HashMap<String, String> = HashMap::new();
+        for (conv_id, title) in targets {
+            let trimmed_title = title.trim();
+            if !trimmed_title.is_empty() {
+                title_hints.insert(conv_id.clone(), trimmed_title.to_string());
+            }
+            conversation_ids.push(conv_id);
+        }
+        let huma_mirrored_cli_ids = db
+            .list_cli_mirrors_from_desktop_antigravity()
+            .map_err(|e| e.to_string())?;
+        let reconcile_input = huma_adapters::AntigravityReconcileInput {
+            conversation_ids: &conversation_ids,
+            title_hints: &title_hints,
+            huma_mirrored_cli_ids: &huma_mirrored_cli_ids,
+            skip_if_ls_running,
+        };
 
         #[cfg(test)]
         let ls_override: Option<bool> = self
@@ -2452,31 +2568,33 @@ impl V2Engine {
 
         let report = if let Some(ref env) = self.env_override {
             let base_dir = env.home_dir.join(".gemini").join("antigravity");
+            let cli_dir = resolve_antigravity_cli_dir(env);
             let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
-            huma_adapters::reconcile_antigravity_mirrored_summaries_with_options(
+            huma_adapters::reconcile_antigravity_mirrored_summaries_full_with_options(
                 env,
                 &base_dir,
+                &cli_dir,
                 &projects_dir,
-                &conv_ids,
-                skip_if_ls_running,
+                &reconcile_input,
                 ls_override,
             )
             .map_err(|e| e.to_string())?
         } else if ls_override.is_some() {
             let env = AdapterEnv::current();
             let base_dir = env.home_dir.join(".gemini").join("antigravity");
+            let cli_dir = resolve_antigravity_cli_dir(&env);
             let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
-            huma_adapters::reconcile_antigravity_mirrored_summaries_with_options(
+            huma_adapters::reconcile_antigravity_mirrored_summaries_full_with_options(
                 &env,
                 &base_dir,
+                &cli_dir,
                 &projects_dir,
-                &conv_ids,
-                skip_if_ls_running,
+                &reconcile_input,
                 ls_override,
             )
             .map_err(|e| e.to_string())?
         } else {
-            huma_adapters::reconcile_antigravity_mirrored_summaries(&conv_ids, skip_if_ls_running)
+            huma_adapters::reconcile_antigravity_mirrored_summaries_full(&reconcile_input)
                 .map_err(|e| e.to_string())?
         };
 
@@ -2490,14 +2608,16 @@ impl V2Engine {
                 .store(false, AtomicOrdering::SeqCst);
         }
 
-        if report.reinjected > 0 || report.project_ids_repaired > 0 {
+        if report.reinjected > 0 || report.project_ids_repaired > 0 || report.cli_clobbers_healed > 0
+        {
             crate::sync_service::append_sync_log(
                 &self.paths.v2_sync_log_path,
                 &format!(
-                    "[auto-mirror] reconciled Antigravity summaries: checked={} reinjected={} project_ids_repaired={} ls_running={}",
+                    "[auto-mirror] reconciled Antigravity summaries: checked={} reinjected={} project_ids_repaired={} cli_clobbers_healed={} ls_running={}",
                     report.checked,
                     report.reinjected,
                     report.project_ids_repaired,
+                    report.cli_clobbers_healed,
                     report.language_server_running
                 ),
             );
@@ -2563,12 +2683,13 @@ impl V2Engine {
             return Ok(AutoMirrorRunReport::default());
         }
 
-        // Order fast text-native harnesses BEFORE binary-mirror harnesses (`antigravity`, `agy-cli`)
-        // so slow remote `.hpak` hydration never delays instant cross-agent text mirrors.
+        // Order fast text-native harnesses FIRST, then Desktop `"antigravity"` strictly BEFORE
+        // `"agy-cli"` (never alphabetical `agy-cli` first!) so slow remote `.hpak` hydration never
+        // delays instant text mirrors and `"agy-cli"` never races ahead of Desktop `"antigravity"`.
         if target_harnesses.len() > 1 {
             target_harnesses.sort_by(|a, b| {
-                requires_native_binary_mirror(a)
-                    .cmp(&requires_native_binary_mirror(b))
+                auto_mirror_harness_priority(a)
+                    .cmp(&auto_mirror_harness_priority(b))
                     .then_with(|| a.cmp(b))
             });
         }
@@ -2652,12 +2773,14 @@ impl V2Engine {
                 self.notify_antigravity_watch_needed();
             }
 
-            let candidates = match db.list_unmirrored_heads_for_target_filtered(
+            let require_user_turn = !require_native_mirror;
+            let candidates = match db.list_unmirrored_heads_for_target_with_options(
                 &target_slug,
                 same_family,
                 &local_device_id,
                 include_cross,
                 require_native_mirror,
+                require_user_turn,
                 cap,
             ) {
                 Ok(c) => c,
@@ -2676,12 +2799,67 @@ impl V2Engine {
             let total_candidates = candidates.len();
             let mut harness_mirrored: usize = 0;
             let mut last_emitted_for_harness: usize = 0;
+            let mut seen_source_conv_ids: HashSet<String> = HashSet::new();
+            let antigravity_mirrored_ids: HashSet<String> = if target_slug == "agy-cli" {
+                db.list_auto_mirror_target_conversation_ids("antigravity")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             // Lazily construct at most ONE reusable ModeASyncEngine per harness pass so
             // `verified_vault` is cached across all candidates instead of re-fetching vault.json.
             let mut shared_mode_a_engine: Option<(String, huma_storage::mode_a::ModeASyncEngine)> =
                 None;
 
             for cand in candidates {
+                if let (Ok(sid), Ok(hid)) = (
+                    SessionId::from_str(&cand.session_id),
+                    HeadId::parse(&cand.head_id),
+                ) {
+                    if let (Ok(Some(head)), Ok(Some(session))) =
+                        (db.get_head(sid, &hid), db.get_session(sid))
+                    {
+                        if let Some(src_conv_id) = resolve_candidate_source_conv_id(&head, &session)
+                        {
+                            if !seen_source_conv_ids.insert(src_conv_id.clone()) {
+                                report.skipped_count += 1;
+                                crate::sync_service::append_sync_log(
+                                    &self.paths.v2_sync_log_path,
+                                    &format!(
+                                        "[auto-mirror] skipping duplicate source_conversation_id={src_conv_id} harness={target_slug} session={} head={}",
+                                        cand.session_id, cand.head_id
+                                    ),
+                                );
+                                continue;
+                            }
+                        }
+
+                        if target_slug == "agy-cli"
+                            && should_skip_agy_cli_desktop_overlap(
+                                &db,
+                                &env,
+                                &antigravity_mirrored_ids,
+                                same_family,
+                                &cand,
+                                &head,
+                                &session,
+                            )
+                        {
+                            report.skipped_count += 1;
+                            crate::sync_service::append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                &format!(
+                                    "[auto-mirror] skipping harness=agy-cli session={} head={} (already present in desktop antigravity)",
+                                    cand.session_id, cand.head_id
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
+
                 let outcome = std::panic::AssertUnwindSafe(self.mirror_single_candidate(
                     &db,
                     &cas,
@@ -2951,13 +3129,14 @@ impl V2Engine {
                 return AutoMirrorCandidateOutcome::Skipped;
             }
         } else {
-            // Text-to-native synthesis requires at least one user/assistant turn so we never
-            // create empty stub files on disk.
-            let has_text_turns = snapshot
+            // Text-to-native synthesis requires at least one non-empty `TurnRole::User` turn so
+            // assistant-only / tool-only swarm workers, subagent shells, and empty rollouts are
+            // never cloned into Pi, Claude Code, or Codex with generic placeholder titles.
+            let has_user_turn = snapshot
                 .turns
                 .iter()
-                .any(|t| matches!(t.role, huma_core::model::TurnRole::User | huma_core::model::TurnRole::Assistant));
-            if !has_text_turns {
+                .any(|t| matches!(t.role, TurnRole::User) && !t.content.trim().is_empty());
+            if !has_user_turn {
                 return AutoMirrorCandidateOutcome::Skipped;
             }
         }
@@ -5220,6 +5399,115 @@ fn is_safe_conv_id_segment(raw: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// Priority tier for `run_auto_mirror_pass_with_progress`:
+/// 0 = fast text-native harnesses, 1 = Desktop `antigravity`, 2 = `agy-cli`, 3 = any other binary.
+fn auto_mirror_harness_priority(slug: &str) -> u8 {
+    if !requires_native_binary_mirror(slug) {
+        0
+    } else if slug == "antigravity" {
+        1
+    } else if slug == "agy-cli" {
+        2
+    } else {
+        3
+    }
+}
+
+fn resolve_antigravity_cli_dir(env: &AdapterEnv) -> PathBuf {
+    if let Some(custom) = env.env_var("ANTIGRAVITY_CLI_HOME") {
+        expand_tilde(&custom)
+    } else {
+        env.home_dir.join(".gemini").join("antigravity-cli")
+    }
+}
+
+fn resolve_candidate_source_conv_id(head: &SessionHead, session: &Session) -> Option<String> {
+    head.source_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            session
+                .origin_conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToString::to_string)
+}
+
+fn is_conv_id_present_in_desktop_antigravity(
+    db: &V2Database,
+    env: &AdapterEnv,
+    antigravity_mirrored_ids: &HashSet<String>,
+    conv_id: &str,
+) -> bool {
+    let trimmed = conv_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    antigravity_mirrored_ids.contains(trimmed)
+        || db
+            .find_auto_mirror_by_target_conv("antigravity", trimmed)
+            .ok()
+            .flatten()
+            .is_some()
+        || binary_mirror_local_mtime_ms(env, HarnessId::Antigravity, trimmed).is_some()
+}
+
+/// Prevents `agy-cli` auto-mirror from writing any conversation that already exists in Desktop
+/// `antigravity` (`auto_mirror_records` or `<antigravity_home>/conversations/<id>.{db,pb}`),
+/// avoiding Antigravity Desktop 2.38.0 LS's CLI auto-import clobber.
+fn should_skip_agy_cli_desktop_overlap(
+    db: &V2Database,
+    env: &AdapterEnv,
+    antigravity_mirrored_ids: &HashSet<String>,
+    same_family: &[&str],
+    cand: &AutoMirrorCandidate,
+    head: &SessionHead,
+    session: &Session,
+) -> bool {
+    if head.harness == HarnessId::Antigravity {
+        return true;
+    }
+    if db
+        .get_auto_mirror_record_for_session_head("antigravity", &cand.session_id, &cand.head_id)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    for id in [
+        head.source_conversation_id.as_deref(),
+        session.origin_conversation_id.as_deref(),
+        cand.existing_target_conversation_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_conv_id_present_in_desktop_antigravity(db, env, antigravity_mirrored_ids, id) {
+            return true;
+        }
+    }
+    if cand.existing_target_conversation_id.is_none() {
+        let is_same_family = same_family.contains(&cand.source_harness.as_str());
+        if let Ok(derived_id) =
+            derive_auto_mirror_conv_id(db, HarnessId::AgyCli, head, is_same_family)
+        {
+            if is_conv_id_present_in_desktop_antigravity(
+                db,
+                env,
+                antigravity_mirrored_ids,
+                &derived_id,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Computes a deterministic, collision-free conversation ID for an auto-mirrored target
 /// WITHOUT mutating `local_head_bindings` prior to a successful restore.
 ///
@@ -5279,13 +5567,7 @@ fn binary_mirror_local_mtime_ms(
             env.home_dir.join(".gemini").join("antigravity"),
             env.home_dir.join(".gemini").join("antigravity-insiders"),
         ],
-        HarnessId::AgyCli => {
-            if let Some(custom) = env.env_var("ANTIGRAVITY_CLI_HOME") {
-                vec![expand_tilde(&custom)]
-            } else {
-                vec![env.home_dir.join(".gemini").join("antigravity-cli")]
-            }
-        }
+        HarnessId::AgyCli => vec![resolve_antigravity_cli_dir(env)],
         _ => return None,
     };
 

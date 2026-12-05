@@ -396,11 +396,17 @@ pub fn requires_native_binary_mirror(harness: &str) -> bool {
 }
 
 /// Returns the compatible same-family source harness slugs for `harness`.
-/// `antigravity` and `agy-cli` share the `.db`/`.pb` mirror format and can restore each
-/// other's remote sessions natively.
+///
+/// - `"antigravity"` (Desktop) accepts both Desktop `"antigravity"` and CLI `"agy-cli"`
+///   conversations natively into `~/.gemini/antigravity/`.
+/// - `"agy-cli"` accepts ONLY `"agy-cli"` — never mirror Desktop `"antigravity"` sessions into
+///   `~/.gemini/antigravity-cli/conversations/`, because Antigravity Desktop 2.38.0's
+///   `language_server` watches `antigravity-cli/conversations/` and clobbers matching Desktop
+///   rows with `default-cli-project`, `title=""`, and `CORTEX_TRAJECTORY_SOURCE_CLI`.
 pub fn compatible_same_harnesses(harness: &str) -> &'static [&'static str] {
     match harness {
-        "antigravity" | "agy-cli" => &["antigravity", "agy-cli"],
+        "antigravity" => &["antigravity", "agy-cli"],
+        "agy-cli" => &["agy-cli"],
         "claude-code" => &["claude-code"],
         "claude-desktop" => &["claude-desktop"],
         "codex" => &["codex"],

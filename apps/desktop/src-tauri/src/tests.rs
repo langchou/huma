@@ -9241,6 +9241,7 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
         compatible_same_harnesses("antigravity"),
         &["antigravity", "agy-cli"]
     );
+    assert_eq!(compatible_same_harnesses("agy-cli"), &["agy-cli"]);
     for cross in [
         "claude-code",
         "codex",
@@ -10585,6 +10586,7 @@ async fn auto_mirror_rc2_antigravity_reconciler_and_ls_exit_watcher_restore_wipe
     let log_text = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
     assert!(log_text.contains("[auto-mirror] detected Antigravity language_server exit"));
     assert!(log_text.contains("[auto-mirror] reconciled Antigravity summaries:"));
+    assert!(log_text.contains("cli_clobbers_healed="));
 }
 
 #[tokio::test]
@@ -11034,4 +11036,1073 @@ async fn resolve_dlp_policy_rc5_defaults_to_personal_allow_with_warning_and_hono
     );
     write_json_atomic(&paths.config_path, &Value::Object(cfg), 0o644).unwrap();
     assert_eq!(engine.resolve_dlp_policy(), DlpPolicy::enterprise_default());
+}
+
+#[tokio::test]
+async fn v231_agy_cli_never_mirrors_desktop_antigravity_and_orders_after_antigravity() {
+    assert_eq!(
+        compatible_same_harnesses("antigravity"),
+        &["antigravity", "agy-cli"]
+    );
+    assert_eq!(compatible_same_harnesses("agy-cli"), &["agy-cli"]);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_conv_dir = home.join(".gemini").join("antigravity").join("conversations");
+    let cli_conv_dir = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations");
+    fs::create_dir_all(&ag_conv_dir).unwrap();
+    fs::create_dir_all(&cli_conv_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v231-order"), Some("V231 Order Mac"))
+        .await
+        .expect("init_huma");
+
+    let cid_desktop = "a1111111-1111-4111-8111-111111111101";
+    let cid_cli_shared = "a1111111-1111-4111-8111-111111111102";
+    let cid_cli_disk_only = "a1111111-1111-4111-8111-111111111103";
+    // Pre-existing Desktop .pb on disk with NO auto_mirror_records row
+    fs::write(
+        ag_conv_dir.join(format!("{cid_cli_disk_only}.pb")),
+        b"preexisting-desktop-pb",
+    )
+    .unwrap();
+
+    let seed_remote_binary = |harness: huma_core::ids::HarnessId, cid: &str, payload: &[u8], ts: &str| {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        let rel_path = if harness == huma_core::ids::HarnessId::AgyCli {
+            ".huma-native/agy-cli/conversation.pb"
+        } else {
+            ".huma-native/antigravity/conversation.pb"
+        };
+        huma_core::ingest::ingest_exported_session(
+            &huma_core::ingest::IngestRequest {
+                device_id: "remote-v231-mac".to_string(),
+                harness,
+                conversation_id: Some(cid.to_string()),
+                title: format!("Remote {} {cid}", harness.as_str()),
+                created_at: ts.to_string(),
+                updated_at: ts.to_string(),
+                turns: Vec::new(),
+                artifacts: vec![huma_core::ingest::IngestArtifact {
+                    relative_path: rel_path.to_string(),
+                    artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                    bytes: payload.to_vec(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                }],
+                snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE source_conversation_id = ?1",
+                rusqlite::params![cid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    seed_remote_binary(
+        huma_core::ids::HarnessId::Antigravity,
+        cid_desktop,
+        b"desktop-pb-payload",
+        "2026-12-05T10:01:00Z",
+    );
+    seed_remote_binary(
+        huma_core::ids::HarnessId::AgyCli,
+        cid_cli_shared,
+        b"cli-shared-pb-payload",
+        "2026-12-05T10:02:00Z",
+    );
+    seed_remote_binary(
+        huma_core::ids::HarnessId::AgyCli,
+        cid_cli_disk_only,
+        b"cli-disk-only-payload",
+        "2026-12-05T10:03:00Z",
+    );
+
+    // Enable autoMirror on agy-cli, antigravity, and fast text harness claude-code
+    set_harness_auto_mirror(&paths, "agy-cli", true).unwrap();
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+
+    let visited = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let visited_cb = Arc::clone(&visited);
+    engine.set_auto_mirror_harness_hook(Some(Arc::new(move |slug: &str| {
+        visited_cb.lock().unwrap().push(slug.to_string());
+    })));
+
+    let rep = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run auto-mirror pass");
+    engine.set_auto_mirror_harness_hook(None);
+
+    let order = visited.lock().unwrap().clone();
+    assert_eq!(
+        order,
+        vec![
+            "claude-code".to_string(),
+            "antigravity".to_string(),
+            "agy-cli".to_string()
+        ],
+        "fast text harnesses must run first, and antigravity MUST run strictly before agy-cli"
+    );
+
+    assert_eq!(rep.failed_count, 0);
+    assert_eq!(rep.by_harness.get("antigravity").copied(), Some(2));
+    assert_eq!(
+        rep.by_harness.get("agy-cli").copied().unwrap_or(0),
+        0,
+        "agy-cli must NOT mirror Desktop antigravity sessions or CLI sessions already in Desktop antigravity"
+    );
+    assert!(ag_conv_dir.join(format!("{cid_desktop}.pb")).is_file());
+    assert!(ag_conv_dir.join(format!("{cid_cli_shared}.pb")).is_file());
+    assert!(!cli_conv_dir.join(format!("{cid_desktop}.pb")).exists());
+    assert!(!cli_conv_dir.join(format!("{cid_cli_shared}.pb")).exists());
+    assert!(!cli_conv_dir.join(format!("{cid_cli_disk_only}.pb")).exists());
+
+    // When running `agy-cli` directly: a new remote Desktop `antigravity` session is still NEVER
+    // mirrored into `agy-cli`, whereas an exclusive remote `agy-cli` session absent from Desktop IS.
+    let cid_desktop_2 = "a1111111-1111-4111-8111-111111111104";
+    let cid_cli_exclusive = "a1111111-1111-4111-8111-111111111105";
+    seed_remote_binary(
+        huma_core::ids::HarnessId::Antigravity,
+        cid_desktop_2,
+        b"desktop-2-pb-payload",
+        "2026-12-05T10:04:00Z",
+    );
+    seed_remote_binary(
+        huma_core::ids::HarnessId::AgyCli,
+        cid_cli_exclusive,
+        b"cli-exclusive-pb-payload",
+        "2026-12-05T10:05:00Z",
+    );
+
+    let cli_rep = engine
+        .run_auto_mirror_pass(Some("agy-cli"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run agy-cli-only pass");
+    assert_eq!(cli_rep.failed_count, 0);
+    assert_eq!(cli_rep.mirrored_count, 1);
+    assert_eq!(cli_rep.by_harness.get("agy-cli").copied(), Some(1));
+    assert!(
+        !cli_conv_dir.join(format!("{cid_desktop_2}.pb")).exists(),
+        "agy-cli must NEVER mirror Desktop antigravity sessions"
+    );
+    assert_eq!(
+        fs::read(cli_conv_dir.join(format!("{cid_cli_exclusive}.pb"))).unwrap(),
+        b"cli-exclusive-pb-payload"
+    );
+}
+
+#[tokio::test]
+async fn v231_cross_agent_auto_mirror_requires_non_empty_user_turn() {
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ToolCall, TurnRole, TurnStatus, TurnType};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("swarm-filter-app");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+    fs::create_dir_all(home.join(".pi").join("agent").join("sessions")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v231-user-gate"), Some("V231 Gate Mac"))
+        .await
+        .expect("init_huma");
+
+    let mk_turn = |step: u64, role: TurnRole, tt: TurnType, content: &str, tool_calls: Vec<ToolCall>| {
+        IngestTurn {
+            step_index: Some(step),
+            role,
+            turn_type: tt,
+            content: content.to_string(),
+            thinking: None,
+            tool_calls,
+            model: None,
+            status: TurnStatus::Completed,
+            usage: None,
+            code_provenance: None,
+            created_at: format!("2026-12-05T11:00:0{step}Z"),
+            metadata: None,
+        }
+    };
+
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+
+        let cases: Vec<(&str, &str, Vec<IngestTurn>)> = vec![
+            (
+                "b2222222-2222-4222-8222-222222222201",
+                "Antigravity Session b2222222",
+                vec![
+                    mk_turn(
+                        0,
+                        TurnRole::System,
+                        TurnType::SystemEvent,
+                        "Swarm worker brief",
+                        Vec::new(),
+                    ),
+                    mk_turn(
+                        1,
+                        TurnRole::Assistant,
+                        TurnType::Message,
+                        "I finished inspecting the logs and posted to the board.",
+                        Vec::new(),
+                    ),
+                ],
+            ),
+            (
+                "b2222222-2222-4222-8222-222222222202",
+                "Antigravity Session b2222223",
+                vec![
+                    mk_turn(
+                        0,
+                        TurnRole::Assistant,
+                        TurnType::ToolCall,
+                        "",
+                        vec![ToolCall {
+                            id: Some("tc-1".to_string()),
+                            name: "read_board".to_string(),
+                            arguments: Some(json!({"since": 100})),
+                            output: Some(json!({"messages": []})),
+                            error: None,
+                        }],
+                    ),
+                    mk_turn(
+                        1,
+                        TurnRole::Tool,
+                        TurnType::ToolResult,
+                        "{\"messages\":[]}",
+                        Vec::new(),
+                    ),
+                ],
+            ),
+            (
+                "b2222222-2222-4222-8222-222222222203",
+                "Antigravity Session b2222224",
+                vec![
+                    mk_turn(0, TurnRole::User, TurnType::Message, "   \n\t  ", Vec::new()),
+                    mk_turn(
+                        1,
+                        TurnRole::Assistant,
+                        TurnType::Message,
+                        "Whitespace prompt reply",
+                        Vec::new(),
+                    ),
+                ],
+            ),
+            (
+                "b2222222-2222-4222-8222-222222222204",
+                "Antigravity Session b2222225",
+                vec![
+                    mk_turn(
+                        0,
+                        TurnRole::User,
+                        TurnType::Message,
+                        "\u{00A0}\u{3000}",
+                        Vec::new(),
+                    ),
+                    mk_turn(
+                        1,
+                        TurnRole::Assistant,
+                        TurnType::Message,
+                        "Unicode whitespace prompt reply",
+                        Vec::new(),
+                    ),
+                ],
+            ),
+            (
+                "b2222222-2222-4222-8222-222222222205",
+                "Implement streaming sync status",
+                vec![
+                    mk_turn(
+                        0,
+                        TurnRole::User,
+                        TurnType::Message,
+                        "Implement streaming sync status for the menubar popover",
+                        Vec::new(),
+                    ),
+                    mk_turn(
+                        1,
+                        TurnRole::Assistant,
+                        TurnType::Message,
+                        "Added incremental progress callbacks.",
+                        Vec::new(),
+                    ),
+                ],
+            ),
+        ];
+
+        for (idx, (cid, title, turns)) in cases.into_iter().enumerate() {
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "remote-swarm-mac".to_string(),
+                    harness: huma_core::ids::HarnessId::Antigravity,
+                    conversation_id: Some(cid.to_string()),
+                    title: title.to_string(),
+                    created_at: format!("2026-12-05T11:0{idx}:00Z"),
+                    updated_at: format!("2026-12-05T11:0{idx}:10Z"),
+                    turns,
+                    artifacts: Vec::new(),
+                    snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+        }
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE harness = 'antigravity'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    set_harness_auto_mirror(&paths, "pi", true).unwrap();
+
+    let rep = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run cross-agent auto-mirror pass");
+
+    assert_eq!(rep.failed_count, 0);
+    assert_eq!(
+        rep.by_harness.get("claude-code").copied(),
+        Some(1),
+        "only the real session with >=1 non-empty user turn may mirror into claude-code"
+    );
+    assert_eq!(
+        rep.by_harness.get("pi").copied(),
+        Some(1),
+        "only the real session with >=1 non-empty user turn may mirror into pi"
+    );
+    assert_eq!(rep.mirrored_count, 2);
+    // The 3 ASCII-empty/0-user-turn sessions are filtered out in SQL before LIMIT 25;
+    // the 1 Unicode-whitespace (`\u{00A0}\u{3000}`) user-turn session is caught by the
+    // Rust belt-and-suspenders guard in `mirror_single_candidate` (1 skip per target = 2).
+    assert_eq!(rep.skipped_count, 2);
+
+    let cc_files = find_files_with_ext(&home.join(".claude").join("projects"), "jsonl");
+    assert_eq!(cc_files.len(), 1);
+    assert!(fs::read_to_string(&cc_files[0])
+        .unwrap()
+        .contains("Implement streaming sync status for the menubar popover"));
+
+    let pi_files = find_files_with_ext(&home.join(".pi").join("agent").join("sessions"), "jsonl");
+    assert_eq!(pi_files.len(), 1);
+    assert!(fs::read_to_string(&pi_files[0])
+        .unwrap()
+        .contains("Implement streaming sync status for the menubar popover"));
+}
+
+#[tokio::test]
+async fn v231_echo_loop_guard_skips_internal_non_user_steps_and_forks_on_real_user_turn() {
+    use huma_adapters::tier1::antigravity::native_mirror::{
+        upsert_conversation_summary_row, UpsertConversationSummaryRowInput,
+    };
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn};
+    use huma_core::model::{ArtifactKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_dir = home.join(".gemini").join("antigravity");
+    let conv_dir = ag_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v231-echo"), Some("V231 Echo Mac"))
+        .await
+        .expect("init_huma");
+
+    let conv_id = "c3333333-3333-4333-8333-333333333301";
+    let initial_transcript = [
+        json!({
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "created_at": "2026-12-05T12:00:01Z",
+            "content": "Diagnose the mmp sidebar duplicates"
+        })
+        .to_string(),
+        json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-05T12:00:05Z",
+            "content": "Found two stale UUIDv5 duplicate snapshots."
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let (orig_sid, orig_hid) = {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        let out = ingest_exported_session(
+            &IngestRequest {
+                device_id: "remote-echo-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(conv_id.to_string()),
+                title: "Diagnose mmp sidebar duplicates".to_string(),
+                created_at: "2026-12-05T12:00:00Z".to_string(),
+                updated_at: "2026-12-05T12:00:10Z".to_string(),
+                turns: vec![
+                    IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::User,
+                        turn_type: TurnType::Message,
+                        content: "Diagnose the mmp sidebar duplicates".to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: "2026-12-05T12:00:01Z".to_string(),
+                        metadata: None,
+                    },
+                    IngestTurn {
+                        step_index: Some(1),
+                        role: TurnRole::Assistant,
+                        turn_type: TurnType::Message,
+                        content: "Found two stale UUIDv5 duplicate snapshots.".to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: "2026-12-05T12:00:05Z".to_string(),
+                        metadata: None,
+                    },
+                ],
+                artifacts: vec![
+                    IngestArtifact {
+                        relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                        artifact_kind: ArtifactKind::NativeMirror,
+                        bytes: b"echo-test-pb-payload".to_vec(),
+                        mime_type: Some("application/octet-stream".to_string()),
+                    },
+                    IngestArtifact {
+                        relative_path: ".huma-native/antigravity/transcript.jsonl".to_string(),
+                        artifact_kind: ArtifactKind::NativeMirror,
+                        bytes: initial_transcript.as_bytes().to_vec(),
+                        mime_type: Some("application/x-ndjson".to_string()),
+                    },
+                ],
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE harness = 'antigravity' AND source_conversation_id = ?1",
+                rusqlite::params![conv_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (out.session_id, out.head_id)
+    };
+
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let mirror_rep = engine
+        .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("mirror remote antigravity session");
+    assert_eq!(mirror_rep.mirrored_count, 1);
+
+    let (db, _, _) = engine.open_store().unwrap();
+    let rec_initial = db
+        .find_auto_mirror_by_target_conv("antigravity", conv_id)
+        .unwrap()
+        .expect("auto mirror record");
+    assert_eq!(rec_initial.target_turn_count, 2);
+    let outbox_before = count_outbox_rows(&db);
+
+    let transcript_path = ag_dir
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    assert!(transcript_path.is_file(), "mirrored transcript.jsonl exists");
+    let summary_db = ag_dir.join("conversation_summaries.db");
+
+    // 1. Simulate Antigravity LS appending 3 internal System/Assistant checkpoint steps (NO User turn)
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        for line in [
+            json!({
+                "step_index": 2,
+                "type": "CHECKPOINT",
+                "created_at": "2026-12-05T12:05:00Z",
+                "content": "LS checkpoint step 101"
+            }),
+            json!({
+                "step_index": 3,
+                "type": "SYSTEM_MESSAGE",
+                "created_at": "2026-12-05T12:05:01Z",
+                "content": "LS internal event step 15"
+            }),
+            json!({
+                "step_index": 4,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-05T12:05:02Z",
+                "content": "Internal background summary step 132"
+            }),
+        ] {
+            writeln!(f, "{line}").unwrap();
+        }
+    }
+    upsert_conversation_summary_row(
+        &summary_db,
+        &UpsertConversationSummaryRowInput {
+            conversation_id: conv_id,
+            title: "Diagnose mmp sidebar duplicates",
+            preview: "preview",
+            step_count: 5,
+            last_modified_time: "2026-12-05T12:05:02Z",
+            last_user_input_time: Some("2026-12-05T12:00:01Z"),
+            last_user_input_step_index: Some(0),
+            workspace_uris: "[]",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            source: "",
+            project_id: "outside-of-project",
+            agent_name: "",
+            parent_conversation_id: "",
+            nesting_depth: 0,
+            app_data_dir: "antigravity",
+            raw_summary: b"",
+            group_id: "",
+        },
+    )
+    .unwrap();
+
+    for force_flag in [false, true] {
+        let ls_tick = engine
+            .ingest_sessions(IngestSessionsParams {
+                all: true,
+                force: force_flag,
+                ..Default::default()
+            })
+            .await
+            .expect("ingest after LS internal steps");
+        assert_eq!(ls_tick.created, 0, "force={force_flag}: no new session");
+        assert_eq!(ls_tick.updated, 0, "force={force_flag}: no spurious fork");
+        assert_eq!(
+            db.list_heads(orig_sid).unwrap().len(),
+            1,
+            "force={force_flag}: must NOT create a fork for non-user internal LS steps"
+        );
+        assert_eq!(count_outbox_rows(&db), outbox_before);
+    }
+
+    let rec_after_ls = db
+        .find_auto_mirror_by_target_conv("antigravity", conv_id)
+        .unwrap()
+        .expect("updated mirror record");
+    assert_eq!(
+        rec_after_ls.target_turn_count, 5,
+        "target_turn_count watermark should advance past internal LS steps"
+    );
+
+    // 2. Now the user appends a REAL non-empty `TurnRole::User` follow-up -> MUST create an explicit fork!
+    {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "step_index": 5,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-05T12:10:00Z",
+                "content": "Now clean up the duplicate CLI mirrors too."
+            })
+        )
+        .unwrap();
+    }
+    upsert_conversation_summary_row(
+        &summary_db,
+        &UpsertConversationSummaryRowInput {
+            conversation_id: conv_id,
+            title: "Diagnose mmp sidebar duplicates",
+            preview: "preview",
+            step_count: 6,
+            last_modified_time: "2026-12-05T12:10:00Z",
+            last_user_input_time: Some("2026-12-05T12:10:00Z"),
+            last_user_input_step_index: Some(5),
+            workspace_uris: "[]",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            source: "",
+            project_id: "outside-of-project",
+            agent_name: "",
+            parent_conversation_id: "",
+            nesting_depth: 0,
+            app_data_dir: "antigravity",
+            raw_summary: b"",
+            group_id: "",
+        },
+    )
+    .unwrap();
+
+    let user_tick = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest after real user turn");
+    assert_eq!(user_tick.created, 0);
+    assert_eq!(user_tick.updated, 1);
+    assert_eq!(user_tick.total_turns_added, 1);
+    assert_eq!(db.count_sessions(None).unwrap(), 1);
+
+    let heads = db.list_heads(orig_sid).unwrap();
+    assert_eq!(heads.len(), 2, "real user turn MUST create explicit fork head");
+    let orig_head = heads.iter().find(|h| h.head_id == orig_hid).unwrap();
+    assert_eq!(orig_head.turn_count, 2);
+    let fork_head = heads.iter().find(|h| h.head_id != orig_hid).unwrap();
+    assert_eq!(
+        fork_head.forked_from.as_ref().map(|f| f.head_id.as_str()),
+        Some(orig_hid.as_str())
+    );
+    let fork_chain = db.get_head_turn_chain(orig_sid, &fork_head.head_id).unwrap();
+    assert_eq!(fork_chain.len(), 3);
+    assert!(fork_chain[2]
+        .content
+        .contains("Now clean up the duplicate CLI mirrors too."));
+}
+
+#[tokio::test]
+async fn v231_personal_dlp_backfills_previously_redacted_binary_mirror_once() {
+    use huma_adapters::tier1::antigravity::native_mirror::{
+        upsert_conversation_summary_row, UpsertConversationSummaryRowInput,
+    };
+    use huma_core::ingest::{ingest_exported_session, IngestArtifact, IngestRequest};
+    use huma_core::model::{ArtifactKind, LocalHeadBinding, SnapshotKind};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_dir = home.join(".gemini").join("antigravity");
+    let conv_dir = ag_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v231-dlp-bf"), Some("V231 DLP Mac"))
+        .await
+        .expect("init_huma");
+
+    let summary_db = ag_dir.join("conversation_summaries.db");
+    let fake_secret = ["ghp", "_0123456789abcdefghijklmnopqrstuvwxyzABCD"].concat();
+    let secret_pb = format!("antigravity-pb-with-{fake_secret}").into_bytes();
+
+    // Case 1: fully stripped (`has_native_mirror = false, native_mirror_redacted = true`)
+    // Case 2: partially stripped (`has_native_mirror = true, native_mirror_redacted = true`)
+    let conv_full = "d4444444-4444-4444-8444-444444444401";
+    let conv_partial = "d4444444-4444-4444-8444-444444444402";
+
+    let (db, cas, clock) = engine.open_store().unwrap();
+    let dlp = huma_core::dlp::DefaultDlpScanner::new();
+    let enterprise_policy = huma_core::traits::DlpPolicy::enterprise_default();
+
+    let mut seeded = Vec::new();
+    for (cid, include_clean_extra, ts) in [
+        (conv_full, false, "2026-12-05T13:00:00Z"),
+        (conv_partial, true, "2026-12-05T13:05:00Z"),
+    ] {
+        fs::write(conv_dir.join(format!("{cid}.pb")), &secret_pb).unwrap();
+        upsert_conversation_summary_row(
+            &summary_db,
+            &UpsertConversationSummaryRowInput {
+                conversation_id: cid,
+                title: "Previously Redacted AG Session",
+                preview: "redacted preview",
+                step_count: 7,
+                last_modified_time: ts,
+                last_user_input_time: Some(ts),
+                last_user_input_step_index: Some(0),
+                workspace_uris: "[]",
+                status: "CASCADE_RUN_STATUS_IDLE",
+                source: "",
+                project_id: "outside-of-project",
+                agent_name: "",
+                parent_conversation_id: "",
+                nesting_depth: 0,
+                app_data_dir: "antigravity",
+                raw_summary: b"",
+                group_id: "",
+            },
+        )
+        .unwrap();
+
+        let mut artifacts = vec![IngestArtifact {
+            relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+            artifact_kind: ArtifactKind::NativeMirror,
+            bytes: secret_pb.clone(),
+            mime_type: Some("application/octet-stream".to_string()),
+        }];
+        if include_clean_extra {
+            artifacts.push(IngestArtifact {
+                relative_path: ".huma-native/antigravity/summary.json".to_string(),
+                artifact_kind: ArtifactKind::NativeMirror,
+                bytes: br#"{"title":"clean summary"}"#.to_vec(),
+                mime_type: Some("application/json".to_string()),
+            });
+        }
+
+        let prior = ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-v231-dlp-bf".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(cid.to_string()),
+                title: "Previously Redacted AG Session".to_string(),
+                created_at: ts.to_string(),
+                updated_at: ts.to_string(),
+                source_mtime_ms: Some(i64::MAX / 2),
+                turns: Vec::new(),
+                artifacts,
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &enterprise_policy,
+        )
+        .unwrap();
+
+        let h_before = db.get_head(prior.session_id, &prior.head_id).unwrap().unwrap();
+        assert_eq!(h_before.has_native_mirror, include_clean_extra);
+        assert!(h_before.native_mirror_redacted);
+
+        db.upsert_binding(&LocalHeadBinding {
+            harness: huma_core::ids::HarnessId::Antigravity,
+            source_conversation_id: cid.to_string(),
+            session_id: prior.session_id,
+            head_id: prior.head_id.clone(),
+            bound_project_id: prior.project_id.clone(),
+            last_ingested_mtime_ms: Some(i64::MAX / 2),
+            last_ingested_turn_cnt: 999,
+            bound_at: ts.to_string(),
+        })
+        .unwrap();
+
+        seeded.push((prior.session_id, prior.head_id));
+    }
+
+    // 1. Under explicit enterprise `StripMirror`, previously redacted heads must NOT backfill
+    let mut cfg = crate::config::read_json_object(&paths.config_path).unwrap();
+    cfg.insert("dlpPolicy".to_string(), json!({ "binaryAction": "strip" }));
+    write_json_atomic(&paths.config_path, &Value::Object(cfg.clone()), 0o644).unwrap();
+    let strip_batch = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            include_native_mirror: false,
+            snapshot_kind: Some(SnapshotKind::Auto),
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("strip policy ingest");
+    assert_eq!(strip_batch.updated, 0);
+
+    // 2. Restore personal default (`AllowWithWarning`): both redacted heads MUST backfill ONCE!
+    cfg.remove("dlpPolicy");
+    write_json_atomic(&paths.config_path, &Value::Object(cfg), 0o644).unwrap();
+
+    let backfill_batch = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            include_native_mirror: false,
+            snapshot_kind: Some(SnapshotKind::Auto),
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("personal DLP backfill ingest");
+    assert_eq!(backfill_batch.created, 0);
+    assert_eq!(
+        backfill_batch.updated, 2,
+        "both fully and partially DLP-redacted Antigravity heads must backfill under AllowWithWarning"
+    );
+    assert!(backfill_batch.total_artifacts_written >= 2);
+
+    for (sid, hid) in &seeded {
+        let h_after = db.get_head(*sid, hid).unwrap().unwrap();
+        assert!(h_after.has_native_mirror);
+        assert!(h_after.native_mirror_hydrated);
+        assert!(
+            !h_after.native_mirror_redacted,
+            "native_mirror_redacted MUST reset to false after AllowWithWarning backfill"
+        );
+    }
+
+    // 3. Second daemon tick MUST be a strict no-op (no infinite re-ingest loop even with secret
+    //    bytes and raw `step_count = 7 > exported turns = 0`)!
+    let outbox_after_backfill = count_outbox_rows(&db);
+    let second_batch = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            include_native_mirror: false,
+            snapshot_kind: Some(SnapshotKind::Auto),
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("second daemon tick after backfill");
+    assert_eq!(second_batch.created, 0);
+    assert_eq!(second_batch.updated, 0);
+    assert_eq!(second_batch.total_artifacts_written, 0);
+    assert_eq!(count_outbox_rows(&db), outbox_after_backfill);
+}
+
+#[tokio::test]
+async fn v231_cross_agent_top25_not_starved_by_30_zero_user_turn_swarm_sessions() {
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{SnapshotKind, TurnRole, TurnStatus, TurnType};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+    fs::create_dir_all(home.join(".pi").join("agent").join("sessions")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-v231-starve"), Some("V231 Starve Mac"))
+        .await
+        .expect("init_huma");
+
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+
+        // 5 OLDER real remote Antigravity sessions (10:01..=10:05) with non-empty User turns
+        for idx in 1..=5usize {
+            let cid = format!("e5555555-5555-4555-8555-55555555550{idx}");
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "remote-swarm-starve".to_string(),
+                    harness: huma_core::ids::HarnessId::Antigravity,
+                    conversation_id: Some(cid),
+                    title: format!("Older Real Session #{idx}"),
+                    created_at: format!("2026-12-05T10:0{idx}:00Z"),
+                    updated_at: format!("2026-12-05T10:0{idx}:10Z"),
+                    turns: vec![
+                        IngestTurn {
+                            step_index: Some(0),
+                            role: TurnRole::User,
+                            turn_type: TurnType::Message,
+                            content: format!("Real user request #{idx}"),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            model: None,
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            code_provenance: None,
+                            created_at: format!("2026-12-05T10:0{idx}:01Z"),
+                            metadata: None,
+                        },
+                        IngestTurn {
+                            step_index: Some(1),
+                            role: TurnRole::Assistant,
+                            turn_type: TurnType::Message,
+                            content: format!("Real assistant reply #{idx}"),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            model: None,
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            code_provenance: None,
+                            created_at: format!("2026-12-05T10:0{idx}:05Z"),
+                            metadata: None,
+                        },
+                    ],
+                    artifacts: Vec::new(),
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+        }
+
+        // 30 NEWER 0-user-turn / whitespace-only swarm worker sessions (10:06..=10:35)
+        for idx in 6..=35usize {
+            let cid = format!("e5555555-5555-4555-8555-5555555555{idx:02}");
+            let turns = if idx % 3 == 0 {
+                vec![
+                    IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::User,
+                        turn_type: TurnType::Message,
+                        content: " \t\r\n ".to_string(),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: format!("2026-12-05T10:{idx:02}:01Z"),
+                        metadata: None,
+                    },
+                    IngestTurn {
+                        step_index: Some(1),
+                        role: TurnRole::Assistant,
+                        turn_type: TurnType::Message,
+                        content: format!("Whitespace worker reply #{idx}"),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: format!("2026-12-05T10:{idx:02}:05Z"),
+                        metadata: None,
+                    },
+                ]
+            } else {
+                vec![
+                    IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::System,
+                        turn_type: TurnType::SystemEvent,
+                        content: format!("Swarm brief #{idx}"),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: format!("2026-12-05T10:{idx:02}:01Z"),
+                        metadata: None,
+                    },
+                    IngestTurn {
+                        step_index: Some(1),
+                        role: TurnRole::Assistant,
+                        turn_type: TurnType::Message,
+                        content: format!("Assistant-only worker #{idx}"),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: format!("2026-12-05T10:{idx:02}:05Z"),
+                        metadata: None,
+                    },
+                ]
+            };
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "remote-swarm-starve".to_string(),
+                    harness: huma_core::ids::HarnessId::Antigravity,
+                    conversation_id: Some(cid),
+                    title: format!("Antigravity Session e55555{idx:02}"),
+                    created_at: format!("2026-12-05T10:{idx:02}:00Z"),
+                    updated_at: format!("2026-12-05T10:{idx:02}:10Z"),
+                    turns,
+                    artifacts: Vec::new(),
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+        }
+
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE harness = 'antigravity'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    set_harness_auto_mirror(&paths, "pi", true).unwrap();
+
+    // With DEFAULT_AUTO_MIRROR_PER_CYCLE = 25, all 5 older real sessions MUST be mirrored in ONE
+    // pass without being starved by the 30 newer 0-user-turn swarm workers!
+    let rep = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run single auto-mirror pass");
+    assert_eq!(rep.failed_count, 0);
+    assert_eq!(rep.skipped_count, 0);
+    assert_eq!(rep.by_harness.get("claude-code").copied(), Some(5));
+    assert_eq!(rep.by_harness.get("pi").copied(), Some(5));
+    assert_eq!(rep.mirrored_count, 10);
+
+    // Second pass is a strict 0-work no-op (zero repeated hydration/skips of the 30 swarm rows)
+    let rep2 = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("second pass noop");
+    assert_eq!(rep2.mirrored_count, 0);
+    assert_eq!(rep2.skipped_count, 0);
+    assert_eq!(rep2.failed_count, 0);
 }
