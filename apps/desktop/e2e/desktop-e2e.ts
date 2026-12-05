@@ -1107,9 +1107,171 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           };
         })()`);
         assert(mirrorVerify.agyCalled && mirrorVerify.claudeCalled, "run_auto_mirror_now IPC not invoked");
+        assert(mirrorVerify.claudeBadge === "已镜像 6", `Expected Claude Code badge "已镜像 6", got "${mirrorVerify.claudeBadge}"`);
+
+        // Verify subtle 清理镜像 button is visible while autoMirror is ON & mirroredSessionsCount > 0
+        const onClearBtnCheck = await mainPage.eval<{ agy: boolean; claude: boolean }>(`({
+          agy: Boolean(document.querySelector('button[aria-label="清理 Antigravity 的未修改镜像"]')),
+          claude: Boolean(document.querySelector('button[aria-label="清理 Claude Code 的未修改镜像"]')),
+        })`);
+        assert(
+          onClearBtnCheck.agy && onClearBtnCheck.claude,
+          `清理镜像 buttons missing after mirror: ${JSON.stringify(onClearBtnCheck)}`,
+        );
+
+        // Open inline confirm on Antigravity, then cancel after checking exclusivity & layout
+        await mainPage.eval(`document.querySelector('button[aria-label="清理 Antigravity 的未修改镜像"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="确认清理 Antigravity 的未修改镜像"]'))`,
+          { label: "Antigravity inline 确认清理 button visible" },
+        );
+        await mainPage.eval(`document.querySelector('button[aria-label="取消清理 Antigravity 的镜像"]').click()`);
+        await mainPage.waitFor(
+          `!document.querySelector('button[aria-label="确认清理 Antigravity 的未修改镜像"]')`,
+          { label: "Antigravity inline confirm cancelled" },
+        );
+
+        // Toggle Auto-Mirror OFF on Claude Code -> 已镜像 6 badge & 清理镜像 must stay visible
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 自动镜像"]').click()`);
+        await mainPage.waitFor(
+          `!document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]')`,
+          { label: "Claude Code 立即镜像 hidden when autoMirror OFF" },
+        );
+        await mainPage.waitFrames(2);
+
+        const claudeOffState = await mainPage.eval<{
+          toggleOffCalled: boolean;
+          badgeText: string;
+          badgeRetained: boolean;
+          hasClearBtn: boolean;
+          hintText: string;
+        }>(`(() => {
+          const calls = window.__HUMA_E2E__.ipcCalls;
+          const toggle = document.querySelector('button[aria-label="Claude Code 自动镜像"]');
+          const row = toggle ? toggle.closest(".agent-connect-row") : null;
+          const badge = row ? row.querySelector(".agent-mirror-badge") : null;
+          return {
+            toggleOffCalled: calls.some((c) => c.cmd === "set_harness_auto_mirror" && c.args?.harness === "claude-code" && c.args?.autoMirror === false),
+            badgeText: (badge?.textContent || "").trim(),
+            badgeRetained: Boolean(badge && badge.classList.contains("mirrored") && badge.classList.contains("retained")),
+            hasClearBtn: Boolean(document.querySelector('button[aria-label="清理 Claude Code 的未修改镜像"]')),
+            hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
+          };
+        })()`);
+        assert(claudeOffState.toggleOffCalled, "set_harness_auto_mirror(false) IPC not invoked for claude-code");
+        assert(
+          claudeOffState.badgeText === "已镜像 6" && claudeOffState.badgeRetained,
+          `Claude Code retained badge expected "已镜像 6" with .retained, got ${JSON.stringify(claudeOffState)}`,
+        );
+        assert(claudeOffState.hasClearBtn, "Claude Code 清理镜像 button missing when autoMirror is OFF");
+        assert(
+          claudeOffState.hintText.includes("已关闭自动镜像") && claudeOffState.hintText.includes("6"),
+          `Claude Code OFF retained hint unexpected: "${claudeOffState.hintText}"`,
+        );
+
+        // Audit dark layout with both ON (Antigravity) and OFF-retained (Claude Code) subrows @1200x820 & @880x820
+        assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/1200x820");
+        await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
+        const subrowOverlap880 = await mainPage.eval<string[]>(`(() => {
+          const issues = [];
+          for (const sub of document.querySelectorAll(".agent-mirror-subrow")) {
+            const sr = sub.getBoundingClientRect();
+            const btns = [...sub.querySelectorAll("button")];
+            for (const b of btns) {
+              const br = b.getBoundingClientRect();
+              if (br.right > sr.right + 1.5 || br.left < sr.left - 1.5) {
+                issues.push("clipped:" + (b.textContent || "").trim());
+              }
+            }
+            for (let i = 0; i < btns.length - 1; i += 1) {
+              const a = btns[i].getBoundingClientRect();
+              const b = btns[i + 1].getBoundingClientRect();
+              if (a.right > b.left + 0.5) {
+                issues.push("overlap:" + (btns[i].textContent || "").trim() + "/" + (btns[i + 1].textContent || "").trim());
+              }
+            }
+          }
+          return issues;
+        })()`);
+        assert(
+          subrowOverlap880.length === 0,
+          `AgentsView subrow button clip/overlap @880px: ${subrowOverlap880.join(", ")}`,
+        );
+        assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/880x820");
+        await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
+
+        // Two-step inline confirm: click 清理镜像 on Antigravity then click 清理镜像 on Claude Code -> strictly one confirm open
+        await mainPage.eval(`document.querySelector('button[aria-label="清理 Antigravity 的未修改镜像"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="确认清理 Antigravity 的未修改镜像"]'))`,
+          { label: "Antigravity confirm open before switching to Claude Code" },
+        );
+        await mainPage.eval(`document.querySelector('button[aria-label="清理 Claude Code 的未修改镜像"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="确认清理 Claude Code 的未修改镜像"]'))`,
+          { label: "Claude Code inline 确认清理 button visible" },
+        );
+        const confirmState = await mainPage.eval<{
+          confirmCount: number;
+          hasCancel: boolean;
+          hintText: string;
+        }>(`(() => {
+          const btn = document.querySelector('button[aria-label="确认清理 Claude Code 的未修改镜像"]');
+          const row = btn ? btn.closest(".agent-connect-row") : null;
+          return {
+            confirmCount: document.querySelectorAll(".agent-mirror-confirm-btn").length,
+            hasCancel: Boolean(document.querySelector('button[aria-label="取消清理 Claude Code 的镜像"]')),
+            hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
+          };
+        })()`);
+        assert(
+          confirmState.confirmCount === 1 && confirmState.hasCancel,
+          `Expected strictly 1 inline confirm row with cancel, got ${JSON.stringify(confirmState)}`,
+        );
+        assert(
+          confirmState.hintText.includes("未修改"),
+          `Confirm reassurance hint missing: "${confirmState.hintText}"`,
+        );
+        assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/confirm");
+
+        // Confirm cleaning Claude Code mirrors -> IPC invoked, badge & subrow cleared, toast displays freed size
+        await mainPage.eval(`document.querySelector('button[aria-label="确认清理 Claude Code 的未修改镜像"]').click()`);
+        await mainPage.waitFor(
+          `(() => {
+            const toggle = document.querySelector('button[aria-label="Claude Code 自动镜像"]');
+            const row = toggle ? toggle.closest(".agent-connect-row") : null;
+            return Boolean(row && !row.querySelector(".agent-mirror-badge") && !row.querySelector(".agent-mirror-subrow"));
+          })()`,
+          { label: "Claude Code badge & subrow cleared after clean" },
+        );
+        await mainPage.waitFrames(2);
+
+        const clearVerify = await mainPage.eval<{
+          clearCalled: boolean;
+          toastText: string;
+          agyStillMirrored: boolean;
+        }>(`(() => {
+          const calls = window.__HUMA_E2E__.ipcCalls;
+          const agyToggle = document.querySelector('button[aria-label="Antigravity 自动镜像"]');
+          const agyBadge = agyToggle?.closest(".agent-connect-row")?.querySelector(".agent-mirror-badge")?.textContent || "";
+          return {
+            clearCalled: calls.some((c) => c.cmd === "clear_harness_auto_mirrors" && c.args?.harness === "claude-code"),
+            toastText: (document.querySelector(".toast")?.textContent || "").trim(),
+            agyStillMirrored: /已镜像\\s+4/.test(agyBadge),
+          };
+        })()`);
+        assert(clearVerify.clearCalled, "clear_harness_auto_mirrors IPC not invoked for claude-code");
+        assert(
+          clearVerify.toastText.includes("已清理 Claude Code 的 6 个未修改镜像") &&
+            clearVerify.toastText.includes("MB"),
+          `Unexpected clear toast text: "${clearVerify.toastText}"`,
+        );
+        assert(clearVerify.agyStillMirrored, "Antigravity mirrored badge should remain untouched");
 
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark");
-        return `switch=${viewSwitchMs.agents}ms, Antigravity=${mirrorVerify.agyBadge}, Claude=${mirrorVerify.claudeBadge}`;
+        return `switch=${viewSwitchMs.agents}ms, Antigravity=${mirrorVerify.agyBadge}, Claude=${mirrorVerify.claudeBadge}->cleared (${clearVerify.toastText})`;
       });
 
       // Scenario 4a: SessionsView Functional (850 rows, filters, FTS5, Detail Tabs, Duplicate Slugs)
@@ -1591,10 +1753,15 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         assert(ovMs < BUDGETS.viewSwitchMs, `Light Overview switch ${ovMs}ms > ${BUDGETS.viewSwitchMs}ms`);
         assertLayoutClean(await auditLayout(mainPage), "OverviewView/light/1200x820");
 
-        // Agents Light
+        // Agents Light (1200x820 + 880x820 with Antigravity 立即镜像 & 清理镜像 visible)
         const agMs = await switchSidebarNav(mainPage, "Agent", `document.querySelectorAll(".agent-connect-row.connected").length >= 10`);
         assert(agMs < BUDGETS.viewSwitchMs, `Light Agents switch ${agMs}ms > ${BUDGETS.viewSwitchMs}ms`);
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/light/1200x820");
+        await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
+        assertLayoutClean(await auditLayout(mainPage), "AgentsView/light/880x820");
+        await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
 
         // Sessions Light (1200x820 + 880x820)
         const seMs = await switchSidebarNav(mainPage, "会话", `Boolean(document.querySelector(".sessions-list-canvas"))`);

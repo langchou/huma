@@ -1,12 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
+  AgentsView,
+  formatClearAutoMirrorToast,
   getAutoMirrorScopeCopy,
   resolveAutoMirrorSupportsCrossAgent,
+  shouldShowMirrorBadge,
+  shouldShowMirrorSubrow,
 } from "../../views/AgentsView.tsx";
 import { getTranslations, TRANSLATIONS } from "../i18n.ts";
 import { __resetDemoStateForTests, humaApi, subscribeEvent } from "../ipc.ts";
+import type { DetectedHarnessInfo } from "../types.ts";
 
 const SRC_ROOT = resolve(import.meta.dir, "../..");
 
@@ -149,6 +156,74 @@ describe("Per-Agent Auto-Mirror demo IPC round-trip", () => {
     unsubHarness();
     unsubSessions();
   });
+
+  test("clearHarnessAutoMirrors resets mirroredSessionsCount, returns realistic report, emits events, and is idempotent", async () => {
+    __resetDemoStateForTests();
+
+    let harnessChangedCount = 0;
+    let sessionsUpdatedCount = 0;
+    const unsubHarness = await subscribeEvent("harnesses:changed", () => {
+      harnessChangedCount += 1;
+    });
+    const unsubSessions = await subscribeEvent("sessions:updated", () => {
+      sessionsUpdatedCount += 1;
+    });
+
+    // Clearing when no mirrors exist is a no-op with zero events
+    const emptyClear = await humaApi.clearHarnessAutoMirrors("claude-code");
+    expect(emptyClear).toEqual({
+      harness: "claude-code",
+      removedCount: 0,
+      keptModifiedCount: 0,
+      freedBytes: 0,
+      antigravityRunning: false,
+    });
+    expect(harnessChangedCount).toBe(0);
+    expect(sessionsUpdatedCount).toBe(0);
+
+    // Enable -> mirror -> disable autoMirror; mirrored count must remain on disk
+    await humaApi.setHarnessAutoMirror("claude-code", true);
+    const mirrorRun = await humaApi.runAutoMirrorNow("claude-code");
+    expect(mirrorRun.mirroredCount).toBeGreaterThan(0);
+
+    await humaApi.setHarnessAutoMirror("claude-code", false);
+    const afterOff = await humaApi.detectHarnesses();
+    const claudeAfterOff = afterOff.harnesses.find((h) => h.harness === "claude-code");
+    expect(claudeAfterOff?.autoMirror).toBe(false);
+    expect(claudeAfterOff?.mirroredSessionsCount).toBe(mirrorRun.mirroredCount);
+
+    const prevHarnessEvents = harnessChangedCount;
+    const prevSessionEvents = sessionsUpdatedCount;
+
+    const clearReport = await humaApi.clearHarnessAutoMirrors("claude-code");
+    expect(clearReport.harness).toBe("claude-code");
+    expect(clearReport.removedCount).toBe(mirrorRun.mirroredCount);
+    expect(clearReport.keptModifiedCount).toBe(0);
+    expect(clearReport.freedBytes).toBeGreaterThan(0);
+    expect(clearReport.antigravityRunning).toBe(false);
+    expect(harnessChangedCount).toBe(prevHarnessEvents + 1);
+    expect(sessionsUpdatedCount).toBe(prevSessionEvents + 1);
+
+    const afterClear = await humaApi.detectHarnesses();
+    expect(afterClear.harnesses.find((h) => h.harness === "claude-code")?.mirroredSessionsCount).toBe(
+      0,
+    );
+
+    const logs = await humaApi.getDaemonLogs(10);
+    expect(logs.lines.some((line) => line.includes("[auto-mirror] cleared harness=claude-code"))).toBe(
+      true,
+    );
+
+    // Repeating immediately returns 0 removed and emits no extra events
+    const repeatClear = await humaApi.clearHarnessAutoMirrors("claude-code");
+    expect(repeatClear.removedCount).toBe(0);
+    expect(repeatClear.freedBytes).toBe(0);
+    expect(harnessChangedCount).toBe(prevHarnessEvents + 1);
+    expect(sessionsUpdatedCount).toBe(prevSessionEvents + 1);
+
+    unsubHarness();
+    unsubSessions();
+  });
 });
 
 describe("Auto-Mirror scope copy differentiation", () => {
@@ -232,25 +307,226 @@ describe("Auto-Mirror i18n en <-> zh-CN parity and UI wiring", () => {
     expect(en.toasts.autoMirrorRunUpToDate("Claude Code")).toContain("up to date");
     expect(zh.toasts.autoMirrorEnabledRestartHint("Antigravity")).toContain("重启");
     expect(en.toasts.autoMirrorEnabledRestartHint("Antigravity")).toContain("restart");
+    expect(zh.agents.clearMirrors).toBe("清理镜像");
+    expect(en.agents.clearMirrors).toBe("Clean Mirrors");
+    expect(zh.agents.clearMirrorsConfirm).toBe("确认清理");
+    expect(en.agents.clearMirrorsConfirm).toBe("Confirm Clean");
+    expect(zh.agents.autoMirrorOffRetainedHint(6)).toContain("6 个已镜像会话");
+    expect(en.agents.autoMirrorOffRetainedHint(1)).toContain("1 mirrored session");
+    expect(en.agents.autoMirrorOffRetainedHint(6)).toContain("6 mirrored sessions");
   });
 
-  test("App.tsx wires auto-mirror handlers and sessions:updated subscription cleanly", () => {
+  test("formatClearAutoMirrorToast covers all report outcomes in zh-CN and en", () => {
+    const zh = getTranslations("zh-CN");
+    const en = getTranslations("en");
+
+    const agyRunningZh = formatClearAutoMirrorToast(
+      {
+        harness: "antigravity",
+        removedCount: 0,
+        keptModifiedCount: 0,
+        freedBytes: 0,
+        antigravityRunning: true,
+      },
+      "Antigravity",
+      zh,
+    );
+    expect(agyRunningZh.tone).toBe("info");
+    expect(agyRunningZh.text).toContain("Cmd+Q");
+    expect(agyRunningZh.text).toContain("Antigravity");
+
+    const agyRunningEn = formatClearAutoMirrorToast(
+      {
+        harness: "antigravity",
+        removedCount: 0,
+        keptModifiedCount: 0,
+        freedBytes: 0,
+        antigravityRunning: true,
+      },
+      "Antigravity",
+      en,
+    );
+    expect(agyRunningEn.tone).toBe("info");
+    expect(agyRunningEn.text).toContain("Cmd+Q");
+
+    const removedAndKeptZh = formatClearAutoMirrorToast(
+      {
+        harness: "claude-code",
+        removedCount: 12,
+        keptModifiedCount: 1,
+        freedBytes: Math.round(4.2 * 1024 * 1024),
+      },
+      "Claude Code",
+      zh,
+    );
+    expect(removedAndKeptZh.tone).toBe("success");
+    expect(removedAndKeptZh.text).toBe(
+      "已清理 Claude Code 的 12 个未修改镜像（释放 4.2 MB），保留 1 个已修改会话",
+    );
+
+    const removedAndKeptEn = formatClearAutoMirrorToast(
+      {
+        harness: "claude-code",
+        removedCount: 1,
+        keptModifiedCount: 2,
+        freedBytes: 512 * 1024,
+      },
+      "Claude Code",
+      en,
+    );
+    expect(removedAndKeptEn.tone).toBe("success");
+    expect(removedAndKeptEn.text).toBe(
+      "Cleaned 1 unmodified mirror for Claude Code (freed 512 KB), kept 2 modified",
+    );
+
+    const removedOnlyZh = formatClearAutoMirrorToast(
+      {
+        harness: "pi",
+        removedCount: 605,
+        keptModifiedCount: 0,
+        freedBytes: Math.round(961.4 * 1024 * 1024),
+      },
+      "Pi",
+      zh,
+    );
+    expect(removedOnlyZh.tone).toBe("success");
+    expect(removedOnlyZh.text).toBe("已清理 Pi 的 605 个未修改镜像（释放 961.4 MB）");
+
+    const onlyKeptZh = formatClearAutoMirrorToast(
+      { harness: "codex", removedCount: 0, keptModifiedCount: 3, freedBytes: 0 },
+      "Codex",
+      zh,
+    );
+    expect(onlyKeptZh.tone).toBe("info");
+    expect(onlyKeptZh.text).toContain("没有可清理的未修改镜像");
+    expect(onlyKeptZh.text).toContain("3");
+
+    const onlyKeptEn = formatClearAutoMirrorToast(
+      { harness: "codex", removedCount: 0, keptModifiedCount: 3, freedBytes: 0 },
+      "Codex",
+      en,
+    );
+    expect(onlyKeptEn.tone).toBe("info");
+    expect(onlyKeptEn.text).toContain("kept 3 modified");
+
+    const nothingZh = formatClearAutoMirrorToast(
+      { harness: "codex", removedCount: 0, keptModifiedCount: 0, freedBytes: 0 },
+      "Codex",
+      zh,
+    );
+    expect(nothingZh.tone).toBe("info");
+    expect(nothingZh.text).toContain("Codex");
+  });
+
+  test("retains badge & clean action when autoMirror is OFF with mirrored sessions", () => {
+    expect(shouldShowMirrorBadge({ autoMirror: false, mirroredSessionsCount: 0 })).toBe(false);
+    expect(shouldShowMirrorSubrow({ autoMirror: false, mirroredSessionsCount: 0 })).toBe(false);
+    expect(shouldShowMirrorBadge({ autoMirror: true, mirroredSessionsCount: 0 })).toBe(true);
+    expect(shouldShowMirrorSubrow({ autoMirror: true, mirroredSessionsCount: 0 })).toBe(true);
+    expect(shouldShowMirrorBadge({ autoMirror: false, mirroredSessionsCount: 6 })).toBe(true);
+    expect(shouldShowMirrorSubrow({ autoMirror: false, mirroredSessionsCount: 6 })).toBe(true);
+    expect(shouldShowMirrorBadge({ autoMirror: true, mirroredSessionsCount: 4 })).toBe(true);
+    expect(shouldShowMirrorSubrow({ autoMirror: true, mirroredSessionsCount: 4 })).toBe(true);
+
+    const harnesses: DetectedHarnessInfo[] = [
+      {
+        harness: "claude-code",
+        displayName: "Claude Code",
+        detected: true,
+        enabled: true,
+        dataDir: "~/.claude/projects",
+        autoMirror: false,
+        supportsCrossAgentMirror: true,
+        mirroredSessionsCount: 6,
+      },
+      {
+        harness: "codex",
+        displayName: "Codex",
+        detected: true,
+        enabled: true,
+        dataDir: "~/.codex/sessions",
+        autoMirror: true,
+        supportsCrossAgentMirror: true,
+        mirroredSessionsCount: 3,
+      },
+      {
+        harness: "pi",
+        displayName: "Pi",
+        detected: true,
+        enabled: true,
+        dataDir: "~/.pi/agent/sessions",
+        autoMirror: true,
+        supportsCrossAgentMirror: true,
+        mirroredSessionsCount: 0,
+      },
+    ];
+
+    const noop = async () => {};
+    const html = renderToStaticMarkup(
+      createElement(AgentsView, {
+        bootstrap: null,
+        harnesses,
+        sessionCountsByHarness: { "claude-code": 10, codex: 5, pi: 2 },
+        tr: getTranslations("zh-CN"),
+        onToggleHarness: noop,
+        onToggleAutoMirror: noop,
+        onRunAutoMirrorNow: async () => null,
+        onClearAutoMirrors: async () => null,
+        onRescanHarnesses: noop,
+        onOpenAgentSessions: () => {},
+      }),
+    );
+
+    // Claude Code (OFF + 6 mirrored): retains badge, off-hint, and 清理镜像 without 立即镜像
+    expect(html).toContain("agent-mirror-badge tabular mirrored retained");
+    expect(html).toContain("已镜像 6");
+    expect(html).toContain("已关闭自动镜像 · 保留 6 个已镜像会话");
+    expect(html).toContain('aria-label="清理 Claude Code 的未修改镜像"');
+    expect(html).not.toContain('aria-label="立即镜像会话到 Claude Code"');
+
+    // Codex (ON + 3 mirrored): shows both 立即镜像 and 清理镜像
+    expect(html).toContain("已镜像 3");
+    expect(html).toContain('aria-label="立即镜像会话到 Codex"');
+    expect(html).toContain('aria-label="清理 Codex 的未修改镜像"');
+
+    // Pi (ON + 0 mirrored): shows 立即镜像 only, no 清理镜像
+    expect(html).toContain("自动镜像中");
+    expect(html).toContain('aria-label="立即镜像会话到 Pi"');
+    expect(html).not.toContain('aria-label="清理 Pi 的未修改镜像"');
+
+    // Two-step confirmation is closed initially
+    expect(html).not.toContain("agent-mirror-confirm-btn");
+  });
+
+  test("App.tsx wires auto-mirror and clean-mirror handlers with zero window.confirm", () => {
     const appTsx = readFileSync(resolve(SRC_ROOT, "App.tsx"), "utf-8");
     const agentsTsx = readFileSync(resolve(SRC_ROOT, "views/AgentsView.tsx"), "utf-8");
     const appCss = readFileSync(resolve(SRC_ROOT, "styles/app.css"), "utf-8");
 
     expect(appTsx).toContain("onToggleAutoMirror={handleToggleAutoMirror}");
     expect(appTsx).toContain("onRunAutoMirrorNow={handleRunAutoMirrorNow}");
+    expect(appTsx).toContain("onClearAutoMirrors={handleClearAutoMirrors}");
     expect(appTsx).toContain('subscribeEvent("sessions:updated"');
     expect(appTsx).toContain('harness === "antigravity"');
 
     expect(agentsTsx).toContain("agent-mirror-toggle");
     expect(agentsTsx).toContain("agent-mirror-badge");
     expect(agentsTsx).toContain("agent-mirror-now-btn");
+    expect(agentsTsx).toContain("agent-mirror-clear-btn");
+    expect(agentsTsx).toContain("agent-mirror-confirm-btn");
+    expect(agentsTsx).toContain("agent-mirror-cancel-btn");
     expect(agentsTsx).toContain("getAutoMirrorScopeCopy");
+    expect(agentsTsx).not.toContain("window.confirm");
 
     // Preserve strict single overflow-x: auto rule in app.css
     const overflowMatches = [...appCss.matchAll(/overflow-x\s*:\s*auto/g)];
     expect(overflowMatches.length).toBe(1);
+
+    // Zero backdrop-filter on repeating agent-mirror row/button rules
+    const agentCssSlice = appCss.slice(
+      appCss.indexOf(".agent-connect-row"),
+      appCss.indexOf(".agent-sessions-link"),
+    );
+    expect(agentCssSlice).not.toContain("backdrop-filter");
   });
 });

@@ -1280,6 +1280,32 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
         }
         return { mirroredCount, skippedCount, failedCount: 0, byHarness };
       }
+      case "clear_harness_auto_mirrors": {
+        const h = store.harnesses.find((item) => item.harness === args.harness);
+        const removedCount = Math.max(0, (h && h.mirroredSessionsCount) || 0);
+        const freedBytes = removedCount > 0 ? removedCount * 1_648_200 : 0;
+        if (h && removedCount > 0) {
+          h.mirroredSessionsCount = 0;
+          store.daemonLogs.push(
+            new Date().toISOString().slice(0, 19) +
+              "Z [auto-mirror] cleared harness=" +
+              args.harness +
+              " removed=" +
+              removedCount +
+              " keptModified=0 freedBytes=" +
+              freedBytes,
+          );
+          emitTauriEvent("harnesses:changed", null);
+          emitTauriEvent("sessions:updated", null);
+        }
+        return {
+          harness: args.harness,
+          removedCount,
+          keptModifiedCount: 0,
+          freedBytes,
+          antigravityRunning: false,
+        };
+      }
       case "setup_antigravity_skill":
         return { action: args.uninstall ? "uninstalled" : "installed", skillPath: "~/.gemini/config/skills/huma" };
       case "get_daemon_status":

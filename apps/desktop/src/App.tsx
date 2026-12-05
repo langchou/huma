@@ -34,6 +34,7 @@ import type {
   AppBootstrap,
   AutoMirrorRunReport,
   AutostartStatus,
+  ClearAutoMirrorReport,
   ConfigPatch,
   ConfiguredRemote,
   DaemonStatusReport,
@@ -58,7 +59,7 @@ import type {
   V1MigrationReport,
   V1MigrationStatus,
 } from "./lib/types.ts";
-import { AgentsView } from "./views/AgentsView.tsx";
+import { AgentsView, formatClearAutoMirrorToast } from "./views/AgentsView.tsx";
 import { HistoryView } from "./views/HistoryView.tsx";
 import { OverviewView } from "./views/OverviewView.tsx";
 import { RemotesView } from "./views/RemotesView.tsx";
@@ -1130,6 +1131,27 @@ export function App() {
     }
   };
 
+  const handleClearAutoMirrors = async (
+    harness: HarnessType,
+  ): Promise<ClearAutoMirrorReport | null> => {
+    try {
+      const report = await humaApi.clearHarnessAutoMirrors(harness);
+      harnessesCacheRef.current = null;
+      await fetchHarnesses({ force: true }).catch(() => {});
+      if (report.removedCount > 0) {
+        void refreshGitAndSessions({ includeLive: false });
+      }
+      const target = harnesses.find((h) => h.harness === harness);
+      const displayName = target?.displayName || getHarnessMeta(harness).displayName;
+      const feedback = formatClearAutoMirrorToast(report, displayName, tr);
+      notify(feedback.text, feedback.tone);
+      return report;
+    } catch (err) {
+      notifyError(err);
+      return null;
+    }
+  };
+
   const handleRescanHarnesses = async () => {
     try {
       await fetchHarnesses({ force: true });
@@ -1441,6 +1463,7 @@ export function App() {
               onToggleHarness={handleToggleHarness}
               onToggleAutoMirror={handleToggleAutoMirror}
               onRunAutoMirrorNow={handleRunAutoMirrorNow}
+              onClearAutoMirrors={handleClearAutoMirrors}
               onRescanHarnesses={handleRescanHarnesses}
               onOpenAgentSessions={(harness) => {
                 setSelectedAgent(harness);

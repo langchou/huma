@@ -896,7 +896,8 @@ html.native-vibrancy:not(.popover-mode) .app-shell {
   gap: 14px;
 }
 
-.agent-connect-row.connected {
+.agent-connect-row.connected,
+.agent-connect-row.disconnected.has-mirror-subrow {
   flex-direction: column;
   align-items: stretch;
   justify-content: center;
@@ -987,6 +988,12 @@ html.native-vibrancy:not(.popover-mode) .app-shell {
   background: var(--green-soft);
   color: var(--green);
   border: 1px solid color-mix(in srgb, var(--green) 24%, transparent);
+}
+
+.agent-mirror-badge.mirrored.retained {
+  background: var(--pill);
+  color: var(--fg-2);
+  border: 1px solid var(--glass-rim-outer);
 }
 
 .agent-mirror-badge-dot {
@@ -1085,6 +1092,18 @@ html.native-vibrancy:not(.popover-mode) .app-shell {
   padding: 7px 0 1px 39px;
   border-top: 1px solid var(--glass-hairline);
   min-width: 0;
+  transition: border-color 140ms ease-out;
+}
+
+.agent-mirror-subrow.is-confirming {
+  border-top-color: color-mix(in srgb, var(--red) 18%, var(--glass-hairline));
+}
+
+.agent-mirror-subrow-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .agent-mirror-scope {
@@ -1113,11 +1132,23 @@ html.native-vibrancy:not(.popover-mode) .app-shell {
   background: var(--pull-accent);
 }
 
+.agent-mirror-scope-dot.retained {
+  background: var(--faint);
+}
+
+.agent-mirror-scope-dot.confirm {
+  background: var(--red);
+}
+
 .agent-mirror-scope-text {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.agent-mirror-scope-text.confirm {
+  color: var(--fg-2);
 }
 
 .agent-mirror-now-btn {
@@ -1152,6 +1183,101 @@ html.native-vibrancy:not(.popover-mode) .app-shell {
 .agent-mirror-now-btn:disabled {
   opacity: 0.58;
   cursor: wait;
+}
+
+.agent-mirror-clear-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-hairline);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background 120ms ease-out,
+    border-color 120ms ease-out,
+    color 120ms ease-out,
+    opacity 120ms ease-out;
+}
+
+.agent-mirror-clear-btn:hover:not(:disabled) {
+  background: var(--red-soft);
+  border-color: color-mix(in srgb, var(--red) 28%, transparent);
+  color: var(--red);
+}
+
+.agent-mirror-clear-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
+.agent-mirror-confirm-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--red) 34%, transparent);
+  background: var(--red-soft);
+  box-shadow: inset 0 1px 0 var(--glass-specular);
+  color: var(--red);
+  font-size: 11.5px;
+  font-weight: 580;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background 120ms ease-out,
+    border-color 120ms ease-out,
+    opacity 120ms ease-out;
+}
+
+.agent-mirror-confirm-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red-soft) 72%, var(--red) 28%);
+  border-color: color-mix(in srgb, var(--red) 48%, transparent);
+}
+
+.agent-mirror-confirm-btn:disabled {
+  opacity: 0.58;
+  cursor: wait;
+}
+
+.agent-mirror-cancel-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 520;
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background 120ms ease-out,
+    color 120ms ease-out,
+    opacity 120ms ease-out;
+}
+
+.agent-mirror-cancel-btn:hover:not(:disabled) {
+  background: var(--glass-hover-wash);
+  color: var(--fg);
+}
+
+.agent-mirror-cancel-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .agent-sessions-link {

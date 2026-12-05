@@ -370,6 +370,14 @@ export interface AutoMirrorRunReport {
   byHarness: Record<string, number>;
 }
 
+export interface ClearAutoMirrorReport {
+  harness: HarnessType;
+  removedCount: number;
+  keptModifiedCount: number;
+  freedBytes: number;
+  antigravityRunning?: boolean;
+}
+
 export interface DetectHarnessesResult {
   harnesses: DetectedHarnessInfo[];
 }

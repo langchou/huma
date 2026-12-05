@@ -450,6 +450,18 @@ export const TRANSLATIONS = {
       autoMirrorScopeSameFamily: "自动落盘其他设备的同源会话（重启生效）",
       autoMirrorToggleAria: (name: string) => `${name} 自动镜像`,
       autoMirrorNowAria: (name: string) => `立即镜像会话到 ${name}`,
+      autoMirrorOffRetainedHint: (count: number) =>
+        `已关闭自动镜像 · 保留 ${count} 个已镜像会话（不会重复上传），可安全清理未修改副本`,
+      clearMirrors: "清理镜像",
+      clearMirrorsConfirm: "确认清理",
+      clearMirrorsCancel: "取消",
+      clearMirrorsRunning: "清理中…",
+      clearMirrorsTooltip:
+        "仅删除未修改的镜像副本；你回复过的会话和所有原生会话都会完整保留。",
+      clearMirrorsConfirmHint: "仅删除未修改的镜像副本，已回复及原生会话会完整保留",
+      clearMirrorsAria: (name: string) => `清理 ${name} 的未修改镜像`,
+      clearMirrorsConfirmAria: (name: string) => `确认清理 ${name} 的未修改镜像`,
+      clearMirrorsCancelAria: (name: string) => `取消清理 ${name} 的镜像`,
     },
     sessions: {
       title: "会话浏览器",
@@ -1114,6 +1126,20 @@ export const TRANSLATIONS = {
         `已镜像 ${mirrored} 个会话到 ${name}（${failed} 个跳过/失败，详见同步日志）`,
       autoMirrorRunFailed: (failed: number, name: string) =>
         `${name} 镜像完成但有 ${failed} 个会话失败，详见同步日志`,
+      clearMirrorsAntigravityRunning: (name: string) =>
+        `请先完全退出 ${name}（Cmd+Q），再清理其镜像会话`,
+      clearMirrorsRemovedWithKept: (
+        name: string,
+        removed: number,
+        freed: string,
+        kept: number,
+      ) =>
+        `已清理 ${name} 的 ${removed} 个未修改镜像（释放 ${freed}），保留 ${kept} 个已修改会话`,
+      clearMirrorsRemoved: (name: string, removed: number, freed: string) =>
+        `已清理 ${name} 的 ${removed} 个未修改镜像（释放 ${freed}）`,
+      clearMirrorsOnlyKept: (kept: number, name: string) =>
+        `${name} 没有可清理的未修改镜像（已保留 ${kept} 个已修改会话）`,
+      clearMirrorsNothing: (name: string) => `${name} 当前没有可清理的镜像会话`,
     },
   },
   en: {
@@ -1548,6 +1574,20 @@ export const TRANSLATIONS = {
         "Auto-restores remote sessions from other devices (restart app to view)",
       autoMirrorToggleAria: (name: string) => `Auto-mirror for ${name}`,
       autoMirrorNowAria: (name: string) => `Mirror sessions now to ${name}`,
+      autoMirrorOffRetainedHint: (count: number) =>
+        `Auto-mirror off · ${count} mirrored ${count === 1 ? "session" : "sessions"} kept (won't re-upload) — safe to clean unmodified copies`,
+      clearMirrors: "Clean Mirrors",
+      clearMirrorsConfirm: "Confirm Clean",
+      clearMirrorsCancel: "Cancel",
+      clearMirrorsRunning: "Cleaning…",
+      clearMirrorsTooltip:
+        "Only unmodified mirrored copies are removed; any session you replied to and all native sessions are preserved.",
+      clearMirrorsConfirmHint:
+        "Removes unmodified mirrored copies only; replied & native sessions are preserved",
+      clearMirrorsAria: (name: string) => `Clean unmodified mirrors for ${name}`,
+      clearMirrorsConfirmAria: (name: string) =>
+        `Confirm cleaning unmodified mirrors for ${name}`,
+      clearMirrorsCancelAria: (name: string) => `Cancel cleaning mirrors for ${name}`,
     },
     sessions: {
       title: "Sessions",
@@ -2233,6 +2273,20 @@ export const TRANSLATIONS = {
         `Mirrored ${mirrored} ${mirrored === 1 ? "session" : "sessions"} to ${name} (${failed} failed — see sync log)`,
       autoMirrorRunFailed: (failed: number, name: string) =>
         `${name} mirror finished with ${failed} ${failed === 1 ? "failure" : "failures"} — see sync log`,
+      clearMirrorsAntigravityRunning: (name: string) =>
+        `Quit ${name} (Cmd+Q) completely before cleaning its mirrored sessions`,
+      clearMirrorsRemovedWithKept: (
+        name: string,
+        removed: number,
+        freed: string,
+        kept: number,
+      ) =>
+        `Cleaned ${removed} unmodified ${removed === 1 ? "mirror" : "mirrors"} for ${name} (freed ${freed}), kept ${kept} modified`,
+      clearMirrorsRemoved: (name: string, removed: number, freed: string) =>
+        `Cleaned ${removed} unmodified ${removed === 1 ? "mirror" : "mirrors"} for ${name} (freed ${freed})`,
+      clearMirrorsOnlyKept: (kept: number, name: string) =>
+        `No unmodified mirrors to clean for ${name} (kept ${kept} modified)`,
+      clearMirrorsNothing: (name: string) => `No mirrored sessions to clean for ${name}`,
     },
   },
 } as const;

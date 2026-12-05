@@ -24,6 +24,7 @@ import type {
   BranchInfo,
   CheckoutResult,
   CheckpointResult,
+  ClearAutoMirrorReport,
   ClearRemoteCredentialsResult,
   CompactRemoteResult,
   CompleteOnboardingRequest,
@@ -551,6 +552,32 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         failedCount: 0,
         byHarness,
       } satisfies AutoMirrorRunReport) as T;
+    }
+
+    case "clear_harness_auto_mirrors": {
+      const harness = args.harness as HarnessType;
+      const found = s.harnesses.find((h) => h.harness === harness);
+      const currentMirrored = Math.max(0, found?.mirroredSessionsCount ?? 0);
+      const removedCount = currentMirrored;
+      const freedBytes = removedCount > 0 ? removedCount * 1_648_200 : 0;
+
+      if (found && removedCount > 0) {
+        found.mirroredSessionsCount = 0;
+        const nowIso = new Date().toISOString();
+        s.daemonLogs.push(
+          `${nowIso.slice(0, 19)}Z [auto-mirror] cleared harness=${harness} removed=${removedCount} keptModified=0 freedBytes=${freedBytes}`,
+        );
+        emitDemoEvent("harnesses:changed", null);
+        emitDemoEvent("sessions:updated", null);
+      }
+
+      return clone({
+        harness,
+        removedCount,
+        keptModifiedCount: 0,
+        freedBytes,
+        antigravityRunning: false,
+      } satisfies ClearAutoMirrorReport) as T;
     }
 
     case "setup_antigravity_skill": {
@@ -2806,6 +2833,8 @@ export const humaApi = {
       "run_auto_mirror_now",
       harness ? { harness } : {},
     ),
+  clearHarnessAutoMirrors: (harness: HarnessType) =>
+    invokeCommand<ClearAutoMirrorReport>("clear_harness_auto_mirrors", { harness }),
   setupAntigravitySkill: (uninstall = false) =>
     invokeCommand<SetupAntigravitySkillResult>("setup_antigravity_skill", { uninstall }),
 
