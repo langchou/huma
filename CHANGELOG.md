@@ -2,6 +2,58 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.3.0] - 2026-12-05
+
+<!-- lang:en -->
+### Antigravity Auto-Mirror End-to-End Reliability (RC1–RC6)
+
+- **Batched `.hpak` Packfile Hydration & Singleflight Vault Verification**: Upgraded Mode A binary-mirror hydration to batch `.hpak` transfers via `get_many` (`rclone copy --files-from-raw` instead of 74× per-chunk `rclone cat --offset`), persisted hydrated chunks incrementally to the local CAS, and added singleflight `vault.json` verification to eliminate redundant remote probes.
+- **Non-Blocking Per-Harness Mirror Locks & Live UI Progress**: Replaced coarse serialization with per-harness non-blocking auto-mirror locks and live UI progress reporting so mirroring never stalls unrelated agents or freezes background sync ticks.
+- **Automatic `language_server` Exit Watcher & Proto/`project_id` Reconciler**: Added an automatic Antigravity `language_server` exit watcher paired with `agyhub_summaries_proto.pb` and `project_id` reconciliation so mirrored native binary conversations register cleanly without manual intervention.
+- **SQL `has_native_mirror = 1` Filtering & Top-25 Starvation Fix**: Moved native-mirror candidate selection into SQL (`has_native_mirror = 1`), eliminating Top-25 candidate starvation when recent text-only sessions outnumber Antigravity binary mirrors.
+- **Daemon Binary-Mirror Ingestion, Personal-Default DLP & Backup Hygiene**: Enabled automatic daemon binary-mirror ingestion (`HeadLatest`) with one-time local backfill, tuned personal-default DLP policy to `AllowWithWarning` for binary mirrors, and added rate-limited `.huma-backups/` cleanup hygiene.
+
+### Liquid Glass UI Redesign (Menubar Popover & Main Desktop GUI)
+
+- **Native macOS Vibrancy & Dual-Window `NSAppearance` Sync**: Applied native `UnderWindowBackground` vibrancy to the main desktop window alongside the Menubar Popover and synchronized `NSAppearance` across both windows, paired with luminous opaque surface fallbacks on Windows and Linux.
+- **Fused Liquid Glass Surfaces & Scroll-Safe Compositing**: Dissolved boxed cards in both the Menubar Popover (`.pop-sync-card` / `.pop-heatmap-card` separated by fading optical hairlines and a capsule rail) and the Main Desktop GUI (fused 3-in-1 Overview hero glass sheet, translucent sidebar, panes, modals, and controls, flattened nested cards across Sessions/History/Remotes/Settings), keeping zero `backdrop-filter` on repeating rows and full `prefers-reduced-transparency` accessibility support.
+
+### Personal-Only Focus (`huma-server` & Mode B Removed)
+
+- **Breaking — Enterprise `huma-server` & Mode B Removal**: Removed `crates/huma-server/`, `crates/huma-storage/src/mode_b.rs`, and all Mode B SSE/sync/UI/build/release targets (trimming 5 server-only workspace dependencies and 4 server release artifacts) to focus exclusively on serverless personal sync.
+- **7 Personal Mode A Remotes & Legacy Config Compatibility**: Retained all 7 personal serverless Mode A remotes (Cloudflare R2, Google Drive, S3/MinIO, Aliyun OSS, WebDAV with Basic + Bearer auth, Local folder, and `rclone`) with backwards-compatible loading for legacy configs and credentials.
+
+### Repeatable Functional + Performance E2E Suite (`bun run e2e`)
+
+- **Zero-Dependency Headless Chrome CDP + Rust Backend E2E Gate**: Added `bun run e2e` (`scripts/run-e2e.ts` and `apps/desktop/e2e/`) verifying Dark & Light themes across `400×520`, `1200×820`, and `880×820` viewports, hard 850-row scroll/performance budgets, and Mode A / Antigravity Rust backend E2E invariants — enforced in CI and documented in `AGENTS.md`.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### Antigravity 自动镜像端到端可靠性修复（RC1–RC6）
+
+- **批量 `.hpak` Packfile 水合与 Singleflight `vault.json` 校验**：将 Mode A 二进制镜像水合升级为基于 `get_many` 的批量 `.hpak` 拉取（使用 `rclone copy --files-from-raw` 替代 74 次逐块 `rclone cat --offset`），支持增量持久化到本地 CAS，并引入 Singleflight `vault.json` 校验以消除重复远端探测。
+- **按 Harness 非阻塞自动镜像锁与实时 UI 进度**：引入按 Harness 粒度的非阻塞自动镜像锁与实时进度上报，避免单个 Agent 镜像阻塞其他 Agent 或卡住后台同步节拍。
+- **自动 `language_server` 退出监听与 Proto / `project_id` 对账器**：新增 Antigravity `language_server` 退出自动监听及 `agyhub_summaries_proto.pb` 与 `project_id` 自动对账修复，确保镜像后的原生二进制会话无需手动干预即可正确识别加载。
+- **SQL `has_native_mirror = 1` 候选过滤（消除 Top-25 饥饿）**：将原生镜像候选筛选下推至 SQL（`has_native_mirror = 1`），彻底解决近期纯文本会话较多时 Antigravity 二进制镜像被挤出 Top-25 导致饥饿的问题。
+- **守护进程自动二进制镜像采集、个人默认 DLP 与备份清理**：启用守护进程自动二进制镜像采集（`HeadLatest`）与一次性本地回填，将二进制镜像的个人默认 DLP 策略设为 `AllowWithWarning`，并增加限频 `.huma-backups/` 目录清理机制。
+
+### Liquid Glass 液态玻璃界面重塑（菜单栏浮窗与桌面主窗口）
+
+- **macOS 原生毛玻璃材质与双窗口 `NSAppearance` 同步**：为主窗口与菜单栏浮窗统一接入 macOS 原生 `UnderWindowBackground` 材质效果并实现双窗口 `NSAppearance` 主题同步，同时在 Windows 与 Linux 平台提供通透明亮的不透明回退表面。
+- **融合式液态玻璃布局与高性能滚动合成**：消解菜单栏浮窗（`.pop-sync-card` / `.pop-heatmap-card` 配合渐隐光学细线与胶囊导轨）与桌面主窗口（融合式三合一总览 Hero 玻璃面板、半透明侧边栏/面板/弹窗/控件，以及会话/历史/远端/设置视图中的扁平化嵌套卡片）中的厚重框线；所有重复列表行均保持零 `backdrop-filter`，并完整支持 `prefers-reduced-transparency` 无障碍降级。
+
+### 聚焦个人无服务器同步（移除企业版 `huma-server` 与 Mode B）
+
+- **破坏性变更 — 移除企业版 `huma-server` 与 Mode B**：彻底删除 `crates/huma-server/`、`crates/huma-storage/src/mode_b.rs` 及所有 Mode B 的 SSE、同步、UI、构建与发布目标（精简 5 个仅服务端依赖 crate 及 4 个服务端发布产物），专注个人无服务器同步体验。
+- **完整保留 7 款个人 Mode A 远端与旧配置兼容**：完整保留 Cloudflare R2、Google Drive、S3/MinIO、阿里云 OSS、WebDAV（支持 Basic + Bearer 鉴权）、本地目录与 `rclone` 共 7 款个人 Mode A 远端，并向下兼容既有配置文件与凭据。
+
+### 可重复执行的功能 + 性能端到端验证套件（`bun run e2e`）
+
+- **零依赖 Headless Chrome CDP + Rust 后端 E2E 门禁**：新增 `bun run e2e`（`scripts/run-e2e.ts` 与 `apps/desktop/e2e/`），覆盖深浅色主题及 `400×520` / `1200×820` / `880×820` 视口、850 行虚拟滚动硬性性能预算，以及 Mode A 与 Antigravity Rust 后端端到端不变量，已接入 CI 门禁并写入 `AGENTS.md`。
+<!-- /lang:zh-CN -->
+
 ## [v2.2.1] - 2026-12-05
 
 <!-- lang:en -->
