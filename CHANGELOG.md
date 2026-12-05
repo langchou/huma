@@ -2,6 +2,28 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.3.1] - 2026-12-05
+
+<!-- lang:en -->
+### Auto-Mirror Deduplication, Antigravity CLI Clobber Healing & Title Hygiene
+
+- **Prevent & Heal Antigravity CLI Auto-Import Clobber**: Restricted `agy-cli` auto-mirror strictly to `agy-cli` sessions (never duplicating Desktop `antigravity` sessions into `~/.gemini/antigravity-cli/conversations/`), ordered Desktop `antigravity` before `agy-cli` with SQL overlap exclusion, quarantined previously Huma-duplicated CLI copies into `.huma-backups/cli-clobber-quarantine/`, restored clobbered `conversation_summaries.db` rows (`source = ""`, real `title`, recovered `workspace_uris` & local `project_id`, stripped `f20=17`), and cleaned Desktop entries out of `agyhub_summaries_proto.pb` field 2.
+- **Eliminate Duplicate Mirrored Snapshots & Spurious Echo-Forks**: Deduplicated auto-mirror candidate queries by `source_conversation_id` / `origin_conversation_id` (`ROW_NUMBER()` selecting the highest `turn_count` / newest head so legacy v1-migrated duplicate rows never clone into multiple UUIDv5 copies), and required at least one newly added non-empty `TurnRole::User` turn before creating an echo-fork (ignoring internal Antigravity LS checkpoint steps).
+- **Fix Generic `Antigravity Session <8hex>` Titles & Subagent Pollution in Pi / Claude Code / Codex**: Filtered 0-user-turn swarm workers & subagents in SQL before `LIMIT 25` (preventing Top-25 starvation and keeping Pi, Claude Code, and Codex clean), closed the live v2 subagent `transcript.jsonl` ingestion race via streaming bounded `USER_INPUT` scanning, skipped empty 0-step `0001-01-01` stubs, added `conversation_summaries.db` `preview` title fallback, and omitted `session_info` in Pi (and empty title in Pi Desktop) for empty, generic placeholder, or first-user-message-prefix titles.
+- **Personal DLP Binary-Mirror Backfill**: Under the `AllowWithWarning` personal default, automatically backfills previously `StripMirror`-redacted (`native_mirror_redacted = 1`) local Antigravity `.db`/`.pb` mirrors once without looping.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 自动镜像去重、Antigravity CLI 覆盖自愈与标题治理
+
+- **防止并自动修复 Antigravity CLI 自动导入覆盖**：将 `agy-cli` 自动镜像严格限定为 `agy-cli` 来源会话（不再把 Desktop `antigravity` 会话重复写入 `~/.gemini/antigravity-cli/conversations/`）；按 Desktop `antigravity` 优先于 `agy-cli` 的顺序执行并增加 SQL 重叠排除；将此前由 Huma 重复写入的 CLI 副本隔离至 `.huma-backups/cli-clobber-quarantine/`；自动修复被覆盖的 `conversation_summaries.db` 记录（重置 `source = ""`、恢复真实 `title`、还原 `workspace_uris` 与本地 `project_id` 并移除 `f20=17`），同时清理 `agyhub_summaries_proto.pb` field 2 中残留的 Desktop 条目。
+- **消除重复镜像快照与误触发 Echo-Fork**：在自动镜像候选查询中按 `source_conversation_id` / `origin_conversation_id` 去重（通过 `ROW_NUMBER()` 优先选取最大 `turn_count` / 最新 head，避免历史 v1 迁移遗留的重复行被克隆成多份 UUIDv5 副本）；仅在检测到至少一条新增的非空 `TurnRole::User` 轮次时才创建 echo-fork，忽略 Antigravity LS 内部 checkpoint 步骤。
+- **修复通用 `Antigravity Session <8hex>` 标题与 Pi / Claude Code / Codex 子代理污染**：在 SQL `LIMIT 25` 之前过滤零用户轮次的 swarm worker 与子代理会话（消除 Top-25 饥饿并保持 Pi、Claude Code 与 Codex 列表整洁）；通过流式有界 `USER_INPUT` 扫描修复活跃 v2 子代理 `transcript.jsonl` 的采集竞态；跳过 0 步 `0001-01-01` 空占位存根；新增 `conversation_summaries.db` `preview` 标题回退；当标题为空、通用占位符或首条用户消息前缀时，在 Pi 中省略 `session_info`（并在 Pi Desktop 中省略空标题）。
+- **个人默认 DLP 二进制镜像自动回填**：在个人默认 `AllowWithWarning` 策略下，对此前因 `StripMirror` 被脱敏标记（`native_mirror_redacted = 1`）的本地 Antigravity `.db`/`.pb` 镜像执行一次性自动回填且避免循环触发。
+<!-- /lang:zh-CN -->
+
 ## [v2.3.0] - 2026-12-05
 
 <!-- lang:en -->
