@@ -236,7 +236,7 @@ resolve_platform_and_asset() {
       case "$arch_raw" in
         x86_64|amd64) ARCH="x64" ;;
         *)
-          err "unsupported Linux desktop architecture: ${arch_raw} (currently supported: x64 AppImage; see GitHub Releases for huma-server binaries)"
+          err "unsupported Linux desktop architecture: ${arch_raw} (currently supported: x64 AppImage)"
           ;;
       esac
       ASSET="Huma-linux-${ARCH}.AppImage"
@@ -450,7 +450,7 @@ install_macos_app() {
   say ""
   say "Next steps:"
   say "  open \"${dest_app}\"            # Launch Huma Desktop"
-  say "  Configure cloud sync (S3/R2/OSS/WebDAV/Google Drive or huma-server) inside Huma Desktop -> Remotes."
+  say "  Configure cloud sync (R2/Google Drive/S3/OSS/WebDAV/Local/rclone) inside Huma Desktop -> Remotes."
 }
 
 install_linux_appimage() {
@@ -506,7 +506,7 @@ install_linux_appimage() {
   say ""
   say "Next steps:"
   say "  \"${dest_app}\"                 # Launch Huma Desktop"
-  say "  Configure cloud sync (S3/R2/OSS/WebDAV/Google Drive or huma-server) inside Huma Desktop -> Remotes."
+  say "  Configure cloud sync (R2/Google Drive/S3/OSS/WebDAV/Local/rclone) inside Huma Desktop -> Remotes."
 }
 
 main() {

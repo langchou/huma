@@ -1,9 +1,8 @@
 //! Huma v2 Storage Plane (`ObjectStore`), Pure-Rust Cloud/Local Backends, Real Quota Policy,
-//! Mode A Zero-Server High-Concurrency Per-Writer WAL Sync Engine, and Mode B Enterprise
-//! `huma-server` Client (`ARCHITECTURE_V2.md` §5, `PHASE1_SPEC.md` §5.3).
+//! and Mode A Zero-Server High-Concurrency Per-Writer WAL Sync Engine (`ARCHITECTURE_V2.md` §5,
+//! `PHASE1_SPEC.md` §5.3).
 
 pub mod mode_a;
-pub mod mode_b;
 pub mod proxy;
 pub mod quota;
 pub mod stores;
@@ -24,16 +23,6 @@ pub use mode_a::{
     ModeACatalog, ModeACatalogOptions, ModeASyncEngine, PullProgress, PullProgressCallback,
     PullReport, PushOptions, PushProgress, PushProgressCallback, PushReport, VaultEncryptionConfig,
     VaultManifest, WriterCursor,
-};
-pub use mode_b::{
-    mode_b_org_key_scope, mode_b_org_vault_scope_key, normalize_server_url, replay_events_into_db,
-    resolve_mode_b_passphrase_cipher, unlock_passphrase_provider_with_meta, CipherMode,
-    ModeBConfig, ModeBKmsKeyProvider, ModeBObjectKind, ModeBPresignObjectSpec, ModeBPresignRequest,
-    ModeBPresignResponse, ModeBPresignedObject, ModeBPullReport, ModeBPushReport, ModeBPushRequest,
-    ModeBRegisteredObject, ModeBSearchResponse, ModeBSearchableTurn, ModeBServerCatalog,
-    ModeBServerSessionSearchHit, ModeBServerTurnSearchHit, ModeBSseEvent, ModeBSseSubscription,
-    ModeBSyncEngine, ModeBSyncReport, ModeBVaultKeyGetResponse, ModeBVaultKeyPutResponse,
-    ObjectCodec, PresignOp, UnwrappedProjectDek,
 };
 pub use proxy::{
     apply_proxy_env_to_tokio_command, apply_proxy_to_reqwest_builder, discover_system_proxy_config,
@@ -58,8 +47,8 @@ pub use stores::{
     S3Config, S3ObjectStore, WebdavConfig, WebdavObjectStore,
 };
 pub use url::{
-    parse_remote_url, GDriveCredentials, GdriveSpace, HumaServerCredentials, ParsedRemoteUrl,
-    RemoteConfig, RemoteCredentials, S3Credentials, S3Provider, WebDavCredentials,
+    parse_remote_url, GDriveCredentials, GdriveSpace, ParsedRemoteUrl, RemoteConfig,
+    RemoteCredentials, S3Credentials, S3Provider, WebDavCredentials,
 };
 
 // ---------------------------------------------------------------------------
@@ -153,8 +142,6 @@ pub enum RemoteKind {
     Local,
     #[serde(rename = "rclone")]
     Rclone,
-    #[serde(rename = "huma-server")]
-    HumaServer,
 }
 
 impl RemoteKind {
@@ -167,7 +154,6 @@ impl RemoteKind {
             Self::GDrive => "gdrive",
             Self::Local => "local",
             Self::Rclone => "rclone",
-            Self::HumaServer => "huma-server",
         }
     }
 }
@@ -190,7 +176,6 @@ impl FromStr for RemoteKind {
             "gdrive" => Ok(Self::GDrive),
             "local" => Ok(Self::Local),
             "rclone" => Ok(Self::Rclone),
-            "huma-server" => Ok(Self::HumaServer),
             other => Err(StorageError::InvalidConfig(format!(
                 "unknown remote kind: '{other}'"
             ))),
@@ -487,8 +472,7 @@ pub struct GcReport {
     pub skipped_within_grace: usize,
 }
 
-/// Pluggable directory/control-plane trait shared by Mode A (Per-Writer WAL) and Mode B
-/// (`huma-server`, `PHASE1_SPEC.md` §5.3).
+/// Directory/control-plane trait for Mode A (Per-Writer WAL, `PHASE1_SPEC.md` §5.3).
 #[async_trait::async_trait]
 pub trait SyncCatalog: Send + Sync {
     async fn push_events(&self, batch: PushBatch) -> StorageResult<PushAck>;
@@ -513,7 +497,6 @@ mod tests {
             RemoteKind::GDrive,
             RemoteKind::Local,
             RemoteKind::Rclone,
-            RemoteKind::HumaServer,
         ] {
             let s = kind.as_str();
             assert_eq!(RemoteKind::from_str(s).unwrap(), kind);

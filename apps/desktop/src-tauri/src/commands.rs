@@ -6,7 +6,8 @@ use crate::config::{
     update_config as update_config_sync,
 };
 use crate::engine::{
-    setup_antigravity_skill_sync, IngestSessionsParams, DEFAULT_AUTO_MIRROR_PER_CYCLE,
+    setup_antigravity_skill_sync, AutoMirrorProgressCallback, IngestSessionsParams,
+    DEFAULT_AUTO_MIRROR_PER_CYCLE,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{check_tool_availability as check_tools_sync, expand_tilde};
@@ -41,7 +42,8 @@ use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_dialog::DialogExt;
@@ -298,13 +300,27 @@ pub async fn set_harness_auto_mirror(
     let _ = app.emit("harnesses:changed", ());
 
     if auto_mirror {
+        if harness == "antigravity" {
+            state.engine.notify_antigravity_watch_needed();
+        }
         let engine = state.engine.clone();
         let app_bg = app.clone();
         let log_path = state.paths.v2_sync_log_path.clone();
         tauri::async_runtime::spawn(async move {
-            match std::panic::AssertUnwindSafe(
-                engine.run_auto_mirror_pass(Some(&harness), DEFAULT_AUTO_MIRROR_PER_CYCLE),
-            )
+            let emitted_count = Arc::new(AtomicUsize::new(0));
+            let emitted_count_cb = Arc::clone(&emitted_count);
+            let app_prog = app_bg.clone();
+            let progress_cb: AutoMirrorProgressCallback = Arc::new(move |_slug, count| {
+                emitted_count_cb.store(count, Ordering::SeqCst);
+                let _ = app_prog.emit("harnesses:changed", ());
+                let _ = app_prog.emit("sessions:updated", ());
+            });
+
+            match std::panic::AssertUnwindSafe(engine.run_auto_mirror_pass_with_progress(
+                Some(&harness),
+                DEFAULT_AUTO_MIRROR_PER_CYCLE,
+                Some(progress_cb),
+            ))
             .catch_unwind()
             .await
             {
@@ -318,7 +334,9 @@ pub async fn set_harness_auto_mirror(
                             ),
                         );
                     }
-                    if rep.mirrored_count > 0 {
+                    if rep.mirrored_count > 0
+                        && emitted_count.load(Ordering::SeqCst) < rep.mirrored_count
+                    {
                         let _ = app_bg.emit("harnesses:changed", ());
                         let _ = app_bg.emit("sessions:updated", ());
                     }
@@ -359,9 +377,22 @@ pub async fn run_auto_mirror_now(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    let emitted_by_harness: Arc<Mutex<HashMap<String, usize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let emitted_by_harness_cb = Arc::clone(&emitted_by_harness);
+    let app_prog = app.clone();
+    let progress_cb: AutoMirrorProgressCallback = Arc::new(move |slug, count| {
+        if let Ok(mut map) = emitted_by_harness_cb.lock() {
+            map.insert(slug.to_string(), count);
+        }
+        let _ = app_prog.emit("harnesses:changed", ());
+        let _ = app_prog.emit("sessions:updated", ());
+    });
+
     let report = state
         .engine
-        .run_auto_mirror_pass(target, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .run_auto_mirror_pass_with_progress(target, DEFAULT_AUTO_MIRROR_PER_CYCLE, Some(progress_cb))
         .await?;
     if report.mirrored_count > 0 || report.failed_count > 0 {
         crate::sync_service::append_sync_log(
@@ -372,7 +403,12 @@ pub async fn run_auto_mirror_now(
             ),
         );
     }
-    if report.mirrored_count > 0 {
+    let emitted_total: usize = emitted_by_harness
+        .lock()
+        .ok()
+        .map(|m| m.values().sum())
+        .unwrap_or(0);
+    if report.mirrored_count > 0 && emitted_total < report.mirrored_count {
         let _ = app.emit("harnesses:changed", ());
         let _ = app.emit("sessions:updated", ());
     }
@@ -1860,22 +1896,23 @@ pub async fn synthesize_heads(
 }
 
 pub(crate) async fn search_sessions_impl(
-    engine: &crate::engine::V2Engine,
+    engine: std::sync::Arc<crate::engine::V2Engine>,
     query: String,
     project_fingerprint: Option<String>,
     harness: Option<String>,
     limit: Option<usize>,
 ) -> IpcResult<SearchSessionsResult> {
     let lim = limit.unwrap_or(50);
-    engine
-        .search_sessions_with_enterprise(
+    tokio::task::spawn_blocking(move || {
+        engine.search_sessions(
             &query,
             project_fingerprint.as_deref(),
             harness.as_deref(),
             lim,
-            None,
         )
-        .await
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("search_sessions task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -1886,7 +1923,7 @@ pub async fn search_sessions(
     harness: Option<String>,
     limit: Option<usize>,
 ) -> IpcResult<SearchSessionsResult> {
-    search_sessions_impl(&state.engine, query, project_fingerprint, harness, limit).await
+    search_sessions_impl(state.engine.clone(), query, project_fingerprint, harness, limit).await
 }
 
 #[tauri::command]

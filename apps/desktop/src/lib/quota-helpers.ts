@@ -93,32 +93,20 @@ export function isQuotaSupportedRemote(
     remote.providerHint === "oss" ||
     remote.providerHint === "webdav" ||
     remote.providerHint === "rclone" ||
-    remote.providerHint === "huma-server" ||
     remote.kind === "cf-r2" ||
     remote.kind === "gdrive" ||
     remote.kind === "s3" ||
     remote.kind === "oss" ||
     remote.kind === "webdav" ||
     remote.kind === "local" ||
-    remote.kind === "rclone" ||
-    remote.kind === "huma-server"
-  );
-}
-
-export function isEnterpriseServerRemote(
-  remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
-): boolean {
-  return (
-    remote.providerHint === "huma-server" ||
-    remote.kind === "huma-server" ||
-    /^huma-server:\/\//i.test(remote.url)
+    remote.kind === "rclone"
   );
 }
 
 export function supportsModeAMaintenance(
   remote: Pick<ConfiguredRemote, "kind" | "providerHint" | "url">,
 ): boolean {
-  return isQuotaSupportedRemote(remote) && !isEnterpriseServerRemote(remote);
+  return isQuotaSupportedRemote(remote);
 }
 
 export function isR2Remote(
@@ -345,7 +333,6 @@ export type OverviewProviderIconKind =
   | "s3"
   | "oss"
   | "webdav"
-  | "enterprise"
   | "local"
   | "rclone"
   | "git";
@@ -392,7 +379,6 @@ export function resolveOverviewQuotaDisplay(
 
   const gdrive = isGdriveRemote(remote);
   const r2 = isR2Remote(remote);
-  const enterprise = isEnterpriseServerRemote(remote);
   const activeFreeTier = quotaSummary && quotaReport?.freeTier ? quotaReport.freeTier : null;
 
   if (gdrive) {
@@ -444,18 +430,6 @@ export function resolveOverviewQuotaDisplay(
         icon: "r2",
         label,
         tooltip: `${remote.name} · ${context}`,
-      },
-    };
-  }
-
-  if (enterprise) {
-    return {
-      subtitle,
-      subtitleTooltip,
-      providerBadge: {
-        icon: "enterprise",
-        label: tr.quota.overviewEnterprisePill,
-        tooltip: `${remote.name} · ${tr.remotes.providers["huma-server"]}`,
       },
     };
   }

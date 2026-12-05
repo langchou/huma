@@ -606,33 +606,6 @@ export function IconRclone({ size = 17, ...rest }: IconProps) {
 }
 
 /**
- * Multi-tone Enterprise Huma Server rack mark (Obsidian Slate + Sage live LED).
- */
-export function IconEnterpriseServer({ size = 17, ...rest }: IconProps) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      style={{ flexShrink: 0, display: "block" }}
-      {...rest}
-    >
-      <rect x="3.5" y="3.5" width="17" height="5.2" rx="1.6" fill="#334155" />
-      <rect x="3.5" y="9.8" width="17" height="5.2" rx="1.6" fill="#1E293B" />
-      <rect x="3.5" y="16.1" width="17" height="4.4" rx="1.5" fill="#0F172A" />
-      <circle cx="6.8" cy="6.1" r="1.0" fill="#6BC497" />
-      <rect x="9.6" y="5.4" width="8.0" height="1.4" rx="0.7" fill="#CBD5E1" fillOpacity="0.85" />
-      <circle cx="6.8" cy="12.4" r="1.0" fill="#6BC497" />
-      <rect x="9.6" y="11.7" width="6.2" height="1.4" rx="0.7" fill="#94A3B8" fillOpacity="0.8" />
-      <circle cx="6.8" cy="18.3" r="0.9" fill="#94A3B8" />
-      <rect x="9.6" y="17.7" width="4.8" height="1.2" rx="0.6" fill="#64748B" />
-    </svg>
-  );
-}
-
-/**
  * Multi-tone Aliyun OSS cloud object storage mark (#FF6A00 / #FF9436).
  */
 export function IconOssCloud({ size = 17, ...rest }: IconProps) {

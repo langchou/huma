@@ -9,7 +9,6 @@ import {
   IconChevronUp,
   IconCloudDownload,
   IconCloudflare,
-  IconEnterpriseServer,
   IconFolder,
   IconGoogleDrive,
   IconLocalFolderColor,
@@ -18,7 +17,6 @@ import {
   IconPlus,
   IconRclone,
   IconS3Bucket,
-  IconShieldCheck,
   IconSliders,
   IconSync,
   IconWebDavNas,
@@ -45,7 +43,6 @@ import {
   getCachedRemoteQuotasSnapshot,
   getQuotaMeterSummary,
   invalidateCachedRemoteQuota,
-  isEnterpriseServerRemote,
   isGdriveRemote,
   isQuotaSupportedRemote,
   isR2Remote,
@@ -93,7 +90,6 @@ type WizardProviderCardId =
   | "gdrive"
   | "s3"
   | "oss"
-  | "huma-server"
   | "webdav"
   | "local-folder"
   | "rclone";
@@ -103,7 +99,6 @@ const WIZARD_PROVIDER_CARDS: readonly WizardProviderCardId[] = [
   "gdrive",
   "s3",
   "oss",
-  "huma-server",
   "webdav",
   "local-folder",
   "rclone",
@@ -121,8 +116,6 @@ function renderProviderIcon(pid: RemoteProvider | WizardProviderCardId, size = 1
       return <IconS3Bucket size={size} />;
     case "oss":
       return <IconOssCloud size={size} />;
-    case "huma-server":
-      return <IconEnterpriseServer size={size} />;
     case "webdav":
       return <IconWebDavNas size={size} />;
     case "local-folder":
@@ -160,11 +153,9 @@ function defaultRemoteNameForProvider(
       ? "gdrive"
       : provider === "cf-r2" || provider === "r2"
         ? "r2"
-        : provider === "huma-server"
-          ? "enterprise"
-          : provider === "oss"
-            ? "oss"
-            : "remote";
+        : provider === "oss"
+          ? "oss"
+          : "remote";
   if (!taken.has(base)) return base;
   let idx = 2;
   while (taken.has(`${base}-${idx}`)) idx += 1;
@@ -185,7 +176,6 @@ export interface WizardFormState {
   region: string;
   webdavUrl: string;
   webdavAuthMode: "basic" | "bearer";
-  enterpriseUrl: string;
   username: string;
   password: string;
   bearerToken: string;
@@ -230,7 +220,6 @@ export function emptyWizard(): WizardFormState {
     region: "auto",
     webdavUrl: "https://dav.example.com/huma",
     webdavAuthMode: "basic",
-    enterpriseUrl: "https://huma.corp.example",
     username: "",
     password: "",
     bearerToken: "",
@@ -273,12 +262,7 @@ export function wizardFromRemote(remote: ConfiguredRemote): WizardFormState {
   base.accountId = remote.accountId ?? "";
   base.hydrationMode = remote.hydrationMode ?? "on-demand";
   base.encTier =
-    remote.encTier ??
-    (remote.providerHint === "huma-server"
-      ? "enterprise-kms"
-      : remote.hasEncryptionPassphrase
-        ? "e2ee-passphrase"
-        : "none");
+    remote.encTier ?? (remote.hasEncryptionPassphrase ? "e2ee-passphrase" : "none");
   base.setAsDefault = remote.isDefault;
   base.enableR2FreeQuota = remote.quota?.preset === "r2-free";
   base.enableGdriveFreeQuota = remote.quota?.preset === "gdrive-free";
@@ -316,9 +300,6 @@ export function wizardFromRemote(remote: ConfiguredRemote): WizardFormState {
     base.provider = "oss";
     base.bucket = parsed.bucket;
     base.prefix = parsed.prefix;
-  } else if (remote.providerHint === "huma-server" || remote.kind === "huma-server") {
-    base.provider = "huma-server";
-    base.enterpriseUrl = remote.url.replace(/^huma-server:\/\//i, "https://");
   } else if (remote.providerHint === "webdav") {
     base.webdavUrl = remote.url
       .replace(/^webdavs:\/\//i, "https://")
@@ -350,12 +331,6 @@ export function buildRemoteUrl(form: WizardFormState): string {
       return `s3://${form.bucket.trim() || "huma-bucket"}${suffix}`;
     case "oss":
       return `oss://${form.bucket.trim() || "huma-bucket"}${suffix}`;
-    case "huma-server": {
-      const raw = form.enterpriseUrl.trim();
-      if (/^huma-server:\/\//i.test(raw)) return raw;
-      if (/^https?:\/\//i.test(raw)) return raw;
-      return raw ? `https://${raw}` : "https://huma.corp.example";
-    }
     case "webdav": {
       const raw = form.webdavUrl.trim();
       if (/^https:\/\//i.test(raw)) return raw.replace(/^https:\/\//i, "webdavs://");
@@ -760,10 +735,6 @@ export function RemotesView({
   };
 
   const handleOptimizeRemote = async (remote: ConfiguredRemote) => {
-    if (isEnterpriseServerRemote(remote)) {
-      onNotify(tr.maintenance.enterpriseManagedNote, "info");
-      return;
-    }
     setOptimizeBusyRemote(remote.name);
     try {
       const compactRes = await humaApi.compactRemote({
@@ -963,16 +934,13 @@ export function RemotesView({
                 : undefined)
             : form.endpoint.trim() || undefined;
 
-        const resolvedEncTier: EncTier =
-          savePlan.provider === "huma-server"
-            ? form.encTier
-            : form.clearEncryption
-              ? "none"
-              : form.passphrase.trim()
-                ? "e2ee-passphrase"
-                : form.mode === "edit" && form.encTier !== "none"
-                  ? form.encTier
-                  : "none";
+        const resolvedEncTier: EncTier = form.clearEncryption
+          ? "none"
+          : form.passphrase.trim()
+            ? "e2ee-passphrase"
+            : form.mode === "edit" && form.encTier !== "none"
+              ? form.encTier
+              : "none";
 
         const resolvedQuota =
           form.mode === "add" &&
@@ -1018,8 +986,7 @@ export function RemotesView({
               ? form.password.trim() || undefined
               : undefined,
           bearerToken:
-            (savePlan.provider === "webdav" && form.webdavAuthMode === "bearer") ||
-            savePlan.provider === "huma-server"
+            savePlan.provider === "webdav" && form.webdavAuthMode === "bearer"
               ? form.bearerToken.trim() || undefined
               : undefined,
           clientId:
@@ -1031,9 +998,7 @@ export function RemotesView({
           accessToken:
             form.provider === "gdrive" ? form.gdriveAccessToken.trim() || undefined : undefined,
           encryptionPassphrase:
-            savePlan.provider !== "git-remote" &&
-            resolvedEncTier !== "enterprise-kms" &&
-            !form.clearEncryption
+            savePlan.provider !== "git-remote" && !form.clearEncryption
               ? form.passphrase.trim() || undefined
               : undefined,
           clearEncryption: form.clearEncryption || undefined,
@@ -1054,7 +1019,6 @@ export function RemotesView({
         providerSnapshot === "gdrive" ||
         providerSnapshot === "s3" ||
         providerSnapshot === "oss" ||
-        providerSnapshot === "huma-server" ||
         providerSnapshot === "webdav" ||
         providerSnapshot === "local-folder" ||
         providerSnapshot === "rclone"
@@ -1478,41 +1442,6 @@ export function RemotesView({
           </>
         )}
 
-        {form.provider === "huma-server" && (
-          <>
-            <label className={`field ${isInlineEdit ? "span-2" : ""}`}>
-              <span className="field-label">{tr.remotes.enterpriseUrlLabel}</span>
-              <input
-                className="input mono"
-                value={form.enterpriseUrl}
-                onChange={(e) =>
-                  setForm((p) => ({ ...p, enterpriseUrl: e.target.value }))
-                }
-                placeholder={tr.remotes.enterpriseUrlPlaceholder}
-                required
-              />
-            </label>
-            <label className="field span-2">
-              <span className="field-label">{tr.remotes.enterpriseTokenLabel}</span>
-              <input
-                type="password"
-                className="input mono"
-                value={form.bearerToken}
-                onChange={(e) => setForm((p) => ({ ...p, bearerToken: e.target.value }))}
-                placeholder={
-                  form.mode === "edit"
-                    ? tr.remotes.keepSecretPlaceholder
-                    : "huma_ent_••••••••••••••••"
-                }
-              />
-            </label>
-            <div className="span-2 gdrive-status-hint">
-              <IconEnterpriseServer size={15} />
-              <span>{tr.remotes.enterpriseHint}</span>
-            </div>
-          </>
-        )}
-
         {form.provider === "webdav" && (
           <>
             <label className="field">
@@ -1673,77 +1602,35 @@ export function RemotesView({
           </div>
         </div>
 
-        {form.provider === "huma-server" && (
-          <div className="span-2 gdrive-controls-row">
-            <div className="gdrive-control-group" style={{ flex: 1, justifyContent: "space-between" }}>
-              <span className="field-label">
-                <IconShieldCheck size={12} />
-                <span>{tr.remotes.encTierLabel}</span>
-              </span>
-              <div
-                className="segmented chrome"
-                role="radiogroup"
-                aria-label={tr.remotes.encTierLabel}
-              >
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={form.encTier === "enterprise-kms"}
-                  className={`seg-btn ${form.encTier === "enterprise-kms" ? "active" : ""}`}
-                  onClick={() => setForm((p) => ({ ...p, encTier: "enterprise-kms" }))}
-                >
-                  {tr.remotes.encTierEnterpriseKms}
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={form.encTier === "e2ee-passphrase"}
-                  className={`seg-btn ${form.encTier === "e2ee-passphrase" ? "active" : ""}`}
-                  onClick={() => setForm((p) => ({ ...p, encTier: "e2ee-passphrase" }))}
-                >
-                  {tr.remotes.encTierE2eePassphrase}
-                </button>
-              </div>
-            </div>
-            {form.encTier === "enterprise-kms" && (
-              <div style={{ width: "100%", fontSize: 11.5, color: "var(--muted)" }}>
-                {tr.remotes.encTierKmsHint}
-              </div>
-            )}
-          </div>
-        )}
-
-        {!(form.provider === "huma-server" && form.encTier === "enterprise-kms") && (
-          <label className="field span-2">
-            <span className="field-label">
-              <IconLock size={11} />
-              <span>{tr.remotes.e2eeLabel}</span>
-            </span>
-            <input
-              type="password"
-              className="input"
-              value={form.passphrase}
-              disabled={form.clearEncryption && !isGdriveOauthFlow}
-              onChange={(e) => setForm((p) => ({ ...p, passphrase: e.target.value }))}
-              placeholder={tr.remotes.e2eePlaceholder}
-            />
-            {form.mode === "edit" && !isGdriveOauthFlow && (
-              <label
-                className="checkbox-row"
-                style={{ marginTop: 4, fontSize: 12, color: "var(--muted)" }}
-              >
-                <input
-                  type="checkbox"
-                  checked={form.clearEncryption}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, clearEncryption: e.target.checked }))
-                  }
-                />
-                <span>{tr.remotes.clearEncryptionLabel}</span>
-              </label>
-            )}
-          </label>
-        )}
+        <label className="field span-2">
+          <span className="field-label">
+            <IconLock size={11} />
+            <span>{tr.remotes.e2eeLabel}</span>
+          </span>
+          <input
+            type="password"
+            className="input"
+            value={form.passphrase}
+            disabled={form.clearEncryption && !isGdriveOauthFlow}
+            onChange={(e) => setForm((p) => ({ ...p, passphrase: e.target.value }))}
+            placeholder={tr.remotes.e2eePlaceholder}
+          />
+          {form.mode === "edit" && !isGdriveOauthFlow && (
+            <label
+              className="checkbox-row"
+              style={{ marginTop: 4, fontSize: 12, color: "var(--muted)" }}
+            >
+              <input
+                type="checkbox"
+                checked={form.clearEncryption}
+                onChange={(e) =>
+                  setForm((p) => ({ ...p, clearEncryption: e.target.checked }))
+                }
+              />
+              <span>{tr.remotes.clearEncryptionLabel}</span>
+            </label>
+          )}
+        </label>
 
         {form.mode === "add" && (form.provider === "r2" || form.provider === "cf-r2") && (
           <div className="field span-2 wizard-quota-opt">
@@ -2181,7 +2068,7 @@ export function RemotesView({
                 </button>
               </div>
 
-              {/* Visual Provider Card Grid (Symmetrical 4x2 Official Brand Bento) */}
+              {/* Visual Provider Card Grid (7 Personal Cloud & Local Destinations) */}
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <span className="field-label">{tr.remotes.providerLabel}</span>
                 <div className="provider-card-grid" role="radiogroup" aria-label={tr.remotes.providerLabel}>
@@ -2195,17 +2082,13 @@ export function RemotesView({
                         ? { label: tr.remotes.providerBadgeGdriveFree, tone: "pill-green" }
                         : cardId === "cloudflare-r2"
                           ? { label: tr.remotes.providerBadgeR2Free, tone: "" }
-                          : cardId === "huma-server"
-                            ? { label: tr.remotes.providerBadgeEnterprise, tone: "pill-accent" }
-                            : null;
+                          : null;
                     const cardLabel =
                       cardId === "cloudflare-r2"
                         ? tr.remotes.providerCardR2
                         : cardId === "oss"
                           ? tr.remotes.providerCardOss
-                          : cardId === "huma-server"
-                            ? tr.remotes.providerCardEnterprise
-                            : tr.remotes.providers[cardId];
+                          : tr.remotes.providers[cardId];
                     return (
                       <button
                         key={cardId}
@@ -2241,12 +2124,6 @@ export function RemotesView({
                                 : prev.name,
                               gdriveAuthMode:
                                 targetProvider === "gdrive" ? "oauth" : prev.gdriveAuthMode,
-                              encTier:
-                                targetProvider === "huma-server"
-                                  ? "enterprise-kms"
-                                  : prev.encTier === "enterprise-kms"
-                                    ? "e2ee-passphrase"
-                                    : prev.encTier,
                               region:
                                 targetProvider === "r2" || targetProvider === "cf-r2"
                                   ? "auto"
@@ -2292,7 +2169,6 @@ export function RemotesView({
           ) : (
             remotes.map((r) => {
               const quotaSupported = isQuotaSupportedRemote(r);
-              const enterpriseRemote = isEnterpriseServerRemote(r);
               const modeAMaintenance = supportsModeAMaintenance(r);
               const gdriveRemote = isGdriveRemote(r);
               const report = quotas[r.name] ?? null;
@@ -2359,13 +2235,11 @@ export function RemotesView({
                   ];
 
               const encTierLabel =
-                r.encTier === "enterprise-kms"
-                  ? tr.remotes.encTierEnterpriseKms
-                  : r.encTier === "e2ee-x25519"
-                    ? tr.remotes.encTierE2eeX25519
-                    : r.hasEncryptionPassphrase || r.encTier === "e2ee-passphrase"
-                      ? tr.remotes.e2eeBadge
-                      : null;
+                r.encTier === "e2ee-x25519"
+                  ? tr.remotes.encTierE2eeX25519
+                  : r.hasEncryptionPassphrase || r.encTier === "e2ee-passphrase"
+                    ? tr.remotes.e2eeBadge
+                    : null;
               const hydrationMode = r.hydrationMode ?? "on-demand";
               const breakdownItems = report
                 ? buildHumanQuotaBreakdownItems(report, freeTierContextLabel, tr)
@@ -2787,21 +2661,7 @@ export function RemotesView({
                   )}
 
                   {/* Live Storage Usage & Real Capacity Meter (R2 10 GB / Google Drive 30 TB & Unlimited) */}
-                  {quotaSupported && enterpriseRemote && (
-                    <div className="quota-strip">
-                      <div className="quota-strip-head">
-                        <div className="quota-strip-title-row">
-                          <IconEnterpriseServer size={14} />
-                          <span className="pill">{tr.maintenance.enterpriseManagedBadge}</span>
-                          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                            {tr.maintenance.enterpriseManagedNote}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {quotaSupported && !enterpriseRemote && (
+                  {quotaSupported && (
                     <div className="quota-strip">
                       <div className="quota-strip-head">
                         <div className="quota-strip-title-row">
@@ -2928,7 +2788,7 @@ export function RemotesView({
                     </div>
                   )}
 
-                  {/* Inline Edit Remote Configuration Drawer (never shows 8-provider Add grid) */}
+                  {/* Inline Edit Remote Configuration Drawer (never shows Add provider grid) */}
                   {isEditing && (
                     <form className="remote-edit-drawer" onSubmit={handleSave}>
                       <div className="remote-edit-drawer-head">
@@ -2959,13 +2819,6 @@ export function RemotesView({
                   {/* Expandable Storage Quota & One-Click Cloud Storage Optimization Drawer */}
                   {quotaSupported && isExpanded && (
                     <div className="quota-drawer">
-                      {enterpriseRemote ? (
-                        <div className="notice-box notice-neutral">
-                          <IconEnterpriseServer size={15} />
-                          <span>{tr.maintenance.enterpriseManagedNote}</span>
-                        </div>
-                      ) : (
-                        <>
                           {/* Quota Cap Policy Section */}
                           <div className="quota-drawer-section">
                             <div className="quota-drawer-row">
@@ -3088,8 +2941,6 @@ export function RemotesView({
                               </div>
                             </div>
                           )}
-                        </>
-                      )}
                     </div>
                   )}
                 </div>

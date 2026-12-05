@@ -90,11 +90,6 @@ pub enum ParsedRemoteUrl {
         remote_name: String,
         remote_path: String,
     },
-    HumaServer {
-        raw_url: String,
-        sanitized_url: String,
-        base_url: String,
-    },
 }
 
 impl ParsedRemoteUrl {
@@ -105,7 +100,6 @@ impl ParsedRemoteUrl {
             Self::GDrive { .. } => RemoteKind::GDrive,
             Self::Local { .. } => RemoteKind::Local,
             Self::Rclone { .. } => RemoteKind::Rclone,
-            Self::HumaServer { .. } => RemoteKind::HumaServer,
         }
     }
 
@@ -115,8 +109,7 @@ impl ParsedRemoteUrl {
             | Self::WebDav { raw_url, .. }
             | Self::GDrive { raw_url, .. }
             | Self::Local { raw_url, .. }
-            | Self::Rclone { raw_url, .. }
-            | Self::HumaServer { raw_url, .. } => raw_url,
+            | Self::Rclone { raw_url, .. } => raw_url,
         }
     }
 
@@ -126,8 +119,7 @@ impl ParsedRemoteUrl {
             | Self::WebDav { sanitized_url, .. }
             | Self::GDrive { sanitized_url, .. }
             | Self::Local { sanitized_url, .. }
-            | Self::Rclone { sanitized_url, .. }
-            | Self::HumaServer { sanitized_url, .. } => sanitized_url,
+            | Self::Rclone { sanitized_url, .. } => sanitized_url,
         }
     }
 }
@@ -267,25 +259,6 @@ impl fmt::Debug for GDriveCredentials {
     }
 }
 
-/// Mode B `huma-server` bearer credentials.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HumaServerCredentials {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub bearer_token: Option<String>,
-}
-
-impl fmt::Debug for HumaServerCredentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HumaServerCredentials")
-            .field(
-                "bearer_token",
-                &self.bearer_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
-
 /// Unified credentials container passed to [`crate::stores::create_object_store`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
@@ -295,7 +268,6 @@ pub enum RemoteCredentials {
     S3(S3Credentials),
     WebDav(WebDavCredentials),
     GDrive(GDriveCredentials),
-    HumaServer(HumaServerCredentials),
 }
 
 // ---------------------------------------------------------------------------
@@ -626,57 +598,8 @@ fn parse_rclone_url(raw_url: &str) -> StorageResult<ParsedRemoteUrl> {
     })
 }
 
-fn parse_huma_server_url(raw_url: &str) -> StorageResult<ParsedRemoteUrl> {
-    let http_equiv = if let Some(after) = raw_url.strip_prefix("huma-server://") {
-        if after.is_empty() || after.starts_with('/') {
-            return Err(StorageError::InvalidConfig(format!(
-                "invalid huma-server URL '{raw_url}': missing hostname"
-            )));
-        }
-        let lower = after.to_ascii_lowercase();
-        let default_http = lower.starts_with("localhost")
-            || lower.starts_with("127.0.0.1")
-            || lower.starts_with("[::1]");
-        if default_http {
-            format!("http://{after}")
-        } else {
-            format!("https://{after}")
-        }
-    } else {
-        raw_url.to_string()
-    };
-
-    let parsed = Url::parse(&http_equiv).map_err(|e| {
-        StorageError::InvalidConfig(format!("invalid huma-server URL '{raw_url}': {e}"))
-    })?;
-    let host = parsed.host_str().unwrap_or("").trim();
-    if host.is_empty() {
-        return Err(StorageError::InvalidConfig(format!(
-            "invalid huma-server URL '{raw_url}': missing hostname"
-        )));
-    }
-    let port_part = match parsed.port() {
-        Some(p) => format!(":{p}"),
-        None => String::new(),
-    };
-    let clean_path = parsed.path().trim_end_matches('/');
-    let base_url = format!("{}://{host}{port_part}{clean_path}", parsed.scheme());
-    let sanitized_url = if raw_url.starts_with("huma-server://") {
-        format!("huma-server://{host}{port_part}{clean_path}")
-    } else {
-        base_url.clone()
-    };
-
-    Ok(ParsedRemoteUrl::HumaServer {
-        raw_url: raw_url.to_string(),
-        sanitized_url,
-        base_url,
-    })
-}
-
-/// Parses any Huma v2 remote URL (`s3://`, `r2://`, `cf-r2://`, `oss://`, `webdav://`,
-/// `webdavs://`, `gdrive://`, `local://`, `file://`, `rclone://`, `huma-server://`, `https://`,
-/// `http://`, or a bare local directory path).
+/// Parses any Huma v2 personal remote URL (`s3://`, `r2://`, `cf-r2://`, `oss://`, `webdav://`,
+/// `webdavs://`, `gdrive://`, `local://`, `file://`, `rclone://`, or a bare local directory path).
 pub fn parse_remote_url(raw_url: &str) -> StorageResult<ParsedRemoteUrl> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
@@ -713,12 +636,6 @@ pub fn parse_remote_url(raw_url: &str) -> StorageResult<ParsedRemoteUrl> {
     }
     if trimmed.starts_with("rclone://") {
         return parse_rclone_url(trimmed);
-    }
-    if trimmed.starts_with("huma-server://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-    {
-        return parse_huma_server_url(trimmed);
     }
     if let Some(after) = trimmed.strip_prefix("local://") {
         if after.is_empty() {
@@ -892,18 +809,6 @@ mod tests {
             }
             other => panic!("expected Rclone, got {other:?}"),
         }
-
-        let srv1 = parse_remote_url("huma-server://sync.corp.internal:8443/v2").unwrap();
-        assert_eq!(srv1.kind(), RemoteKind::HumaServer);
-        match srv1 {
-            ParsedRemoteUrl::HumaServer { base_url, .. } => {
-                assert_eq!(base_url, "https://sync.corp.internal:8443/v2");
-            }
-            other => panic!("expected HumaServer, got {other:?}"),
-        }
-
-        let srv2 = parse_remote_url("https://huma.example.com/api").unwrap();
-        assert_eq!(srv2.kind(), RemoteKind::HumaServer);
     }
 
     #[test]
@@ -915,6 +820,8 @@ mod tests {
         assert!(parse_remote_url("gdrive://Huma/%2e%2e/secret").is_err());
         assert!(parse_remote_url("gdrive://ok\nnewline").is_err());
         assert!(parse_remote_url("ftp://example.com/foo").is_err());
+        assert!(parse_remote_url("huma-server://sync.corp.internal:8443/v2").is_err());
+        assert!(parse_remote_url("https://huma.example.com/api").is_err());
         // Reject rclone:// remote names starting with '-' (CLI flag injection)
         assert!(parse_remote_url("rclone://--config=/tmp/evil.conf/vault").is_err());
         assert!(parse_remote_url("rclone://-v/vault").is_err());

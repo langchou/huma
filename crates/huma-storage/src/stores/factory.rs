@@ -172,12 +172,5 @@ pub fn create_object_store(
             remote_path,
             rclone_bin: config.rclone_bin.clone(),
         })?)),
-
-        ParsedRemoteUrl::HumaServer { sanitized_url, .. } => Err(StorageError::Unsupported(
-            format!(
-                "remote '{}' ({sanitized_url}) uses Mode B huma-server SyncCatalog (Phase 4) rather than a raw ObjectStore",
-                config.name
-            ),
-        )),
     }
 }

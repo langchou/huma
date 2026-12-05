@@ -9,18 +9,17 @@
 //! - Graceful shutdown & legacy external v1 daemon PID cleanup
 
 use crate::config::{
-    load_desktop_prefs, now_iso_string, read_json_object, read_resource_profile,
-    save_desktop_prefs,
+    list_auto_mirror_enabled_harnesses, load_desktop_prefs, now_iso_string, read_json_object,
+    read_resource_profile, save_desktop_prefs,
 };
 use crate::engine::{
-    IngestBatchSummary, IngestSessionsParams, V2Engine, DEFAULT_AUTO_MIRROR_PER_CYCLE,
+    AutoMirrorProgressCallback, IngestBatchSummary, IngestSessionsParams, V2Engine,
+    DEFAULT_AUTO_MIRROR_PER_CYCLE,
 };
 use crate::error::{strip_ansi_escapes, IpcError, IpcResult};
 use crate::paths::{user_home_dir, HumaPaths};
 use crate::permissions::is_protected_or_symlink_to_protected;
-use crate::remotes::{
-    is_remote_sync_in_flight, remote_sync_lock_key, ModeBSseFingerprint, RemoteSyncGuard,
-};
+use crate::remotes::{is_remote_sync_in_flight, remote_sync_lock_key, RemoteSyncGuard};
 use crate::types::{
     AutoMirrorRunReport, DaemonControlResponse, DaemonLogsResponse, DaemonStateFile,
     DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse, PullProgressReport,
@@ -32,7 +31,6 @@ use huma_storage::mode_a::{
     BidirectionalSyncReport, PullProgress, PullProgressCallback, PullReport, PushProgress,
     PushProgressCallback,
 };
-use huma_storage::mode_b::{ModeBServerCatalog, ModeBSseEvent};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::any::Any;
@@ -40,19 +38,17 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use uuid::Uuid;
 
 const MAX_SYNC_LOG_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB rolling cap
-const SSE_PULL_DEBOUNCE: Duration = Duration::from_millis(200);
-const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
-const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const UPLOAD_PROGRESS_THROTTLE: Duration = Duration::from_millis(300);
 const PULL_PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
 const STARTUP_CATCHUP_DELAY: Duration = Duration::from_secs(5);
+const AG_LS_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const AUTO_MAINT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_MAINT_MIN_WAL_SEGMENTS: usize = 16;
 const AUTO_MAINT_GC_GRACE_DAYS: u32 = 7;
@@ -331,7 +327,6 @@ struct InnerState {
     last_upload_at: Option<String>,
     tracked_sessions_count: u64,
     last_sync_now_nonce: Option<String>,
-    sse_active: bool,
     upload_progress: Option<UploadProgressReport>,
     pull_progress: Option<PullProgressReport>,
     last_pull_at: Option<String>,
@@ -365,7 +360,6 @@ impl InnerState {
             last_upload_at: None,
             tracked_sessions_count: 0,
             last_sync_now_nonce: None,
-            sse_active: false,
             upload_progress: None,
             pull_progress: None,
             last_pull_at: None,
@@ -408,7 +402,6 @@ impl InnerState {
             last_upload_at: self.last_upload_at.clone(),
             tracked_sessions_count: self.tracked_sessions_count,
             last_sync_now_nonce: self.last_sync_now_nonce.clone(),
-            sse_active: self.sse_active,
             upload_progress: self.upload_progress.clone(),
             pull_progress: self.pull_progress.clone(),
             last_pull_at: self.last_pull_at.clone(),
@@ -440,29 +433,12 @@ enum ControlMsg {
     ReloadConfig(SyncServiceOptions),
     SetPaused(bool),
     FsChanged,
-    SseRemoteEvent {
-        remote_name: String,
-        event: ModeBSseEvent,
-    },
     SyncNow {
         remote_name: Option<String>,
         auto_push: Option<bool>,
         reply: oneshot::Sender<IpcResult<DaemonSyncNowResponse>>,
     },
     Stop(oneshot::Sender<()>),
-}
-
-struct SseListenerHandle {
-    fingerprint: ModeBSseFingerprint,
-    cancel_tx: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for SseListenerHandle {
-    fn drop(&mut self) {
-        let _ = self.cancel_tx.send(true);
-        self.task.abort();
-    }
 }
 
 struct RunningHandle {
@@ -482,6 +458,7 @@ pub struct SyncService {
     progress_gen: Arc<AtomicU64>,
     last_auto_maint: Mutex<HashMap<String, Instant>>,
     startup_catchup_delay: Duration,
+    ag_ls_watch_interval: Duration,
     #[cfg(test)]
     cycle_fault_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -506,6 +483,7 @@ impl SyncService {
             progress_gen: Arc::new(AtomicU64::new(0)),
             last_auto_maint: Mutex::new(HashMap::new()),
             startup_catchup_delay: STARTUP_CATCHUP_DELAY,
+            ag_ls_watch_interval: AG_LS_WATCH_INTERVAL,
             #[cfg(test)]
             cycle_fault_hook: Mutex::new(None),
         }
@@ -514,6 +492,12 @@ impl SyncService {
     #[cfg(test)]
     pub fn with_startup_catchup_delay(mut self, delay: Duration) -> Self {
         self.startup_catchup_delay = delay;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_ag_ls_watch_interval(mut self, interval: Duration) -> Self {
+        self.ag_ls_watch_interval = interval;
         self
     }
 
@@ -635,9 +619,6 @@ impl SyncService {
     /// accumulated and running 7-day grace-period GC. Non-blocking and never fails a sync cycle.
     async fn maybe_spawn_auto_maintenance(&self, remote_name: &str) {
         if self.state.read().await.paused {
-            return;
-        }
-        if crate::remotes::is_mode_b_remote(&self.paths, Some(remote_name)).unwrap_or(true) {
             return;
         }
 
@@ -792,13 +773,44 @@ impl SyncService {
         }
     }
 
-    /// Runs `V2Engine::run_auto_mirror_pass` inside a panic- and error-isolated boundary so
-    /// mirroring failures NEVER disrupt or fail a sync cycle.
+    /// Runs `V2Engine::run_auto_mirror_pass_with_progress` inside a panic- and error-isolated
+    /// boundary so mirroring failures NEVER disrupt or fail a sync cycle, while emitting live
+    /// incremental progress callbacks so `AgentsView` updates badges in real time.
     pub async fn run_auto_mirror_isolated(&self) -> Option<AutoMirrorRunReport> {
-        match std::panic::AssertUnwindSafe(
-            self.engine
-                .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE),
-        )
+        let mirror_cb = self
+            .on_auto_mirror
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
+        let emitted_by_harness: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let emitted_total = Arc::new(AtomicUsize::new(0));
+
+        let progress_cb: Option<AutoMirrorProgressCallback> = mirror_cb.map(|cb| {
+            let map_ref = Arc::clone(&emitted_by_harness);
+            let total_ref = Arc::clone(&emitted_total);
+            Arc::new(move |harness_slug: &str, count: usize| {
+                let (snapshot_map, total) = {
+                    let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    map.insert(harness_slug.to_string(), count);
+                    let sum: usize = map.values().sum();
+                    (map.clone(), sum)
+                };
+                total_ref.store(total, AtomicOrdering::SeqCst);
+                cb(AutoMirrorRunReport {
+                    mirrored_count: total,
+                    skipped_count: 0,
+                    failed_count: 0,
+                    by_harness: snapshot_map,
+                });
+            }) as AutoMirrorProgressCallback
+        });
+
+        match std::panic::AssertUnwindSafe(self.engine.run_auto_mirror_pass_with_progress(
+            None,
+            DEFAULT_AUTO_MIRROR_PER_CYCLE,
+            progress_cb,
+        ))
         .catch_unwind()
         .await
         {
@@ -812,7 +824,9 @@ impl SyncService {
                         ),
                     );
                 }
-                if rep.mirrored_count > 0 {
+                if rep.mirrored_count > 0
+                    && emitted_total.load(AtomicOrdering::SeqCst) < rep.mirrored_count
+                {
                     self.notify_auto_mirror(rep.clone());
                 }
                 Some(rep)
@@ -833,6 +847,60 @@ impl SyncService {
                     &format!(
                         "[auto-mirror] panicked: {}",
                         format_panic_payload(panic_payload.as_ref())
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    async fn check_antigravity_ls_running_async(&self) -> bool {
+        let engine = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || engine.is_antigravity_language_server_running())
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Runs `V2Engine::reconcile_antigravity_mirrors(true)` on a blocking thread inside a
+    /// panic- and error-isolated boundary so reconciliation NEVER blocks the Tokio reactor
+    /// or disrupts sync cycles.
+    async fn reconcile_antigravity_mirrors_isolated(
+        &self,
+    ) -> Option<huma_adapters::AntigravityProtoReconcileReport> {
+        let engine = Arc::clone(&self.engine);
+        let log_path = self.paths.v2_sync_log_path.clone();
+        match tokio::task::spawn_blocking(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.reconcile_antigravity_mirrors(true)
+            }))
+        })
+        .await
+        {
+            Ok(Ok(Ok(report))) => Some(report),
+            Ok(Ok(Err(err))) => {
+                append_sync_log(
+                    &log_path,
+                    &format!(
+                        "[auto-mirror] warning: Antigravity summary reconciliation failed: {err}"
+                    ),
+                );
+                None
+            }
+            Ok(Err(panic_payload)) => {
+                append_sync_log(
+                    &log_path,
+                    &format!(
+                        "[auto-mirror] warning: Antigravity summary reconciliation panicked: {}",
+                        format_panic_payload(panic_payload.as_ref())
+                    ),
+                );
+                None
+            }
+            Err(join_err) => {
+                append_sync_log(
+                    &log_path,
+                    &format!(
+                        "[auto-mirror] warning: Antigravity summary reconciliation task failed: {join_err}"
                     ),
                 );
                 None
@@ -1022,7 +1090,6 @@ impl SyncService {
             let mut st = self.state.write().await;
             st.running = false;
             st.paused = false;
-            st.sse_active = false;
             st.phase = "idle".to_string();
             st.upload_progress = None;
             st.pull_progress = None;
@@ -1056,7 +1123,6 @@ impl SyncService {
         let report = {
             let mut st = self.state.write().await;
             st.paused = true;
-            st.sse_active = false;
             if st.running {
                 st.phase = "paused".to_string();
             }
@@ -1101,11 +1167,6 @@ impl SyncService {
             paused: false,
             state: report.state,
         })
-    }
-
-    /// Returns `true` when the Mode B SSE live-notification child task is active.
-    pub async fn is_sse_active(&self) -> bool {
-        self.state.read().await.sse_active
     }
 
     async fn respawn_run_loop_locked(
@@ -1210,8 +1271,8 @@ impl SyncService {
         }
 
         let mut guard = self.handle.lock().await;
-        match guard.as_ref() {
-            Some(h) if !h.task.is_finished() => {
+        if let Some(h) = guard.as_ref() {
+            if !h.task.is_finished() {
                 if h.tx
                     .send(ControlMsg::ReloadConfig(opts.clone()))
                     .await
@@ -1223,15 +1284,13 @@ impl SyncService {
                     );
                     self.respawn_run_loop_locked(&mut guard, opts).await;
                 }
-            }
-            Some(_) => {
+            } else {
                 append_sync_log(
                     &self.paths.v2_sync_log_path,
                     "[service] detected dead sync loop task during config reload; respawning run_loop",
                 );
                 self.respawn_run_loop_locked(&mut guard, opts).await;
             }
-            None => {}
         }
         drop(guard);
 
@@ -2217,13 +2276,6 @@ impl SyncService {
         // Best-effort TCC-safe filesystem watcher across detected enabled harness directories
         let _watcher = self.build_tcc_safe_watcher(tx_self.clone()).await;
 
-        // Optional real-time Mode B SSE listener when default remote is `"huma-server"` & autoSync is enabled
-        let mut sse_listener: Option<SseListenerHandle> = None;
-        let mut sse_pull_deadline: Option<Instant> = None;
-        let mut sse_pending_remote: Option<String> = None;
-        self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener)
-            .await;
-
         let mut poll_interval = tokio::time::interval(opts.effective_interval());
         poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume immediate zero tick so startup stays instantaneous
@@ -2232,6 +2284,27 @@ impl SyncService {
         let mut debounce_check = tokio::time::interval(Duration::from_secs(5));
         debounce_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dirty_since: Option<Instant> = None;
+
+        // Startup Antigravity summary reconciliation + lightweight 2-second LS-exit watcher so
+        // `agyhub_summaries_proto.pb` is restored within <10ms the moment Antigravity quits.
+        let mut ag_watch_active = self.engine.has_antigravity_auto_mirror_or_records();
+        let mut prev_ag_ls_running = false;
+        if ag_watch_active {
+            if self.engine.has_antigravity_mirrored_records() {
+                if let Some(rep) = self.reconcile_antigravity_mirrors_isolated().await {
+                    prev_ag_ls_running = rep.language_server_running;
+                } else {
+                    prev_ag_ls_running = self.check_antigravity_ls_running_async().await;
+                }
+            } else {
+                prev_ag_ls_running = self.check_antigravity_ls_running_async().await;
+            }
+        }
+        let mut ag_ls_watch_interval = tokio::time::interval(self.ag_ls_watch_interval);
+        ag_ls_watch_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume immediate zero tick so startup doesn't double-poll
+        ag_ls_watch_interval.tick().await;
+        let mut ag_watch_refresh_ticks: u8 = 0;
 
         // One-shot startup catch-up sync timer when pending outbox backlog exists OR the bound
         // remote has never been pulled yet (empty sync_cursors -> fast cold pull).
@@ -2268,11 +2341,10 @@ impl SyncService {
                             let prev_auto_push = opts.auto_push;
                             let prev_remote = opts.remote_name.clone();
                             opts = new_opts;
+                            ag_watch_active = self.engine.has_antigravity_auto_mirror_or_records();
                             poll_interval = tokio::time::interval(opts.effective_interval());
                             poll_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             poll_interval.tick().await;
-                            sse_pull_deadline = None;
-                            sse_pending_remote = None;
 
                             let (paused, pending_events, pending_sessions) = {
                                 let st = self.state.read().await;
@@ -2305,7 +2377,6 @@ impl SyncService {
                                 startup_catchup_deadline = None;
                             }
 
-                            self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener).await;
                             append_sync_log(
                                 &self.paths.v2_sync_log_path,
                                 &format!(
@@ -2320,42 +2391,21 @@ impl SyncService {
                         }
                         ControlMsg::SetPaused(paused) => {
                             if paused {
-                                sse_pull_deadline = None;
-                                sse_pending_remote = None;
                                 startup_catchup_deadline = None;
                             }
-                            self.reconcile_sse_listener(&opts, &tx_self, &mut sse_listener).await;
                         }
                         ControlMsg::FsChanged => {
                             dirty_since = Some(Instant::now());
                             let mut st = self.state.write().await;
                             st.last_activity_at = Some(now_iso_string());
                         }
-                        ControlMsg::SseRemoteEvent { remote_name, event } => {
-                            let paused = self.state.read().await.paused;
-                            if paused || !opts.auto_push {
-                                continue;
-                            }
-                            if self.is_sse_event_already_applied(&remote_name, &event) {
-                                continue;
-                            }
-                            sse_pending_remote = Some(remote_name);
-                            sse_pull_deadline = Some(Instant::now() + SSE_PULL_DEBOUNCE);
-                        }
                         ControlMsg::SyncNow { remote_name, auto_push, reply } => {
                             dirty_since = None;
-                            sse_pull_deadline = None;
-                            sse_pending_remote = None;
                             startup_catchup_deadline = None;
                             let res = self.execute_sync_cycle_isolated(remote_name, auto_push, "daemon", true).await;
                             let _ = reply.send(res);
                         }
                         ControlMsg::Stop(ack) => {
-                            drop(sse_listener.take());
-                            {
-                                let mut st = self.state.write().await;
-                                st.sse_active = false;
-                            }
                             let _ = ack.send(());
                             break;
                         }
@@ -2376,21 +2426,6 @@ impl SyncService {
                             "[service] triggering catch-up sync (pending outbox or cold remote pull)",
                         );
                         let _ = self.execute_sync_cycle_isolated(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
-                    }
-                }
-                _ = async {
-                    match sse_pull_deadline {
-                        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    sse_pull_deadline = None;
-                    let target_remote = sse_pending_remote.take().or_else(|| opts.remote_name.clone());
-                    let paused = self.state.read().await.paused;
-                    if !paused && opts.auto_push {
-                        if let Some(rname) = target_remote {
-                            self.execute_sse_pull_isolated(&rname).await;
-                        }
                     }
                 }
                 _ = debounce_check.tick() => {
@@ -2419,271 +2454,42 @@ impl SyncService {
                     startup_catchup_deadline = None;
                     let _ = self.execute_sync_cycle_isolated(opts.remote_name.clone(), Some(opts.auto_push), "daemon", false).await;
                 }
-            }
-        }
-    }
+                _ = ag_ls_watch_interval.tick() => {
+                    ag_watch_refresh_ticks = ag_watch_refresh_ticks.wrapping_add(1);
+                    let watch_hint = self.engine.take_antigravity_watch_hint();
+                    let reconcile_pending = self.engine.is_antigravity_proto_reconcile_pending();
+                    if (!ag_watch_active && (watch_hint || reconcile_pending))
+                        || ag_watch_refresh_ticks % 15 == 0
+                    {
+                        let next_active = self.engine.has_antigravity_auto_mirror_or_records();
+                        if next_active && !ag_watch_active {
+                            prev_ag_ls_running = false;
+                        }
+                        ag_watch_active = next_active;
+                    }
+                    if !ag_watch_active {
+                        prev_ag_ls_running = false;
+                        continue;
+                    }
+                    let now_ls_running = self.check_antigravity_ls_running_async().await;
+                    let ls_just_exited = prev_ag_ls_running && !now_ls_running;
+                    let pending_now_safe =
+                        !now_ls_running && self.engine.is_antigravity_proto_reconcile_pending();
+                    prev_ag_ls_running = now_ls_running;
 
-    fn is_sse_event_already_applied(&self, remote_name: &str, event: &ModeBSseEvent) -> bool {
-        let Ok((db, _, _)) = self.engine.open_store() else {
-            return false;
-        };
-        let project_seq = db
-            .get_sync_cursor(remote_name, "server_project", event.project_id.as_str())
-            .ok()
-            .flatten()
-            .and_then(|c| c.cursor_value.parse::<u64>().ok())
-            .unwrap_or(0);
-        project_seq >= event.server_seq
-    }
-
-    async fn reconcile_sse_listener(
-        &self,
-        opts: &SyncServiceOptions,
-        tx_ctrl: &mpsc::Sender<ControlMsg>,
-        current: &mut Option<SseListenerHandle>,
-    ) {
-        let paused = self.state.read().await.paused;
-        let desired = if paused || !opts.auto_push {
-            None
-        } else {
-            match crate::remotes::build_mode_b_sse_catalog(&self.paths, opts.remote_name.as_deref())
-            {
-                Ok(target) => target,
-                Err(err) => {
-                    append_sync_log(
-                        &self.paths.v2_sync_log_path,
-                        &format!("[sse] unable to initialize Mode B SSE listener: {}", err.message),
-                    );
-                    None
+                    if (ls_just_exited || pending_now_safe)
+                        && self.engine.has_antigravity_mirrored_records()
+                    {
+                        if ls_just_exited {
+                            append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                "[auto-mirror] detected Antigravity language_server exit; reconciling summaries",
+                            );
+                        }
+                        let _ = self.reconcile_antigravity_mirrors_isolated().await;
+                    }
                 }
             }
-        };
-
-        // Keep existing SSE subscription alive if fingerprint matches and task is still running
-        if let (Some((want_fp, _)), Some(active)) = (&desired, current.as_ref()) {
-            if &active.fingerprint == want_fp && !active.task.is_finished() {
-                return;
-            }
-        }
-
-        let mut changed = false;
-        if let Some(old) = current.take() {
-            append_sync_log(
-                &self.paths.v2_sync_log_path,
-                &format!(
-                    "[sse] stopped Mode B SSE listener for remote={}",
-                    old.fingerprint.remote_name
-                ),
-            );
-            drop(old);
-            changed = true;
-        }
-
-        if let Some((fp, catalog)) = desired {
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            let paths = self.paths.clone();
-            let engine = Arc::clone(&self.engine);
-            let remote_name = fp.remote_name.clone();
-            let tx_clone = tx_ctrl.clone();
-            append_sync_log(
-                &self.paths.v2_sync_log_path,
-                &format!(
-                    "[sse] starting Mode B SSE listener for remote={} ({})",
-                    fp.remote_name, fp.server_url
-                ),
-            );
-            let task = tokio::spawn(async move {
-                run_mode_b_sse_loop(paths, engine, remote_name, catalog, tx_clone, cancel_rx).await;
-            });
-            *current = Some(SseListenerHandle {
-                fingerprint: fp,
-                cancel_tx,
-                task,
-            });
-            let mut st = self.state.write().await;
-            if !st.sse_active {
-                st.sse_active = true;
-                changed = true;
-            }
-        } else {
-            let mut st = self.state.write().await;
-            if st.sse_active {
-                st.sse_active = false;
-                changed = true;
-            }
-        }
-
-        if changed {
-            let report = self.status().await;
-            self.notify_state_changed(report);
-        }
-    }
-
-    async fn execute_sse_pull_isolated(self: &Arc<Self>, remote_name: &str) {
-        let svc = Arc::clone(self);
-        let rname = remote_name.to_string();
-        let handle = tokio::spawn(async move {
-            svc.execute_sse_pull(&rname).await;
-        });
-        let mut abort_guard = AbortHandleOnDrop(Some(handle.abort_handle()));
-        let join_res = handle.await;
-        abort_guard.0 = None;
-        if let Err(join_err) = join_res {
-            let detail = if join_err.is_panic() {
-                format_panic_payload(join_err.into_panic().as_ref())
-            } else {
-                join_err.to_string()
-            };
-            let msg = format!("[sse] remote={remote_name} pull task panicked: {detail}");
-            eprintln!("{msg}");
-            append_sync_log(&self.paths.v2_sync_log_path, &msg);
-            self.record_cycle_panic(
-                &format!("SSE pull panicked: {detail}"),
-                "sse",
-                false,
-                Some(remote_name),
-            )
-            .await;
-        }
-    }
-
-    async fn execute_sse_pull(self: &Arc<Self>, remote_name: &str) {
-        let mut phase_guard = self.phase_reset_guard(Some(remote_name.to_string()));
-        let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
-        {
-            let mut st = self.state.write().await;
-            st.phase = "pulling".to_string();
-            st.active_remote = Some(remote_name.to_string());
-            st.pull_progress = None;
-            st.upload_progress = None;
-            st.in_flight_pull = InFlightPullMetrics::default();
-            st.last_error = None;
-        }
-        self.notify_state_changed(self.status().await);
-
-        let pull_cb = self.make_pull_progress_callback(remote_name.to_string(), gen);
-        let now = now_iso_string();
-        let (pulled, events_pulled, turns_indexed, heads_advanced, sync_error) =
-            match crate::remotes::pull_remote_with_progress(
-                &self.paths,
-                &self.engine,
-                Some(remote_name),
-                Some(pull_cb),
-            )
-            .await
-            {
-                Ok((resolved, rep)) => {
-                    append_sync_log(
-                        &self.paths.v2_sync_log_path,
-                        &format!(
-                            "[sse] remote={resolved} pulled {} events ({} turns, {} snapshots)",
-                            rep.events_pulled, rep.turns_indexed, rep.snapshots_indexed
-                        ),
-                    );
-                    (
-                        rep.events_pulled > 0,
-                        rep.events_pulled,
-                        rep.turns_indexed,
-                        rep.heads_advanced,
-                        None,
-                    )
-                }
-                Err(err) => {
-                    append_sync_log(
-                        &self.paths.v2_sync_log_path,
-                        &format!("[sse] remote={remote_name} pull error: {}", err.message),
-                    );
-                    (false, 0, 0, 0, Some(err.message))
-                }
-            };
-        self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
-
-        let (tracked_count, pending_count, pending_sessions) =
-            self.query_pending_counts(Some(remote_name));
-        let remote_counts = self.try_query_remote_counts();
-
-        let (report, final_pulled_event, sse_pulled_sessions) = {
-            let mut st = self.state.write().await;
-            let pulled_sessions = st
-                .in_flight_pull
-                .pulled_sessions
-                .max(if events_pulled > 0 { heads_advanced } else { 0 });
-            let pulled_turns = turns_indexed.max(st.in_flight_pull.pulled_turns);
-            let completed_waves = st
-                .in_flight_pull
-                .completed_waves
-                .max(usize::from(pulled_sessions > 0));
-            let total_waves = st.in_flight_pull.total_waves.max(completed_waves);
-            let final_ev = if pulled_sessions > st.in_flight_pull.emitted_pulled_sessions {
-                Some(SyncPulledEvent {
-                    remote_name: remote_name.to_string(),
-                    pulled_sessions,
-                    pulled_turns,
-                    completed_waves,
-                    total_waves,
-                })
-            } else {
-                None
-            };
-
-            let summary_json = json!({
-                "at": now,
-                "timestamp": now,
-                "ok": sync_error.is_none(),
-                "trigger": "sse",
-                "ingestedCreated": 0,
-                "ingestedUpdated": 0,
-                "turnsAdded": 0,
-                "artifactsWritten": 0,
-                "committed": false,
-                "commitSha": Value::Null,
-                "remoteName": remote_name,
-                "pulled": pulled || pulled_sessions > 0,
-                "pushed": false,
-                "eventsPulled": events_pulled,
-                "pulledSessions": pulled_sessions,
-                "pulledTurns": pulled_turns,
-                "turnsIndexed": turns_indexed,
-                "diverged": false,
-                "error": sync_error,
-            });
-
-            st.total_syncs += 1;
-            st.last_tick_at = Some(now.clone());
-            if sync_error.is_none() || pulled_sessions > 0 || pulled_turns > 0 {
-                st.last_pull_at = Some(now);
-                st.last_pull_sessions = Some(pulled_sessions);
-                st.last_pull_turns = Some(pulled_turns);
-            }
-            st.tracked_sessions_count = tracked_count;
-            st.pending_upload_commits = pending_count;
-            st.pending_upload_sessions = pending_sessions;
-            st.pending_upload = pending_count > 0;
-            if let Some((remote_sessions, remote_devices)) = remote_counts {
-                st.remote_sessions_count = Some(remote_sessions);
-                st.remote_devices_count = Some(remote_devices);
-            }
-            st.last_sync = Some(summary_json);
-            st.last_error = sync_error.clone();
-            st.in_flight_pull = InFlightPullMetrics::default();
-            if st.active_remote.as_deref() == Some(remote_name) {
-                st.active_remote = None;
-                st.pull_progress = None;
-                st.upload_progress = None;
-            }
-            if st.active_remote.is_none() {
-                st.phase = resting_phase(&st, sync_error.is_some());
-            }
-            (st.to_status_report(&self.paths), final_ev, pulled_sessions)
-        };
-        phase_guard.disarm();
-
-        self.notify_state_changed(report);
-        if let Some(ev) = final_pulled_event {
-            self.notify_sync_pulled(ev);
-        }
-        if (pulled || sse_pulled_sessions > 0) && self.engine.has_auto_mirror_enabled_harnesses() {
-            self.run_auto_mirror_isolated().await;
         }
     }
 
@@ -2924,6 +2730,10 @@ impl SyncService {
 
         // 1. In-process live session ingestion (error- and panic-isolated so local ingest failures
         //    NEVER block cloud pull/push of already-queued events or other machines' sessions!).
+        //    Note: binary-mirror harnesses (`antigravity`, `agy-cli`) ALWAYS force
+        //    `include_native_mirror = true` inside `V2Engine::ingest_sessions` even on automatic
+        //    daemon ticks (`manual_trigger == false`), and automatically backfill existing local
+        //    heads missing native mirrors.
         let (batch, ingest_error): (IngestBatchSummary, Option<(String, IpcError)>) =
             match std::panic::AssertUnwindSafe(self.engine.ingest_sessions(IngestSessionsParams {
                 all: true,
@@ -3184,8 +2994,20 @@ impl SyncService {
         let should_auto_mirror = (cycle_pulled_any
             && self.engine.has_auto_mirror_enabled_harnesses())
             || (committed && self.engine.has_cross_agent_auto_mirror_enabled());
+        let ag_auto_mirror_enabled = list_auto_mirror_enabled_harnesses(&self.paths)
+            .iter()
+            .any(|h| h == "antigravity");
+        let mut ran_auto_mirror_ok = false;
         if should_auto_mirror {
-            self.run_auto_mirror_isolated().await;
+            ran_auto_mirror_ok = self.run_auto_mirror_isolated().await.is_some();
+        }
+        // Reconcile Antigravity `agyhub_summaries_proto.pb` & `project_id` on every sync cycle
+        // whenever Antigravity has mirrored records (skipping duplicate call if `run_auto_mirror_isolated`
+        // already reconciled Antigravity in this cycle).
+        if !(should_auto_mirror && ran_auto_mirror_ok && ag_auto_mirror_enabled)
+            && self.engine.has_antigravity_mirrored_records()
+        {
+            let _ = self.reconcile_antigravity_mirrors_isolated().await;
         }
 
         if sync_error.is_none() && events_pushed > 0 {
@@ -3209,125 +3031,6 @@ impl SyncService {
             summary: Some(summary_json),
             state: report.state,
         })
-    }
-}
-
-async fn run_mode_b_sse_loop(
-    paths: HumaPaths,
-    engine: Arc<V2Engine>,
-    remote_name: String,
-    catalog: ModeBServerCatalog,
-    tx_ctrl: mpsc::Sender<ControlMsg>,
-    mut cancel_rx: watch::Receiver<bool>,
-) {
-    let mut backoff = SSE_RECONNECT_INITIAL_BACKOFF;
-    let mut last_seq = engine
-        .open_store()
-        .ok()
-        .and_then(|(db, _, _)| {
-            db.get_sync_cursor(&remote_name, "server_project", "*")
-                .ok()
-                .flatten()
-        })
-        .and_then(|c| c.cursor_value.parse::<u64>().ok());
-
-    loop {
-        if *cancel_rx.borrow() {
-            return;
-        }
-
-        let connect_res = tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    return;
-                }
-                continue;
-            }
-            res = catalog.subscribe_sse(None, last_seq) => res,
-        };
-
-        match connect_res {
-            Ok(mut sub) => {
-                backoff = SSE_RECONNECT_INITIAL_BACKOFF;
-                append_sync_log(
-                    &paths.v2_sync_log_path,
-                    &format!(
-                        "[sse] connected to Mode B stream remote={remote_name} (after_seq={})",
-                        last_seq.map_or_else(|| "none".to_string(), |s| s.to_string())
-                    ),
-                );
-
-                loop {
-                    tokio::select! {
-                        changed = cancel_rx.changed() => {
-                            if changed.is_err() || *cancel_rx.borrow() {
-                                sub.cancel();
-                                return;
-                            }
-                        }
-                        maybe_item = sub.next_event() => {
-                            match maybe_item {
-                                Some(Ok(ev)) => {
-                                    last_seq = Some(last_seq.map_or(ev.server_seq, |prev| prev.max(ev.server_seq)));
-                                    if tx_ctrl
-                                        .send(ControlMsg::SseRemoteEvent {
-                                            remote_name: remote_name.clone(),
-                                            event: ev,
-                                        })
-                                        .await
-                                        .is_err()
-                                    {
-                                        sub.cancel();
-                                        return;
-                                    }
-                                }
-                                Some(Err(err)) => {
-                                    append_sync_log(
-                                        &paths.v2_sync_log_path,
-                                        &format!(
-                                            "[sse] stream error on remote={remote_name}: {err}; reconnecting in {}ms",
-                                            backoff.as_millis()
-                                        ),
-                                    );
-                                    sub.cancel();
-                                    break;
-                                }
-                                None => {
-                                    append_sync_log(
-                                        &paths.v2_sync_log_path,
-                                        &format!(
-                                            "[sse] stream closed on remote={remote_name}; reconnecting in {}ms",
-                                            backoff.as_millis()
-                                        ),
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                append_sync_log(
-                    &paths.v2_sync_log_path,
-                    &format!(
-                        "[sse] subscribe failed on remote={remote_name}: {err}; retrying in {}ms",
-                        backoff.as_millis()
-                    ),
-                );
-            }
-        }
-
-        let sleep_dur = backoff;
-        backoff = (backoff * 2).min(SSE_RECONNECT_MAX_BACKOFF);
-        tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_err() || *cancel_rx.borrow() {
-                    return;
-                }
-            }
-            _ = tokio::time::sleep(sleep_dur) => {}
-        }
     }
 }
 

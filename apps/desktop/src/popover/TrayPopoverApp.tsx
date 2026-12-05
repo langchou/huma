@@ -10,7 +10,6 @@ import {
   IconChevronRight,
   IconChevronUp,
   IconCloudflare,
-  IconEnterpriseServer,
   IconGoogleDrive,
   IconLocalFolderColor,
   IconOssCloud,
@@ -83,8 +82,6 @@ function renderPopoverProviderIcon(icon: OverviewProviderIconKind, size = 16) {
       return <IconOssCloud size={size} />;
     case "webdav":
       return <IconWebDavNas size={size} />;
-    case "enterprise":
-      return <IconEnterpriseServer size={size} />;
     case "local":
       return <IconLocalFolderColor size={size} />;
     case "rclone":

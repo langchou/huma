@@ -181,7 +181,7 @@ describe("Overview quota card subtitle & concise provider pill (v2.1.0)", () => 
     expect(r2Display.providerBadge?.label).toBe("R2 10 GB");
   });
 
-  test("maps S3, OSS, WebDAV, Enterprise, Local, rclone, and empty remote cleanly", () => {
+  test("maps S3, OSS, WebDAV, Local, rclone, and empty remote cleanly", () => {
     const cases: Array<{
       remote: ConfiguredRemote;
       expectedIcon: OverviewProviderIconKind;
@@ -209,16 +209,6 @@ describe("Overview quota card subtitle & concise provider pill (v2.1.0)", () => 
         expectedIcon: "webdav",
         expectedEn: "WebDAV",
         expectedZh: "WebDAV",
-      },
-      {
-        remote: makeRemote({
-          url: "huma-server://huma.corp.example",
-          kind: "huma-server",
-          providerHint: "huma-server",
-        }),
-        expectedIcon: "enterprise",
-        expectedEn: "Enterprise",
-        expectedZh: "企业版",
       },
       {
         remote: makeRemote({

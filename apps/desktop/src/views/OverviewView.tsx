@@ -12,7 +12,6 @@ import {
   IconChevronUp,
   IconCloudDownload,
   IconCloudflare,
-  IconEnterpriseServer,
   IconGoogleDrive,
   IconLocalFolderColor,
   IconLock,
@@ -125,8 +124,6 @@ function renderOverviewProviderIcon(icon: OverviewProviderIconKind, size = 11) {
       return <IconOssCloud size={size} />;
     case "webdav":
       return <IconWebDavNas size={size} />;
-    case "enterprise":
-      return <IconEnterpriseServer size={size} />;
     case "local":
       return <IconLocalFolderColor size={size} />;
     case "rclone":
@@ -883,22 +880,10 @@ export function OverviewView({
                       <span className="truncate">{quotaDisplay.providerBadge.label}</span>
                     </span>
                   )}
-                  {(defaultRemote?.hasEncryptionPassphrase ||
-                    defaultRemote?.encTier === "enterprise-kms") && (
-                    <span
-                      className="pill pill-green"
-                      title={
-                        defaultRemote.encTier === "enterprise-kms"
-                          ? tr.remotes.encTierEnterpriseKms
-                          : tr.overview.e2eeOn
-                      }
-                    >
+                  {defaultRemote?.hasEncryptionPassphrase && (
+                    <span className="pill pill-green" title={tr.overview.e2eeOn}>
                       <IconLock size={10} />
-                      <span className="truncate">
-                        {defaultRemote.encTier === "enterprise-kms"
-                          ? tr.remotes.encTierEnterpriseKms
-                          : tr.overview.e2eeOn}
-                      </span>
+                      <span className="truncate">{tr.overview.e2eeOn}</span>
                     </span>
                   )}
                   {!defaultRemote && (

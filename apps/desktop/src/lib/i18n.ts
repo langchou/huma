@@ -590,7 +590,7 @@ export const TRANSLATIONS = {
     remotes: {
       title: "上游挂载",
       subtitle:
-        "可视化配置纯 Rust 同步目的地（Mode A 零服务端对象存储 / Mode B 企业服务端），凭据与加密口令仅原子写入本地 0600 权限的 credentials.json。",
+        "可视化配置纯 Rust 零服务端同步目的地，凭据与加密口令仅原子写入本地 0600 权限的 credentials.json。",
       addBtn: "挂载新上游",
       defaultBadge: "默认上游",
       e2eeBadge: "HUMAENC2 · E2EE",
@@ -651,9 +651,9 @@ export const TRANSLATIONS = {
       oauthAction: "保存并挂载 R2",
       rcloneMissing: "未检测到 rclone 命令，请先安装并配置 rclone。",
       localInitHint: "纯 Rust LocalObjectStore 直接写入所选同步目录（iCloud / Dropbox / NAS），无需 git 仓库。",
-      gitE2eeNote: "标准 Git 协议推送不启用对象包加密；推荐使用 Cloudflare R2、Google Drive、S3、Aliyun OSS、企业服务端、WebDAV、rclone 或本地目录。",
+      gitE2eeNote: "标准 Git 协议推送不启用对象包加密；推荐使用 Cloudflare R2、Google Drive、S3、Aliyun OSS、WebDAV、rclone 或本地目录。",
       emptyTitle: "尚未挂载任何上传目的地",
-      emptyDesc: "点击右上角「挂载新上游」，选择 Cloudflare R2、Google Drive、S3/MinIO、阿里云 OSS、Huma 企业服务端、WebDAV、本地目录或 rclone 开启跨设备同步。",
+      emptyDesc: "点击右上角「挂载新上游」，选择 Cloudflare R2、Google Drive、S3/MinIO、阿里云 OSS、WebDAV、本地目录或 rclone 开启跨设备同步。",
       keepSecretPlaceholder: "留空保持现有凭据不变",
       wizardR2FreeCapCheck: "限制在 R2 免费额度内 (9.5 GB)",
       wizardR2FreeCapHint:
@@ -663,13 +663,6 @@ export const TRANSLATIONS = {
         "默认留空将自动探测你的真实 Google Drive 存储容量（15 GB 免费版、Google One / Workspace TB 扩容或无上限）；勾选则强制按 14 GB 安全上限管理。",
       providerCardR2: "Cloudflare R2",
       providerCardOss: "阿里云 OSS",
-      providerCardEnterprise: "Huma 企业服务端",
-      providerBadgeEnterprise: "Mode B",
-      enterpriseUrlLabel: "企业服务端地址",
-      enterpriseUrlPlaceholder: "https://huma.corp.example",
-      enterpriseTokenLabel: "企业访问令牌 (Bearer Token)",
-      enterpriseHint:
-        "Mode B 企业控制面：大体积分块通过短期预签名 URL 直传企业自有 S3 / R2 / MinIO / OSS，支持组织 RBAC、SSE 实时推送与 KMS 离职撤权。",
       hydrationModeLabel: "原生镜像拉取策略",
       hydrationOnDemand: "按需懒加载 (默认)",
       hydrationEager: "全量热备 (Eager)",
@@ -683,9 +676,6 @@ export const TRANSLATIONS = {
       encTierNone: "仅 Zstd 压缩",
       encTierE2eePassphrase: "零知识 E2EE (口令)",
       encTierE2eeX25519: "零知识 E2EE (X25519)",
-      encTierEnterpriseKms: "企业 KMS 托管",
-      encTierKmsHint:
-        "企业 KMS 档位：对象存储始终保持强密文，支持内网全局检索、合规审计与成员离职即时撤权。",
       r2ModeOauth: "OAuth 兼容模式",
       r2ModeApiKey: "API Key (纯 Rust)",
       providerBadgeR2Free: "10 GB 免费",
@@ -742,7 +732,6 @@ export const TRANSLATIONS = {
         s3: "S3 / MinIO",
         oss: "阿里云 OSS",
         webdav: "WebDAV / NAS",
-        "huma-server": "Huma 企业服务端",
         "git-remote": "Git 仓库",
         "local-folder": "本地目录 / 网盘",
         rclone: "rclone",
@@ -762,10 +751,7 @@ export const TRANSLATIONS = {
       archivePacksLabel: "归档包",
       sessionDataLabel: "会话数据",
       appendOnlyNotice:
-        "Mode A 日常同步严格纯追加（零锁竞争、零后台自动删除）。压缩 WAL 与垃圾回收均需先执行 Dry-Run 预览，再由你显式确认执行。",
-      enterpriseManagedBadge: "服务端托管压缩与 GC",
-      enterpriseManagedNote:
-        "Mode B Huma 企业服务端在服务端自动管理压缩（Compact）、垃圾回收（GC）、行级 MVCC、全局对象去重与合规保留策略，无需客户端执行 Mode A 维护操作。",
+        "日常云端同步严格纯追加（零锁竞争、零后台自动删除）。压缩 WAL 与垃圾回收均需先执行 Dry-Run 预览，再由你显式确认执行。",
       packsLabel: "对话包",
       chunksLabel: "去重分块",
       walsLabel: "WAL 日志",
@@ -885,7 +871,6 @@ export const TRANSLATIONS = {
       overviewS3Pill: "S3",
       overviewOssPill: "OSS",
       overviewWebdavPill: "WebDAV",
-      overviewEnterprisePill: "企业版",
       overviewLocalPill: "本地目录",
       overviewRclonePill: "rclone",
       overviewGitPill: "Git",
@@ -1027,7 +1012,7 @@ export const TRANSLATIONS = {
       uninstallPurgeDataLabel: "同时删除本地会话存储与凭据 (~/.huma/)",
       uninstallPurgeDataSafeHint: "默认不勾选，将保留 ~/.huma/ 本地会话历史与凭据，重装后可直接恢复。",
       uninstallPurgeDataWarning:
-        "勾选后将永久删除 ~/.huma/ 中尚未上传的本地会话历史、SQLite 索引与 credentials.json 凭据文件；已同步至远端云存储（R2、Google Drive、S3、企业服务端等）的备份不受影响。",
+        "勾选后将永久删除 ~/.huma/ 中尚未上传的本地会话历史、SQLite 索引与 credentials.json 凭据文件；已同步至远端云存储（R2、Google Drive、S3、OSS、WebDAV 等）的备份不受影响。",
       uninstallPreviewHeading: "将要清理的项目",
       uninstallLocalDataBadge: (size: string) => `本地仓库 ${size}`,
       uninstallLoadingPreview: "正在计算待清理项目…",
@@ -1687,7 +1672,7 @@ export const TRANSLATIONS = {
     remotes: {
       title: "Upload Destinations",
       subtitle:
-        "Configure pure-Rust sync destinations (Mode A serverless object storage or Mode B Enterprise Server). Credentials and passphrases are written atomically to 0600 credentials.json.",
+        "Configure pure-Rust serverless sync destinations. Credentials and passphrases are written atomically to 0600 credentials.json.",
       addBtn: "Mount Destination",
       defaultBadge: "Default",
       e2eeBadge: "HUMAENC2 · E2EE",
@@ -1750,10 +1735,10 @@ export const TRANSLATIONS = {
       rcloneMissing: "rclone binary was not detected in PATH.",
       localInitHint: "Pure-Rust LocalObjectStore writes directly into the chosen folder (iCloud / Dropbox / NAS) with no git dependency.",
       gitE2eeNote:
-        "Standard Git remotes are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, Aliyun OSS, Enterprise Server, WebDAV, rclone, or a Local Folder instead.",
+        "Standard Git remotes are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, Aliyun OSS, WebDAV, rclone, or a Local Folder instead.",
       emptyTitle: "No upload destinations configured",
       emptyDesc:
-        "Click Mount Destination to configure Cloudflare R2, Google Drive, S3/MinIO, Aliyun OSS, Huma Enterprise Server, WebDAV, Local Folder, or rclone.",
+        "Click Mount Destination to configure Cloudflare R2, Google Drive, S3/MinIO, Aliyun OSS, WebDAV, Local Folder, or rclone.",
       keepSecretPlaceholder: "Leave empty to keep stored credentials",
       wizardR2FreeCapCheck: "Stay within R2 Free Tier (9.5 GB)",
       wizardR2FreeCapHint:
@@ -1763,13 +1748,6 @@ export const TRANSLATIONS = {
         "Leave unchecked to auto-detect your actual Google Drive storage capacity (15 GB free, Google One / Workspace TB plans, or unlimited).",
       providerCardR2: "Cloudflare R2",
       providerCardOss: "Aliyun OSS",
-      providerCardEnterprise: "Enterprise Server",
-      providerBadgeEnterprise: "Mode B",
-      enterpriseUrlLabel: "Huma Server URL",
-      enterpriseUrlPlaceholder: "https://huma.corp.example",
-      enterpriseTokenLabel: "Access Token (Bearer)",
-      enterpriseHint:
-        "Mode B enterprise control plane: large packs/chunks stream directly to your S3/R2/MinIO/OSS via short-lived presigned URLs with org RBAC, SSE live push, and KMS revocation.",
       hydrationModeLabel: "Native Mirror Hydration",
       hydrationOnDemand: "On-Demand Lazy (Default)",
       hydrationEager: "Eager Hot Backup",
@@ -1783,9 +1761,6 @@ export const TRANSLATIONS = {
       encTierNone: "Zstd Only",
       encTierE2eePassphrase: "Zero-Knowledge E2EE",
       encTierE2eeX25519: "Zero-Knowledge X25519",
-      encTierEnterpriseKms: "Enterprise KMS",
-      encTierKmsHint:
-        "Enterprise KMS keeps objects strongly encrypted at rest while enabling server-side search, audit logs, and instant offboarding revocation.",
       r2ModeOauth: "OAuth Compat",
       r2ModeApiKey: "API Key (Pure Rust)",
       providerBadgeR2Free: "10 GB Free",
@@ -1843,7 +1818,6 @@ export const TRANSLATIONS = {
         s3: "S3 / MinIO",
         oss: "Aliyun OSS",
         webdav: "WebDAV / NAS",
-        "huma-server": "Huma Enterprise Server",
         "git-remote": "Git Remote",
         "local-folder": "Local Folder",
         rclone: "rclone",
@@ -1865,10 +1839,7 @@ export const TRANSLATIONS = {
       archivePacksLabel: "Archive Packs",
       sessionDataLabel: "Session Data",
       appendOnlyNotice:
-        "Daily Mode A sync is strictly append-only (0 lock contention, 0 background deletes). Run a Dry-Run preview first to inspect impact before confirming Compaction or GC.",
-      enterpriseManagedBadge: "Server-managed Compact & GC",
-      enterpriseManagedNote:
-        "Mode B Huma Enterprise Server manages compaction, GC, row-level MVCC, global deduplication, and retention policies server-side.",
+        "Daily cloud sync is strictly append-only (0 lock contention, 0 background deletes). Run a Dry-Run preview first to inspect impact before confirming Compaction or GC.",
       packsLabel: "Packs",
       chunksLabel: "Chunks",
       walsLabel: "WALs",
@@ -1989,7 +1960,6 @@ export const TRANSLATIONS = {
       overviewS3Pill: "S3",
       overviewOssPill: "OSS",
       overviewWebdavPill: "WebDAV",
-      overviewEnterprisePill: "Enterprise",
       overviewLocalPill: "Local",
       overviewRclonePill: "rclone",
       overviewGitPill: "Git",
@@ -2138,7 +2108,7 @@ export const TRANSLATIONS = {
       uninstallPurgeDataSafeHint:
         "Unchecked by default — preserves ~/.huma/ history and credentials so reinstalling resumes seamlessly.",
       uninstallPurgeDataWarning:
-        "Permanently deletes local unsynced session history, SQLite index, and credentials.json under ~/.huma/. Backups already synced to cloud remotes (R2, Google Drive, S3, Enterprise Server, etc.) remain safe.",
+        "Permanently deletes local unsynced session history, SQLite index, and credentials.json under ~/.huma/. Backups already synced to cloud remotes (R2, Google Drive, S3, OSS, WebDAV, etc.) remain safe.",
       uninstallPreviewHeading: "Items to be removed",
       uninstallLocalDataBadge: (size: string) => `Local data ${size}`,
       uninstallLoadingPreview: "Preparing uninstall plan…",

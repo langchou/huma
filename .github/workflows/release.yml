@@ -71,46 +71,6 @@ jobs:
           sh -n scripts/install-desktop.sh
           sh -n scripts/uninstall.sh
 
-  build-server-linux-arm64:
-    runs-on: ubuntu-latest
-    env:
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-      - name: Install ARM64 Linux cross-compilation toolchain
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: server-linux-arm64
-          cache-on-failure: true
-      - name: Build huma-server (linux-arm64)
-        run: |
-          set -euo pipefail
-          export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-          export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
-          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-          cargo build --release -p huma-server --bin huma-server --target aarch64-unknown-linux-gnu
-          mkdir -p dist-server
-          cp "target/aarch64-unknown-linux-gnu/release/huma-server" "dist-server/huma-server-linux-arm64"
-          chmod +x "dist-server/huma-server-linux-arm64"
-          test -s "dist-server/huma-server-linux-arm64"
-          ls -lh "dist-server/huma-server-linux-arm64"
-      - name: Upload huma-server artifact (linux-arm64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: server-linux-arm64-assets
-          path: dist-server/huma-server-linux-arm64
-          if-no-files-found: error
-          retention-days: 5
-
   build-desktop-macos:
     runs-on: macos-15
     env:
@@ -121,10 +81,8 @@ jobs:
         include:
           - arch: arm64
             rust_target: aarch64-apple-darwin
-            native_smoke: true
           - arch: x64
             rust_target: x86_64-apple-darwin
-            native_smoke: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -222,28 +180,6 @@ jobs:
         with:
           name: desktop-macos-${{ matrix.arch }}-assets
           path: dist-macos-assets/*
-          if-no-files-found: error
-          retention-days: 5
-      - name: Build huma-server (darwin-${{ matrix.arch }})
-        env:
-          ARCH: ${{ matrix.arch }}
-          RUST_TARGET: ${{ matrix.rust_target }}
-        run: |
-          set -euo pipefail
-          cargo build --release -p huma-server --bin huma-server --target "$RUST_TARGET"
-          mkdir -p dist-server
-          cp "target/${RUST_TARGET}/release/huma-server" "dist-server/huma-server-darwin-${ARCH}"
-          chmod +x "dist-server/huma-server-darwin-${ARCH}"
-          test -s "dist-server/huma-server-darwin-${ARCH}"
-          ls -lh "dist-server/huma-server-darwin-${ARCH}"
-      - name: Smoke test native huma-server binary
-        if: matrix.native_smoke
-        run: ./dist-server/huma-server-darwin-${{ matrix.arch }} --version
-      - name: Upload huma-server artifact (darwin-${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
-        with:
-          name: server-darwin-${{ matrix.arch }}-assets
-          path: dist-server/huma-server-darwin-${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 5
 
@@ -382,27 +318,9 @@ jobs:
             dist-linux-assets/Huma-linux-x64.deb
           if-no-files-found: error
           retention-days: 5
-      - name: Build huma-server (linux-x64)
-        run: |
-          set -euo pipefail
-          cargo build --release -p huma-server --bin huma-server --target x86_64-unknown-linux-gnu
-          mkdir -p dist-server
-          cp "target/x86_64-unknown-linux-gnu/release/huma-server" "dist-server/huma-server-linux-x64"
-          chmod +x "dist-server/huma-server-linux-x64"
-          test -s "dist-server/huma-server-linux-x64"
-          ls -lh "dist-server/huma-server-linux-x64"
-      - name: Smoke test native huma-server binary
-        run: ./dist-server/huma-server-linux-x64 --version
-      - name: Upload huma-server artifact (linux-x64)
-        uses: actions/upload-artifact@v4
-        with:
-          name: server-linux-x64-assets
-          path: dist-server/huma-server-linux-x64
-          if-no-files-found: error
-          retention-days: 5
 
   publish-release:
-    needs: [test, build-server-linux-arm64, build-desktop-macos, build-desktop-windows, build-desktop-linux]
+    needs: [test, build-desktop-macos, build-desktop-windows, build-desktop-linux]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -451,26 +369,6 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
-      - name: Download huma-server release artifacts (linux-x64)
-        uses: actions/download-artifact@v4
-        with:
-          name: server-linux-x64-assets
-          path: dist
-      - name: Download huma-server release artifacts (linux-arm64)
-        uses: actions/download-artifact@v4
-        with:
-          name: server-linux-arm64-assets
-          path: dist
-      - name: Download huma-server release artifacts (darwin-arm64)
-        uses: actions/download-artifact@v4
-        with:
-          name: server-darwin-arm64-assets
-          path: dist
-      - name: Download huma-server release artifacts (darwin-x64)
-        uses: actions/download-artifact@v4
-        with:
-          name: server-darwin-x64-assets
-          path: dist
       - name: Download macOS Desktop release artifacts (arm64)
         uses: actions/download-artifact@v4
         with:
@@ -502,10 +400,6 @@ jobs:
           LC_ALL=C sort -k2 dist/checksums-macos-app-arm64.txt dist/checksums-macos-app-x64.txt > dist/checksums-macos-app.txt
           rm -f dist/checksums-macos-app-arm64.txt dist/checksums-macos-app-x64.txt
           chmod +x \
-            dist/huma-server-linux-x64 \
-            dist/huma-server-linux-arm64 \
-            dist/huma-server-darwin-arm64 \
-            dist/huma-server-darwin-x64 \
             dist/Huma-linux-x64.AppImage \
             dist/install-desktop.sh \
             dist/uninstall.sh
@@ -525,7 +419,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          EXPECTED_FILES="Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,huma-server-linux-x64,huma-server-linux-arm64,huma-server-darwin-arm64,huma-server-darwin-x64,install-desktop.sh,uninstall.sh,checksums-macos-app.txt,SHA256SUMS,latest.json"
+          EXPECTED_FILES="Huma-darwin-arm64.dmg,Huma-darwin-arm64.zip,Huma-darwin-x64.dmg,Huma-darwin-x64.zip,Huma-windows-x64-setup.exe,Huma-linux-x64.AppImage,Huma-linux-x64.deb,install-desktop.sh,uninstall.sh,checksums-macos-app.txt,SHA256SUMS,latest.json"
           bun run scripts/generate-release-manifest.ts \
             --dist-dir dist \
             --tag "$RELEASE_TAG" \

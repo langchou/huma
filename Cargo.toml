@@ -4,7 +4,6 @@ members = [
     "crates/huma-core",
     "crates/huma-storage",
     "crates/huma-adapters",
-    "crates/huma-server",
     "apps/desktop/src-tauri",
 ]
 
@@ -55,7 +54,6 @@ aho-corasick = "1"
 
 # Async Runtime & Utilities
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "process"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream", "json", "socks", "http2", "gzip"] }
 async-trait = "0.1"
@@ -65,12 +63,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 dirs = "6"
 url = "2"
-
-# Enterprise Server (Phase 4 — crates/huma-server)
-axum = { version = "0.7", features = ["macros", "http2"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
-tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
-deadpool-postgres = "0.14"
 
 # Testing
 tempfile = "3"

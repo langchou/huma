@@ -778,12 +778,26 @@ pub enum StoredRemoteCredential {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encryption_passphrase: Option<String>,
     },
-    #[serde(rename = "huma-server", rename_all = "camelCase")]
-    HumaServer {
-        bearer_token: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        encryption_passphrase: Option<String>,
-    },
+}
+
+fn deserialize_supported_remote_credentials<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, StoredRemoteCredential>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_map: HashMap<String, Value> = HashMap::deserialize(deserializer)?;
+    let mut out = HashMap::with_capacity(raw_map.len());
+    for (name, val) in raw_map {
+        if val.get("kind").and_then(Value::as_str) == Some("huma-server") {
+            continue;
+        }
+        let cred = serde_json::from_value::<StoredRemoteCredential>(val).map_err(|err| {
+            serde::de::Error::custom(format!("invalid credential entry for remote '{name}': {err}"))
+        })?;
+        out.insert(name, cred);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -791,7 +805,7 @@ pub enum StoredRemoteCredential {
 pub struct CredentialsFile {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_supported_remote_credentials")]
     pub remotes: HashMap<String, StoredRemoteCredential>,
     #[serde(default)]
     pub encryption: HashMap<String, String>,
@@ -852,9 +866,6 @@ pub fn has_remote_credentials(creds: &CredentialsFile, remote_name: &str) -> boo
                 || has_non_empty_str(access_token)
                 || has_non_empty_str(client_id)
         }
-        Some(StoredRemoteCredential::HumaServer { bearer_token, .. }) => {
-            !bearer_token.trim().is_empty()
-        }
         Some(_) => true,
         None => false,
     };
@@ -881,10 +892,6 @@ pub fn has_remote_encryption(creds: &CredentialsFile, remote_name: &str) -> bool
         | Some(StoredRemoteCredential::Gdrive {
             encryption_passphrase: Some(p),
             ..
-        })
-        | Some(StoredRemoteCredential::HumaServer {
-            encryption_passphrase: Some(p),
-            ..
         }) => !p.trim().is_empty(),
         _ => false,
     }
@@ -894,6 +901,15 @@ pub fn clear_remote_credentials(paths: &HumaPaths, remote_name: &str) -> IpcResu
     if !paths.credentials_path.is_file() {
         return Ok((false, false));
     }
+    let raw_had_legacy_entry = fs::read_to_string(&paths.credentials_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| {
+            v.get("remotes")
+                .and_then(Value::as_object)
+                .map(|m| m.contains_key(remote_name))
+        })
+        .unwrap_or(false);
     let mut creds = load_credentials(paths)?;
     let had_cred_passphrase = match creds.remotes.get(remote_name) {
         Some(StoredRemoteCredential::Webdav {
@@ -907,14 +923,10 @@ pub fn clear_remote_credentials(paths: &HumaPaths, remote_name: &str) -> IpcResu
         | Some(StoredRemoteCredential::Gdrive {
             encryption_passphrase: Some(p),
             ..
-        })
-        | Some(StoredRemoteCredential::HumaServer {
-            encryption_passphrase: Some(p),
-            ..
         }) => !p.trim().is_empty(),
         _ => false,
     };
-    let removed_creds = creds.remotes.remove(remote_name).is_some();
+    let removed_creds = creds.remotes.remove(remote_name).is_some() || raw_had_legacy_entry;
     let removed_enc_map = creds.encryption.remove(remote_name).is_some();
     let removed_passphrase = removed_enc_map || had_cred_passphrase;
 

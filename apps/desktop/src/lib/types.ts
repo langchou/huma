@@ -51,8 +51,7 @@ export type RemoteKind =
   | "webdav"
   | "git"
   | "local"
-  | "rclone"
-  | "huma-server";
+  | "rclone";
 export type RemoteProvider =
   | "r2"
   | "cf-r2"
@@ -60,13 +59,12 @@ export type RemoteProvider =
   | "s3"
   | "oss"
   | "webdav"
-  | "huma-server"
   | "git-remote"
   | "local-folder"
   | "rclone";
 export type RemoteProviderPreset = RemoteProvider;
 export type HydrationMode = "on-demand" | "eager";
-export type EncTier = "none" | "e2ee-passphrase" | "e2ee-x25519" | "enterprise-kms";
+export type EncTier = "none" | "e2ee-passphrase" | "e2ee-x25519";
 
 export interface IpcError {
   code: string;
@@ -479,7 +477,6 @@ export interface DaemonState {
   lastUploadAt: string | null;
   trackedSessionsCount: number;
   lastSyncNowNonce: string | null;
-  sseActive?: boolean;
   uploadProgress?: UploadProgressReport | null;
   pullProgress?: PullProgressReport | null;
   lastPullAt?: string | null;

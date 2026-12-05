@@ -4239,7 +4239,8 @@ async fn v2_mode_a_remote_push_hydrate_quota_compact_gc_and_new_providers() {
         .await
         .expect("init_huma");
 
-    // 1. Verify v2 providers: "oss" & "huma-server" persist credentials strictly in 0600 credentials.json
+    // 1. Verify v2 personal provider ("oss") persists credentials strictly in 0600 credentials.json
+    //    and legacy "huma-server" provider is cleanly rejected.
     let oss = upsert_remote_sync(
         &paths,
         UpsertRemoteInput {
@@ -4265,7 +4266,7 @@ async fn v2_mode_a_remote_push_hydrate_quota_compact_gc_and_new_providers() {
     assert!(oss.has_stored_credentials);
     assert!(oss.has_encryption_passphrase);
 
-    let enterprise = upsert_remote_sync(
+    let enterprise_err = upsert_remote_sync(
         &paths,
         UpsertRemoteInput {
             name: "corp-server".to_string(),
@@ -4273,15 +4274,12 @@ async fn v2_mode_a_remote_push_hydrate_quota_compact_gc_and_new_providers() {
             provider: "huma-server".to_string(),
             url: "https://sync.corp.example.com".to_string(),
             bearer_token: Some("huma_ent_tok_secret_999".to_string()),
-            enc_tier: Some("enterprise-kms".to_string()),
             ..Default::default()
         },
     )
-    .expect("upsert huma-server remote");
-    assert_eq!(enterprise.kind, "huma-server");
-    assert_eq!(enterprise.provider_hint, "huma-server");
-    assert_eq!(enterprise.enc_tier.as_deref(), Some("enterprise-kms"));
-    assert!(enterprise.has_stored_credentials);
+    .expect_err("huma-server provider must be rejected");
+    assert_eq!(enterprise_err.code, "INVALID_INPUT");
+
     let raw_cfg = fs::read_to_string(&paths.config_path).unwrap();
     assert!(!raw_cfg.contains("OssSuperSecretKey123"));
     assert!(!raw_cfg.contains("huma_ent_tok_secret_999"));
@@ -4541,1497 +4539,108 @@ async fn v2_sync_service_lifecycle_idle_parser_and_tool_availability() {
 }
 
 // ---------------------------------------------------------------------------
-// 14. Huma v2 Mode B Enterprise Integration — Desktop `upsert_remote` ->
-//     `verify_remote` -> `sync_remote_bidirectional` -> `hydrate_head`,
-//     Enterprise KMS + Server Search, Server-Managed Compact/GC, and
-//     `SyncService` Real-Time SSE Debounced Pull + Clean Cancellation
+// 14. Backwards Compatibility — Legacy `huma-server` entries in config/credentials
 // ---------------------------------------------------------------------------
 
-mod mode_b_desktop_e2e {
-    use super::*;
-    use crate::remotes::{pull_remote, sync_remote_bidirectional};
-    use axum::body::Bytes;
-    use axum::extract::{Path, Query, State};
-    use axum::http::{header, HeaderMap, StatusCode};
-    use axum::response::IntoResponse;
-    use axum::routing::get;
-    use axum::Router;
-    use huma_adapters::generic::jsonl_driver::write_jsonl_records;
-    use huma_adapters::tier1::claude_code::encode_claude_project_path;
-    use huma_core::cas::CasStore;
-    use huma_core::crypto::envelope::has_humaenc2_magic;
-    use huma_core::dlp::DefaultDlpScanner;
-    use huma_core::fingerprint::ProjectIdentity;
-    use huma_core::ids::{HarnessId, OrgId, ProjectId};
-    use huma_core::ingest::{
-        hydrate_head_snapshot, ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn,
-    };
-    use huma_core::model::{
-        ArtifactKind, EncTier, ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType,
-    };
-    use huma_core::traits::DlpPolicy;
-    use huma_server::{
-        build_router, AdminProjectRequest, KmsRotateRequest, PresignSigner, Role, S3PresignConfig,
-        ServerState, SqliteCatalogStore, ALL_PROJECTS_WILDCARD,
-    };
-    use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::RwLock;
-    use tokio::net::TcpListener;
+#[tokio::test]
+async fn legacy_huma_server_config_and_credentials_handled_gracefully() {
+    use crate::config::{clear_remote_credentials, has_remote_credentials, load_credentials};
+    use crate::remotes::{list_remotes_sync, resolve_target_remote_name, verify_remote};
 
-    #[derive(Clone, Default)]
-    struct MockS3State {
-        objects: Arc<RwLock<HashMap<String, Vec<u8>>>>,
-        put_count: Arc<AtomicUsize>,
-        get_count: Arc<AtomicUsize>,
-    }
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("user-home");
+    let huma_home = fake_home.join(".huma");
+    let local_dir = tmp.path().join("local-backup");
+    fs::create_dir_all(&huma_home).unwrap();
+    fs::create_dir_all(&local_dir).unwrap();
 
-    impl MockS3State {
-        fn put_count(&self) -> usize {
-            self.put_count.load(AtomicOrdering::SeqCst)
-        }
+    let paths = HumaPaths::from_home(huma_home);
 
-        fn snapshot_objects(&self) -> HashMap<String, Vec<u8>> {
-            self.objects.read().expect("mock S3 read lock").clone()
-        }
-    }
+    // Seed legacy credentials.json containing both removed "huma-server" and active "s3"
+    let legacy_creds = serde_json::json!({
+        "schemaVersion": 2,
+        "remotes": {
+            "corp-legacy": {
+                "kind": "huma-server",
+                "bearerToken": "legacy_token_xyz",
+                "encryptionPassphrase": "legacy_passphrase"
+            },
+            "my-r2": {
+                "kind": "s3",
+                "accessKeyId": "AKIA_PERSONAL",
+                "secretAccessKey": "SECRET_PERSONAL",
+                "accountId": "acct123"
+            }
+        },
+        "encryption": {
+            "my-r2": "personal-e2ee-pass"
+        },
+        "updatedAt": "2026-12-01T00:00:00Z"
+    });
+    fs::write(
+        &paths.credentials_path,
+        serde_json::to_string_pretty(&legacy_creds).unwrap(),
+    )
+    .unwrap();
 
-    fn verify_sigv4_presigned_request(
-        headers: &HeaderMap,
-        query: &HashMap<String, String>,
-    ) -> Result<(), (StatusCode, &'static str)> {
-        if headers.contains_key(header::AUTHORIZATION) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "unexpected Authorization header on SigV4 presigned URL",
-            ));
-        }
-        if query.get("X-Amz-Algorithm").map(String::as_str) != Some("AWS4-HMAC-SHA256") {
-            return Err((StatusCode::FORBIDDEN, "missing X-Amz-Algorithm"));
-        }
-        if query
-            .get("X-Amz-Credential")
-            .is_none_or(|v| v.trim().is_empty())
-        {
-            return Err((StatusCode::FORBIDDEN, "missing X-Amz-Credential"));
-        }
-        let sig = query
-            .get("X-Amz-Signature")
-            .map(String::as_str)
-            .unwrap_or("");
-        if sig.len() != 64 || !sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err((StatusCode::FORBIDDEN, "invalid X-Amz-Signature"));
-        }
-        Ok(())
-    }
-
-    async fn mock_s3_put(
-        State(state): State<MockS3State>,
-        Path(key): Path<String>,
-        Query(query): Query<HashMap<String, String>>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> impl IntoResponse {
-        if let Err(err) = verify_sigv4_presigned_request(&headers, &query) {
-            return err.into_response();
-        }
-        state.put_count.fetch_add(1, AtomicOrdering::SeqCst);
-        state
-            .objects
-            .write()
-            .expect("mock S3 write lock")
-            .insert(key, body.to_vec());
-        (StatusCode::OK, [(header::ETAG, "\"mock-etag\"")]).into_response()
-    }
-
-    async fn mock_s3_get(
-        State(state): State<MockS3State>,
-        Path(key): Path<String>,
-        Query(query): Query<HashMap<String, String>>,
-        headers: HeaderMap,
-    ) -> impl IntoResponse {
-        if let Err(err) = verify_sigv4_presigned_request(&headers, &query) {
-            return err.into_response();
-        }
-        state.get_count.fetch_add(1, AtomicOrdering::SeqCst);
-        let found = state
-            .objects
-            .read()
-            .expect("mock S3 read lock")
-            .get(&key)
-            .cloned();
-        match found {
-            Some(bytes) => (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "application/octet-stream")],
-                bytes,
-            )
-                .into_response(),
-            None => (StatusCode::NOT_FOUND, "NoSuchKey").into_response(),
-        }
-    }
-
-    struct DesktopModeBHarness {
-        server_url: String,
-        state: ServerState,
-        s3: MockS3State,
-        admin_http: reqwest::Client,
-        _tempdir: TempDir,
-        _server_handle: tokio::task::JoinHandle<()>,
-        _s3_handle: tokio::task::JoinHandle<()>,
-    }
-
-    impl DesktopModeBHarness {
-        async fn start() -> Self {
-            let tempdir = TempDir::new().expect("create harness tempdir");
-
-            let s3_state = MockS3State::default();
-            let s3_router = Router::new()
-                .route("/*key", get(mock_s3_get).put(mock_s3_put))
-                .with_state(s3_state.clone());
-            let s3_listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .await
-                .expect("bind mock S3");
-            let s3_addr = s3_listener.local_addr().expect("mock S3 local_addr");
-            let s3_handle = tokio::spawn(async move {
-                let _ = axum::serve(s3_listener, s3_router).await;
-            });
-
-            let db_path = tempdir.path().join("catalog.db");
-            let store = Arc::new(
-                SqliteCatalogStore::open(&db_path, 4, 64).expect("open SqliteCatalogStore"),
-            );
-            let presigner = PresignSigner::new(S3PresignConfig {
-                bucket: "huma-desktop-e2e".to_string(),
-                region: "us-east-1".to_string(),
-                endpoint: Some(format!("http://{s3_addr}")),
-                prefix: "corp".to_string(),
-                path_style: true,
-                access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-                session_token: None,
-                default_ttl_secs: 900,
-            })
-            .expect("build PresignSigner");
-
-            let state = ServerState::new(store, presigner, "corp".to_string(), 1024);
-            let router = build_router(state.clone());
-            let listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .await
-                .expect("bind huma-server");
-            let addr = listener.local_addr().expect("huma-server local_addr");
-            let server_handle = tokio::spawn(async move {
-                let _ = axum::serve(listener, router).await;
-            });
-
-            let admin_http = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(15))
-                .build()
-                .expect("build admin reqwest client");
-
-            Self {
-                server_url: format!("http://{addr}"),
-                state,
-                s3: s3_state,
-                admin_http,
-                _tempdir: tempdir,
-                _server_handle: server_handle,
-                _s3_handle: s3_handle,
+    // Seed legacy config.json containing both removed "huma-server" (as defaultRemote) and active personal remotes
+    let legacy_cfg = serde_json::json!({
+        "version": 2,
+        "defaultRemote": "corp-legacy",
+        "remotes": {
+            "corp-legacy": {
+                "kind": "huma-server",
+                "url": "https://sync.corp.example.com",
+                "encTier": "enterprise-kms",
+                "updatedAt": "2026-12-01T00:00:00Z"
+            },
+            "my-r2": {
+                "kind": "cf-r2",
+                "url": "r2://my-bucket/huma",
+                "accountId": "acct123",
+                "updatedAt": "2026-12-01T00:00:00Z"
+            },
+            "local-vault": {
+                "kind": "local",
+                "url": local_dir.to_string_lossy().to_string(),
+                "updatedAt": "2026-12-01T00:00:00Z"
             }
         }
-    }
+    });
+    fs::write(
+        &paths.config_path,
+        serde_json::to_string_pretty(&legacy_cfg).unwrap(),
+    )
+    .unwrap();
 
-    fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
-        let mut buf = vec![0u8; len];
-        let mut s = seed ^ 0x9e37_79b9_7f4a_7c15u64;
-        for chunk in buf.chunks_mut(8) {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            let b = s.to_le_bytes();
-            let n = chunk.len();
-            chunk.copy_from_slice(&b[..n]);
-        }
-        buf
-    }
+    // 1. load_credentials MUST NOT fail on legacy "huma-server" entries and preserves personal creds
+    let creds = load_credentials(&paths).expect("load_credentials must tolerate legacy huma-server");
+    assert!(has_remote_credentials(&creds, "my-r2"));
+    assert!(!has_remote_credentials(&creds, "corp-legacy"));
 
-    fn make_desktop_node(
-        tmp_root: &std::path::Path,
-        label: &str,
-    ) -> (std::path::PathBuf, HumaPaths, AdapterEnv, Arc<V2Engine>) {
-        let fake_home = tmp_root.join(label);
-        let huma_home = fake_home.join(".huma");
-        fs::create_dir_all(&fake_home).unwrap();
-        let env = AdapterEnv::with_home(&fake_home).with_macos(true);
-        let paths = HumaPaths::from_home(huma_home);
-        let engine = Arc::new(V2Engine::with_adapter_env(paths.clone(), env.clone()));
-        (fake_home, paths, env, engine)
-    }
+    // 2. list_remotes_sync skips legacy "huma-server", preserves personal remotes, and clears legacy default
+    let listed = list_remotes_sync(&paths).expect("list_remotes_sync must tolerate legacy huma-server");
+    assert_eq!(listed.default_remote, None);
+    let names: Vec<&str> = listed.remotes.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(names, vec!["local-vault", "my-r2"]);
+    assert!(listed.remotes.iter().find(|r| r.name == "my-r2").unwrap().has_stored_credentials);
 
-    #[tokio::test]
-    async fn v2_desktop_mode_b_e2e_upsert_verify_sync_hydrate_compact_gc_and_kms_search() {
-        let h = DesktopModeBHarness::start().await;
-        let org = OrgId::new("acme-desktop-e2e").unwrap();
-
-        h.state
-            .seed_principal(
-                "tok-admin",
-                "org-admin",
-                org.clone(),
-                vec![Role::OrgAdmin],
-                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::OrgAdmin)],
-            )
-            .await
-            .unwrap();
-        h.state
-            .seed_principal(
-                "tok-dev-a",
-                "alice-desktop",
-                org.clone(),
-                vec![Role::ProjectWriter],
-                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::ProjectWriter)],
-            )
-            .await
-            .unwrap();
-        h.state
-            .seed_principal(
-                "tok-dev-b",
-                "bob-desktop",
-                org.clone(),
-                vec![Role::ProjectWriter],
-                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::ProjectWriter)],
-            )
-            .await
-            .unwrap();
-
-        let tmp = TempDir::new().expect("desktop e2e tempdir");
-        let (home_a, paths_a, env_a, engine_a) = make_desktop_node(tmp.path(), "device-a");
-        let (_home_b, paths_b, _env_b, engine_b) = make_desktop_node(tmp.path(), "device-b");
-
-        engine_a
-            .init_huma(None, Some("macbook-a"), Some("Alice MacBook"))
-            .await
-            .expect("init device A");
-        engine_b
-            .init_huma(None, Some("linux-b"), Some("Bob Workstation"))
-            .await
-            .expect("init device B");
-
-        // 1. Configure "huma-server" remotes via Desktop's `upsert_remote`
-        let remote_a = upsert_remote(
-            &paths_a,
-            UpsertRemoteInput {
-                name: "corp".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-dev-a".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("none".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
+    // 3. Direct lookup/verify of legacy "huma-server" returns clean UNSUPPORTED_REMOTE error (no panic)
+    let resolve_err = resolve_target_remote_name(&paths, Some("corp-legacy"))
+        .expect_err("legacy huma-server must return UNSUPPORTED_REMOTE");
+    assert_eq!(resolve_err.code, "UNSUPPORTED_REMOTE");
+    let verify_err = verify_remote(&paths, Some("corp-legacy".to_string()))
         .await
-        .expect("upsert remote A");
-        assert_eq!(remote_a.kind, "huma-server");
-        assert!(remote_a.has_stored_credentials);
-        assert!(remote_a.is_default);
-
-        // Configure an invalid-token remote to confirm `verify_remote` catches 401!
-        upsert_remote(
-            &paths_a,
-            UpsertRemoteInput {
-                name: "corp-bad-auth".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-invalid-revoked".to_string()),
-                set_as_default: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("upsert bad-auth remote");
-
-        let verify_ok = verify_remote(&paths_a, Some("corp".to_string()))
-            .await
-            .expect("verify valid Mode B remote");
-        assert!(
-            verify_ok.ok,
-            "valid huma-server remote must verify ok: {:?}",
-            verify_ok.message
-        );
-        assert_eq!(verify_ok.kind, "huma-server");
-
-        let verify_bad = verify_remote(&paths_a, Some("corp-bad-auth".to_string()))
-            .await
-            .expect("verify bad-auth Mode B remote");
-        assert!(
-            !verify_bad.ok,
-            "invalid Bearer token MUST fail verify_remote"
-        );
-
-        // 2. Device A ingests a real Claude Code transcript via `engine_a.ingest_sessions`
-        //    (initially created with local org_id="local" -> tests automatic org normalization!)
-        let proj_dir_a = home_a.join("src").join("billing-service");
-        fs::create_dir_all(&proj_dir_a).unwrap();
-        let conv_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
-        let encoded_proj = encode_claude_project_path(&env_a, &proj_dir_a);
-        let claude_jsonl = home_a
-            .join(".claude")
-            .join("projects")
-            .join(&encoded_proj)
-            .join(format!("{conv_id}.jsonl"));
-        write_jsonl_records(
-            &claude_jsonl,
-            &[
-                json!({
-                    "type": "summary",
-                    "summary": "Desktop Mode B Billing Migration",
-                    "sessionId": conv_id,
-                    "cwd": proj_dir_a.to_string_lossy()
-                }),
-                json!({
-                    "type": "user",
-                    "uuid": "t-1",
-                    "parentUuid": null,
-                    "sessionId": conv_id,
-                    "cwd": proj_dir_a.to_string_lossy(),
-                    "timestamp": "2026-12-03T10:00:00.000Z",
-                    "message": {
-                        "role": "user",
-                        "content": "Sync this Desktop session through Mode B presigned S3 storage."
-                    }
-                }),
-            ],
-        )
-        .unwrap();
-
-        let ingest_summary = engine_a
-            .ingest_sessions(IngestSessionsParams {
-                all: true,
-                ..Default::default()
-            })
-            .await
-            .expect("ingest Claude Code session on Device A");
-        assert_eq!(ingest_summary.created, 1);
-
-        // Also ingest a session carrying a 1.25 MiB multi-chunk NativeMirror to exercise
-        // lazy `OnDemand` hydration over presigned GET!
-        let mirror_bytes = deterministic_bytes(1280 * 1024, 0xCAFE_1234_5678_ABCD);
-        let mirror_proj_id = "git-desktopmodeb0001";
-        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
-        let mirror_ingest = ingest_exported_session(
-            &IngestRequest {
-                org_id: OrgId::local(),
-                device_id: engine_a.resolve_device_id(),
-                harness: HarnessId::Codex,
-                conversation_id: Some("conv-desktop-mirror-01".to_string()),
-                title: "Multi-Chunk Mirror Hydration Session".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: ProjectId::new(mirror_proj_id).unwrap(),
-                    name: "desktop-mirror-repo".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("1111111111111111111111111111111111111111".to_string()),
-                    git_remote_url: Some("github.com/acme/desktop-mirror-repo".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T10:05:00Z".to_string(),
-                updated_at: "2026-12-03T10:05:30Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: "Verify Mode B OnDemand lazy hydration via Desktop hydrate_head."
-                        .to_string(),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("gpt-5".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T10:05:05Z".to_string(),
-                    metadata: None,
-                }],
-                artifacts: vec![IngestArtifact {
-                    relative_path: "native/mirror.db".to_string(),
-                    artifact_kind: ArtifactKind::NativeMirror,
-                    bytes: mirror_bytes.clone(),
-                    mime_type: Some("application/x-sqlite3".to_string()),
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db_a,
-            cas_a.as_ref(),
-            &clock_a,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .expect("ingest multi-chunk mirror on Device A");
-
-        let snap_a = db_a
-            .get_snapshot(&mirror_ingest.snapshot_hash)
-            .unwrap()
-            .expect("mirror snapshot on Device A");
-        let mirror_chunk_hashes = snap_a.artifacts[0].chunk_hashes.clone();
-        assert!(
-            mirror_chunk_hashes.len() >= 2,
-            "1.25 MiB mirror must split into multiple FastCDC chunks"
-        );
-
-        // 3. Device A syncs bidirectionally to Mode B huma-server (uploads packs + chunks directly to Mock S3)
-        let sync_a = sync_remote_bidirectional(&paths_a, &engine_a, Some("corp"))
-            .await
-            .expect("Device A Mode B sync_remote_bidirectional");
-        assert!(sync_a.push.events_pushed >= 6);
-        assert!(sync_a.push.packs_uploaded + sync_a.push.chunks_uploaded >= 3);
-        assert!(h.s3.put_count() >= 3);
-
-        // Verify compact_remote / gc_remote / rotate_remote return clear SERVER_MANAGED messages
-        let compact_err = compact_remote(&paths_a, Some("corp"), true, 1)
-            .await
-            .unwrap_err();
-        assert_eq!(compact_err.code, "SERVER_MANAGED");
-        assert!(compact_err.message.contains("server-side"));
-
-        let gc_err = gc_remote(&paths_a, Some("corp"), true, 7, true, true)
-            .await
-            .unwrap_err();
-        assert_eq!(gc_err.code, "SERVER_MANAGED");
-        assert!(gc_err.message.contains("server-side"));
-
-        let rotate_err = rotate_remote(
-            &paths_a,
-            Some("corp".to_string()),
-            Some(true),
-            Some(true),
-            Some(true),
-            None,
-            Some(7),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(rotate_err.code, "SERVER_MANAGED");
-
-        // 4. Device B configures the same "huma-server" remote (`on-demand`), verifies, and syncs
-        upsert_remote(
-            &paths_b,
-            UpsertRemoteInput {
-                name: "corp".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-dev-b".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("none".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("upsert remote B");
-
-        let verify_b = verify_remote(&paths_b, None)
-            .await
-            .expect("verify default remote B");
-        assert!(verify_b.ok);
-
-        let sync_b = sync_remote_bidirectional(&paths_b, &engine_b, None)
-            .await
-            .expect("Device B Mode B sync_remote_bidirectional");
-        assert_eq!(sync_b.pull.events_pulled, sync_a.push.events_pushed);
-        assert!(sync_b.pull.turns_indexed >= 2);
-        assert_eq!(sync_b.push.events_pushed, 0);
-
-        // Both sessions are immediately listed and searchable via local FTS5 on Device B!
-        let sessions_b = engine_b
-            .list_sessions(None, None, false, true)
-            .await
-            .expect("list_sessions on Device B");
-        assert_eq!(sessions_b.sessions.len(), 2);
-
-        let search_b = engine_b
-            .search_sessions("presigned S3 storage", None, None, 20)
-            .expect("search_sessions on Device B");
-        assert!(!search_b.turn_hits.is_empty());
-
-        // OnDemand pull MUST leave the large native mirror unhydrated until `hydrate_head`!
-        let (db_b, cas_b, _) = engine_b.open_store().unwrap();
-        let head_b_before = db_b
-            .get_head(mirror_ingest.session_id, &mirror_ingest.head_id)
-            .unwrap()
-            .expect("mirror head on Device B");
-        assert!(head_b_before.has_native_mirror);
-        assert!(!head_b_before.native_mirror_hydrated);
-        for ch in &mirror_chunk_hashes {
-            assert!(!cas_b.has_chunk(ch.as_str()));
-        }
-
-        // 5. Device B calls Desktop's `engine_b.hydrate_head` -> presigned GET fetches exact mirror chunks!
-        let hydrated = engine_b
-            .hydrate_head(
-                &mirror_ingest.session_id.to_string(),
-                mirror_ingest.head_id.as_str(),
-                Some("corp"),
-            )
-            .await
-            .expect("Desktop hydrate_head via Mode B presigned GET");
-        assert_eq!(hydrated.chunks_downloaded, mirror_chunk_hashes.len());
-        assert!(hydrated.bytes_downloaded > 0);
-        assert!(hydrated.hydrated);
-
-        let materialized = hydrate_head_snapshot(
-            &db_b,
-            cas_b.as_ref(),
-            mirror_ingest.session_id,
-            &mirror_ingest.head_id,
-        )
-        .expect("materialize hydrated mirror");
-        assert_eq!(materialized.artifacts[0].bytes, mirror_bytes);
-
-        // 6. Enterprise KMS (`encTier: "enterprise-kms"`) + `Eager` hydration + server-side search!
-        let kms_proj_id = ProjectId::new("git-desktopkms000001").unwrap();
-        let cfg_resp = h
-            .admin_http
-            .post(format!("{}/v2/admin/projects", h.server_url))
-            .header("Authorization", "Bearer tok-admin")
-            .json(&AdminProjectRequest {
-                project_id: kms_proj_id.clone(),
-                name: Some("Desktop KMS Core".to_string()),
-                enc_tier: EncTier::EnterpriseKms,
-            })
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(cfg_resp.status(), reqwest::StatusCode::OK);
-
-        let rot_resp = h
-            .admin_http
-            .post(format!("{}/v2/admin/kms/rotate", h.server_url))
-            .header("Authorization", "Bearer tok-admin")
-            .json(&KmsRotateRequest {
-                project_id: Some(kms_proj_id.clone()),
-                scope: None,
-                kek_ref: Some("kms://acme/desktop-master".to_string()),
-            })
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rot_resp.status(), reqwest::StatusCode::OK);
-
-        upsert_remote(
-            &paths_a,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-dev-a".to_string()),
-                hydration_mode: Some("eager".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(false),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("upsert corp-kms on Device A");
-
-        let (_home_c, paths_c, _env_c, engine_c) = make_desktop_node(tmp.path(), "device-c");
-        engine_c
-            .init_huma(None, Some("laptop-c"), Some("Carol Laptop"))
-            .await
-            .expect("init device C");
-        upsert_remote(
-            &paths_c,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-dev-b".to_string()),
-                hydration_mode: Some("eager".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("upsert corp-kms on Device C");
-
-        let kms_phrase = "DESKTOP_KMS_TOP_SECRET_SEARCH_MARKER";
-        let kms_mirror = deterministic_bytes(160 * 1024, 0xFACE_B00C_9999);
-        let (_home_kms, paths_kms_src, _env_kms, engine_kms_src) =
-            make_desktop_node(tmp.path(), "device-kms-src");
-        engine_kms_src
-            .init_huma(None, Some("mac-kms"), Some("KMS Mac"))
-            .await
-            .expect("init kms src");
-        upsert_remote(
-            &paths_kms_src,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-dev-a".to_string()),
-                hydration_mode: Some("eager".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("upsert corp-kms on kms src");
-
-        let (db_ks, cas_ks, clock_ks) = engine_kms_src.open_store().unwrap();
-        let kms_ingest = ingest_exported_session(
-            &IngestRequest {
-                org_id: org.clone(),
-                device_id: engine_kms_src.resolve_device_id(),
-                harness: HarnessId::ClaudeCode,
-                conversation_id: Some("conv-desktop-kms-01".to_string()),
-                title: "Enterprise KMS Desktop Session".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: kms_proj_id.clone(),
-                    name: "desktop-kms-core".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("2222222222222222222222222222222222222222".to_string()),
-                    git_remote_url: Some("github.com/acme/desktop-kms-core".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T11:00:00Z".to_string(),
-                updated_at: "2026-12-03T11:00:10Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: format!("Rotate keys cleanly for {kms_phrase}."),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("claude-sonnet-4".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T11:00:05Z".to_string(),
-                    metadata: None,
-                }],
-                artifacts: vec![IngestArtifact {
-                    relative_path: "native/kms.db".to_string(),
-                    artifact_kind: ArtifactKind::NativeMirror,
-                    bytes: kms_mirror.clone(),
-                    mime_type: Some("application/x-sqlite3".to_string()),
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db_ks,
-            cas_ks.as_ref(),
-            &clock_ks,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .unwrap();
-
-        let keys_before_kms: std::collections::HashSet<String> =
-            h.s3.snapshot_objects().into_keys().collect();
-        let (_pushed_kms_name, kms_push_rep) =
-            push_remote(&paths_kms_src, &engine_kms_src, Some("corp-kms"))
-                .await
-                .expect("push Enterprise KMS session");
-        assert!(kms_push_rep.events_pushed >= 3);
-
-        // Every newly uploaded KMS object in S3 MUST be HUMAENC2 ciphertext
-        let objects_after_kms = h.s3.snapshot_objects();
-        let mut kms_obj_count = 0usize;
-        for (k, v) in &objects_after_kms {
-            if !keys_before_kms.contains(k) {
-                kms_obj_count += 1;
-                assert!(
-                    has_humaenc2_magic(v),
-                    "KMS object '{k}' MUST have HUMAENC2 envelope magic"
-                );
-                assert!(
-                    !String::from_utf8_lossy(v).contains(kms_phrase),
-                    "KMS ciphertext '{k}' MUST NOT leak plaintext"
-                );
-            }
-        }
-        assert!(kms_obj_count >= 2);
-
-        // Device C can find the KMS turn via `search_sessions_with_enterprise` BEFORE pulling!
-        let ent_search = engine_c
-            .search_sessions_with_enterprise(
-                kms_phrase,
-                Some(kms_proj_id.as_str()),
-                None,
-                20,
-                Some("corp-kms"),
-            )
-            .await
-            .expect("enterprise KMS search");
-        assert!(
-            !ent_search.turn_hits.is_empty(),
-            "Enterprise KMS search must surface server-indexed turns"
-        );
-
-        // Verify Device C (with `hydration_mode: "eager"` and `enc_tier: "enterprise-kms"`)
-        // decrypts via `/v2/kms/unwrap` and eagerly hydrates the KMS mirror chunks!
-        // Note: restrict Device C token to `kms_proj_id` so it pulls ONLY the KMS-encrypted project.
-        h.state
-            .seed_principal(
-                "tok-dev-c-kms",
-                "carol-kms",
-                org.clone(),
-                vec![Role::ProjectReader],
-                vec![(kms_proj_id.to_string(), Role::ProjectReader)],
-            )
-            .await
-            .unwrap();
-        upsert_remote(
-            &paths_c,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "edit".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-dev-c-kms".to_string()),
-                hydration_mode: Some("eager".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("update corp-kms token on Device C");
-
-        let (_pulled_name, pull_c) = pull_remote(&paths_c, &engine_c, Some("corp-kms"))
-            .await
-            .expect("pull Enterprise KMS with Eager hydration");
-        assert!(pull_c.events_pulled >= 3);
-        assert!(pull_c.packs_downloaded >= 1);
-        assert!(
-            pull_c.chunks_downloaded >= 1,
-            "Eager hydration MUST download mirror chunks during pull"
-        );
-
-        let (db_c, cas_c, _) = engine_c.open_store().unwrap();
-        let mat_c = hydrate_head_snapshot(
-            &db_c,
-            cas_c.as_ref(),
-            kms_ingest.session_id,
-            &kms_ingest.head_id,
-        )
-        .expect("materialize eagerly hydrated KMS mirror on Device C");
-        assert_eq!(mat_c.artifacts[0].bytes, kms_mirror);
-    }
-
-    #[tokio::test]
-    async fn v2_desktop_mode_b_sync_service_sse_realtime_pull_and_clean_cancel() {
-        let h = DesktopModeBHarness::start().await;
-        let org = OrgId::new("acme-desktop-sse").unwrap();
-        let proj_id = "git-desktopsse000001";
-
-        h.state
-            .seed_principal(
-                "tok-sse-writer",
-                "alice-sse",
-                org.clone(),
-                vec![Role::ProjectWriter],
-                vec![(proj_id.to_string(), Role::ProjectWriter)],
-            )
-            .await
-            .unwrap();
-        h.state
-            .seed_principal(
-                "tok-sse-reader",
-                "bob-sse",
-                org.clone(),
-                vec![Role::ProjectReader],
-                vec![(proj_id.to_string(), Role::ProjectReader)],
-            )
-            .await
-            .unwrap();
-
-        let tmp = TempDir::new().expect("sse e2e tempdir");
-        let (_home_a, paths_a, _env_a, engine_a) = make_desktop_node(tmp.path(), "sse-dev-a");
-        let (_home_b, paths_b, _env_b, engine_b) = make_desktop_node(tmp.path(), "sse-dev-b");
-
-        engine_a
-            .init_huma(None, Some("sse-mac-a"), Some("SSE Mac A"))
-            .await
-            .unwrap();
-        engine_b
-            .init_huma(None, Some("sse-mac-b"), Some("SSE Mac B"))
-            .await
-            .unwrap();
-
-        upsert_remote(
-            &paths_a,
-            UpsertRemoteInput {
-                name: "corp".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-sse-writer".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("none".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        upsert_remote(
-            &paths_b,
-            UpsertRemoteInput {
-                name: "corp".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-sse-reader".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("none".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        // Start SyncService on Device B with a very long poll interval (3600s) so ONLY live SSE
-        // can trigger the immediate debounced pull!
-        let svc_b = Arc::new(SyncService::new(paths_b.clone(), Arc::clone(&engine_b)));
-        let sse_state_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let events_cb = Arc::clone(&sse_state_events);
-        svc_b.set_state_change_callback(Arc::new(move |report| {
-            if let Some(st) = report.state {
-                if let Ok(mut guard) = events_cb.lock() {
-                    guard.push(st);
-                }
-            }
-        }));
-
-        svc_b
-            .start(Some(3600.0), Some(300.0), Some("corp".to_string()), Some(true))
-            .await
-            .expect("start SyncService on Device B");
-
-        // Wait up to 2s for SSE listener to connect cleanly
-        let connect_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < connect_deadline {
-            let logs = svc_b.read_logs_sync(50);
-            if svc_b.is_sse_active().await
-                && logs
-                    .lines
-                    .iter()
-                    .any(|l| l.contains("[sse] connected to Mode B stream"))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            svc_b.is_sse_active().await,
-            "SyncService MUST activate SSE listener for huma-server default remote"
-        );
-
-        // Device A ingests and pushes a brand-new session -> triggers live ModeBSseEvent!
-        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
-        let pushed_sess = ingest_exported_session(
-            &IngestRequest {
-                org_id: org.clone(),
-                device_id: engine_a.resolve_device_id(),
-                harness: HarnessId::Antigravity,
-                conversation_id: Some("conv-sse-desktop-live".to_string()),
-                title: "Live Desktop SSE Notification Session".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: ProjectId::new(proj_id).unwrap(),
-                    name: "sse-desktop-repo".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("3333333333333333333333333333333333333333".to_string()),
-                    git_remote_url: Some("github.com/acme/sse-desktop-repo".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T12:00:00Z".to_string(),
-                updated_at: "2026-12-03T12:00:05Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: "Deliver live SSE event to Desktop SyncService.".to_string(),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("gemini-2.5-pro".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T12:00:01Z".to_string(),
-                    metadata: None,
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db_a,
-            cas_a.as_ref(),
-            &clock_a,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .unwrap();
-
-        let (_rname, push_rep) = push_remote(&paths_a, &engine_a, Some("corp"))
-            .await
-            .expect("Device A push to huma-server");
-        assert!(push_rep.events_pushed >= 3);
-
-        // Wait up to 3s for Device B's SSE listener to debounce-pull and emit daemon:state-changed!
-        let pull_deadline = Instant::now() + Duration::from_secs(3);
-        let mut arrived_sse_state: Option<Value> = None;
-        while Instant::now() < pull_deadline {
-            let (db_b, _, _) = engine_b.open_store().unwrap();
-            if db_b.get_session(pushed_sess.session_id).unwrap().is_some() {
-                let matched = sse_state_events
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|st| {
-                        st.get("lastSync")
-                            .and_then(|ls| ls.get("trigger"))
-                            .and_then(Value::as_str)
-                            == Some("sse")
-                            && st
-                                .get("lastSync")
-                                .and_then(|ls| ls.get("pulled"))
-                                .and_then(Value::as_bool)
-                                == Some(true)
-                    })
-                    .cloned();
-                if let Some(st) = matched {
-                    arrived_sse_state = Some(st);
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-        }
-        let sse_state = arrived_sse_state.expect(
-            "Device B SyncService SSE listener MUST trigger debounced pull_remote and emit daemon:state-changed",
-        );
-        // P2-1: Assert DaemonState.sseActive and full DaemonSyncSummary fields in SSE lastSync
-        assert_eq!(sse_state.get("sseActive").and_then(Value::as_bool), Some(true));
-        let last_sync = sse_state.get("lastSync").expect("lastSync payload");
-        assert_eq!(last_sync.get("trigger").and_then(Value::as_str), Some("sse"));
-        assert_eq!(last_sync.get("pulled").and_then(Value::as_bool), Some(true));
-        assert_eq!(last_sync.get("pushed").and_then(Value::as_bool), Some(false));
-        assert_eq!(last_sync.get("ok").and_then(Value::as_bool), Some(true));
-        assert!(last_sync.get("at").and_then(Value::as_str).is_some());
-        assert!(last_sync.get("timestamp").and_then(Value::as_str).is_some());
-        assert_eq!(last_sync.get("ingestedCreated").and_then(Value::as_u64), Some(0));
-        assert_eq!(last_sync.get("ingestedUpdated").and_then(Value::as_u64), Some(0));
-        assert_eq!(last_sync.get("turnsAdded").and_then(Value::as_u64), Some(0));
-        assert_eq!(last_sync.get("artifactsWritten").and_then(Value::as_u64), Some(0));
-        assert_eq!(last_sync.get("committed").and_then(Value::as_bool), Some(false));
-        assert!(last_sync.get("commitSha").is_some_and(Value::is_null));
-        assert_eq!(last_sync.get("diverged").and_then(Value::as_bool), Some(false));
-
-        // Verify clean cancellation on pause -> restart on resume -> cancel on remote-change -> stop
-        svc_b.pause().await.expect("pause SyncService");
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(
-            !svc_b.is_sse_active().await,
-            "SSE listener MUST cancel cleanly on pause"
-        );
-
-        svc_b.resume().await.expect("resume SyncService");
-        let resume_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < resume_deadline && !svc_b.is_sse_active().await {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            svc_b.is_sse_active().await,
-            "SSE listener MUST re-activate on resume"
-        );
-
-        // Switching default remote away from huma-server to a Mode A local remote cancels SSE cleanly!
-        let local_remote_dir = tmp.path().join("local-fallback");
-        fs::create_dir_all(&local_remote_dir).unwrap();
-        upsert_remote(
-            &paths_b,
-            UpsertRemoteInput {
-                name: "local-only".to_string(),
-                mode: "add".to_string(),
-                provider: "local".to_string(),
-                url: local_remote_dir.to_string_lossy().into_owned(),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        svc_b.reload_config_from_disk().await;
-        let switch_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < switch_deadline && svc_b.is_sse_active().await {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(
-            !svc_b.is_sse_active().await,
-            "SSE listener MUST cancel cleanly when default remote switches away from huma-server"
-        );
-
-        let stopped = svc_b.stop(false).await.expect("stop SyncService");
-        assert!(stopped.stopped);
-        assert!(!svc_b.is_sse_active().await);
-    }
-
-    #[tokio::test]
-    async fn v2_desktop_mode_b_e2ee_passphrase_roundtrip_and_zero_knowledge_guard() {
-        let h = DesktopModeBHarness::start().await;
-        let org = OrgId::new("acme-desktop-e2ee").unwrap();
-        let proj_id = ProjectId::new("git-desktope2ee00001").unwrap();
-
-        h.state
-            .seed_principal(
-                "tok-e2ee-user",
-                "dave-e2ee",
-                org.clone(),
-                vec![Role::ProjectWriter],
-                vec![(proj_id.to_string(), Role::ProjectWriter)],
-            )
-            .await
-            .unwrap();
-
-        let tmp = TempDir::new().expect("e2ee tempdir");
-        let (_home, paths, _env, engine) = make_desktop_node(tmp.path(), "e2ee-dev");
-        engine
-            .init_huma(None, Some("e2ee-mac"), Some("Dave E2EE Mac"))
-            .await
-            .unwrap();
-
-        upsert_remote(
-            &paths,
-            UpsertRemoteInput {
-                name: "zk-corp".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-e2ee-user".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("e2ee-passphrase".to_string()),
-                encryption_passphrase: Some("my-ultra-secret-passphrase".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        let zk_marker = "ZERO_KNOWLEDGE_DESKTOP_PASSPHRASE_ONLY_SECRET";
-        let mirror_bytes = deterministic_bytes(180 * 1024, 0xABCD_1111_2222_3333);
-        let (db, cas, clock) = engine.open_store().unwrap();
-        let ingested = ingest_exported_session(
-            &IngestRequest {
-                org_id: org.clone(),
-                device_id: engine.resolve_device_id(),
-                harness: HarnessId::ClaudeCode,
-                conversation_id: Some("conv-desktop-e2ee-01".to_string()),
-                title: "Desktop E2EE Vault Session".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: proj_id.clone(),
-                    name: "desktop-zk-vault".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("4444444444444444444444444444444444444444".to_string()),
-                    git_remote_url: Some("github.com/acme/desktop-zk-vault".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T12:15:00Z".to_string(),
-                updated_at: "2026-12-03T12:15:10Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: format!("Keep {zk_marker} strictly zero-knowledge."),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("claude-sonnet-4".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T12:15:05Z".to_string(),
-                    metadata: None,
-                }],
-                artifacts: vec![IngestArtifact {
-                    relative_path: "native/zk.db".to_string(),
-                    artifact_kind: ArtifactKind::NativeMirror,
-                    bytes: mirror_bytes.clone(),
-                    mime_type: Some("application/x-sqlite3".to_string()),
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db,
-            cas.as_ref(),
-            &clock,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .unwrap();
-
-        let (_rname, push_rep) = push_remote(&paths, &engine, Some("zk-corp"))
-            .await
-            .expect("push E2EE session to huma-server");
-        assert!(push_rep.events_pushed >= 3);
-
-        // Verify EVERY uploaded S3 blob is HUMAENC2 ciphertext with zero plaintext leakage
-        let stored = h.s3.snapshot_objects();
-        assert!(stored.len() >= 2);
-        for (k, bytes) in &stored {
-            assert!(has_humaenc2_magic(bytes), "E2EE object '{k}' must be HUMAENC2");
-            assert!(
-                !String::from_utf8_lossy(bytes).contains(zk_marker),
-                "E2EE ciphertext '{k}' must not contain plaintext"
-            );
-        }
-
-        // Evict local mirror chunks and verify Desktop `hydrate_head` downloads & decrypts using
-        // persisted `vault_keys` + stored E2EE passphrase!
-        let snap = db.get_snapshot(&ingested.snapshot_hash).unwrap().unwrap();
-        let mut evicted = 0usize;
-        for art in &snap.artifacts {
-            for ch in &art.chunk_hashes {
-                let path = cas.chunk_path(ch.as_str()).unwrap();
-                if path.is_file() {
-                    fs::remove_file(&path).unwrap();
-                    evicted += 1;
-                }
-            }
-        }
-        assert!(evicted >= 1);
-
-        let hydrated = engine
-            .hydrate_head(
-                &ingested.session_id.to_string(),
-                ingested.head_id.as_str(),
-                Some("zk-corp"),
-            )
-            .await
-            .expect("hydrate_head E2EE chunk via presigned GET");
-        assert_eq!(hydrated.chunks_downloaded, evicted);
-        assert!(hydrated.hydrated);
-
-        let materialized =
-            hydrate_head_snapshot(&db, cas.as_ref(), ingested.session_id, &ingested.head_id)
-                .unwrap();
-        assert_eq!(materialized.artifacts[0].bytes, mirror_bytes);
-    }
-
-    #[tokio::test]
-    async fn v2_commands_search_sessions_enterprise_kms_offline_fallback_and_e2ee_guard() {
-        let h = DesktopModeBHarness::start().await;
-        let org = OrgId::new("acme-cmd-search").unwrap();
-        let kms_proj_id = ProjectId::new("git-cmdsearchkms0001").unwrap();
-
-        h.state
-            .seed_principal(
-                "tok-cmd-admin",
-                "admin-cmd-search",
-                org.clone(),
-                vec![Role::OrgAdmin],
-                vec![(ALL_PROJECTS_WILDCARD.to_string(), Role::OrgAdmin)],
-            )
-            .await
-            .unwrap();
-        h.state
-            .seed_principal(
-                "tok-cmd-reader",
-                "reader-cmd-search",
-                org.clone(),
-                vec![Role::ProjectReader],
-                vec![(kms_proj_id.to_string(), Role::ProjectReader)],
-            )
-            .await
-            .unwrap();
-
-        let cfg_resp = h
-            .admin_http
-            .post(format!("{}/v2/admin/projects", h.server_url))
-            .header("Authorization", "Bearer tok-cmd-admin")
-            .json(&AdminProjectRequest {
-                project_id: kms_proj_id.clone(),
-                name: Some("cmd-search-kms".to_string()),
-                enc_tier: EncTier::EnterpriseKms,
-            })
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(cfg_resp.status(), reqwest::StatusCode::OK);
-
-        let rot_resp = h
-            .admin_http
-            .post(format!("{}/v2/admin/kms/rotate", h.server_url))
-            .header("Authorization", "Bearer tok-cmd-admin")
-            .json(&KmsRotateRequest {
-                project_id: Some(kms_proj_id.clone()),
-                scope: None,
-                kek_ref: Some("kms://acme/cmd-search-master".to_string()),
-            })
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rot_resp.status(), reqwest::StatusCode::OK);
-
-        let tmp = TempDir::new().expect("cmd search tempdir");
-        let (_home_a, paths_a, _env_a, engine_a) = make_desktop_node(tmp.path(), "cmd-search-a");
-        let (_home_b, paths_b, _env_b, engine_b) = make_desktop_node(tmp.path(), "cmd-search-b");
-        let (_home_zk, paths_zk, _env_zk, engine_zk) =
-            make_desktop_node(tmp.path(), "cmd-search-zk");
-
-        engine_a
-            .init_huma(None, Some("cmd-mac-a"), Some("Cmd Mac A"))
-            .await
-            .unwrap();
-        engine_b
-            .init_huma(None, Some("cmd-mac-b"), Some("Cmd Mac B"))
-            .await
-            .unwrap();
-        engine_zk
-            .init_huma(None, Some("cmd-mac-zk"), Some("Cmd Mac ZK"))
-            .await
-            .unwrap();
-
-        upsert_remote(
-            &paths_a,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-cmd-admin".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        upsert_remote(
-            &paths_b,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-cmd-reader".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        // Zero-Knowledge E2EE remote pointing at the SAME server with the SAME readable token
-        upsert_remote(
-            &paths_zk,
-            UpsertRemoteInput {
-                name: "corp-zk".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: h.server_url.clone(),
-                bearer_token: Some("tok-cmd-reader".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("e2ee-passphrase".to_string()),
-                encryption_passphrase: Some("zk-guard-passphrase".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        // 1. Device A ingests & pushes a unique KMS turn to huma-server
-        let remote_marker = "QUANTUM_LEDGER_COMMAND_KMS_MARKER_991";
-        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
-        ingest_exported_session(
-            &IngestRequest {
-                org_id: org.clone(),
-                device_id: engine_a.resolve_device_id(),
-                harness: HarnessId::ClaudeCode,
-                conversation_id: Some("conv-cmd-search-kms".to_string()),
-                title: "Enterprise Global Search Command Test".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: kms_proj_id.clone(),
-                    name: "cmd-search-kms".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("5555555555555555555555555555555555555555".to_string()),
-                    git_remote_url: Some("github.com/acme/cmd-search-kms".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T13:00:00Z".to_string(),
-                updated_at: "2026-12-03T13:00:10Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: format!("Investigate {remote_marker} across clusters."),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("claude-sonnet-4".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T13:00:05Z".to_string(),
-                    metadata: None,
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db_a,
-            cas_a.as_ref(),
-            &clock_a,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .unwrap();
-
-        push_remote(&paths_a, &engine_a, Some("corp-kms"))
-            .await
-            .expect("push KMS session from Device A");
-
-        // 2. Device B calls `commands::search_sessions_impl` BEFORE pulling -> gets server hit!
-        let via_cmd = crate::commands::search_sessions_impl(
-            &engine_b,
-            remote_marker.to_string(),
-            Some(kms_proj_id.as_str().to_string()),
-            Some("claude-code".to_string()),
-            Some(20),
-        )
-        .await
-        .expect("commands::search_sessions_impl enterprise KMS");
-        assert!(
-            !via_cmd.turn_hits.is_empty(),
-            "commands::search_sessions MUST query Enterprise KMS GET /v2/search"
-        );
-        assert!(via_cmd.turn_hits[0].snippet.contains(remote_marker));
-
-        // 3. Zero-Knowledge E2EE guard: Device ZK MUST NEVER send search query to huma-server!
-        let zk_res = crate::commands::search_sessions_impl(
-            &engine_zk,
-            remote_marker.to_string(),
-            Some(kms_proj_id.as_str().to_string()),
-            None,
-            Some(20),
-        )
-        .await
-        .expect("commands::search_sessions_impl e2ee guard");
-        assert!(
-            zk_res.turn_hits.is_empty() && zk_res.session_hits.is_empty(),
-            "e2ee-passphrase remote MUST NEVER transmit search queries to server"
-        );
-
-        // 4. Offline graceful fallback: ingest a local session on Device B, point default remote
-        //    to an unreachable address, and verify `commands::search_sessions_impl` returns local FTS5!
-        let local_marker = "LOCAL_OFFLINE_FALLBACK_FTS5_TOKEN_772";
-        let (db_b, cas_b, clock_b) = engine_b.open_store().unwrap();
-        ingest_exported_session(
-            &IngestRequest {
-                org_id: org.clone(),
-                device_id: engine_b.resolve_device_id(),
-                harness: HarnessId::Codex,
-                conversation_id: Some("conv-local-offline".to_string()),
-                title: "Local Offline Session".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: kms_proj_id.clone(),
-                    name: "cmd-search-kms".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("5555555555555555555555555555555555555555".to_string()),
-                    git_remote_url: Some("github.com/acme/cmd-search-kms".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T13:05:00Z".to_string(),
-                updated_at: "2026-12-03T13:05:10Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: format!("Verify {local_marker} still works offline."),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("o4-mini".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T13:05:05Z".to_string(),
-                    metadata: None,
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db_b,
-            cas_b.as_ref(),
-            &clock_b,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .unwrap();
-
-        upsert_remote(
-            &paths_b,
-            UpsertRemoteInput {
-                name: "corp-kms".to_string(),
-                mode: "edit".to_string(),
-                provider: "huma-server".to_string(),
-                url: "http://127.0.0.1:1".to_string(),
-                bearer_token: Some("tok-cmd-reader".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("enterprise-kms".to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        let offline_res = crate::commands::search_sessions_impl(
-            &engine_b,
-            local_marker.to_string(),
-            Some(kms_proj_id.as_str().to_string()),
-            None,
-            Some(20),
-        )
-        .await
-        .expect("commands::search_sessions_impl offline fallback");
-        assert!(
-            !offline_res.turn_hits.is_empty(),
-            "Offline Enterprise KMS remote MUST fall back gracefully to local SQLite FTS5"
-        );
-        assert!(offline_res.turn_hits[0].snippet.contains(local_marker));
-    }
+        .expect_err("verify_remote on legacy huma-server must return UNSUPPORTED_REMOTE");
+    assert_eq!(verify_err.code, "UNSUPPORTED_REMOTE");
+
+    // 4. clear_remote_credentials cleans up the legacy entry while preserving personal R2 credentials
+    let (removed_creds, _) =
+        clear_remote_credentials(&paths, "corp-legacy").expect("clear legacy credentials");
+    assert!(removed_creds);
+    let after_raw = fs::read_to_string(&paths.credentials_path).unwrap();
+    assert!(!after_raw.contains("corp-legacy"));
+    assert!(after_raw.contains("AKIA_PERSONAL"));
 }
 
 #[tokio::test]
@@ -10775,6 +9384,7 @@ async fn auto_mirror_codex_to_claude_code_e2e_zero_echo_and_user_continuation() 
     let home = tmp.path().join("home");
     let project_dir = home.join("code").join("cross-agent-app");
     fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
 
     let paths = HumaPaths::from_home(home.join(".huma"));
     let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
@@ -11076,6 +9686,7 @@ async fn auto_mirror_updates_unmodified_mirror_and_protects_uningested_local_edi
     let home = tmp.path().join("home");
     let project_dir = home.join("code").join("update-mirror-app");
     fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
 
     let paths = HumaPaths::from_home(home.join(".huma"));
     let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
@@ -11317,8 +9928,8 @@ async fn auto_mirror_antigravity_is_same_family_only_and_never_writes_stray_hand
     assert_eq!(rep.mirrored_count, 0);
     assert_eq!(rep.failed_count, 0);
     assert_eq!(
-        rep.skipped_count, 1,
-        "only the remote mirrorless antigravity head is considered and safely skipped (codex excluded)"
+        rep.skipped_count, 0,
+        "RC4: remote mirrorless antigravity head is filtered out in SQL before LIMIT 25 (codex excluded)"
     );
     assert!(
         find_files_with_ext(&ag_dir, "md").is_empty(),
@@ -11332,6 +9943,7 @@ async fn sync_service_triggers_auto_mirror_and_emits_callback_and_log() {
     let home = tmp.path().join("home");
     let project_dir = home.join("code").join("sync-auto-mirror-app");
     fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
 
     let paths = HumaPaths::from_home(home.join(".huma"));
     let engine = Arc::new(V2Engine::with_adapter_env(
@@ -11397,6 +10009,7 @@ async fn auto_mirror_probe_failure_refuses_overwrite_and_recreates_on_not_found(
     let home = tmp.path().join("home");
     let project_dir = home.join("code").join("probe-safety-app");
     fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
 
     let paths = HumaPaths::from_home(home.join(".huma"));
     let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
@@ -11622,4 +10235,803 @@ async fn auto_mirror_binary_zero_turn_mtime_guard_skips_locally_modified_pb() {
         b"locally-edited-encrypted-pb-bytes",
         "locally modified zero-turn encrypted .pb file must NOT be overwritten"
     );
+}
+
+#[tokio::test]
+async fn auto_mirror_rc1_per_harness_lock_non_blocking_fast_text_first_and_incremental_progress() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("rc1-order-app");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+    fs::create_dir_all(home.join(".codex").join("sessions")).unwrap();
+    fs::create_dir_all(home.join(".gemini").join("antigravity").join("conversations")).unwrap();
+    // Deliberately do NOT create `~/.gemini/antigravity-cli` so `agy-cli` remains undetected!
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-rc1-local"), Some("RC1 Local Mac"))
+        .await
+        .expect("init_huma");
+
+    // Seed 1 local Codex session (eligible for claude-code)
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        "11111111-1111-4111-8111-111111111101",
+        &[
+            ("user", "RC1 fast text session", "2026-12-05T17:00:01.000Z"),
+            ("assistant", "Mirrored before binary harnesses.", "2026-12-05T17:00:05.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Seed 2 remote Antigravity binary-mirror heads
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        for idx in 1..=2usize {
+            let cid = format!("22222222-2222-4222-8222-22222222220{idx}");
+            huma_core::ingest::ingest_exported_session(
+                &huma_core::ingest::IngestRequest {
+                    device_id: "remote-rc1-mac".to_string(),
+                    harness: huma_core::ids::HarnessId::Antigravity,
+                    conversation_id: Some(cid.clone()),
+                    title: format!("Remote AG Session #{idx}"),
+                    created_at: format!("2026-12-05T17:0{idx}:00Z"),
+                    updated_at: format!("2026-12-05T17:0{idx}:10Z"),
+                    turns: Vec::new(),
+                    artifacts: vec![huma_core::ingest::IngestArtifact {
+                        relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                        artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                        bytes: format!("rc1-pb-payload-{idx}").into_bytes(),
+                        mime_type: Some("application/octet-stream".to_string()),
+                    }],
+                    snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+            db.with_raw_connection(|conn| {
+                conn.execute(
+                    "DELETE FROM local_head_bindings WHERE harness = 'antigravity' AND source_conversation_id = ?1",
+                    rusqlite::params![cid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    // Enable autoMirror on fast text harnesses + antigravity + UNDETECTED agy-cli
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    set_harness_auto_mirror(&paths, "agy-cli", true).unwrap();
+    set_harness_auto_mirror(&paths, "claude-code", true).unwrap();
+    set_harness_auto_mirror(&paths, "codex", true).unwrap();
+
+    // 1. Fast-text-first ordering + undetected skip + live incremental progress + incremental sync.log
+    let visited = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let visited_cb = Arc::clone(&visited);
+    engine.set_auto_mirror_harness_hook(Some(Arc::new(move |slug: &str| {
+        visited_cb.lock().unwrap().push(slug.to_string());
+    })));
+
+    let progress_events = Arc::new(std::sync::Mutex::new(Vec::<(String, usize)>::new()));
+    let progress_cb_ref = Arc::clone(&progress_events);
+    let progress_cb: crate::engine::AutoMirrorProgressCallback =
+        Arc::new(move |slug: &str, count: usize| {
+            progress_cb_ref
+                .lock()
+                .unwrap()
+                .push((slug.to_string(), count));
+        });
+
+    let rep = engine
+        .run_auto_mirror_pass_with_progress(None, DEFAULT_AUTO_MIRROR_PER_CYCLE, Some(progress_cb))
+        .await
+        .expect("run multi-harness auto mirror pass");
+    engine.set_auto_mirror_harness_hook(None);
+
+    assert_eq!(rep.mirrored_count, 3);
+    assert_eq!(rep.by_harness.get("claude-code").copied(), Some(1));
+    assert_eq!(rep.by_harness.get("antigravity").copied(), Some(2));
+    assert!(
+        !rep.by_harness.contains_key("agy-cli"),
+        "undetected agy-cli must be skipped even when autoMirror == true in config.json"
+    );
+
+    let order = visited.lock().unwrap().clone();
+    assert!(
+        !order.iter().any(|h| h == "agy-cli"),
+        "undetected agy-cli must never enter auto-mirror pass; order={order:?}"
+    );
+    let cc_idx = order.iter().position(|h| h == "claude-code").expect("claude-code ran");
+    let codex_idx = order.iter().position(|h| h == "codex").expect("codex ran");
+    let ag_idx = order.iter().position(|h| h == "antigravity").expect("antigravity ran");
+    assert!(
+        cc_idx < ag_idx && codex_idx < ag_idx,
+        "fast text harnesses must run strictly before binary-mirror antigravity; order={order:?}"
+    );
+
+    let events = progress_events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![
+            ("claude-code".to_string(), 1),
+            ("antigravity".to_string(), 1),
+            ("antigravity".to_string(), 2),
+        ],
+        "on_progress must fire incrementally 1 -> 2 for binary-mirror antigravity"
+    );
+
+    let log_text = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
+    assert!(log_text.contains("[auto-mirror] mirrored harness=antigravity"));
+    assert!(log_text.contains("(1/2)"));
+    assert!(log_text.contains("(2/2)"));
+
+    // 2. Per-harness lock isolation: holding `antigravity`'s lock MUST NOT block `claude-code`!
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        "11111111-1111-4111-8111-111111111102",
+        &[
+            ("user", "Concurrent fast mirror while AG is locked", "2026-12-05T17:10:01.000Z"),
+            ("assistant", "Must finish immediately.", "2026-12-05T17:10:05.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let ag_guard = engine.lock_auto_mirror_harness_for_test("antigravity").await;
+
+    let cc_rep = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE),
+    )
+    .await
+    .expect("claude-code must NOT block while antigravity lock is held")
+    .expect("claude-code pass ok");
+    assert_eq!(cc_rep.mirrored_count, 1);
+
+    // Meanwhile, a second `antigravity` pass DOES respect same-harness serialization until released
+    let eng_for_ag = Arc::clone(&engine);
+    let ag_waiter = tokio::spawn(async move {
+        eng_for_ag
+            .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !ag_waiter.is_finished(),
+        "same-harness antigravity pass must wait while antigravity lock is held"
+    );
+    drop(ag_guard);
+    let ag_res = tokio::time::timeout(Duration::from_secs(2), ag_waiter)
+        .await
+        .expect("antigravity pass finishes once lock drops")
+        .expect("join ok")
+        .expect("antigravity pass ok");
+    assert_eq!(ag_res.failed_count, 0);
+}
+
+#[tokio::test]
+async fn auto_mirror_rc2_antigravity_reconciler_and_ls_exit_watcher_restore_wiped_proto() {
+    use huma_adapters::tier1::antigravity::proto_wire::list_summaries_state_conversation_ids;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("rc2-reconcile-app");
+    fs::create_dir_all(&project_dir).unwrap();
+    let ag_dir = home.join(".gemini").join("antigravity");
+    let conv_dir = ag_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-rc2-local"), Some("RC2 Local Mac"))
+        .await
+        .expect("init_huma");
+
+    let conv_id = "33333333-3333-4333-8333-333333333301";
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        huma_core::ingest::ingest_exported_session(
+            &huma_core::ingest::IngestRequest {
+                device_id: "remote-rc2-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(conv_id.to_string()),
+                title: "RC2 Wiped Proto Recovery Session".to_string(),
+                created_at: "2026-12-05T18:00:00Z".to_string(),
+                updated_at: "2026-12-05T18:00:10Z".to_string(),
+                turns: Vec::new(),
+                artifacts: vec![huma_core::ingest::IngestArtifact {
+                    relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                    artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                    bytes: b"rc2-encrypted-pb-payload".to_vec(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                }],
+                snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE harness = 'antigravity' AND source_conversation_id = ?1",
+                rusqlite::params![conv_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    // Simulate Antigravity Desktop `language_server` currently RUNNING while mirroring
+    let ls_running = Arc::new(AtomicBool::new(true));
+    let ls_polls_after_start = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ls_hook_flag = Arc::clone(&ls_running);
+    let ls_hook_polls = Arc::clone(&ls_polls_after_start);
+    engine.set_antigravity_ls_running_hook(Some(Arc::new(move || {
+        ls_hook_polls.fetch_add(1, Ordering::SeqCst);
+        ls_hook_flag.load(Ordering::SeqCst)
+    })));
+
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let rep = engine
+        .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("mirror antigravity while LS running");
+    assert_eq!(rep.mirrored_count, 1);
+    assert!(
+        engine.is_antigravity_proto_reconcile_pending(),
+        "mirroring while LS is running must arm pending proto reconciliation"
+    );
+
+    // Simulate `language_server` flushing RAM on idle/quit and wiping `conv_id` from agyhub_summaries_proto.pb!
+    let proto_path = ag_dir.join("agyhub_summaries_proto.pb");
+    fs::write(&proto_path, b"").expect("simulate LS proto wipe");
+    assert!(
+        list_summaries_state_conversation_ids(&fs::read(&proto_path).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Start SyncService with a fast 25ms LS-exit watcher interval for deterministic testing
+    ls_polls_after_start.store(0, Ordering::SeqCst);
+    let svc = Arc::new(
+        SyncService::new(paths.clone(), Arc::clone(&engine))
+            .with_ag_ls_watch_interval(Duration::from_millis(25)),
+    );
+    svc.start(Some(3600.0), Some(3600.0), None, Some(false))
+        .await
+        .expect("start sync service");
+
+    // Wait until run_loop has finished startup watcher setup and polled LS as `running == true`
+    // at least twice (startup reconcile + >=1 25ms watcher tick).
+    for _ in 0..80 {
+        if ls_polls_after_start.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        ls_polls_after_start.load(Ordering::SeqCst) >= 2,
+        "LS-exit watcher must have polled language_server status while running"
+    );
+
+    // While LS is still running, proto must NOT be rewritten (`skip_if_ls_running = true`)
+    assert!(
+        list_summaries_state_conversation_ids(&fs::read(&proto_path).unwrap())
+            .unwrap()
+            .is_empty(),
+        "watcher must not rewrite agyhub_summaries_proto.pb while LS is still running"
+    );
+
+    // User quits Antigravity (Cmd+Q): `language_server` exits (`true -> false`)!
+    ls_running.store(false, Ordering::SeqCst);
+
+    let mut restored = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Ok(bytes) = fs::read(&proto_path) {
+            if let Ok(ids) = list_summaries_state_conversation_ids(&bytes) {
+                if ids.iter().any(|id| id == conv_id) {
+                    restored = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    svc.stop(false).await.expect("stop sync service");
+    assert!(
+        restored,
+        "LS-exit watcher MUST restore wiped conversation into agyhub_summaries_proto.pb immediately after LS exits"
+    );
+    assert!(!engine.is_antigravity_proto_reconcile_pending());
+
+    let log_text = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
+    assert!(log_text.contains("[auto-mirror] detected Antigravity language_server exit"));
+    assert!(log_text.contains("[auto-mirror] reconciled Antigravity summaries:"));
+}
+
+#[tokio::test]
+async fn ingest_rc3_daemon_captures_antigravity_native_mirror_and_backfills_missing_heads() {
+    use huma_adapters::tier1::antigravity::native_mirror::{
+        upsert_conversation_summary_row, UpsertConversationSummaryRowInput,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_dir = home.join(".gemini").join("antigravity");
+    let conv_dir = ag_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-rc3-local"), Some("RC3 Local Mac"))
+        .await
+        .expect("init_huma");
+
+    let summary_db = ag_dir.join("conversation_summaries.db");
+
+    // 1. New local Antigravity conversation ingested on an automatic daemon tick
+    //    (`include_native_mirror: false`, `snapshot_kind: Auto`) MUST still capture `.pb` mirror!
+    let conv_daemon = "44444444-4444-4444-8444-444444444401";
+    fs::write(
+        conv_dir.join(format!("{conv_daemon}.pb")),
+        b"daemon-captured-antigravity-pb-mirror",
+    )
+    .unwrap();
+    upsert_conversation_summary_row(
+        &summary_db,
+        &UpsertConversationSummaryRowInput {
+            conversation_id: conv_daemon,
+            title: "Daemon Tick AG Session",
+            preview: "daemon preview",
+            step_count: 2,
+            last_modified_time: "2026-12-05T19:00:00Z",
+            last_user_input_time: Some("2026-12-05T19:00:00Z"),
+            last_user_input_step_index: Some(1),
+            workspace_uris: "[]",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            source: "",
+            project_id: "outside-of-project",
+            agent_name: "",
+            parent_conversation_id: "",
+            nesting_depth: 0,
+            app_data_dir: "antigravity",
+            raw_summary: b"",
+            group_id: "",
+        },
+    )
+    .unwrap();
+
+    let batch1 = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            include_native_mirror: false,
+            snapshot_kind: Some(huma_core::model::SnapshotKind::Auto),
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("daemon ingest");
+    assert_eq!(batch1.created, 1);
+
+    let (db, cas, clock) = engine.open_store().unwrap();
+    let binding1 = db
+        .find_binding(huma_core::ids::HarnessId::Antigravity, conv_daemon)
+        .unwrap()
+        .expect("binding for conv_daemon");
+    let head1 = db
+        .get_head(binding1.session_id, &binding1.head_id)
+        .unwrap()
+        .expect("head for conv_daemon");
+    assert!(
+        head1.has_native_mirror,
+        "RC3: daemon tick (include_native_mirror: false) MUST capture native binary mirror for antigravity"
+    );
+    assert!(head1.native_mirror_hydrated);
+
+    // 2. Backfill: existing local Antigravity session previously ingested WITHOUT native mirror
+    //    (`has_native_mirror = false`, `native_mirror_redacted = false`, future mtime watermark
+    //    that would normally trigger mtime fast-skip!) MUST be re-ingested once and gain its mirror!
+    let conv_backfill = "44444444-4444-4444-8444-444444444402";
+    fs::write(
+        conv_dir.join(format!("{conv_backfill}.pb")),
+        b"backfilled-antigravity-pb-mirror",
+    )
+    .unwrap();
+    upsert_conversation_summary_row(
+        &summary_db,
+        &UpsertConversationSummaryRowInput {
+            conversation_id: conv_backfill,
+            title: "Pre-existing Mirrorless Local AG Session",
+            preview: "backfill preview",
+            step_count: 1,
+            last_modified_time: "2026-12-05T18:30:00Z",
+            last_user_input_time: Some("2026-12-05T18:30:00Z"),
+            last_user_input_step_index: Some(0),
+            workspace_uris: "[]",
+            status: "CASCADE_RUN_STATUS_IDLE",
+            source: "",
+            project_id: "outside-of-project",
+            agent_name: "",
+            parent_conversation_id: "",
+            nesting_depth: 0,
+            app_data_dir: "antigravity",
+            raw_summary: b"",
+            group_id: "",
+        },
+    )
+    .unwrap();
+
+    let dlp = huma_core::dlp::DefaultDlpScanner::new();
+    let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+    let prior_outcome = huma_core::ingest::ingest_exported_session(
+        &huma_core::ingest::IngestRequest {
+            device_id: "dev-rc3-local".to_string(),
+            harness: huma_core::ids::HarnessId::Antigravity,
+            conversation_id: Some(conv_backfill.to_string()),
+            title: "Pre-existing Mirrorless Local AG Session".to_string(),
+            created_at: "2026-12-05T18:30:00Z".to_string(),
+            updated_at: "2026-12-05T18:30:10Z".to_string(),
+            source_mtime_ms: Some(i64::MAX / 2),
+            turns: Vec::new(),
+            artifacts: Vec::new(),
+            snapshot_kind: huma_core::model::SnapshotKind::Auto,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .unwrap();
+
+    // Verify pre-backfill state: has_native_mirror == false, binding has high mtime & turn count
+    let head_before = db
+        .get_head(prior_outcome.session_id, &prior_outcome.head_id)
+        .unwrap()
+        .unwrap();
+    assert!(!head_before.has_native_mirror);
+    assert!(!head_before.native_mirror_redacted);
+    db.upsert_binding(&huma_core::model::LocalHeadBinding {
+        harness: huma_core::ids::HarnessId::Antigravity,
+        source_conversation_id: conv_backfill.to_string(),
+        session_id: prior_outcome.session_id,
+        head_id: prior_outcome.head_id.clone(),
+        bound_project_id: prior_outcome.project_id.clone(),
+        last_ingested_mtime_ms: Some(i64::MAX / 2),
+        last_ingested_turn_cnt: 999,
+        bound_at: "2026-12-05T18:30:10Z".to_string(),
+    })
+    .unwrap();
+
+    let batch2 = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            include_native_mirror: false,
+            snapshot_kind: Some(huma_core::model::SnapshotKind::Auto),
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("backfill daemon ingest");
+    assert_eq!(
+        batch2.updated, 1,
+        "RC3: existing local mirrorless antigravity head must NOT be fast-skipped; must backfill once"
+    );
+    assert!(batch2.total_artifacts_written >= 1);
+
+    let head_after = db
+        .get_head(prior_outcome.session_id, &prior_outcome.head_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        head_after.has_native_mirror,
+        "RC3: backfilled head must now have has_native_mirror == true"
+    );
+    assert!(head_after.native_mirror_hydrated);
+
+    // Subsequent daemon tick is a clean no-op (backfill is strictly one-time)
+    let batch3 = engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            include_native_mirror: false,
+            snapshot_kind: Some(huma_core::model::SnapshotKind::Auto),
+            force: false,
+            ..Default::default()
+        })
+        .await
+        .expect("noop post-backfill ingest");
+    assert_eq!(batch3.created, 0);
+    assert_eq!(batch3.updated, 0);
+}
+
+#[tokio::test]
+async fn auto_mirror_rc4_sql_filter_eliminates_top25_starvation_for_binary_harnesses() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_dir = home.join(".gemini").join("antigravity");
+    let conv_dir = ag_dir.join("conversations");
+    fs::create_dir_all(&conv_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-rc4-local"), Some("RC4 Local Mac"))
+        .await
+        .expect("init_huma");
+
+    let (db, cas, clock) = engine.open_store().unwrap();
+    let dlp = huma_core::dlp::DefaultDlpScanner::new();
+    let enterprise_policy = huma_core::traits::DlpPolicy::enterprise_default();
+    let personal_policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+    let fake_secret = ["ghp", "_0123456789abcdefghijklmnopqrstuvwxyzABCD"].concat();
+
+    // Seed 5 OLDER eligible heads (timestamps 10:01..=10:05) with valid `.pb` native mirrors
+    let mut eligible_ids = Vec::new();
+    for idx in 1..=5usize {
+        let cid = format!("55555555-5555-4555-8555-55555555550{idx}");
+        eligible_ids.push(cid.clone());
+        huma_core::ingest::ingest_exported_session(
+            &huma_core::ingest::IngestRequest {
+                device_id: "remote-starve-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(cid.clone()),
+                title: format!("Older Eligible Binary Head #{idx}"),
+                created_at: format!("2026-12-05T10:0{idx}:00Z"),
+                updated_at: format!("2026-12-05T10:0{idx}:10Z"),
+                turns: Vec::new(),
+                artifacts: vec![huma_core::ingest::IngestArtifact {
+                    relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                    artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                    bytes: format!("eligible-binary-payload-{idx}").into_bytes(),
+                    mime_type: Some("application/octet-stream".to_string()),
+                }],
+                snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &personal_policy,
+        )
+        .unwrap();
+    }
+
+    // Seed 25 NEWER unmirrorable heads (timestamps 10:06..=10:30):
+    // 20 with has_native_mirror = 0, and 5 with native_mirror_redacted = 1 (stripped by enterprise DLP)
+    for idx in 6..=30usize {
+        let cid = format!("55555555-5555-4555-8555-5555555555{idx:02}");
+        let is_redacted = idx > 25;
+        let artifacts = if is_redacted {
+            vec![huma_core::ingest::IngestArtifact {
+                relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                bytes: format!("binary-with-secret-{fake_secret}").into_bytes(),
+                mime_type: Some("application/octet-stream".to_string()),
+            }]
+        } else {
+            Vec::new()
+        };
+        let policy = if is_redacted {
+            &enterprise_policy
+        } else {
+            &personal_policy
+        };
+        huma_core::ingest::ingest_exported_session(
+            &huma_core::ingest::IngestRequest {
+                device_id: "remote-starve-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Antigravity,
+                conversation_id: Some(cid),
+                title: format!("Newer Unmirrorable Head #{idx}"),
+                created_at: format!("2026-12-05T10:{idx:02}:00Z"),
+                updated_at: format!("2026-12-05T10:{idx:02}:10Z"),
+                turns: vec![huma_core::ingest::IngestTurn {
+                    step_index: Some(0),
+                    role: huma_core::model::TurnRole::User,
+                    turn_type: huma_core::model::TurnType::Message,
+                    content: format!("Unmirrorable turn #{idx}"),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: huma_core::model::TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: format!("2026-12-05T10:{idx:02}:05Z"),
+                    metadata: None,
+                }],
+                artifacts,
+                snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            policy,
+        )
+        .unwrap();
+    }
+
+    // Clear all local bindings so all 30 heads represent pulled remote heads
+    db.with_raw_connection(|conn| {
+        conn.execute(
+            "DELETE FROM local_head_bindings WHERE harness = 'antigravity'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    set_harness_auto_mirror(&paths, "antigravity", true).unwrap();
+    let rep = engine
+        .run_auto_mirror_pass(Some("antigravity"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("run antigravity mirror pass");
+
+    assert_eq!(
+        rep.mirrored_count, 5,
+        "RC4: all 5 older eligible binary heads must be mirrored without being starved by top-25 unmirrorable heads"
+    );
+    assert_eq!(rep.failed_count, 0);
+    assert_eq!(rep.skipped_count, 0);
+
+    for (i, cid) in eligible_ids.iter().enumerate() {
+        let idx = i + 1;
+        let pb_path = conv_dir.join(format!("{cid}.pb"));
+        assert_eq!(
+            fs::read(&pb_path).expect("mirrored .pb exists"),
+            format!("eligible-binary-payload-{idx}").into_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn resolve_dlp_policy_rc5_defaults_to_personal_allow_with_warning_and_honors_overrides() {
+    use huma_core::traits::{DlpBinaryAction, DlpPolicy};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-rc5-local"), Some("RC5 Local Mac"))
+        .await
+        .expect("init_huma");
+
+    // 1. Default in personal serverless Mode A MUST be `personal_e2ee_default()` (AllowWithWarning)
+    let default_policy = engine.resolve_dlp_policy();
+    assert_eq!(default_policy, DlpPolicy::personal_e2ee_default());
+    assert!(default_policy.enabled);
+    assert!(!default_policy.block_on_text_match);
+    assert_eq!(
+        default_policy.binary_action,
+        DlpBinaryAction::AllowWithWarning
+    );
+
+    // 2. Verify ingesting a binary mirror containing a secret preserves the mirror under default
+    //    policy while STILL redacting the secret in canonical text turns!
+    let fake_secret = ["ghp", "_0123456789abcdefghijklmnopqrstuvwxyzABCD"].concat();
+    let (db, cas, clock) = engine.open_store().unwrap();
+    let outcome = huma_core::ingest::ingest_exported_session(
+        &huma_core::ingest::IngestRequest {
+            device_id: "dev-rc5-local".to_string(),
+            harness: huma_core::ids::HarnessId::Antigravity,
+            conversation_id: Some("66666666-6666-4666-8666-666666666601".to_string()),
+            title: "RC5 Binary Mirror + Secret Text".to_string(),
+            created_at: "2026-12-05T20:00:00Z".to_string(),
+            updated_at: "2026-12-05T20:00:10Z".to_string(),
+            turns: vec![huma_core::ingest::IngestTurn {
+                step_index: Some(0),
+                role: huma_core::model::TurnRole::User,
+                turn_type: huma_core::model::TurnType::Message,
+                content: format!("Use token {fake_secret} for testing"),
+                thinking: None,
+                tool_calls: Vec::new(),
+                model: None,
+                status: huma_core::model::TurnStatus::Completed,
+                usage: None,
+                code_provenance: None,
+                created_at: "2026-12-05T20:00:05Z".to_string(),
+                metadata: None,
+            }],
+            artifacts: vec![huma_core::ingest::IngestArtifact {
+                relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                bytes: format!("opaque-pb-containing-{fake_secret}").into_bytes(),
+                mime_type: Some("application/octet-stream".to_string()),
+            }],
+            snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        cas.as_ref(),
+        &clock,
+        engine.dlp_scanner().as_ref(),
+        &default_policy,
+    )
+    .expect("ingest under default personal policy");
+
+    assert!(outcome.dlp_findings_count >= 1);
+    assert!(
+        outcome.native_mirror_captured && !outcome.native_mirror_redacted,
+        "RC5: personal default policy MUST preserve binary mirror with AllowWithWarning"
+    );
+    let head = db
+        .get_head(outcome.session_id, &outcome.head_id)
+        .unwrap()
+        .unwrap();
+    assert!(head.has_native_mirror);
+    assert!(!head.native_mirror_redacted);
+    let chain = db
+        .get_head_turn_chain(outcome.session_id, &outcome.head_id)
+        .unwrap();
+    assert!(
+        !chain[0].content.contains(&fake_secret),
+        "RC5: text-level secret redaction MUST remain active"
+    );
+
+    // 3. Explicit user overrides in config.json (both shorthand and full DlpPolicy) are honored!
+    let mut cfg = crate::config::read_json_object(&paths.config_path).unwrap();
+    cfg.insert("dlpPolicy".to_string(), json!({ "binaryAction": "strip" }));
+    write_json_atomic(&paths.config_path, &Value::Object(cfg.clone()), 0o644).unwrap();
+    assert_eq!(
+        engine.resolve_dlp_policy().binary_action,
+        DlpBinaryAction::StripMirror
+    );
+
+    cfg.insert("dlpPolicy".to_string(), json!({ "binaryAction": "block" }));
+    write_json_atomic(&paths.config_path, &Value::Object(cfg.clone()), 0o644).unwrap();
+    assert_eq!(
+        engine.resolve_dlp_policy().binary_action,
+        DlpBinaryAction::BlockSession
+    );
+
+    cfg.insert(
+        "dlpPolicy".to_string(),
+        serde_json::to_value(DlpPolicy::enterprise_default()).unwrap(),
+    );
+    write_json_atomic(&paths.config_path, &Value::Object(cfg), 0o644).unwrap();
+    assert_eq!(engine.resolve_dlp_policy(), DlpPolicy::enterprise_default());
 }

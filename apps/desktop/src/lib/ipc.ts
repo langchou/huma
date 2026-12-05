@@ -362,7 +362,6 @@ function providerToKind(provider: RemoteProvider): RemoteKind {
   if (provider === "r2" || provider === "s3") return "s3";
   if (provider === "oss") return "oss";
   if (provider === "webdav") return "webdav";
-  if (provider === "huma-server") return "huma-server";
   if (provider === "local-folder") return "local";
   if (provider === "rclone") return "rclone";
   return "git";
@@ -2004,12 +2003,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         accountId: req.accountId || undefined,
         hydrationMode: req.hydrationMode ?? prev?.hydrationMode ?? "on-demand",
         encTier:
-          req.encTier ??
-          (hasEncryption
-            ? "e2ee-passphrase"
-            : req.provider === "huma-server"
-              ? "enterprise-kms"
-              : prev?.encTier ?? "none"),
+          req.encTier ?? (hasEncryption ? "e2ee-passphrase" : prev?.encTier ?? "none"),
         quota: req.quota ?? prev?.quota,
         hasStoredCredentials: hasNewCreds || Boolean(prev?.hasStoredCredentials),
         hasEncryptionPassphrase: hasEncryption,

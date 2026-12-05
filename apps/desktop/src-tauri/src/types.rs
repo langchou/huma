@@ -282,8 +282,6 @@ pub struct DaemonStateFile {
     pub tracked_sessions_count: u64,
     pub last_sync_now_nonce: Option<String>,
     #[serde(default)]
-    pub sse_active: bool,
-    #[serde(default)]
     pub upload_progress: Option<UploadProgressReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_progress: Option<PullProgressReport>,

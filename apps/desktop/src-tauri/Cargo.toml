@@ -58,8 +58,6 @@ tauri-plugin-single-instance = "2"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["net"] }
-huma-server = { path = "../../../crates/huma-server" }
-axum.workspace = true
 
 [features]
 # Used for production bundles via `tauri build`

@@ -1,4 +1,4 @@
-//! Pure-Rust Huma v2 Remote Storage, Mode A & Mode B Enterprise Sync, Quota, Explicit Compact/GC, and Native OAuth.
+//! Pure-Rust Huma v2 Remote Storage, Mode A Serverless Sync, Quota, Explicit Compact/GC, and Native OAuth.
 //!
 //! Zero external `huma` CLI, `git`, or `wrangler` subprocess calls!
 
@@ -7,7 +7,7 @@ use crate::config::{
     load_config, load_credentials, now_iso_string, read_json_object, save_credentials,
     update_config, write_json_atomic, CredentialsFile, StoredRemoteCredential,
 };
-use crate::engine::{default_device_id, map_core_err, V2Engine};
+use crate::engine::V2Engine;
 use crate::error::{strip_ansi_escapes, IpcError, IpcResult};
 use crate::paths::{
     expand_tilde, find_binary_in_path, resolve_default_gdrive_client_id,
@@ -26,19 +26,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use huma_core::crypto::providers::PassphraseKeyProvider;
-use huma_core::db::{SyncCursorRecord, V2Database};
-use huma_core::ids::{sanitize_device_id, ContentHash, OrgId, GLOBAL_PROJECT_ID};
-use huma_core::model::{EncTier, HwalEventPayload, KeyScope};
+use huma_core::model::{EncTier, KeyScope};
 use huma_core::traits::KeyProvider;
-use huma_core::wal::outbox_record_to_hwal_event;
 use huma_storage::mode_a::{
-    BidirectionalSyncReport, HydrationMode, ModeACatalog, ModeASyncEngine, PullProgress,
-    PullProgressCallback, PullReport, PushOptions, PushProgress, PushProgressCallback, PushReport,
-    VaultEncryptionConfig,
-};
-use huma_storage::mode_b::{
-    resolve_mode_b_passphrase_cipher, CipherMode, ModeBConfig, ModeBServerCatalog,
-    ModeBSyncEngine, PresignOp,
+    BidirectionalSyncReport, HydrationMode, ModeACatalog, ModeASyncEngine, PullProgressCallback,
+    PullReport, PushOptions, PushProgressCallback, PushReport, VaultEncryptionConfig,
 };
 use huma_storage::quota::{
     evaluate_quota, is_gdrive_paid_or_unlimited, resolve_gdrive_quota_policy,
@@ -48,15 +40,14 @@ use huma_storage::quota::{
 };
 use huma_storage::stores::create_object_store;
 use huma_storage::url::{
-    GDriveCredentials, HumaServerCredentials, RemoteConfig, RemoteCredentials, S3Credentials,
-    WebDavCredentials,
+    GDriveCredentials, RemoteConfig, RemoteCredentials, S3Credentials, WebDavCredentials,
 };
 use huma_storage::{CompactOptions, GcOptions, ObjectStore, StorageError, SyncCatalog};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -451,7 +442,6 @@ pub fn infer_provider_hint(kind: &str, url: &str, account_id: Option<&str>) -> S
         "cf-r2" => "cf-r2".to_string(),
         "gdrive" => "gdrive".to_string(),
         "oss" => "oss".to_string(),
-        "huma-server" => "huma-server".to_string(),
         "s3" => {
             if url.starts_with("r2://") || account_id.is_some_and(|s| !s.trim().is_empty()) {
                 "r2".to_string()
@@ -497,6 +487,9 @@ fn build_configured_remote(
 ) -> Option<ConfiguredRemote> {
     let url = entry.get("url").and_then(Value::as_str)?.to_string();
     let kind = entry.get("kind").and_then(Value::as_str)?.to_string();
+    if kind == "huma-server" || url.starts_with("huma-server://") {
+        return None;
+    }
     let endpoint = entry
         .get("endpoint")
         .and_then(Value::as_str)
@@ -526,6 +519,7 @@ fn build_configured_remote(
     let enc_tier = entry
         .get("encTier")
         .and_then(Value::as_str)
+        .filter(|t| *t != "enterprise-kms" && *t != "enterprise_kms" && *t != "kms")
         .map(ToString::to_string)
         .or_else(|| {
             Some(if has_enc {
@@ -564,13 +558,24 @@ fn build_configured_remote(
 pub fn list_remotes_sync(paths: &HumaPaths) -> IpcResult<ListRemotesResponse> {
     let config = load_config(paths)?;
     let creds = load_credentials(paths).unwrap_or_default();
-    let default_remote = config
+    let mut default_remote = config
         .get("defaultRemote")
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
     let mut remotes = Vec::new();
     if let Some(map) = config.get("remotes").and_then(Value::as_object) {
+        if let Some(ref def_name) = default_remote {
+            let def_is_legacy_server = map.get(def_name).is_some_and(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("huma-server")
+                    || e.get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.starts_with("huma-server://"))
+            });
+            if def_is_legacy_server {
+                default_remote = None;
+            }
+        }
         for (name, entry) in map {
             if let Some(item) =
                 build_configured_remote(name, entry, default_remote.as_deref(), &creds)
@@ -588,7 +593,10 @@ pub fn list_remotes_sync(paths: &HumaPaths) -> IpcResult<ListRemotesResponse> {
 }
 
 const GIT_REMOTE_UNSUPPORTED_MSG: &str =
-    "Git repositories are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, OSS, WebDAV, Huma Server, rclone, or a local synced folder instead.";
+    "Git repositories are not supported as cloud upload remotes. Use Cloudflare R2, Google Drive, S3, OSS, WebDAV, rclone, or a local synced folder instead.";
+
+const HUMA_SERVER_UNSUPPORTED_MSG: &str =
+    "Huma Enterprise Server (huma-server) is no longer supported. Huma is personal-only; use Cloudflare R2, Google Drive, S3, Aliyun OSS, WebDAV, rclone, or a local synced folder instead.";
 
 fn looks_like_remote_git_url(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
@@ -643,38 +651,7 @@ pub fn normalize_remote_url_for_provider(provider: &str, raw_url: &str) -> IpcRe
             let scheme = if is_tls { "webdavs" } else { "webdav" };
             Ok(format!("{scheme}://{host}{port_part}{path}"))
         }
-        "huma-server" => {
-            let http_equiv = if let Some(rest) = trimmed.strip_prefix("huma-server://") {
-                let candidate_http = format!("http://{rest}");
-                let is_loopback = Url::parse(&candidate_http)
-                    .ok()
-                    .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-                    .is_some_and(|h| {
-                        h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
-                    });
-                if is_loopback {
-                    candidate_http
-                } else {
-                    format!("https://{rest}")
-                }
-            } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                trimmed.to_string()
-            } else {
-                format!("https://{trimmed}")
-            };
-            let mut parsed = Url::parse(&http_equiv).map_err(|_| {
-                IpcError::invalid_input(format!("Invalid Huma Server URL: \"{raw_url}\""))
-            })?;
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| IpcError::invalid_input("Huma Server URL is missing hostname."))?;
-            let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-            let path = parsed.path().trim_end_matches('/');
-            let scheme = parsed.scheme();
-            Ok(format!("{scheme}://{host}{port_part}{path}"))
-        }
+        "huma-server" => Err(IpcError::invalid_input(HUMA_SERVER_UNSUPPORTED_MSG)),
         "r2" => {
             if trimmed.starts_with("r2://") {
                 Ok(trimmed.to_string())
@@ -824,7 +801,7 @@ fn provider_to_remote_kind(provider: &str) -> IpcResult<&'static str> {
         "r2" | "s3" => Ok("s3"),
         "webdav" => Ok("webdav"),
         "rclone" => Ok("rclone"),
-        "huma-server" => Ok("huma-server"),
+        "huma-server" => Err(IpcError::invalid_input(HUMA_SERVER_UNSUPPORTED_MSG)),
         "local" | "local-folder" => Ok("local"),
         "git-remote" | "git" => Err(IpcError::invalid_input(GIT_REMOTE_UNSUPPORTED_MSG)),
         other => Err(IpcError::invalid_input(format!(
@@ -852,11 +829,8 @@ fn normalize_enc_tier(raw: Option<&str>) -> IpcResult<Option<&'static str>> {
             Ok(Some("e2ee-passphrase"))
         }
         Some("e2ee-x25519") | Some("e2ee_x25519") => Ok(Some("e2ee-x25519")),
-        Some("enterprise-kms") | Some("enterprise_kms") | Some("kms") => {
-            Ok(Some("enterprise-kms"))
-        }
         Some(other) => Err(IpcError::invalid_input(format!(
-            "Invalid encTier \"{other}\". Expected \"none\", \"e2ee-passphrase\", \"e2ee-x25519\", or \"enterprise-kms\"."
+            "Invalid encTier \"{other}\". Expected \"none\", \"e2ee-passphrase\", or \"e2ee-x25519\"."
         ))),
     }
 }
@@ -1029,17 +1003,6 @@ pub fn upsert_remote_sync(
         if let Some(ref aid) = account_id {
             entry_obj.insert("accountId".to_string(), Value::String(aid.clone()));
         }
-    } else if kind == "huma-server" {
-        if let Some(ref aid) = account_id {
-            entry_obj.insert("accountId".to_string(), Value::String(aid.clone()));
-        } else if mode == "edit" {
-            if let Some(prev_aid) = prev_entry.as_ref().and_then(|e| e.get("accountId")).cloned() {
-                entry_obj.insert("accountId".to_string(), prev_aid);
-            }
-        }
-        if let Some(prev_org) = prev_entry.as_ref().and_then(|e| e.get("orgId")).cloned() {
-            entry_obj.insert("orgId".to_string(), prev_org);
-        }
     }
     if let Some(ref quota_policy) = validated_quota {
         entry_obj.insert("quota".to_string(), serde_json::to_value(quota_policy)?);
@@ -1166,24 +1129,6 @@ pub fn upsert_remote_sync(
             );
             creds_dirty = true;
         }
-    } else if kind == "huma-server" {
-        let (prev_tok, prev_enc) = match &previous_remote_cred {
-            Some(StoredRemoteCredential::HumaServer {
-                bearer_token,
-                encryption_passphrase,
-            }) => (Some(bearer_token.clone()), encryption_passphrase.clone()),
-            _ => (None, None),
-        };
-        if let Some(tok) = bearer_token.or(prev_tok) {
-            creds.remotes.insert(
-                name.clone(),
-                StoredRemoteCredential::HumaServer {
-                    bearer_token: tok,
-                    encryption_passphrase: prev_enc,
-                },
-            );
-            creds_dirty = true;
-        }
     } else if kind == "gdrive" {
         let has_new_gdrive = client_id.is_some()
             || client_secret.is_some()
@@ -1279,10 +1224,6 @@ pub fn upsert_remote_sync(
                     ..
                 }
                 | StoredRemoteCredential::Gdrive {
-                    encryption_passphrase,
-                    ..
-                }
-                | StoredRemoteCredential::HumaServer {
                     encryption_passphrase,
                     ..
                 } => {
@@ -1419,29 +1360,19 @@ pub fn clear_remote_credentials_sync(
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust huma-storage Resolution & Mode A / Mode B Engine Builders
+// Pure-Rust huma-storage Resolution & Mode A Engine Builders
 // ---------------------------------------------------------------------------
 
 struct ResolvedRemoteSpec {
     name: String,
     kind: String,
     url: String,
-    org_id: Option<String>,
     config: RemoteConfig,
     credentials: RemoteCredentials,
     hydration_mode: HydrationMode,
     encryption_passphrase: Option<String>,
     enc_tier: Option<String>,
     quota_policy: Option<RemoteQuotaPolicy>,
-}
-
-/// Safe, secret-free identity fingerprint for a Mode B SSE subscription target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModeBSseFingerprint {
-    pub remote_name: String,
-    pub server_url: String,
-    pub bearer_token_hash: String,
-    pub org_id: Option<String>,
 }
 
 /// Resolves and validates the target remote name from an explicit argument or `config.defaultRemote`.
@@ -1493,6 +1424,14 @@ fn resolve_remote_spec(
         .and_then(Value::as_str)
         .unwrap_or("local")
         .to_string();
+    if kind == "huma-server" || url.starts_with("huma-server://") {
+        return Err(IpcError::new(
+            "UNSUPPORTED_REMOTE",
+            format!(
+                "Remote \"{resolved_name}\" uses legacy huma-server (Mode B), which is no longer supported. Huma is personal-only; configure a personal cloud storage remote (Cloudflare R2, Google Drive, S3, Aliyun OSS, WebDAV, Local folder, or rclone)."
+            ),
+        ));
+    }
     let endpoint = entry
         .get("endpoint")
         .and_then(Value::as_str)
@@ -1505,19 +1444,6 @@ fn resolve_remote_spec(
         .get("accountId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let org_id = entry
-        .get("orgId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-        });
     let quota_policy = entry
         .get("quota")
         .and_then(|v| serde_json::from_value::<RemoteQuotaPolicy>(v.clone()).ok());
@@ -1623,17 +1549,6 @@ fn resolve_remote_spec(
                 token_url: None,
             })
         }
-        Some(StoredRemoteCredential::HumaServer {
-            bearer_token,
-            encryption_passphrase,
-        }) => {
-            if passphrase.is_none() {
-                passphrase = encryption_passphrase.clone();
-            }
-            RemoteCredentials::HumaServer(HumaServerCredentials {
-                bearer_token: Some(bearer_token.clone()),
-            })
-        }
         None => RemoteCredentials::None,
     };
 
@@ -1641,7 +1556,6 @@ fn resolve_remote_spec(
         name: resolved_name,
         kind,
         url,
-        org_id,
         config: storage_cfg,
         credentials: storage_creds,
         hydration_mode,
@@ -1653,521 +1567,6 @@ fn resolve_remote_spec(
 
 fn map_storage_err(err: StorageError) -> IpcError {
     IpcError::with_detail(err.error_code(), err.to_string(), "")
-}
-
-fn resolve_device_id_from_paths(paths: &HumaPaths) -> String {
-    if paths.config_path.is_file() {
-        if let Ok(root) = read_json_object(&paths.config_path) {
-            if let Some(id) = root
-                .get("deviceId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return sanitize_device_id(id);
-            }
-        }
-    }
-    default_device_id()
-}
-
-fn extract_huma_server_token(spec: &ResolvedRemoteSpec) -> IpcResult<String> {
-    match &spec.credentials {
-        RemoteCredentials::HumaServer(hc) => hc
-            .bearer_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .ok_or_else(|| {
-                IpcError::new(
-                    "AUTH_REQUIRED",
-                    format!(
-                        "Huma Enterprise Server remote \"{}\" requires a Bearer token.",
-                        spec.name
-                    ),
-                )
-            }),
-        _ => Err(IpcError::new(
-            "AUTH_REQUIRED",
-            format!(
-                "Huma Enterprise Server remote \"{}\" requires a Bearer token.",
-                spec.name
-            ),
-        )),
-    }
-}
-
-/// Returns `true` when the target (or default) remote is a Mode B `huma-server` endpoint.
-pub fn is_mode_b_remote(paths: &HumaPaths, remote_name: Option<&str>) -> IpcResult<bool> {
-    let spec = resolve_remote_spec(paths, remote_name)?;
-    Ok(spec.kind == "huma-server")
-}
-
-/// Returns an explicitly configured enterprise `OrgId` when the default remote is `huma-server`
-/// and defines `orgId` or `accountId`.
-pub fn default_remote_org_id(paths: &HumaPaths) -> Option<OrgId> {
-    let spec = resolve_remote_spec(paths, None).ok()?;
-    if spec.kind != "huma-server" {
-        return None;
-    }
-    spec.org_id.as_deref().and_then(|raw| OrgId::new(raw).ok())
-}
-
-async fn build_mode_b_cipher_mode(
-    spec: &ResolvedRemoteSpec,
-    device_id: &str,
-    project_id: Option<&str>,
-    db: Option<&V2Database>,
-) -> IpcResult<CipherMode> {
-    let tier = spec
-        .enc_tier
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let passphrase = spec
-        .encryption_passphrase
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    match tier {
-        Some("enterprise-kms") | Some("enterprise_kms") | Some("kms") => {
-            Ok(CipherMode::enterprise_kms())
-        }
-        Some("none") => Ok(CipherMode::Plaintext),
-        Some("e2ee-passphrase") | Some("e2ee_passphrase") | Some("e2ee") => {
-            let Some(pass) = passphrase else {
-                return Err(IpcError::new(
-                    "ENCRYPTION_KEY_REQUIRED",
-                    format!(
-                        "Remote \"{}\" uses e2ee-passphrase encryption but no passphrase is stored.",
-                        spec.name
-                    ),
-                ));
-            };
-            build_mode_b_passphrase_cipher(spec, device_id, project_id, pass, db).await
-        }
-        Some("e2ee-x25519") | Some("e2ee_x25519") => Err(IpcError::new(
-            "UNSUPPORTED_ENCRYPTION_TIER",
-            format!(
-                "Remote \"{}\" uses e2ee-x25519 encryption, which requires an X25519 keypair not yet provisioned in Desktop credentials.",
-                spec.name
-            ),
-        )),
-        None => {
-            if let Some(pass) = passphrase {
-                build_mode_b_passphrase_cipher(spec, device_id, project_id, pass, db).await
-            } else {
-                Ok(CipherMode::Plaintext)
-            }
-        }
-        Some(other) => Err(IpcError::invalid_input(format!(
-            "Unsupported encryption tier \"{other}\" on remote \"{}\".",
-            spec.name
-        ))),
-    }
-}
-
-async fn build_mode_b_passphrase_cipher(
-    spec: &ResolvedRemoteSpec,
-    device_id: &str,
-    project_id: Option<&str>,
-    passphrase: &str,
-    db: Option<&V2Database>,
-) -> IpcResult<CipherMode> {
-    let bootstrap_pid = project_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(GLOBAL_PROJECT_ID);
-    let bootstrap_catalog = build_mode_b_catalog_from_spec(
-        spec,
-        device_id,
-        bootstrap_pid,
-        CipherMode::Plaintext,
-        None,
-    )?;
-    let effective_project_id = project_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != GLOBAL_PROJECT_ID);
-
-    let (cipher_mode, _canonical_meta) = resolve_mode_b_passphrase_cipher(
-        &bootstrap_catalog,
-        passphrase,
-        effective_project_id,
-        db,
-        None,
-    )
-    .await
-    .map_err(map_storage_err)?;
-
-    Ok(cipher_mode)
-}
-
-fn build_mode_b_catalog_from_spec(
-    spec: &ResolvedRemoteSpec,
-    device_id: &str,
-    project_id: &str,
-    cipher_mode: CipherMode,
-    timeout_secs: Option<u64>,
-) -> IpcResult<ModeBServerCatalog> {
-    let token = extract_huma_server_token(spec)?;
-    let mut cfg = ModeBConfig::new(&spec.url, token, project_id, device_id)
-        .with_hydration_mode(spec.hydration_mode)
-        .with_cipher_mode(cipher_mode);
-    if let Some(ref org) = spec.org_id {
-        cfg = cfg.with_org_id(org);
-    }
-    if let Some(t) = timeout_secs {
-        cfg = cfg.with_timeout_secs(t);
-    }
-    ModeBServerCatalog::new(cfg).map_err(map_storage_err)
-}
-
-/// Builds a lightweight Mode B catalog for real-time SSE streaming when the target/default remote
-/// is `"huma-server"` (returns `Ok(None)` for Mode A or when no remote is configured).
-pub fn build_mode_b_sse_catalog(
-    paths: &HumaPaths,
-    remote_name: Option<&str>,
-) -> IpcResult<Option<(ModeBSseFingerprint, ModeBServerCatalog)>> {
-    let spec = match resolve_remote_spec(paths, remote_name) {
-        Ok(s) => s,
-        Err(err) if err.code == "NOT_FOUND" => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    if spec.kind != "huma-server" {
-        return Ok(None);
-    }
-    let token = extract_huma_server_token(&spec)?;
-    let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
-    let device_id = resolve_device_id_from_paths(paths);
-    let catalog = build_mode_b_catalog_from_spec(
-        &spec,
-        &device_id,
-        GLOBAL_PROJECT_ID,
-        CipherMode::Plaintext,
-        Some(30),
-    )?;
-    let fp = ModeBSseFingerprint {
-        remote_name: spec.name,
-        server_url: catalog.server_url().to_string(),
-        bearer_token_hash: token_hash,
-        org_id: spec.org_id,
-    };
-    Ok(Some((fp, catalog)))
-}
-
-/// Builds a Mode B catalog for optional Enterprise KMS server-side search (`GET /v2/search`).
-/// Returns `Ok(None)` when the target/default remote is not `"huma-server"`, or
-/// `Ok(Some((remote_name, catalog, allows_server_search)))` where `allows_server_search` is
-/// `true` ONLY for `"enterprise-kms"` remotes (Zero-Knowledge E2EE never queries server search).
-pub fn build_mode_b_search_catalog(
-    paths: &HumaPaths,
-    engine: &V2Engine,
-    remote_name: Option<&str>,
-) -> IpcResult<Option<(String, ModeBServerCatalog, bool)>> {
-    let spec = match resolve_remote_spec(paths, remote_name) {
-        Ok(s) => s,
-        Err(err) if err.code == "NOT_FOUND" => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    if spec.kind != "huma-server" {
-        return Ok(None);
-    }
-    let allows_server_search = matches!(
-        spec.enc_tier.as_deref().map(str::trim),
-        Some("enterprise-kms") | Some("enterprise_kms") | Some("kms")
-    );
-    let cipher_mode = if allows_server_search {
-        CipherMode::enterprise_kms()
-    } else {
-        CipherMode::Plaintext
-    };
-    let device_id = engine.resolve_device_id();
-    let catalog = build_mode_b_catalog_from_spec(
-        &spec,
-        &device_id,
-        GLOBAL_PROJECT_ID,
-        cipher_mode,
-        Some(15),
-    )?;
-    Ok(Some((spec.name, catalog, allows_server_search)))
-}
-
-/// Builds a ready-to-use `ModeBSyncEngine` directly from `config.json` + `0600 credentials.json`.
-pub async fn build_mode_b_engine(
-    paths: &HumaPaths,
-    engine: &V2Engine,
-    remote_name: Option<&str>,
-    project_id: Option<&str>,
-) -> IpcResult<(String, ModeBSyncEngine, HydrationMode)> {
-    let spec = resolve_remote_spec(paths, remote_name)?;
-    if spec.kind != "huma-server" {
-        return Err(IpcError::new(
-            "UNSUPPORTED_MODE",
-            format!(
-                "Remote \"{}\" is a Mode A ({}) remote, not a Mode B huma-server endpoint.",
-                spec.name, spec.kind
-            ),
-        ));
-    }
-    let (db, _cas, clock) = engine.open_store()?;
-    let device_id = engine.resolve_device_id();
-    let cipher_mode = build_mode_b_cipher_mode(&spec, &device_id, project_id, Some(&db)).await?;
-    let pid = project_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(GLOBAL_PROJECT_ID);
-    let catalog = Arc::new(build_mode_b_catalog_from_spec(
-        &spec,
-        &device_id,
-        pid,
-        cipher_mode,
-        None,
-    )?);
-    let sync_engine =
-        ModeBSyncEngine::with_remote_name(catalog, spec.name.clone()).with_clock(clock);
-    Ok((spec.name, sync_engine, spec.hydration_mode))
-}
-
-const MODE_B_ORG_DISCOVERY_SCOPE_TYPE: &str = "server_project";
-const MODE_B_ORG_DISCOVERY_SCOPE_KEY: &str = "*";
-
-async fn discover_mode_b_remote_projects(
-    catalog: &ModeBServerCatalog,
-    db: &V2Database,
-    remote_name: &str,
-) -> IpcResult<(BTreeSet<String>, u64)> {
-    let initial_seq = db
-        .get_sync_cursor(
-            remote_name,
-            MODE_B_ORG_DISCOVERY_SCOPE_TYPE,
-            MODE_B_ORG_DISCOVERY_SCOPE_KEY,
-        )
-        .map_err(map_core_err)?
-        .and_then(|c| c.cursor_value.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let mut current_seq = initial_seq;
-    let mut projects = BTreeSet::new();
-
-    loop {
-        let page = catalog
-            .pull_events_page(None, current_seq, Some(catalog.pull_page_limit()))
-            .await
-            .map_err(map_storage_err)?;
-
-        for pid in page.updated_cursors.server_project_cursors.keys() {
-            projects.insert(pid.clone());
-        }
-        for ev in &page.events {
-            match &ev.payload {
-                HwalEventPayload::ProjectUpsert { project_id, .. }
-                | HwalEventPayload::SessionUpsert { project_id, .. }
-                | HwalEventPayload::HeadAdvance { project_id, .. } => {
-                    projects.insert(project_id.to_string());
-                }
-                HwalEventPayload::TagDelta { .. } => {}
-            }
-        }
-
-        let next_seq = page
-            .updated_cursors
-            .server_project_cursors
-            .values()
-            .filter_map(|v| v.parse::<u64>().ok())
-            .max()
-            .unwrap_or(current_seq);
-
-        let progressed = next_seq > current_seq;
-        current_seq = current_seq.max(next_seq);
-
-        if !page.has_more || !progressed {
-            break;
-        }
-    }
-
-    Ok((projects, current_seq))
-}
-
-fn persist_mode_b_discovery_cursor(
-    db: &V2Database,
-    remote_name: &str,
-    seq: u64,
-) -> IpcResult<()> {
-    if seq == 0 {
-        return Ok(());
-    }
-    let prev = db
-        .get_sync_cursor(
-            remote_name,
-            MODE_B_ORG_DISCOVERY_SCOPE_TYPE,
-            MODE_B_ORG_DISCOVERY_SCOPE_KEY,
-        )
-        .map_err(map_core_err)?
-        .and_then(|c| c.cursor_value.parse::<u64>().ok())
-        .unwrap_or(0);
-    if seq <= prev {
-        return Ok(());
-    }
-    db.upsert_sync_cursor(&SyncCursorRecord {
-        remote_name: remote_name.to_string(),
-        scope_type: MODE_B_ORG_DISCOVERY_SCOPE_TYPE.to_string(),
-        scope_key: MODE_B_ORG_DISCOVERY_SCOPE_KEY.to_string(),
-        cursor_value: seq.to_string(),
-        updated_at: Utc::now().to_rfc3339(),
-    })
-    .map_err(map_core_err)
-}
-
-fn collect_pending_outbox_projects(
-    db: &V2Database,
-    remote_name: &str,
-) -> IpcResult<BTreeSet<String>> {
-    let pending = db
-        .list_pending_outbox_events(remote_name, false, usize::MAX)
-        .map_err(map_core_err)?;
-    let mut projects = BTreeSet::new();
-    for rec in pending {
-        let Some(ev) = outbox_record_to_hwal_event(&rec).map_err(map_core_err)? else {
-            continue;
-        };
-        match &ev.payload {
-            HwalEventPayload::ProjectUpsert { project_id, .. }
-            | HwalEventPayload::SessionUpsert { project_id, .. }
-            | HwalEventPayload::HeadAdvance { project_id, .. } => {
-                projects.insert(project_id.to_string());
-            }
-            HwalEventPayload::TagDelta { session_id, .. } => {
-                if let Ok(Some(sess)) = db.get_session(*session_id) {
-                    projects.insert(sess.project_id.to_string());
-                }
-            }
-        }
-    }
-    Ok(projects)
-}
-
-fn count_uncached_pending_objects_for_project(
-    db: &V2Database,
-    remote_name: &str,
-    project_id: &str,
-) -> (usize, usize) {
-    let Ok(pending) = db.list_pending_outbox_events(remote_name, false, usize::MAX) else {
-        return (0, 0);
-    };
-    let mut packs: HashSet<ContentHash> = HashSet::new();
-    let mut chunks: HashSet<ContentHash> = HashSet::new();
-    for rec in pending {
-        let Ok(Some(ev)) = outbox_record_to_hwal_event(&rec) else {
-            continue;
-        };
-        if let HwalEventPayload::HeadAdvance {
-            project_id: pid,
-            pack_hash,
-            required_chunks,
-            ..
-        } = ev.payload
-        {
-            if pid.as_str() != project_id {
-                continue;
-            }
-            if !db
-                .has_remote_object(remote_name, "pack", pack_hash.as_str())
-                .unwrap_or(false)
-            {
-                packs.insert(pack_hash);
-            }
-            for ch in required_chunks {
-                if !db
-                    .has_remote_object(remote_name, "chunk", ch.as_str())
-                    .unwrap_or(false)
-                {
-                    chunks.insert(ch);
-                }
-            }
-        }
-    }
-    (packs.len(), chunks.len())
-}
-
-/// Normalizes placeholder `org_id = "local"` on pending `project_upsert` outbox rows for
-/// `project_id` to the enterprise server's caller `org_id`, while strictly preserving any
-/// explicit non-`"local"` tenant `org_id` so cross-tenant isolation cannot be bypassed.
-async fn normalize_local_org_id_for_mode_b_push(
-    catalog: &ModeBServerCatalog,
-    db: &V2Database,
-    remote_name: &str,
-    project_id: &str,
-) -> IpcResult<()> {
-    let pending = db
-        .list_pending_outbox_events(remote_name, false, usize::MAX)
-        .map_err(map_core_err)?;
-
-    let local_org = OrgId::local();
-    let mut rows_to_rewrite: Vec<(String, HwalEventPayload)> = Vec::new();
-    for rec in pending {
-        if rec.event_type != "project_upsert" {
-            continue;
-        }
-        let Some(ev) = outbox_record_to_hwal_event(&rec).map_err(map_core_err)? else {
-            continue;
-        };
-        if let HwalEventPayload::ProjectUpsert {
-            project_id: ref pid,
-            ref org_id,
-            ..
-        } = ev.payload
-        {
-            if pid.as_str() == project_id && org_id == &local_org {
-                rows_to_rewrite.push((rec.event_id.to_string(), ev.payload));
-            }
-        }
-    }
-
-    if rows_to_rewrite.is_empty() {
-        return Ok(());
-    }
-
-    let target_org = match catalog.config().org_id.as_deref() {
-        Some(raw) => OrgId::new(raw).map_err(map_core_err)?,
-        None => {
-            let probe = catalog
-                .presign_objects_for_project(project_id, PresignOp::Put, &[], None)
-                .await
-                .map_err(map_storage_err)?;
-            probe.org_id
-        }
-    };
-
-    if target_org == local_org {
-        return Ok(());
-    }
-
-    let mut rewritten_json: Vec<(String, String)> = Vec::with_capacity(rows_to_rewrite.len());
-    for (event_id, mut payload) in rows_to_rewrite {
-        if let HwalEventPayload::ProjectUpsert { ref mut org_id, .. } = payload {
-            *org_id = target_org.clone();
-        }
-        let json_str = serde_json::to_string(&payload)?;
-        rewritten_json.push((event_id, json_str));
-    }
-
-    let pid_owned = project_id.to_string();
-    let org_str = target_org.to_string();
-    db.with_raw_connection(|conn| {
-        let mut stmt =
-            conn.prepare("UPDATE outbox_events SET payload_json = ?1 WHERE event_id = ?2")?;
-        for (event_id, payload_json) in &rewritten_json {
-            stmt.execute(rusqlite::params![payload_json, event_id])?;
-        }
-        conn.execute(
-            "UPDATE projects SET org_id = ?1 WHERE project_id = ?2 AND org_id = 'local'",
-            rusqlite::params![&org_str, &pid_owned],
-        )?;
-        Ok(())
-    })
-    .map_err(map_core_err)
 }
 
 async fn build_vault_encryption_config(
@@ -2217,15 +1616,6 @@ pub async fn build_mode_a_engine(
     remote_name: Option<&str>,
 ) -> IpcResult<(String, ModeASyncEngine, HydrationMode)> {
     let spec = resolve_remote_spec(paths, remote_name)?;
-    if spec.kind == "huma-server" {
-        return Err(IpcError::new(
-            "UNSUPPORTED_MODE",
-            format!(
-                "Remote \"{}\" is a Mode B huma-server endpoint; use Mode B catalog sync.",
-                spec.name
-            ),
-        ));
-    }
     let store = create_object_store(&spec.config, &spec.credentials).map_err(map_storage_err)?;
     let enc = build_vault_encryption_config(
         &store,
@@ -2237,82 +1627,12 @@ pub async fn build_mode_a_engine(
     Ok((spec.name, ModeASyncEngine::new(catalog), spec.hydration_mode))
 }
 
-/// Verifies remote reachability directly in pure Rust (`ObjectStore::verify()` for Mode A,
-/// or `ModeBServerCatalog::health()` + authenticated `/v2/sync/pull?limit=1` probe for Mode B).
+/// Verifies remote reachability directly in pure Rust via `ObjectStore::verify()`.
 pub async fn verify_remote(
     paths: &HumaPaths,
     name: Option<String>,
 ) -> IpcResult<VerifyRemoteResponse> {
     let spec = resolve_remote_spec(paths, name.as_deref())?;
-
-    if spec.kind == "huma-server" {
-        let device_id = resolve_device_id_from_paths(paths);
-        let catalog = match build_mode_b_catalog_from_spec(
-            &spec,
-            &device_id,
-            GLOBAL_PROJECT_ID,
-            CipherMode::Plaintext,
-            Some(15),
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                return Ok(VerifyRemoteResponse {
-                    remote: spec.name,
-                    kind: spec.kind,
-                    url: spec.url,
-                    ok: false,
-                    message: Some(strip_ansi_escapes(&err.message)),
-                });
-            }
-        };
-
-        let health = match catalog.health().await {
-            Ok(report) => report,
-            Err(err) => {
-                return Ok(VerifyRemoteResponse {
-                    remote: spec.name,
-                    kind: spec.kind,
-                    url: spec.url,
-                    ok: false,
-                    message: Some(strip_ansi_escapes(&err.to_string())),
-                });
-            }
-        };
-
-        if !health.ok {
-            return Ok(VerifyRemoteResponse {
-                remote: spec.name,
-                kind: health.kind.as_str().to_string(),
-                url: spec.url,
-                ok: false,
-                message: health
-                    .details
-                    .or_else(|| Some("Huma Enterprise Server reported unhealthy".to_string())),
-            });
-        }
-
-        return match catalog.pull_events_page(None, 0, Some(1)).await {
-            Ok(_) => {
-                let detail = health.details.unwrap_or_else(|| {
-                    format!("Huma Enterprise Server healthy ({}ms)", health.latency_ms)
-                });
-                Ok(VerifyRemoteResponse {
-                    remote: spec.name,
-                    kind: health.kind.as_str().to_string(),
-                    url: spec.url,
-                    ok: true,
-                    message: Some(format!("{detail} — Bearer token authenticated")),
-                })
-            }
-            Err(err) => Ok(VerifyRemoteResponse {
-                remote: spec.name,
-                kind: health.kind.as_str().to_string(),
-                url: spec.url,
-                ok: false,
-                message: Some(strip_ansi_escapes(&err.to_string())),
-            }),
-        };
-    }
 
     let store = match create_object_store(&spec.config, &spec.credentials) {
         Ok(s) => s,
@@ -2351,8 +1671,8 @@ pub async fn verify_remote(
     }
 }
 
-/// Pulls Mode A or Mode B (`huma-server`) updates into local SQLite + CAS, streaming live
-/// [`PullProgress`] updates when `on_pull_progress` is provided.
+/// Pulls Mode A updates into local SQLite + CAS, streaming live [`PullProgress`] updates when
+/// `on_pull_progress` is provided.
 pub async fn pull_remote_with_progress(
     paths: &HumaPaths,
     engine: &V2Engine,
@@ -2361,71 +1681,6 @@ pub async fn pull_remote_with_progress(
 ) -> IpcResult<(String, PullReport)> {
     let spec = resolve_remote_spec(paths, remote_name)?;
     let (db, cas, clock) = engine.open_store()?;
-
-    if spec.kind == "huma-server" {
-        if let Some(ref cb) = on_pull_progress {
-            cb(PullProgress {
-                stage: "listing".to_string(),
-                ..PullProgress::default()
-            });
-        }
-        let (resolved_name, sync_engine, hydration_mode) =
-            build_mode_b_engine(paths, engine, Some(&spec.name), None).await?;
-        let (remote_projects, max_discovered_seq) =
-            discover_mode_b_remote_projects(sync_engine.catalog(), &db, &resolved_name).await?;
-
-        let total_waves = remote_projects.len();
-        let mut combined = PullReport {
-            hydration_mode,
-            ..PullReport::default()
-        };
-        for (idx, pid) in remote_projects.iter().enumerate() {
-            if let Some(ref cb) = on_pull_progress {
-                cb(PullProgress {
-                    stage: "downloading-packs".to_string(),
-                    completed_waves: idx,
-                    total_waves,
-                    completed_objects: combined.packs_downloaded + combined.chunks_downloaded,
-                    total_objects: combined.packs_downloaded + combined.chunks_downloaded,
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    pulled_events: combined.events_pulled,
-                    pulled_sessions: combined.heads_advanced,
-                    pulled_turns: combined.turns_indexed,
-                    remote_devices: 0,
-                });
-            }
-            let rep = sync_engine
-                .pull_remote_with_hydration(&db, &cas, pid, hydration_mode)
-                .await
-                .map_err(map_storage_err)?;
-            combined.events_pulled += rep.pulled_events;
-            combined.packs_downloaded += rep.packs_downloaded;
-            combined.chunks_downloaded += rep.chunks_downloaded;
-            combined.turns_indexed += rep.turns_indexed;
-            combined.snapshots_indexed += rep.snapshots_indexed;
-            combined.heads_advanced += rep.heads_advanced;
-            combined.drift_warnings.extend(rep.drift_warnings);
-            if let Some(ref cb) = on_pull_progress {
-                let objs = combined.packs_downloaded + combined.chunks_downloaded;
-                cb(PullProgress {
-                    stage: "applying".to_string(),
-                    completed_waves: idx + 1,
-                    total_waves,
-                    completed_objects: objs,
-                    total_objects: objs,
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    pulled_events: combined.events_pulled,
-                    pulled_sessions: combined.heads_advanced,
-                    pulled_turns: combined.turns_indexed,
-                    remote_devices: 0,
-                });
-            }
-        }
-        persist_mode_b_discovery_cursor(&db, &resolved_name, max_discovered_seq)?;
-        return Ok((resolved_name, combined));
-    }
 
     let (resolved_name, sync_engine, hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
@@ -2443,7 +1698,7 @@ pub async fn pull_remote_with_progress(
     Ok((resolved_name, report))
 }
 
-/// Pulls Mode A or Mode B (`huma-server`) updates into local SQLite + CAS.
+/// Pulls Mode A updates into local SQLite + CAS.
 pub async fn pull_remote(
     paths: &HumaPaths,
     engine: &V2Engine,
@@ -2452,7 +1707,7 @@ pub async fn pull_remote(
     pull_remote_with_progress(paths, engine, remote_name, None).await
 }
 
-/// Pushes pending local outbox events to a Mode A or Mode B (`huma-server`) remote.
+/// Pushes pending local outbox events to a Mode A remote.
 pub async fn push_remote(
     paths: &HumaPaths,
     engine: &V2Engine,
@@ -2460,52 +1715,6 @@ pub async fn push_remote(
 ) -> IpcResult<(String, PushReport)> {
     let spec = resolve_remote_spec(paths, remote_name)?;
     let (db, cas, _clock) = engine.open_store()?;
-
-    if spec.kind == "huma-server" {
-        let (resolved_name, sync_engine, _hydration_mode) =
-            build_mode_b_engine(paths, engine, Some(&spec.name), None).await?;
-        let pending_projects = collect_pending_outbox_projects(&db, &resolved_name)?;
-
-        let mut combined = PushReport::default();
-        let mut max_seq: Option<u64> = None;
-
-        for pid in &pending_projects {
-            normalize_local_org_id_for_mode_b_push(
-                sync_engine.catalog(),
-                &db,
-                &resolved_name,
-                pid,
-            )
-            .await?;
-
-            for _ in 0..1000 {
-                let (uncached_packs, _) =
-                    count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
-                let rep = sync_engine
-                    .push_pending(&db, &cas, pid)
-                    .await
-                    .map_err(map_storage_err)?;
-                if rep.pushed_events == 0 {
-                    break;
-                }
-                let p_up = rep.uploaded_objects.min(uncached_packs);
-                let c_up = rep.uploaded_objects.saturating_sub(p_up);
-                combined.events_pushed += rep.pushed_events;
-                combined.packs_uploaded += p_up;
-                combined.chunks_uploaded += c_up;
-                combined.packs_skipped_cached += rep.deduped_objects;
-                combined.wire_bytes_uploaded += rep.wire_bytes_uploaded;
-                if let Some(seq) = rep.server_seq {
-                    max_seq = Some(max_seq.map_or(seq, |cur| cur.max(seq)));
-                }
-            }
-        }
-        combined.wal_cursor = max_seq.map(|s| format!("server_seq:{s}"));
-        if combined.events_pushed > 0 || combined.wire_bytes_uploaded > 0 {
-            invalidate_quota_cache(paths, &resolved_name);
-        }
-        return Ok((resolved_name, combined));
-    }
 
     let (resolved_name, sync_engine, _hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
@@ -2542,198 +1751,6 @@ async fn sync_remote_bidirectional_inner(
     on_push_progress: Option<PushProgressCallback>,
 ) -> IpcResult<BidirectionalSyncReport> {
     let (db, cas, clock) = engine.open_store()?;
-
-    if spec.kind == "huma-server" {
-        if let Some(ref cb) = on_pull_progress {
-            cb(PullProgress {
-                stage: "listing".to_string(),
-                ..PullProgress::default()
-            });
-        }
-        let (resolved_name, sync_engine, hydration_mode) =
-            build_mode_b_engine(paths, engine, Some(&spec.name), None).await?;
-        let (remote_projects, max_discovered_seq) =
-            discover_mode_b_remote_projects(sync_engine.catalog(), &db, &resolved_name).await?;
-        let pending_projects = collect_pending_outbox_projects(&db, &resolved_name)?;
-        let pull_only_projects: Vec<String> = remote_projects
-            .difference(&pending_projects)
-            .cloned()
-            .collect();
-        let push_projects: Vec<String> = pending_projects.iter().cloned().collect();
-
-        let mut pull_rep = PullReport {
-            hydration_mode,
-            ..PullReport::default()
-        };
-        let mut push_rep = PushReport::default();
-        let mut max_seq: Option<u64> = None;
-
-        // 1. Pull remote-only projects first (monotonic `"pulling"` phase).
-        let pull_total_waves = pull_only_projects.len();
-        for (idx, pid) in pull_only_projects.iter().enumerate() {
-            if let Some(ref cb) = on_pull_progress {
-                let objs = pull_rep.packs_downloaded + pull_rep.chunks_downloaded;
-                cb(PullProgress {
-                    stage: "downloading-packs".to_string(),
-                    completed_waves: idx,
-                    total_waves: pull_total_waves,
-                    completed_objects: objs,
-                    total_objects: objs,
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    pulled_events: pull_rep.events_pulled,
-                    pulled_sessions: pull_rep.heads_advanced,
-                    pulled_turns: pull_rep.turns_indexed,
-                    remote_devices: 0,
-                });
-            }
-            let rep = sync_engine
-                .pull_remote_with_hydration(&db, &cas, pid, hydration_mode)
-                .await
-                .map_err(map_storage_err)?;
-            pull_rep.events_pulled += rep.pulled_events;
-            pull_rep.packs_downloaded += rep.packs_downloaded;
-            pull_rep.chunks_downloaded += rep.chunks_downloaded;
-            pull_rep.turns_indexed += rep.turns_indexed;
-            pull_rep.snapshots_indexed += rep.snapshots_indexed;
-            pull_rep.heads_advanced += rep.heads_advanced;
-            pull_rep.drift_warnings.extend(rep.drift_warnings);
-            if let Some(ref cb) = on_pull_progress {
-                let objs = pull_rep.packs_downloaded + pull_rep.chunks_downloaded;
-                cb(PullProgress {
-                    stage: "applying".to_string(),
-                    completed_waves: idx + 1,
-                    total_waves: pull_total_waves,
-                    completed_objects: objs,
-                    total_objects: objs,
-                    downloaded_bytes: 0,
-                    total_bytes: 0,
-                    pulled_events: pull_rep.events_pulled,
-                    pulled_sessions: pull_rep.heads_advanced,
-                    pulled_turns: pull_rep.turns_indexed,
-                    remote_devices: 0,
-                });
-            }
-        }
-
-        // 2. Sync & push projects with pending local outbox (`"uploading"` phase).
-        if !push_projects.is_empty() {
-            let total_waves = push_projects.len().max(1);
-            if let Some(ref cb) = on_push_progress {
-                cb(PushProgress {
-                    remote_name: resolved_name.clone(),
-                    stage: "preparing".to_string(),
-                    completed_objects: 0,
-                    total_objects: 0,
-                    completed_bytes: 0,
-                    total_bytes: 0,
-                    completed_events: 0,
-                    total_events: 0,
-                    wave_index: 0,
-                    total_waves,
-                    detail: Some(format!("Preparing sync for {}", resolved_name)),
-                });
-            }
-
-            for (idx, pid) in push_projects.iter().enumerate() {
-                let wave_num = idx + 1;
-                normalize_local_org_id_for_mode_b_push(
-                    sync_engine.catalog(),
-                    &db,
-                    &resolved_name,
-                    pid,
-                )
-                .await?;
-                if let Some(ref cb) = on_push_progress {
-                    cb(PushProgress {
-                        remote_name: resolved_name.clone(),
-                        stage: "uploading".to_string(),
-                        completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                        total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                        completed_bytes: push_rep.wire_bytes_uploaded,
-                        total_bytes: push_rep.wire_bytes_uploaded,
-                        completed_events: push_rep.events_pushed,
-                        total_events: push_rep.events_pushed,
-                        wave_index: wave_num,
-                        total_waves,
-                        detail: Some(format!("Syncing project {wave_num}/{total_waves}")),
-                    });
-                }
-                let (uncached_packs, _) =
-                    count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
-                let rep = sync_engine
-                    .sync_once(&db, &cas, pid)
-                    .await
-                    .map_err(map_storage_err)?;
-
-                pull_rep.events_pulled += rep.pulled_events;
-                pull_rep.packs_downloaded += rep.downloaded_objects;
-                pull_rep.turns_indexed += rep.turns_indexed;
-                pull_rep.snapshots_indexed += rep.snapshots_indexed;
-                pull_rep.heads_advanced += rep.heads_advanced;
-
-                let p_up = rep.uploaded_objects.min(uncached_packs);
-                let c_up = rep.uploaded_objects.saturating_sub(p_up);
-                push_rep.events_pushed += rep.pushed_events;
-                push_rep.packs_uploaded += p_up;
-                push_rep.chunks_uploaded += c_up;
-                push_rep.packs_skipped_cached += rep.deduped_objects;
-                push_rep.wire_bytes_uploaded += rep.wire_bytes_uploaded;
-                if rep.server_seq > 0 {
-                    max_seq = Some(max_seq.map_or(rep.server_seq, |cur| cur.max(rep.server_seq)));
-                }
-
-                // Drain any additional outbox batches (>500 events) for this project
-                if rep.pushed_events > 0 {
-                    for _ in 0..999 {
-                        let (extra_packs, _) =
-                            count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
-                        let extra = sync_engine
-                            .push_pending(&db, &cas, pid)
-                            .await
-                            .map_err(map_storage_err)?;
-                        if extra.pushed_events == 0 {
-                            break;
-                        }
-                        let ep = extra.uploaded_objects.min(extra_packs);
-                        let ec = extra.uploaded_objects.saturating_sub(ep);
-                        push_rep.events_pushed += extra.pushed_events;
-                        push_rep.packs_uploaded += ep;
-                        push_rep.chunks_uploaded += ec;
-                        push_rep.packs_skipped_cached += extra.deduped_objects;
-                        push_rep.wire_bytes_uploaded += extra.wire_bytes_uploaded;
-                        if let Some(seq) = extra.server_seq {
-                            max_seq = Some(max_seq.map_or(seq, |cur| cur.max(seq)));
-                        }
-                    }
-                }
-
-                if let Some(ref cb) = on_push_progress {
-                    cb(PushProgress {
-                        remote_name: resolved_name.clone(),
-                        stage: "committing".to_string(),
-                        completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                        total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                        completed_bytes: push_rep.wire_bytes_uploaded,
-                        total_bytes: push_rep.wire_bytes_uploaded,
-                        completed_events: push_rep.events_pushed,
-                        total_events: push_rep.events_pushed,
-                        wave_index: wave_num,
-                        total_waves,
-                        detail: Some(format!("Committed project {wave_num}/{total_waves}")),
-                    });
-                }
-            }
-        }
-
-        persist_mode_b_discovery_cursor(&db, &resolved_name, max_discovered_seq)?;
-        push_rep.wal_cursor = max_seq.map(|s| format!("server_seq:{s}"));
-        invalidate_quota_cache(paths, &resolved_name);
-        return Ok(BidirectionalSyncReport {
-            pull: pull_rep,
-            push: push_rep,
-        });
-    }
 
     let (resolved_name, sync_engine, hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
@@ -2838,7 +1855,7 @@ pub async fn sync_remote_bidirectional_with_progress(
     .await
 }
 
-/// Runs a full bidirectional sync (`pull` -> `push`) for Mode A or Mode B (`huma-server`) remotes.
+/// Runs a full bidirectional sync (`pull` -> `push`) for Mode A personal remotes.
 pub async fn sync_remote_bidirectional(
     paths: &HumaPaths,
     engine: &V2Engine,
@@ -2851,8 +1868,6 @@ pub async fn sync_remote_bidirectional(
 }
 
 /// Explicitly compacts Mode A Per-Writer WAL segments into an immutable `.hepoch` baseline (ADR-7).
-/// For Mode B `huma-server` remotes, returns a structured `SERVER_MANAGED` message noting that
-/// catalog compaction is managed server-side.
 pub async fn compact_remote(
     paths: &HumaPaths,
     remote_name: Option<&str>,
@@ -2860,16 +1875,6 @@ pub async fn compact_remote(
     min_wal_segments: usize,
 ) -> IpcResult<CompactRemoteResult> {
     let spec = resolve_remote_spec(paths, remote_name)?;
-    if spec.kind == "huma-server" {
-        return Err(IpcError::with_detail(
-            "SERVER_MANAGED",
-            format!(
-                "Remote \"{}\" is a Mode B huma-server endpoint; huma-server manages catalog compaction server-side.",
-                spec.name
-            ),
-            "Client-side WAL compaction only applies to Mode A object-storage remotes.",
-        ));
-    }
 
     let (_resolved_name, sync_engine, _mode) = build_mode_a_engine(paths, Some(&spec.name)).await?;
     let report = sync_engine
@@ -2896,8 +1901,6 @@ pub async fn compact_remote(
 }
 
 /// Explicitly runs Mode A 7-day grace-period garbage collection of superseded WALs & orphan chunks (ADR-7).
-/// For Mode B `huma-server` remotes, returns a structured `SERVER_MANAGED` message noting that
-/// object garbage collection is managed server-side.
 pub async fn gc_remote(
     paths: &HumaPaths,
     remote_name: Option<&str>,
@@ -2907,16 +1910,6 @@ pub async fn gc_remote(
     prune_orphan_chunks: bool,
 ) -> IpcResult<GcRemoteResult> {
     let spec = resolve_remote_spec(paths, remote_name)?;
-    if spec.kind == "huma-server" {
-        return Err(IpcError::with_detail(
-            "SERVER_MANAGED",
-            format!(
-                "Remote \"{}\" is a Mode B huma-server endpoint; huma-server manages object garbage collection server-side.",
-                spec.name
-            ),
-            "Client-side object garbage collection only applies to Mode A object-storage remotes.",
-        ));
-    }
 
     let (_resolved_name, sync_engine, _mode) = build_mode_a_engine(paths, Some(&spec.name)).await?;
     let report = sync_engine
@@ -4023,58 +3016,6 @@ pub async fn get_remote_quota_with_options(
 
     let policy = spec.quota_policy.clone().unwrap_or_default();
 
-    if spec.kind == "huma-server" {
-        let now_iso = now_iso_string();
-        let report = RemoteQuotaReport {
-            remote_name: spec.name.clone(),
-            remote_url: spec.url.clone(),
-            kind: spec.kind,
-            supported: true,
-            reason: Some("Managed by Huma Enterprise Server".to_string()),
-            measured_at: now_iso.clone(),
-            manifest_generation: 0,
-            total_used_bytes: 0,
-            bundles_bytes: 0,
-            bundle_count: 0,
-            active_bundles_bytes: 0,
-            superseded_bundles_bytes: 0,
-            superseded_bundle_count: 0,
-            blobs_bytes: 0,
-            blob_count: 0,
-            referenced_blobs_bytes: 0,
-            orphan_blobs_bytes: 0,
-            orphan_blob_count: 0,
-            manifest_bytes: 0,
-            reclaimable_bytes: 0,
-            active_ref_count: 0,
-            oldest_blob_at: None,
-            newest_bundle_at: None,
-            free_tier: None,
-            provider_total_bytes: None,
-            provider_used_bytes: None,
-            provider_free_bytes: None,
-            provider_unlimited: Some(true),
-            provider_quota: None,
-            policy,
-            cap_usage_percent: None,
-            over_warning: false,
-            over_cap: false,
-            unfetched_refs: Vec::new(),
-            packs_bytes: Some(0),
-            chunks_bytes: Some(0),
-            wals_bytes: Some(0),
-            epochs_bytes: Some(0),
-            wal_count: Some(0),
-            epoch_count: Some(0),
-            packfiles_bytes: Some(0),
-            packfile_count: Some(0),
-            cached_at: Some(now_iso.clone()),
-            from_cache: Some(false),
-        };
-        store_cached_quota(paths, &spec.name, &spec.url, &now_iso, &report);
-        return Ok(report);
-    }
-
     let store = create_object_store(&spec.config, &spec.credentials).map_err(map_storage_err)?;
     let objects = store.list_prefix("v2/").await.map_err(map_storage_err)?;
     let live_provider_quota = store.storage_quota().await.ok().flatten();
@@ -4247,16 +3188,6 @@ pub async fn rotate_remote(
     let before = get_remote_quota(paths, remote_name.clone()).await?;
     let target_name = before.remote_name.clone();
 
-    if before.kind == "huma-server" {
-        return Err(IpcError::with_detail(
-            "SERVER_MANAGED",
-            format!(
-                "Remote \"{target_name}\" is a Mode B huma-server endpoint; huma-server manages catalog compaction and garbage collection server-side."
-            ),
-            "Client-side compaction and GC only apply to Mode A object-storage remotes.",
-        ));
-    }
-
     let compacted_key = if compact_bundles.unwrap_or(true) {
         compact_remote(paths, Some(&target_name), is_dry_run, 1)
             .await
@@ -4388,356 +3319,6 @@ pub fn already_in_progress_sync_json(remote: &str) -> Value {
         "message": format!("Sync is already in progress for {remote}"),
         "localSnapshot": Value::Null,
     })
-}
-
-#[cfg(test)]
-mod mode_b_vault_sync_tests {
-    use super::*;
-    use axum::body::Bytes;
-    use axum::extract::{Path as AxumPath, Query, State};
-    use axum::http::{header, HeaderMap, StatusCode};
-    use axum::response::IntoResponse;
-    use axum::routing::get;
-    use axum::Router;
-    use huma_adapters::AdapterEnv;
-    use huma_core::crypto::envelope::has_humaenc2_magic;
-    use huma_core::dlp::DefaultDlpScanner;
-    use huma_core::fingerprint::ProjectIdentity;
-    use huma_core::ids::{HarnessId, ProjectId};
-    use huma_core::ingest::{
-        hydrate_head_snapshot, ingest_exported_session, IngestArtifact, IngestRequest, IngestTurn,
-    };
-    use huma_core::model::{
-        ArtifactKind, ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType,
-    };
-    use huma_core::traits::DlpPolicy;
-    use huma_server::{
-        build_router, PresignSigner, Role, S3PresignConfig, ServerState, SqliteCatalogStore,
-    };
-    use huma_storage::mode_b::mode_b_org_key_scope;
-    use std::net::SocketAddr;
-    use std::sync::RwLock;
-    use tempfile::TempDir;
-
-    #[derive(Clone, Default)]
-    struct MockS3 {
-        objects: Arc<RwLock<HashMap<String, Vec<u8>>>>,
-    }
-
-    async fn s3_put(
-        State(state): State<MockS3>,
-        AxumPath(key): AxumPath<String>,
-        Query(query): Query<HashMap<String, String>>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> impl IntoResponse {
-        if headers.contains_key(header::AUTHORIZATION) {
-            return (StatusCode::FORBIDDEN, "unexpected bearer token on S3 PUT").into_response();
-        }
-        if query.get("X-Amz-Algorithm").map(String::as_str) != Some("AWS4-HMAC-SHA256") {
-            return (StatusCode::FORBIDDEN, "missing SigV4 algorithm").into_response();
-        }
-        state
-            .objects
-            .write()
-            .expect("mock s3 write lock")
-            .insert(key, body.to_vec());
-        (StatusCode::OK, [(header::ETAG, "\"etag\"")]).into_response()
-    }
-
-    async fn s3_get(
-        State(state): State<MockS3>,
-        AxumPath(key): AxumPath<String>,
-        Query(query): Query<HashMap<String, String>>,
-        headers: HeaderMap,
-    ) -> impl IntoResponse {
-        if headers.contains_key(header::AUTHORIZATION) {
-            return (StatusCode::FORBIDDEN, "unexpected bearer token on S3 GET").into_response();
-        }
-        if query.get("X-Amz-Algorithm").map(String::as_str) != Some("AWS4-HMAC-SHA256") {
-            return (StatusCode::FORBIDDEN, "missing SigV4 algorithm").into_response();
-        }
-        let found = state
-            .objects
-            .read()
-            .expect("mock s3 read lock")
-            .get(&key)
-            .cloned();
-        match found {
-            Some(bytes) => (StatusCode::OK, bytes).into_response(),
-            None => (StatusCode::NOT_FOUND, "NoSuchKey").into_response(),
-        }
-    }
-
-    fn make_deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
-        let mut buf = vec![0u8; len];
-        let mut st = seed ^ 0x9e37_79b9_7f4a_7c15u64;
-        for chunk in buf.chunks_mut(8) {
-            st ^= st << 13;
-            st ^= st >> 7;
-            st ^= st << 17;
-            let b = st.to_le_bytes();
-            let n = chunk.len();
-            chunk.copy_from_slice(&b[..n]);
-        }
-        buf
-    }
-
-    #[tokio::test]
-    async fn two_device_desktop_mode_b_e2ee_passphrase_sync_across_different_remote_names() {
-        let srv_tmp = TempDir::new().expect("server tempdir");
-        let s3 = MockS3::default();
-        let s3_router = Router::new()
-            .route("/*key", get(s3_get).put(s3_put))
-            .with_state(s3.clone());
-        let s3_listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .await
-            .unwrap();
-        let s3_addr = s3_listener.local_addr().unwrap();
-        let _s3_task = tokio::spawn(async move {
-            let _ = axum::serve(s3_listener, s3_router).await;
-        });
-
-        let store = Arc::new(
-            SqliteCatalogStore::open(srv_tmp.path().join("catalog.db"), 4, 64).unwrap(),
-        );
-        let presigner = PresignSigner::new(S3PresignConfig {
-            bucket: "huma-desktop-2dev-e2ee".to_string(),
-            region: "us-east-1".to_string(),
-            endpoint: Some(format!("http://{s3_addr}")),
-            prefix: "desktop-zk".to_string(),
-            path_style: true,
-            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
-            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
-            session_token: None,
-            default_ttl_secs: 900,
-        })
-        .unwrap();
-        let state = ServerState::new(store, presigner, "desktop-zk".to_string(), 256);
-        let router = build_router(state.clone());
-        let srv_listener = TcpListener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-            .await
-            .unwrap();
-        let srv_addr = srv_listener.local_addr().unwrap();
-        let server_url = format!("http://{srv_addr}");
-        let _srv_task = tokio::spawn(async move {
-            let _ = axum::serve(srv_listener, router).await;
-        });
-
-        let org = OrgId::new("acme-desktop-2dev").unwrap();
-        let proj_id = ProjectId::new("git-desk2dev00000001").unwrap();
-        let shared_passphrase = "ultra-secret-shared-passphrase-2dev";
-
-        state
-            .seed_principal(
-                "tok-dev-a",
-                "alice-desktop",
-                org.clone(),
-                vec![Role::ProjectWriter],
-                vec![(proj_id.to_string(), Role::ProjectWriter)],
-            )
-            .await
-            .unwrap();
-        state
-            .seed_principal(
-                "tok-dev-b",
-                "bob-desktop",
-                org.clone(),
-                vec![Role::ProjectReader],
-                vec![(proj_id.to_string(), Role::ProjectReader)],
-            )
-            .await
-            .unwrap();
-
-        // Create Device A (remote name "corp-a") and Device B (remote name "corp-b", empty DB & CAS)
-        let dev_tmp = TempDir::new().expect("devices tempdir");
-        let home_a = dev_tmp.path().join("device-a");
-        let home_b = dev_tmp.path().join("device-b");
-        fs::create_dir_all(&home_a).unwrap();
-        fs::create_dir_all(&home_b).unwrap();
-
-        let paths_a = HumaPaths::from_home(home_a.join(".huma"));
-        let engine_a = Arc::new(V2Engine::with_adapter_env(
-            paths_a.clone(),
-            AdapterEnv::with_home(&home_a).with_macos(true),
-        ));
-        engine_a
-            .init_huma(None, Some("macbook-a"), Some("Alice Mac"))
-            .await
-            .unwrap();
-
-        let paths_b = HumaPaths::from_home(home_b.join(".huma"));
-        let engine_b = Arc::new(V2Engine::with_adapter_env(
-            paths_b.clone(),
-            AdapterEnv::with_home(&home_b).with_macos(true),
-        ));
-        engine_b
-            .init_huma(None, Some("studio-b"), Some("Bob Studio"))
-            .await
-            .unwrap();
-
-        upsert_remote(
-            &paths_a,
-            UpsertRemoteInput {
-                name: "corp-a".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: server_url.clone(),
-                bearer_token: Some("tok-dev-a".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("e2ee-passphrase".to_string()),
-                encryption_passphrase: Some(shared_passphrase.to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        upsert_remote(
-            &paths_b,
-            UpsertRemoteInput {
-                name: "corp-b".to_string(),
-                mode: "add".to_string(),
-                provider: "huma-server".to_string(),
-                url: server_url.clone(),
-                bearer_token: Some("tok-dev-b".to_string()),
-                hydration_mode: Some("on-demand".to_string()),
-                enc_tier: Some("e2ee-passphrase".to_string()),
-                encryption_passphrase: Some(shared_passphrase.to_string()),
-                set_as_default: Some(true),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        // Device A ingests a session with turns + multi-chunk 1.25 MiB native mirror
-        let secret_marker = "DESKTOP_TWO_DEVICE_E2EE_SECRET_CANARY_5522";
-        let mirror_bytes = make_deterministic_bytes(1280 * 1024, 0x1234_5678_9ABC_DEF0);
-        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
-        let ingested = ingest_exported_session(
-            &IngestRequest {
-                org_id: org.clone(),
-                device_id: engine_a.resolve_device_id(),
-                harness: HarnessId::ClaudeCode,
-                conversation_id: Some("conv-desk-2dev-01".to_string()),
-                title: "Desktop 2-Device Passphrase Sync".to_string(),
-                project_identity_override: Some(ProjectIdentity {
-                    project_id: proj_id.clone(),
-                    name: "desktop-2dev-zk".to_string(),
-                    kind: ProjectKind::Git,
-                    root_path: None,
-                    git_root_commit: Some("5555555555555555555555555555555555555555".to_string()),
-                    git_remote_url: Some("github.com/acme/desktop-2dev-zk".to_string()),
-                    raw_git_remote_url: None,
-                    code_commit_sha: None,
-                    code_branch: None,
-                }),
-                created_at: "2026-12-03T13:40:00Z".to_string(),
-                updated_at: "2026-12-03T13:41:00Z".to_string(),
-                turns: vec![IngestTurn {
-                    step_index: Some(0),
-                    role: TurnRole::User,
-                    turn_type: TurnType::Message,
-                    content: format!("End-to-end encrypted across devices: {secret_marker}"),
-                    thinking: None,
-                    tool_calls: Vec::new(),
-                    model: Some("claude-sonnet-4".to_string()),
-                    status: TurnStatus::Completed,
-                    usage: None,
-                    code_provenance: None,
-                    created_at: "2026-12-03T13:40:10Z".to_string(),
-                    metadata: None,
-                }],
-                artifacts: vec![IngestArtifact {
-                    relative_path: "native/session.sqlite".to_string(),
-                    artifact_kind: ArtifactKind::NativeMirror,
-                    bytes: mirror_bytes.clone(),
-                    mime_type: Some("application/x-sqlite3".to_string()),
-                }],
-                snapshot_kind: SnapshotKind::HeadLatest,
-                ..Default::default()
-            },
-            &db_a,
-            cas_a.as_ref(),
-            &clock_a,
-            &DefaultDlpScanner::new(),
-            &DlpPolicy::enterprise_default(),
-        )
-        .unwrap();
-
-        // Device A pushes via remote "corp-a"
-        let (rname_a, push_rep) = push_remote(&paths_a, &engine_a, Some("corp-a"))
-            .await
-            .expect("Device A push_remote");
-        assert_eq!(rname_a, "corp-a");
-        assert!(push_rep.events_pushed >= 3);
-
-        // Verify ALL blobs in Mock S3 are HUMAENC2 ciphertext with zero plaintext leakage!
-        let stored_objs = s3.objects.read().unwrap().clone();
-        assert!(stored_objs.len() >= 3);
-        for (k, bytes) in &stored_objs {
-            assert!(
-                has_humaenc2_magic(bytes),
-                "S3 blob '{k}' MUST be HUMAENC2 encrypted"
-            );
-            assert!(
-                !String::from_utf8_lossy(bytes).contains(secret_marker),
-                "S3 blob '{k}' MUST NOT contain plaintext"
-            );
-        }
-
-        // Verify Device B starts completely empty (zero sessions, zero vault_keys!)
-        let (db_b, cas_b, _) = engine_b.open_store().unwrap();
-        assert!(db_b.list_vault_keys().unwrap().is_empty());
-        assert!(db_b.get_session(ingested.session_id).unwrap().is_none());
-
-        // Device B pulls via DIFFERENT remote name "corp-b" sharing ONLY the passphrase!
-        let (rname_b, pull_rep) = pull_remote(&paths_b, &engine_b, Some("corp-b"))
-            .await
-            .expect("Device B pull_remote must decrypt Device A's HUMAENC2 .hpack");
-        assert_eq!(rname_b, "corp-b");
-        assert_eq!(pull_rep.events_pulled, push_rep.events_pushed);
-        assert_eq!(pull_rep.turns_indexed, 1);
-
-        // Verify Device B decrypted and indexed session + turns locally
-        let sess_b = db_b
-            .get_session(ingested.session_id)
-            .unwrap()
-            .expect("session must exist on Device B");
-        assert_eq!(sess_b.title, "Desktop 2-Device Passphrase Sync");
-        let hits_b = db_b.search_sessions_and_turns(secret_marker, 10).unwrap();
-        assert_eq!(hits_b.turns.len(), 1);
-
-        // Verify both devices converged on the EXACT SAME canonical org VaultKeyMeta (never remote_name!)
-        let keys_a = db_a.list_vault_keys().unwrap();
-        let keys_b = db_b.list_vault_keys().unwrap();
-        assert_eq!(keys_a.len(), 1);
-        assert_eq!(keys_a, keys_b);
-        assert_eq!(keys_a[0].scope, mode_b_org_key_scope(org.as_str()));
-
-        // Device B hydrates native mirror .hchk chunks and decrypts bit-for-bit!
-        let hyd_b = engine_b
-            .hydrate_head(
-                &ingested.session_id.to_string(),
-                ingested.head_id.as_str(),
-                Some("corp-b"),
-            )
-            .await
-            .expect("Device B hydrate_head must decrypt Device A's HUMAENC2 .hchk blobs");
-        assert!(hyd_b.chunks_downloaded >= 2);
-        assert!(hyd_b.hydrated);
-
-        let mat_b =
-            hydrate_head_snapshot(&db_b, cas_b.as_ref(), ingested.session_id, &ingested.head_id)
-                .unwrap();
-        assert_eq!(mat_b.artifacts.len(), 1);
-        assert_eq!(
-            mat_b.artifacts[0].bytes, mirror_bytes,
-            "Device B hydrated & decrypted mirror bytes MUST match Device A bit-for-bit!"
-        );
-    }
 }
 
 #[cfg(test)]

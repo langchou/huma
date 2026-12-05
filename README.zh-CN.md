@@ -10,7 +10,7 @@
 
 **面向 AGI 时代的纯 Rust 多端 AI 编程会话资产管理与高并发同步引擎。**
 
-跨 **33 款 AI 编程工具（Harness）**、多台设备与自有云存储无缝同步、全文检索、并发分叉、汇总与跨工具续聊——单二进制原生 **Huma Desktop** 桌面端（零 CLI、零 `git`、零 `rclone` 依赖），并支持可选的企业级自托管 **`huma-server`**。
+跨 **33 款 AI 编程工具（Harness）**、多台设备与自有云存储无缝同步、全文检索、并发分叉、汇总与跨工具续聊——单二进制原生 **Huma Desktop** 桌面端（零 CLI、零 `git`、零 `rclone`、零服务端依赖）。
 
 [![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
@@ -18,7 +18,7 @@
 
 [English](./README.md) · **简体中文**
 
-[安装 Huma Desktop](#安装-huma-desktop) · [为什么是 Huma v2](#为什么是-huma-v2) · [双模同步（Mode A / Mode B）](#双模同步mode-a-与-mode-b) · [安全体系（DLP 与 HUMAENC2）](#安全体系分层-dlp-与-humaenc2) · [支持的 33 款 AI 工具](#支持的-33-款-ai-编程工具) · [自托管 `huma-server`](#自托管-huma-servermode-b) · [架构设计](#架构设计) · [开发与贡献](#开发与贡献)
+[安装 Huma Desktop](#安装-huma-desktop) · [为什么是 Huma v2](#为什么是-huma-v2) · [零服务端云同步](#零服务端纯-rust-同步) · [安全体系（DLP 与 HUMAENC2）](#安全体系分层-dlp-与-humaenc2) · [支持的 33 款 AI 工具](#支持的-33-款-ai-编程工具) · [架构设计](#架构设计) · [开发与贡献](#开发与贡献)
 
 </div>
 
@@ -28,15 +28,15 @@
 
 AI 辅助开发沉淀了最宝贵的工程上下文（架构取舍、排错轨迹、工具调用与产物），但它们长期分散在各台电脑的本地数据库里。
 
-**Huma v2** 彻底告别旧版 Git 单仓与 Bun CLI 运行时，全面演进为**纯 Rust Cargo Workspace**（`huma-core`、`huma-storage`、`huma-adapters`、`huma-server`），直接进程内嵌于 **Huma Desktop**（Tauri v2 + React 19）：
+**Huma v2** 彻底告别旧版 Git 单仓与 Bun CLI 运行时，全面演进为**纯 Rust Cargo Workspace**（`huma-core`、`huma-storage`、`huma-adapters`），直接进程内嵌于 **Huma Desktop**（Tauri v2 + React 19）：
 
 | 核心痛点 | Huma v2 的架构解法 |
 | :--- | :--- |
 | **需要装 CLI、配 `git`/`rclone` 或维护独立后台进程** | **零 CLI、零 `git`、零 `rclone` 依赖。** Huma Desktop 将完整 Rust 核心引擎与进程内 Tokio 托盘同步服务融为单一原生二进制，零子进程开销、首屏 `<20ms` 秒开。 |
 | **多台电脑并发开发或中途切换 AI 工具容易互相覆盖** | **Multi-Head Fork-First 因果 DAG。** 每个逻辑会话拥有全局唯一 `UUIDv7` 主键，支持按设备与工具演进 `1..N` 条独立 `SessionHead`。电脑 A 用 Antigravity 跑长任务的同时，电脑 B 可用 Claude Code / Codex 分叉续写，零冲突零覆盖，并支持随时在桌面端显式 **Synthesize（多 Head 汇总）**。 |
 | **全量克隆缓慢、`.db`/`.pb` 状态镜像占满流量与磁盘** | **按需懒加载（On-Demand Lazy Hydration）+ FastCDC 分块去重 + Zstd。** 本地 SQLite（WAL + FTS5 三元组及中英文全文检索）与文本 Turn 毫秒级自动同步；大体积原生二进制镜像按 FastCDC 内容分块去重并默认**按需拉取**（也可按远端切换为 `eager` 全量热备）。 |
-| **云存储厂商锁定或共享清单写锁冲突** | **Mode A（零服务端纯 Rust）** 采用无锁 **Per-Writer 分区纯追加 WAL**，纯 Rust 原生直连 S3、Cloudflare R2、阿里云 OSS、MinIO、WebDAV/NAS、Google Drive REST PKCE 与本地同步目录（保留可选 `rclone://` 通道）。团队协作可平滑升级至 **Mode B（`huma-server`）**，获得 PostgreSQL/SQLite 行级 MVCC、预签名对象直传、RBAC 与 SSE 实时推送。 |
-| **敏感密钥意外泄露至云端或缺乏企业合规治理** | **前置分层 DLP + `HUMAENC2` 双档信封加密。** 在哈希与加密之前对 Canonical Turn 与文本产物强制执行确定性脱敏，上传前扫描原生二进制镜像（支持 `StripMirror` / `AllowWithWarning` / `BlockSession`），所有云端对象统一采用 **零知识 E2EE** 或 **企业 KMS** 加密。 |
+| **云存储厂商锁定或共享清单写锁冲突** | **零服务端纯 Rust 同步** 采用无锁 **Per-Writer 分区纯追加 WAL**，纯 Rust 原生直连 S3、Cloudflare R2、阿里云 OSS、MinIO、WebDAV/NAS、Google Drive REST PKCE 与本地同步目录（保留可选 `rclone://` 通道），无需部署或维护任何服务端。 |
+| **敏感密钥意外泄露至云端** | **前置分层 DLP + `HUMAENC2` 零知识端到端加密。** 在哈希与加密之前对 Canonical Turn 与文本产物强制执行确定性脱敏，上传前扫描原生二进制镜像（支持 `StripMirror` / `AllowWithWarning` / `BlockSession`），所有云端对象均在本地完成 **零知识 E2EE** 信封加密后上传。 |
 | **旧版 v1 历史会话如何安全无损升级** | **内置零 `git` 依赖的 `v1 → v2` 可视化迁移向导**，直接将 `~/.huma/repo/` 无损导入隔离的 `~/.huma/v2/`（绝不破坏旧数据），并保留一键 **导出为 Git 仓库布局** 逃生舱。 |
 
 ---
@@ -69,7 +69,7 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-des
 - **多 Head 族谱树、FTS5 秒级全文检索与跨工具还原**：支持中英文全文检索会话与对话轮次，直观查看跨设备/跨工具 `SessionHead` 血缘图、创建分叉、多 Head 汇总（Synthesize）、按需触发原生镜像水合（Hydrate），并一键写回目标 AI 工具原生存储或生成便携 `HANDOFF.md`。
 - **33 款 AI 工具独立开关与零系统调用 macOS TCC 防护**：独立 **Agent** 视图配官方原版图标与 `已连接 / 未连接` 开关；内置纯词法零系统调用 macOS TCC 路径防护（绝不触碰 `~/Desktop`、`~/Documents`、`~/Downloads`、`~/Library/Mobile Documents`）与 **权限与隐私** 中心。
 - **进程内 Tokio 同步引擎与低占用性能模式**：支持 **节能（Eco）**、**均衡（Balanced）**、**快速（Fast）** 三档策略、空闲感知快照、Agent 分片轮询、实时 `~/.huma/v2/sync.log` 日志查看与退出优雅刷盘。
-- **云端远端管理、配额监控与显式存储维护**：向导式配置 **Cloudflare R2**、**Google Drive（纯 Rust PKCE OAuth）**、**S3 / MinIO / 阿里云 OSS**、**WebDAV / NAS**、**本地同步文件夹**、**企业 `huma-server`** 以及可选 **`rclone://`**；按远端配置 **懒加载策略**（`on-demand` / `eager`）与 **加密档位**（`E2EE` / `Enterprise KMS`），内置带 Dry-Run 演练预览的 **WAL 压缩成 Epoch（Compact）** 与 **安全宽限期垃圾回收（GC）**。
+- **云端远端管理、配额监控与显式存储维护**：向导式配置 **Cloudflare R2**、**Google Drive（纯 Rust PKCE OAuth）**、**S3 / MinIO / 阿里云 OSS**、**WebDAV / NAS**、**本地同步文件夹** 以及可选 **`rclone://`**；按远端配置 **懒加载策略**（`on-demand` / `eager`）与 **零知识 E2EE**（`HUMAENC2`），内置带 Dry-Run 演练预览的 **WAL 压缩成 Epoch（Compact）** 与 **安全宽限期垃圾回收（GC）**。
 - **安全卸载**：前往 **设置 › 常规 › 危险区域** 可视化预览并卸载，或运行下方独立 POSIX 卸载脚本（默认完整保留 `~/.huma/` 本地会话与凭据，除非显式传入 `--purge`）：
   ```bash
   curl -fsSL https://github.com/langchou/huma/releases/latest/download/uninstall.sh | sh -s -- --yes
@@ -77,29 +77,20 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/install-des
 
 ---
 
-## 双模同步（Mode A 与 Mode B）
+## 零服务端纯 Rust 同步
 
-Huma v2 严格采用**数据面（不可变内容寻址 `.hpack` 批处理包与 FastCDC `.hchk` 数据块）与目录控制面（`SyncCatalog` Trait）分离**架构：
+Huma v2 严格采用**数据面（不可变内容寻址 `.hpack` 批处理包、Plan C `.hpak` 大包容器与 FastCDC `.hchk` 数据块）与目录控制面（`SyncCatalog` Trait）分离**架构，100% 零服务端直连你的个人云存储：
 
-### Mode A — 零服务端纯 Rust 对象存储
-
-日常同步采用**按写入节点分区的纯追加 WAL**（`v2/writers/<deviceId>/wal/<hlc>-<ulid>.hwal`）——写路径 0 锁、0 条件写风暴、0 后台自动删文件。**Epoch 压缩**（`v2/epochs/*.hepoch`）与 **安全宽限期 GC**（默认 7 天）仅在桌面端显式触发并支持 Dry-Run 预览。
+日常同步采用**按写入节点分区的纯追加 WAL**（`v2/writers/<deviceId>/wal/<hlc>-<ulid>.hwal`）——写路径 0 锁、0 条件写风暴、0 后台自动删文件。**Epoch 压缩**（`v2/epochs/*.hepoch`）与 **安全宽限期 GC**（默认 7 天）支持桌面端显式触发（带 Dry-Run 预览）以及 24 小时后台轻量化自动整理。
 
 | 存储后端 | URL 格式 | 外部依赖 | 核心特性 |
 | :--- | :--- | :--- | :--- |
 | **Cloudflare R2** | `r2://...` / `s3://...` | **无**（纯 Rust SigV4） | 原生 S3 SigV4 签名，10 GB 免费额度监控，无需安装 `wrangler` |
-| **Google Drive** | `gdrive://...` | **无**（纯 Rust REST + PKCE） | 内置本机回环 OAuth2 PKCE 授权、断点续传上传与 15 GB 额度条 |
+| **Google Drive** | `gdrive://...` | **无**（纯 Rust REST + PKCE） | 内置本机回环 OAuth2 PKCE 授权、断点续传上传与 15 GB / Workspace 额度条 |
 | **Amazon S3 / MinIO / 阿里云 OSS** | `s3://...` / `oss://...` | **无**（纯 Rust SigV4） | 原生 SigV4 与自定义端点支持、FastCDC 去重上传 |
-| **WebDAV / NAS** | `webdavs://...` / `webdav://...` | **无**（纯 Rust HTTP） | 兼容坚果云、Nextcloud、群晖 NAS、Alist，支持自动 `MKCOL` 与中文路径 |
+| **WebDAV / NAS** | `webdavs://...` / `webdav://...` | **无**（纯 Rust HTTP） | 兼容坚果云、Nextcloud、群晖 NAS、Alist，支持 Basic/Bearer 认证、自动 `MKCOL` 与中文路径 |
 | **本地同步文件夹** | `file:///path/to/vault` | **无**（纯 Rust 本地 FS） | 原子本地对象库，交由 iCloud / Syncthing / Dropbox / NAS 挂载同步 |
 | **通用 `rclone://`（可选）** | `rclone://<remote>/<path>` | 可选 `rclone` 二进制 | 兼容 70+ 冷门网盘与加密通道的扩展逃生舱 |
-
-### Mode B — 企业级自托管 `huma-server`
-
-面向需要团队协作、权限隔离与合规治理的工程团队：
-- **预签名直传不经过控制面**：`POST /v2/objects/presign` 执行批量哈希秒传去重并签发短期预签名 URL，大体积 `.hpack` / `.hchk` 直传企业自有 S3 / R2 / MinIO / OSS。
-- **双存储驱动**：内置 **PostgreSQL**（企业高并发生产推荐，行级 MVCC）与 **SQLite**（小团队单二进制零运维开箱即用）。
-- **实时 SSE 推送与治理**：提供 `POST /v2/sync/push`、`GET /v2/sync/pull`、`GET /v2/sync/stream`（SSE 实时变更推送）、组织/项目级 RBAC、KMS 密钥托管、合规审计日志与加密擦除（Crypto-Shredding）。
 
 ---
 
@@ -109,10 +100,9 @@ Huma v2 严格采用**数据面（不可变内容寻址 `.hpack` 批处理包与
    - 在计算 `turnHash` 与加密打包**之前**执行。
    - 对 Canonical Turn 与文本 Artifact 中命中的高置信度凭据（云密钥、LLM API Key、SSH/TLS 私钥、JWT、数据库连接串及自定义规则）确定性脱敏为 `[REDACTED:<RULE>:<sha8>]`。
    - 对原生二进制镜像（`.db` / `.pb`）执行只读字节/UTF-8 扫描，支持三种门控策略：**`StripMirror`**（安全默认——自动剥离含密镜像、保留已脱敏文本 Turn 以便安全重建）、**`AllowWithWarning`**（私有 E2EE 桶告警放行）或 **`BlockSession`**。
-2. **`HUMAENC2` 双档信封加密（`crates/huma-core/src/crypto`）**：
-   - 统一认证加密帧（`Zstd` + `AES-256-GCM`），每个项目或高敏会话拥有独立 256-bit DEK 并支持 `keyId` 密钥轮换（同时保留 `HUMAENC1` / `HUMACMP1` 只读解码器用于 v1 迁移）。
-   - **档位 1 — Zero-Knowledge E2EE**：KEK 仅保存在客户端（Argon2id/scrypt 主口令或 X25519 多人公钥信封），云存储与 `huma-server` 均无法解密，全文检索完全在本地 SQLite FTS5 执行。
-   - **档位 2 — Enterprise KMS**：KEK 托管于 AWS KMS / GCP KMS / HashiCorp Vault；对象存储始终强密文，成员离职时吊销 KEK 并轮换 DEK 即可即时撤权，同时支持内网 `huma-server` 建立全局检索与合规审计。
+2. **`HUMAENC2` 零知识信封加密（`crates/huma-core/src/crypto`）**：
+   - 统一认证加密帧（`Zstd` + `AES-256-GCM`），配备独立 256-bit DEK 并支持 `keyId` 密钥轮换（同时保留 `HUMAENC1` / `HUMACMP1` 只读解码器用于 v1 迁移）。
+   - **Zero-Knowledge E2EE**：KEK 仅保存在你的客户端设备（Argon2id/scrypt 主口令或 X25519 公钥信封），云存储始终无法解密明文，全文检索完全在本地 SQLite FTS5 执行。
 3. **本机凭据隔离**：远端密钥与加密配置仅存于 `~/.huma/credentials.json`（权限 `0600`），绝不上传云端。
 
 ---
@@ -135,37 +125,6 @@ Huma v2 严格采用**数据面（不可变内容寻址 `.hpack` 批处理包与
 
 ---
 
-## 自托管 `huma-server`（Mode B）
-
-前往 [GitHub Releases](https://github.com/langchou/huma/releases/latest) 下载对应平台的单文件二进制（`huma-server-linux-x64`、`huma-server-linux-arm64`、`huma-server-darwin-arm64`、`huma-server-darwin-x64`），或通过 Cargo 从源码编译：
-
-```bash
-# 快速启动（小团队单二进制 SQLite 零运维模式）
-./huma-server \
-  --bind 0.0.0.0:8787 \
-  --database-url sqlite://./huma-server.db \
-  --default-org acme \
-  --admin-token "replace-with-strong-secret-token" \
-  --s3-bucket acme-huma-sessions \
-  --s3-region us-east-1
-
-# 企业生产 PostgreSQL 模式（通过环境变量配置）
-HUMA_SERVER_BIND=0.0.0.0:8787 \
-HUMA_SERVER_DATABASE_URL="postgres://huma:password@db.internal:5432/huma" \
-HUMA_SERVER_DEFAULT_ORG="acme" \
-HUMA_SERVER_ADMIN_TOKEN="replace-with-strong-secret-token" \
-HUMA_SERVER_S3_BUCKET="acme-huma-sessions" \
-HUMA_SERVER_S3_ENDPOINT="https://s3.internal.example" \
-HUMA_SERVER_S3_REGION="auto" \
-HUMA_SERVER_S3_ACCESS_KEY_ID="..." \
-HUMA_SERVER_S3_SECRET_ACCESS_KEY="..." \
-  ./huma-server
-```
-
-随后打开 **Huma Desktop › 云端远端 › 企业 `huma-server`**，填入服务地址（`https://huma.internal.example`）与 Bearer Token，校验连通后即可开启基于 SSE 的实时协同同步。
-
----
-
 ## 架构设计
 
 ```mermaid
@@ -179,13 +138,12 @@ flowchart TD
     subgraph Core["本地核心引擎 (crates/huma-core · ~/.huma/v2/)"]
         DB["SQLite 索引 (WAL + FTS5 三元组 + 多 Head 血缘图)"]
         CAS["本地 CAS (FastCDC 分块 + Zstd · 不可变 Pack / Chunk)"]
-        SEC["分层 DLP -> HUMAENC2 (零知识 E2EE / 企业 KMS)"]
+        SEC["分层 DLP -> HUMAENC2 (零知识 E2EE)"]
     end
 
-    subgraph Sync["双模同步层 (crates/huma-storage)"]
+    subgraph Sync["零服务端同步层 (crates/huma-storage)"]
         DATA["数据面: 纯 Rust S3 / R2 / OSS / WebDAV / GDrive / Local (+ rclone)"]
-        MODEA["Mode A (零服务端): Per-Writer 纯追加 WAL + 显式 Compact/GC"]
-        MODEB["Mode B (企业服务): crates/huma-server (Postgres/SQLite MVCC · RBAC · SSE)"]
+        MODEA["零服务端目录: Per-Writer 纯追加 WAL + Plan C 大包容器 + Compact/GC"]
     end
 
     UI <--> TAURI
@@ -195,8 +153,6 @@ flowchart TD
     DB <--> CAS --> SEC
     SEC --> DATA
     SEC --> MODEA
-    SEC --> MODEB
-    MODEB -. "预签名对象直传" .-> DATA
 ```
 
 <details>
@@ -208,9 +164,8 @@ huma/
 ├── docs/ARCHITECTURE_V2.md     # 完整 Huma v2 架构 RFC（ADR-1 ~ ADR-12）
 ├── crates/
 │   ├── huma-core/              # 领域模型、UUIDv7、HLC、SQLite WAL+FTS5、FastCDC CAS、DLP、HUMAENC2、v1 迁移器、Git 导出器
-│   ├── huma-storage/           # 纯 Rust 对象存储客户端（S3/R2/OSS/WebDAV/GDrive/Local + rclone）、Mode A WAL、Mode B 客户端
-│   ├── huma-adapters/          # 33 款 AI 编程工具纯 Rust 适配器 + 通用 JSONL/SQLite 声明式驱动
-│   └── huma-server/            # 单二进制企业级 Sync Catalog Server（Postgres / SQLite + 预签名直传 + RBAC + SSE）
+│   ├── huma-storage/           # 纯 Rust 对象存储客户端（S3/R2/OSS/WebDAV/GDrive/Local + rclone）与 Per-Writer WAL 同步引擎
+│   └── huma-adapters/          # 33 款 AI 编程工具纯 Rust 适配器 + 通用 JSONL/SQLite 声明式驱动
 └── apps/desktop/               # Tauri v2 + React 19 桌面客户端（独立前端工程 + 进程内 Rust 宿主）
 ```
 
@@ -239,7 +194,7 @@ huma/
 git clone https://github.com/langchou/huma.git
 cd huma
 
-# 检查并测试全部 Rust Workspace Crate（core / storage / adapters / server / desktop 宿主）
+# 检查并测试全部 Rust Workspace Crate（core / storage / adapters / desktop 宿主）
 bun run rust:clippy        # cargo clippy --workspace --all-targets -- -D warnings
 bun run rust:test          # cargo test --workspace
 
@@ -251,9 +206,6 @@ bun run desktop:dev        # 以开发模式启动 Huma Desktop（Tauri v2 + Vit
 
 # 打包跨平台 Huma Desktop 安装包（.dmg/.zip、.exe、.AppImage/.deb）
 bun run build:desktop
-
-# 本地运行自托管企业服务端 huma-server
-bun run server:run -- --help
 ```
 
 欢迎提交 Issue 和 Pull Request！

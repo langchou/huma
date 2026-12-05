@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { TRANSLATIONS } from "../i18n.ts";
 import { __resetDemoStateForTests, humaApi } from "../ipc.ts";
 import {
-  isEnterpriseServerRemote,
   isQuotaSupportedRemote,
   supportsModeAMaintenance,
 } from "../quota-helpers.ts";
@@ -223,7 +222,7 @@ describe("v2 multi-head lineage tree helpers", () => {
   });
 });
 
-describe("v2 IPC contract, zero-CLI removal, Enterprise remotes, Compact/GC & i18n parity", () => {
+describe("v2 IPC contract, zero-CLI removal, personal remotes, Compact/GC & i18n parity", () => {
   beforeEach(() => {
     __resetDemoStateForTests();
   });
@@ -291,23 +290,9 @@ describe("v2 IPC contract, zero-CLI removal, Enterprise remotes, Compact/GC & i1
     expect(gcLive.dryRun).toBe(false);
   });
 
-  test("supports Enterprise huma-server and Aliyun OSS remotes with hydrationMode & encTier", async () => {
+  test("supports Aliyun OSS and personal Mode A remotes with hydrationMode & encTier", async () => {
     expect(isQuotaSupportedRemote({ kind: "oss", providerHint: "oss" })).toBe(true);
-    expect(isQuotaSupportedRemote({ kind: "huma-server", providerHint: "huma-server" })).toBe(true);
-    expect(
-      isEnterpriseServerRemote({
-        kind: "huma-server",
-        providerHint: "huma-server",
-        url: "https://huma.corp.example",
-      }),
-    ).toBe(true);
-    expect(
-      supportsModeAMaintenance({
-        kind: "huma-server",
-        providerHint: "huma-server",
-        url: "https://huma.corp.example",
-      }),
-    ).toBe(false);
+    expect(isQuotaSupportedRemote({ kind: "webdav", providerHint: "webdav" })).toBe(true);
     expect(
       supportsModeAMaintenance({
         kind: "oss",
@@ -315,20 +300,31 @@ describe("v2 IPC contract, zero-CLI removal, Enterprise remotes, Compact/GC & i1
         url: "oss://huma-bucket/v2",
       }),
     ).toBe(true);
+    expect(
+      supportsModeAMaintenance({
+        kind: "webdav",
+        providerHint: "webdav",
+        url: "webdavs://nas.example.com/huma",
+      }),
+    ).toBe(true);
 
-    const ent = await humaApi.upsertRemote({
-      name: "corp-server",
+    const oss = await humaApi.upsertRemote({
+      name: "aliyun-oss",
       mode: "add",
-      provider: "huma-server",
-      url: "https://huma.corp.example",
-      bearerToken: "huma_ent_test_token",
+      provider: "oss",
+      url: "oss://huma-bucket/v2",
+      endpoint: "https://oss-cn-hangzhou.aliyuncs.com",
+      region: "oss-cn-hangzhou",
+      accessKeyId: "LTAI_TEST_KEY",
+      secretAccessKey: "TEST_SECRET_KEY",
       hydrationMode: "on-demand",
-      encTier: "enterprise-kms",
+      encTier: "e2ee-passphrase",
+      encryptionPassphrase: "test-passphrase",
     });
-    expect(ent.kind).toBe("huma-server");
-    expect(ent.hydrationMode).toBe("on-demand");
-    expect(ent.encTier).toBe("enterprise-kms");
-    await humaApi.removeRemote("corp-server");
+    expect(oss.kind).toBe("oss");
+    expect(oss.hydrationMode).toBe("on-demand");
+    expect(oss.encTier).toBe("e2ee-passphrase");
+    await humaApi.removeRemote("aliyun-oss");
   });
 
   test("maintains 100% key parity between en and zh-CN translation bundles", () => {

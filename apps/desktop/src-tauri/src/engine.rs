@@ -52,7 +52,7 @@ use huma_core::model::{
     SnapshotObject, TurnObject,
 };
 use huma_core::tcc::is_macos_tcc_protected_path_for;
-use huma_core::traits::DlpPolicy;
+use huma_core::traits::{DlpBinaryAction, DlpPolicy};
 use huma_core::wal::hwal_event_to_outbox_record;
 use huma_core::{AutoMirrorCandidate, AutoMirrorRecord};
 use serde_json::{json, Map, Value};
@@ -60,6 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
@@ -97,6 +98,10 @@ pub struct IngestBatchSummary {
     pub latest_session_slug: Option<String>,
 }
 
+/// Live incremental progress callback invoked during [`V2Engine::run_auto_mirror_pass_with_progress`]
+/// with `(target_harness_slug, harness_mirrored_count_so_far)`.
+pub type AutoMirrorProgressCallback = Arc<dyn Fn(&str, usize) + Send + Sync>;
+
 #[cfg(test)]
 pub type IngestSessionTestHook = Arc<dyn Fn(HarnessId, &str) -> Result<(), String> + Send + Sync>;
 
@@ -106,6 +111,12 @@ pub type IngestBatchTestHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>
 #[cfg(test)]
 pub type AutoMirrorProbeTestHook =
     Arc<dyn Fn(HarnessId, &str) -> Result<(), huma_adapters::AdapterError> + Send + Sync>;
+
+#[cfg(test)]
+pub type AutoMirrorHarnessTestHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+pub type AntigravityLsRunningTestHook = Arc<dyn Fn() -> bool + Send + Sync>;
 
 type HeatmapCacheKey = (Option<String>, usize, String);
 
@@ -122,9 +133,20 @@ pub struct V2Engine {
     /// (`write` lock in `compact_local_storage` & boot auto-heal) so orphan pruning never races
     /// with active session ingestion/forking/checkpointing.
     maintenance_lock: RwLock<()>,
-    /// Serializes concurrent auto-mirror passes so two triggers (e.g. toggling `autoMirror` ON
-    /// while a background pull finishes) never write the same native agent file simultaneously.
-    auto_mirror_lock: tokio::sync::Mutex<()>,
+    /// Per-harness locks serializing concurrent auto-mirror passes for the SAME target harness
+    /// so two triggers (e.g. toggling `autoMirror` ON while a background pull finishes) never
+    /// write the same native agent file simultaneously, while fast text-native harnesses
+    /// (`claude-code`, `codex`, `pi`, etc.) are NEVER blocked by slow binary hydration on
+    /// `antigravity` / `agy-cli`.
+    auto_mirror_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes local `reconcile_antigravity_mirrors` runs across concurrent callers.
+    antigravity_reconcile_lock: Mutex<()>,
+    /// Set when an Antigravity session was mirrored (or reconciled) while `language_server` was
+    /// running so the LS-exit watcher restores `agyhub_summaries_proto.pb` immediately once LS exits.
+    antigravity_proto_reconcile_pending: AtomicBool,
+    /// Lightweight hint set when Antigravity auto-mirror is enabled/executed so `SyncService`
+    /// begins watching `language_server` immediately on the next 2s tick.
+    antigravity_watch_hint: AtomicBool,
     min_orphan_age_secs: u64,
     #[cfg(test)]
     ingest_session_hook: Mutex<Option<IngestSessionTestHook>>,
@@ -132,6 +154,10 @@ pub struct V2Engine {
     ingest_batch_fault_hook: Mutex<Option<IngestBatchTestHook>>,
     #[cfg(test)]
     auto_mirror_probe_hook: Mutex<Option<AutoMirrorProbeTestHook>>,
+    #[cfg(test)]
+    auto_mirror_harness_hook: Mutex<Option<AutoMirrorHarnessTestHook>>,
+    #[cfg(test)]
+    antigravity_ls_running_hook: Mutex<Option<AntigravityLsRunningTestHook>>,
 }
 
 impl V2Engine {
@@ -145,7 +171,10 @@ impl V2Engine {
             heatmap_cache: Mutex::new(HashMap::new()),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
-            auto_mirror_lock: tokio::sync::Mutex::new(()),
+            auto_mirror_locks: Mutex::new(HashMap::new()),
+            antigravity_reconcile_lock: Mutex::new(()),
+            antigravity_proto_reconcile_pending: AtomicBool::new(false),
+            antigravity_watch_hint: AtomicBool::new(false),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
             #[cfg(test)]
             ingest_session_hook: Mutex::new(None),
@@ -153,6 +182,10 @@ impl V2Engine {
             ingest_batch_fault_hook: Mutex::new(None),
             #[cfg(test)]
             auto_mirror_probe_hook: Mutex::new(None),
+            #[cfg(test)]
+            auto_mirror_harness_hook: Mutex::new(None),
+            #[cfg(test)]
+            antigravity_ls_running_hook: Mutex::new(None),
         }
     }
 
@@ -166,7 +199,10 @@ impl V2Engine {
             heatmap_cache: Mutex::new(HashMap::new()),
             dlp_scanner: Arc::new(DefaultDlpScanner::new()),
             maintenance_lock: RwLock::new(()),
-            auto_mirror_lock: tokio::sync::Mutex::new(()),
+            auto_mirror_locks: Mutex::new(HashMap::new()),
+            antigravity_reconcile_lock: Mutex::new(()),
+            antigravity_proto_reconcile_pending: AtomicBool::new(false),
+            antigravity_watch_hint: AtomicBool::new(false),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
             #[cfg(test)]
             ingest_session_hook: Mutex::new(None),
@@ -174,6 +210,10 @@ impl V2Engine {
             ingest_batch_fault_hook: Mutex::new(None),
             #[cfg(test)]
             auto_mirror_probe_hook: Mutex::new(None),
+            #[cfg(test)]
+            auto_mirror_harness_hook: Mutex::new(None),
+            #[cfg(test)]
+            antigravity_ls_running_hook: Mutex::new(None),
         }
     }
 
@@ -205,6 +245,109 @@ impl V2Engine {
             .auto_mirror_probe_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub fn set_auto_mirror_harness_hook(&self, hook: Option<AutoMirrorHarnessTestHook>) {
+        *self
+            .auto_mirror_harness_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub fn set_antigravity_ls_running_hook(&self, hook: Option<AntigravityLsRunningTestHook>) {
+        *self
+            .antigravity_ls_running_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn auto_mirror_lock_for_harness(&self, harness: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .auto_mirror_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(harness.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    #[cfg(test)]
+    pub async fn lock_auto_mirror_harness_for_test(
+        &self,
+        harness: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.auto_mirror_lock_for_harness(harness)
+            .lock_owned()
+            .await
+    }
+
+    /// Signals `SyncService` that Antigravity auto-mirror activity occurred so its lightweight
+    /// LS-exit watcher activates immediately on the next 2-second tick.
+    pub fn notify_antigravity_watch_needed(&self) {
+        self.antigravity_watch_hint
+            .store(true, AtomicOrdering::SeqCst);
+    }
+
+    pub(crate) fn take_antigravity_watch_hint(&self) -> bool {
+        self.antigravity_watch_hint
+            .swap(false, AtomicOrdering::SeqCst)
+    }
+
+    pub fn is_antigravity_proto_reconcile_pending(&self) -> bool {
+        self.antigravity_proto_reconcile_pending
+            .load(AtomicOrdering::SeqCst)
+    }
+
+    pub fn mark_antigravity_proto_reconcile_pending(&self) {
+        self.antigravity_proto_reconcile_pending
+            .store(true, AtomicOrdering::SeqCst);
+    }
+
+    /// Returns `true` if Antigravity has at least one mirrored conversation recorded in SQLite.
+    pub fn has_antigravity_mirrored_records(&self) -> bool {
+        if !self.paths.is_initialized() {
+            return false;
+        }
+        self.open_store()
+            .ok()
+            .and_then(|(db, _, _)| {
+                db.list_auto_mirror_target_conversation_ids("antigravity")
+                    .ok()
+            })
+            .is_some_and(|ids| !ids.is_empty())
+    }
+
+    /// Returns `true` if `antigravity` has `autoMirror: true` in config OR any mirrored
+    /// `antigravity` records in SQLite.
+    pub fn has_antigravity_auto_mirror_or_records(&self) -> bool {
+        list_auto_mirror_enabled_harnesses(&self.paths)
+            .iter()
+            .any(|h| h == "antigravity")
+            || self.has_antigravity_mirrored_records()
+    }
+
+    /// Returns `true` when an Antigravity Desktop `language_server` process is currently running.
+    /// In isolated test homes (`AdapterEnv::with_home`), returns `false` unless overridden via
+    /// `set_antigravity_ls_running_hook` so host processes never interfere with unit tests.
+    pub fn is_antigravity_language_server_running(&self) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .antigravity_ls_running_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return hook();
+        }
+        if self.env_override.as_ref().is_some_and(|e| e.is_isolated_home) {
+            return false;
+        }
+        huma_adapters::is_antigravity_language_server_running()
     }
 
     pub fn paths(&self) -> &HumaPaths {
@@ -257,6 +400,10 @@ impl V2Engine {
         default_device_name()
     }
 
+    /// Resolves the active DLP policy from `config.json`, defaulting to
+    /// [`DlpPolicy::personal_e2ee_default`] for personal serverless (Mode A) vaults so opaque
+    /// native binary mirrors (`.db`/`.pb`) are preserved (`AllowWithWarning`) while text-level
+    /// secret redaction remains active. Explicit user overrides (`dlpPolicy`) are honored.
     pub fn resolve_dlp_policy(&self) -> DlpPolicy {
         if self.paths.config_path.is_file() {
             if let Ok(root) = read_json_object(&self.paths.config_path) {
@@ -264,10 +411,34 @@ impl V2Engine {
                     if let Ok(policy) = serde_json::from_value::<DlpPolicy>(val.clone()) {
                         return policy;
                     }
+                    if let Some(obj) = val.as_object() {
+                        let mut policy = DlpPolicy::personal_e2ee_default();
+                        if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
+                            policy.enabled = enabled;
+                        }
+                        if let Some(block) = obj.get("blockOnTextMatch").and_then(Value::as_bool) {
+                            policy.block_on_text_match = block;
+                        }
+                        if let Some(action_str) = obj.get("binaryAction").and_then(Value::as_str) {
+                            match action_str.trim().to_ascii_lowercase().as_str() {
+                                "strip" | "strip_mirror" | "stripmirror" => {
+                                    policy.binary_action = DlpBinaryAction::StripMirror;
+                                }
+                                "block" | "block_session" | "blocksession" => {
+                                    policy.binary_action = DlpBinaryAction::BlockSession;
+                                }
+                                "allow" | "allow_with_warning" | "allowwithwarning" => {
+                                    policy.binary_action = DlpBinaryAction::AllowWithWarning;
+                                }
+                                _ => {}
+                            }
+                        }
+                        return policy;
+                    }
                 }
             }
         }
-        DlpPolicy::default()
+        DlpPolicy::personal_e2ee_default()
     }
 
     /// Opens (and caches) `V2Database`, `LocalCasStore`, and `HlcClock` under `~/.huma/v2/`.
@@ -1364,16 +1535,29 @@ impl V2Engine {
                 }
             }
 
+            let needs_binary_mirror = requires_native_binary_mirror(harness_name);
+
             // Conservative mtime fast-skip unless explicitly forced or checkpoint requested.
-            // For auto-mirrored targets, never fast-skip when `step_count` exceeds the mirrored
-            // turn watermark so same-millisecond user continuations are always inspected.
+            // - For binary-mirror harnesses (`antigravity`, `agy-cli`), perform an automatic
+            //   one-time backfill whenever an existing local head has `has_native_mirror == false`
+            //   and `native_mirror_redacted == false` while a live `.db`/`.pb` exists on disk.
+            // - For auto-mirrored targets, never fast-skip when `step_count` exceeds the mirrored
+            //   turn watermark so same-millisecond user continuations are always inspected.
             if !params.force && params.checkpoint_name.is_none() {
                 if let Some(b) = existing_binding {
+                    let needs_native_mirror_backfill = needs_binary_mirror
+                        && auto_mirror_rec.is_none()
+                        && db
+                            .get_head(b.session_id, &b.head_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|h| !h.has_native_mirror && !h.native_mirror_redacted)
+                        && binary_mirror_local_mtime_ms(&env, live.harness, &conv_id).is_some();
                     let mirror_may_have_continued = auto_mirror_rec.as_ref().is_some_and(|rec| {
                         live.step_count
                             .is_some_and(|sc| (sc as usize) > rec.target_turn_count)
                     });
-                    if !mirror_may_have_continued {
+                    if !needs_native_mirror_backfill && !mirror_may_have_continued {
                         let unchanged_mtime =
                             match (live.updated_mtime_ms, b.last_ingested_mtime_ms) {
                                 (Some(cur), Some(prev)) => cur <= prev,
@@ -1394,11 +1578,14 @@ impl V2Engine {
                 continue;
             };
 
+            // Binary-mirror harnesses (`antigravity`, `agy-cli`) ALWAYS capture their native
+            // `.db`/`.pb` mirrors even during automatic daemon ticks (`include_native_mirror: false`)
+            // so 100% of sessions remain natively restorable on other devices.
             let export_opts = ExportOptions {
                 env: Some(env.clone()),
                 include_tool_results: true,
                 include_system_messages: true,
-                include_native_mirror: params.include_native_mirror,
+                include_native_mirror: params.include_native_mirror || needs_binary_mirror,
                 include_full_transcript: params.include_full_transcript,
                 since_step_index: None,
             };
@@ -1578,14 +1765,23 @@ impl V2Engine {
                         (exported.clone(), identity.clone())
                     };
 
+                // Binary-mirror harnesses (`antigravity`, `agy-cli`) must promote `Auto` snapshots
+                // to `HeadLatest` so `ingest_exported_session` (`SnapshotKind::captures_native_mirror`)
+                // actually packages and uploads `.db`/`.pb` mirrors instead of dropping them per ADR-5.
+                let effective_snapshot_kind = if needs_binary_mirror {
+                    match params.snapshot_kind {
+                        Some(SnapshotKind::Auto) | None => SnapshotKind::HeadLatest,
+                        Some(other) => other,
+                    }
+                } else {
+                    params.snapshot_kind.unwrap_or(SnapshotKind::HeadLatest)
+                };
+
                 let mut bridge_opts = IngestBridgeOptions::for_device(&device_id)
                     .with_adapter_env(&env)
                     .with_project_identity(effective_identity)
-                    .with_snapshot_kind(params.snapshot_kind.unwrap_or(SnapshotKind::HeadLatest));
+                    .with_snapshot_kind(effective_snapshot_kind);
 
-                if let Some(org_id) = crate::remotes::default_remote_org_id(&self.paths) {
-                    bridge_opts = bridge_opts.with_org_id(org_id);
-                }
                 if let Some(mtime) = live.updated_mtime_ms {
                     bridge_opts = bridge_opts.with_source_mtime_ms(mtime);
                 }
@@ -1751,114 +1947,6 @@ impl V2Engine {
     ) -> IpcResult<SearchSessionsResult> {
         let (db, _cas, _clock) = self.open_store()?;
         search_sessions_on_db(&db, query, project_fingerprint, harness, limit)
-    }
-
-    /// Combines local SQLite FTS5 search with Mode B Enterprise KMS server-side global search
-    /// (`GET /v2/search`) when the target/default remote is a `"huma-server"` configured for
-    /// `enterprise-kms`. Zero-Knowledge E2EE remotes never transmit search queries to the server.
-    pub async fn search_sessions_with_enterprise(
-        &self,
-        query: &str,
-        project_fingerprint: Option<&str>,
-        harness: Option<&str>,
-        limit: usize,
-        remote_name: Option<&str>,
-    ) -> IpcResult<SearchSessionsResult> {
-        let started = Instant::now();
-        let (db, _cas, _clock) = self.open_store()?;
-        let query_owned = query.to_string();
-        let fp_owned = project_fingerprint.map(ToString::to_string);
-        let harness_owned = harness.map(ToString::to_string);
-        let mut local = tokio::task::spawn_blocking(move || {
-            search_sessions_on_db(
-                &db,
-                &query_owned,
-                fp_owned.as_deref(),
-                harness_owned.as_deref(),
-                limit,
-            )
-        })
-        .await
-        .map_err(|e| IpcError::internal(format!("search_sessions task failed: {e}")))??;
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(local);
-        }
-
-        let effective_limit = limit.clamp(1, 200);
-        let want_harness = harness
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|h| {
-                HarnessId::from_str(h)
-                    .map(|id| id.as_str().to_string())
-                    .unwrap_or_else(|_| h.to_string())
-            });
-
-        if let Ok(Some((_rname, catalog, true))) =
-            crate::remotes::build_mode_b_search_catalog(&self.paths, self, remote_name)
-        {
-            if let Ok(remote_res) = catalog
-                .search_server(trimmed, project_fingerprint, Some(effective_limit))
-                .await
-            {
-                let mut seen_sessions: HashSet<String> = local
-                    .session_hits
-                    .iter()
-                    .map(|h| h.session_id.clone())
-                    .collect();
-                for hit in remote_res.sessions {
-                    if local.session_hits.len() >= effective_limit {
-                        break;
-                    }
-                    if let Some(ref h) = want_harness {
-                        if hit.origin_harness != *h {
-                            continue;
-                        }
-                    }
-                    let sid = hit.session_id.to_string();
-                    if seen_sessions.insert(sid.clone()) {
-                        let snippet = format!("{} ({})", hit.title, hit.display_slug);
-                        local.session_hits.push(SearchSessionHit {
-                            session_id: sid,
-                            project_fingerprint: hit.project_id.as_str().to_string(),
-                            title: hit.title,
-                            display_slug: hit.display_slug,
-                            snippet,
-                        });
-                    }
-                }
-
-                let mut seen_turns: HashSet<String> = local
-                    .turn_hits
-                    .iter()
-                    .map(|h| h.turn_hash.clone())
-                    .collect();
-                for hit in remote_res.turns {
-                    if local.turn_hits.len() >= effective_limit {
-                        break;
-                    }
-                    if let Some(ref h) = want_harness {
-                        if hit.source_harness != *h {
-                            continue;
-                        }
-                    }
-                    let th = hit.turn_hash.to_string();
-                    if seen_turns.insert(th.clone()) {
-                        local.turn_hits.push(SearchTurnHit {
-                            turn_hash: th,
-                            session_id: hit.session_id.to_string(),
-                            role: hit.role,
-                            snippet: hit.content_preview,
-                            created_at: hit.created_at,
-                        });
-                    }
-                }
-            }
-        }
-
-        local.duration_ms = started.elapsed().as_millis() as u64;
-        Ok(local)
     }
 
     /// Queries DLP audit events for a specific session/head or globally across all sessions.
@@ -2031,8 +2119,59 @@ impl V2Engine {
         })
     }
 
-    /// Lazily hydrates a head's missing chunks on demand from a Mode A or Mode B (`huma-server`)
-    /// remote (or confirms local hydration when all chunks are already cached).
+    /// Hydrates a head's missing chunks using an already-constructed `ModeASyncEngine`,
+    /// reusing its verified vault cache across multiple sessions in a pass.
+    async fn hydrate_head_with_engine(
+        &self,
+        db: &V2Database,
+        cas: &LocalCasStore,
+        resolved_remote_name: &str,
+        sync_engine: &huma_storage::mode_a::ModeASyncEngine,
+        head: &SessionHead,
+    ) -> IpcResult<HydrateHeadResult> {
+        let sid = head.session_id;
+        let hid = &head.head_id;
+
+        let missing_local_chunks = count_missing_local_chunks(db, cas, head)?;
+        if missing_local_chunks == 0 {
+            if head.has_native_mirror && !head.native_mirror_hydrated && !head.native_mirror_redacted
+            {
+                let mut updated = head.clone();
+                updated.native_mirror_hydrated = true;
+                let _ = db.upsert_head(&updated);
+            }
+            return Ok(HydrateHeadResult {
+                session_id: sid.to_string(),
+                head_id: hid.as_str().to_string(),
+                chunks_downloaded: 0,
+                bytes_downloaded: 0,
+                hydrated: true,
+            });
+        }
+
+        let report = sync_engine
+            .hydrate_head_on_demand(db, cas, resolved_remote_name, sid, hid)
+            .await
+            .map_err(|e| {
+                IpcError::with_detail(
+                    "HYDRATE_ERROR",
+                    "Failed to hydrate head chunks",
+                    e.to_string(),
+                )
+            })?;
+
+        Ok(HydrateHeadResult {
+            session_id: sid.to_string(),
+            head_id: hid.as_str().to_string(),
+            chunks_downloaded: report.chunks_fetched,
+            bytes_downloaded: report.bytes_fetched,
+            hydrated: report.native_mirror_hydrated
+                || count_missing_local_chunks(db, cas, head).unwrap_or(1) == 0,
+        })
+    }
+
+    /// Lazily hydrates a head's missing chunks on demand from a Mode A personal remote
+    /// (or confirms local hydration when all chunks are already cached).
     pub async fn hydrate_head(
         &self,
         session_id: &str,
@@ -2050,7 +2189,7 @@ impl V2Engine {
             .map_err(map_core_err)?
             .ok_or_else(|| IpcError::not_found(format!("Head not found: {sid}/{hid}")))?;
 
-        // Check if all required chunks are already present locally in CAS
+        // Fast path: all required chunks already present locally in CAS (avoid building ModeASyncEngine)
         let missing_local_chunks = count_missing_local_chunks(&db, &cas, &head)?;
         if missing_local_chunks == 0 {
             if head.has_native_mirror && !head.native_mirror_hydrated && !head.native_mirror_redacted
@@ -2068,53 +2207,10 @@ impl V2Engine {
             });
         }
 
-        let report = if crate::remotes::is_mode_b_remote(&self.paths, remote_name)? {
-            let session_project_id = db
-                .get_session(sid)
-                .ok()
-                .flatten()
-                .map(|s| s.project_id.to_string());
-            let (_resolved_name, sync_engine, _hydration_mode) =
-                crate::remotes::build_mode_b_engine(
-                    &self.paths,
-                    self,
-                    remote_name,
-                    session_project_id.as_deref(),
-                )
-                .await?;
-            sync_engine
-                .hydrate_head(&db, &cas, sid, &hid)
-                .await
-                .map_err(|e| {
-                    IpcError::with_detail(
-                        "HYDRATE_ERROR",
-                        "Failed to hydrate head chunks via Mode B presigned GET",
-                        e.to_string(),
-                    )
-                })?
-        } else {
-            let (resolved_name, sync_engine, _hydration_mode) =
-                crate::remotes::build_mode_a_engine(&self.paths, remote_name).await?;
-            sync_engine
-                .hydrate_head_on_demand(&db, &cas, &resolved_name, sid, &hid)
-                .await
-                .map_err(|e| {
-                    IpcError::with_detail(
-                        "HYDRATE_ERROR",
-                        "Failed to hydrate head chunks",
-                        e.to_string(),
-                    )
-                })?
-        };
-
-        Ok(HydrateHeadResult {
-            session_id: sid.to_string(),
-            head_id: hid.as_str().to_string(),
-            chunks_downloaded: report.chunks_fetched,
-            bytes_downloaded: report.bytes_fetched,
-            hydrated: report.native_mirror_hydrated
-                || count_missing_local_chunks(&db, &cas, &head).unwrap_or(1) == 0,
-        })
+        let (resolved_name, sync_engine, _hydration_mode) =
+            crate::remotes::build_mode_a_engine(&self.paths, remote_name).await?;
+        self.hydrate_head_with_engine(&db, &cas, &resolved_name, &sync_engine, &head)
+            .await
     }
 
     /// Restores a session head into a local harness with multi-head coexistence (UUIDv5 anti-overwrite
@@ -2318,13 +2414,107 @@ impl V2Engine {
     // Per-Agent Auto-Mirroring (`harnesses.<slug>.autoMirror`, v2.2.0)
     // -----------------------------------------------------------------------
 
+    /// Reconciles mirrored Antigravity conversations against `conversation_summaries.db` and
+    /// `agyhub_summaries_proto.pb`: repairs stale `"outside-of-project"` `project_id`s and
+    /// atomically re-injects any summaries wiped by Antigravity `language_server` RAM flushes.
+    pub fn reconcile_antigravity_mirrors(
+        &self,
+        skip_if_ls_running: bool,
+    ) -> Result<huma_adapters::AntigravityProtoReconcileReport, String> {
+        let _reconcile_guard = self
+            .antigravity_reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        if !self.paths.is_initialized() {
+            return Ok(huma_adapters::AntigravityProtoReconcileReport::default());
+        }
+
+        let (db, _, _) = self.open_store().map_err(|e| e.message)?;
+        let conv_ids = db
+            .list_auto_mirror_target_conversation_ids("antigravity")
+            .map_err(|e| e.to_string())?;
+        if conv_ids.is_empty() {
+            self.antigravity_proto_reconcile_pending
+                .store(false, AtomicOrdering::SeqCst);
+            return Ok(huma_adapters::AntigravityProtoReconcileReport::default());
+        }
+
+        #[cfg(test)]
+        let ls_override: Option<bool> = self
+            .antigravity_ls_running_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|hook| hook());
+        #[cfg(not(test))]
+        let ls_override: Option<bool> = None;
+
+        let report = if let Some(ref env) = self.env_override {
+            let base_dir = env.home_dir.join(".gemini").join("antigravity");
+            let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
+            huma_adapters::reconcile_antigravity_mirrored_summaries_with_options(
+                env,
+                &base_dir,
+                &projects_dir,
+                &conv_ids,
+                skip_if_ls_running,
+                ls_override,
+            )
+            .map_err(|e| e.to_string())?
+        } else if ls_override.is_some() {
+            let env = AdapterEnv::current();
+            let base_dir = env.home_dir.join(".gemini").join("antigravity");
+            let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
+            huma_adapters::reconcile_antigravity_mirrored_summaries_with_options(
+                &env,
+                &base_dir,
+                &projects_dir,
+                &conv_ids,
+                skip_if_ls_running,
+                ls_override,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            huma_adapters::reconcile_antigravity_mirrored_summaries(&conv_ids, skip_if_ls_running)
+                .map_err(|e| e.to_string())?
+        };
+
+        if report.language_server_running {
+            if skip_if_ls_running {
+                self.antigravity_proto_reconcile_pending
+                    .store(true, AtomicOrdering::SeqCst);
+            }
+        } else {
+            self.antigravity_proto_reconcile_pending
+                .store(false, AtomicOrdering::SeqCst);
+        }
+
+        if report.reinjected > 0 || report.project_ids_repaired > 0 {
+            crate::sync_service::append_sync_log(
+                &self.paths.v2_sync_log_path,
+                &format!(
+                    "[auto-mirror] reconciled Antigravity summaries: checked={} reinjected={} project_ids_repaired={} ls_running={}",
+                    report.checked,
+                    report.reinjected,
+                    report.project_ids_repaired,
+                    report.language_server_running
+                ),
+            );
+        }
+
+        Ok(report)
+    }
+
     /// Loop-free, non-destructive per-agent auto-mirroring pass.
     ///
     /// - Processes at most `max_per_harness` (default `DEFAULT_AUTO_MIRROR_PER_CYCLE = 25`)
-    ///   unmirrored heads per enabled `autoMirror` harness, newest first.
+    ///   unmirrored heads per enabled & detected `autoMirror` harness, newest first.
+    /// - Uses per-harness locking and orders fast text-native harnesses before binary-mirror
+    ///   harnesses (`antigravity`, `agy-cli`).
     /// - Strictly uses `RestoreMode::Native` (NEVER `Handoff`). Harnesses without native
     ///   restore support safely count as `skipped`.
-    /// - Isolates every candidate with panic catching + error logging to `sync.log` so one
+    /// - Isolates every candidate with panic catching + incremental logging to `sync.log` so one
     ///   locked DB or broken session never aborts the pass or sync cycle.
     /// - Protects local user edits: before updating a Huma-owned mirror, probes the local
     ///   agent and skips if the user added newer turns locally.
@@ -2333,15 +2523,27 @@ impl V2Engine {
         target_harness_filter: Option<&str>,
         max_per_harness: usize,
     ) -> IpcResult<AutoMirrorRunReport> {
+        self.run_auto_mirror_pass_with_progress(target_harness_filter, max_per_harness, None)
+            .await
+    }
+
+    /// Same as [`V2Engine::run_auto_mirror_pass`] with an optional live incremental progress
+    /// callback invoked as sessions are mirrored (`on_progress(target_harness, harness_count)`).
+    pub async fn run_auto_mirror_pass_with_progress(
+        &self,
+        target_harness_filter: Option<&str>,
+        max_per_harness: usize,
+        on_progress: Option<AutoMirrorProgressCallback>,
+    ) -> IpcResult<AutoMirrorRunReport> {
         if !self.paths.is_initialized() {
             return Ok(AutoMirrorRunReport::default());
         }
 
-        let enabled_auto_mirrors = list_auto_mirror_enabled_harnesses(&self.paths);
-        let target_harnesses: Vec<String> = match target_harness_filter
+        let explicit_target = target_harness_filter
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let enabled_auto_mirrors = list_auto_mirror_enabled_harnesses(&self.paths);
+        let mut target_harnesses: Vec<String> = match explicit_target {
             Some(raw) => {
                 if !VALID_HARNESSES.contains(&raw) {
                     return Err(IpcError::invalid_input(format!(
@@ -2361,7 +2563,16 @@ impl V2Engine {
             return Ok(AutoMirrorRunReport::default());
         }
 
-        let _pass_guard = self.auto_mirror_lock.lock().await;
+        // Order fast text-native harnesses BEFORE binary-mirror harnesses (`antigravity`, `agy-cli`)
+        // so slow remote `.hpak` hydration never delays instant cross-agent text mirrors.
+        if target_harnesses.len() > 1 {
+            target_harnesses.sort_by(|a, b| {
+                requires_native_binary_mirror(a)
+                    .cmp(&requires_native_binary_mirror(b))
+                    .then_with(|| a.cmp(b))
+            });
+        }
+
         let (mut db, cas, _clock) = self.open_store()?;
         let local_device_id = self.resolve_device_id();
         let env = self.adapter_env();
@@ -2380,16 +2591,55 @@ impl V2Engine {
             let Ok(target_hid) = HarnessId::from_str(&target_slug) else {
                 continue;
             };
+            let Some(adapter) = registry.get(target_hid) else {
+                continue;
+            };
+
+            // Only auto-mirror into harnesses that are actually detected on this machine (in
+            // addition to being enabled & having autoMirror == true in config.json).
+            let is_detected = match std::panic::AssertUnwindSafe(adapter.detect(&env))
+                .catch_unwind()
+                .await
+            {
+                Ok(Ok(det)) => det.detected,
+                _ => false,
+            };
+            if !is_detected {
+                if explicit_target.is_some() {
+                    crate::sync_service::append_sync_log(
+                        &self.paths.v2_sync_log_path,
+                        &format!("[auto-mirror] skipping undetected harness={target_slug}"),
+                    );
+                }
+                continue;
+            }
+
+            let harness_lock = self.auto_mirror_lock_for_harness(&target_slug);
+            let _harness_guard = harness_lock.lock().await;
+
+            #[cfg(test)]
+            if let Some(hook) = self
+                .auto_mirror_harness_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .cloned()
+            {
+                hook(&target_slug);
+            }
+
             let same_family = compatible_same_harnesses(&target_slug);
             let include_cross = supports_cross_agent_mirror(&target_slug);
+            let require_native_mirror = requires_native_binary_mirror(&target_slug);
 
             // Harnesses that only implement Handoff (no native store restore) must NEVER write
             // stray `.md` handoffs or fail a sync cycle — count any eligible heads as skipped.
             if !supports_native_auto_mirror(&target_slug) {
-                if let Ok(cands) = db.list_unmirrored_heads_for_target(
+                if let Ok(cands) = db.list_unmirrored_heads_for_target_filtered(
                     &target_slug,
                     same_family,
                     &local_device_id,
+                    false,
                     false,
                     cap,
                 ) {
@@ -2398,15 +2648,16 @@ impl V2Engine {
                 continue;
             }
 
-            let Some(adapter) = registry.get(target_hid) else {
-                continue;
-            };
+            if target_slug == "antigravity" {
+                self.notify_antigravity_watch_needed();
+            }
 
-            let candidates = match db.list_unmirrored_heads_for_target(
+            let candidates = match db.list_unmirrored_heads_for_target_filtered(
                 &target_slug,
                 same_family,
                 &local_device_id,
                 include_cross,
+                require_native_mirror,
                 cap,
             ) {
                 Ok(c) => c,
@@ -2422,6 +2673,14 @@ impl V2Engine {
                 }
             };
 
+            let total_candidates = candidates.len();
+            let mut harness_mirrored: usize = 0;
+            let mut last_emitted_for_harness: usize = 0;
+            // Lazily construct at most ONE reusable ModeASyncEngine per harness pass so
+            // `verified_vault` is cached across all candidates instead of re-fetching vault.json.
+            let mut shared_mode_a_engine: Option<(String, huma_storage::mode_a::ModeASyncEngine)> =
+                None;
+
             for cand in candidates {
                 let outcome = std::panic::AssertUnwindSafe(self.mirror_single_candidate(
                     &db,
@@ -2433,15 +2692,33 @@ impl V2Engine {
                     same_family,
                     &device_paths,
                     has_remote,
+                    &mut shared_mode_a_engine,
                     &cand,
                 ))
                 .catch_unwind()
                 .await;
 
                 match outcome {
-                    Ok(AutoMirrorCandidateOutcome::Mirrored) => {
+                    Ok(AutoMirrorCandidateOutcome::Mirrored { target_conv_id }) => {
                         report.mirrored_count += 1;
+                        harness_mirrored += 1;
                         *report.by_harness.entry(target_slug.clone()).or_insert(0) += 1;
+                        crate::sync_service::append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[auto-mirror] mirrored harness={target_slug} session={} head={} conv={target_conv_id} ({harness_mirrored}/{total_candidates})",
+                                cand.session_id, cand.head_id
+                            ),
+                        );
+                        if let Some(ref cb) = on_progress {
+                            let should_emit = require_native_mirror
+                                || harness_mirrored == 1
+                                || harness_mirrored % 5 == 0;
+                            if should_emit {
+                                last_emitted_for_harness = harness_mirrored;
+                                cb(&target_slug, harness_mirrored);
+                            }
+                        }
                     }
                     Ok(AutoMirrorCandidateOutcome::Skipped) => {
                         report.skipped_count += 1;
@@ -2457,6 +2734,7 @@ impl V2Engine {
                         );
                     }
                     Err(panic_payload) => {
+                        shared_mode_a_engine = None;
                         report.failed_count += 1;
                         let panic_msg =
                             crate::sync_service::format_panic_payload(panic_payload.as_ref());
@@ -2483,6 +2761,45 @@ impl V2Engine {
                     }
                 }
             }
+
+            if let Some(ref cb) = on_progress {
+                if harness_mirrored > last_emitted_for_harness {
+                    cb(&target_slug, harness_mirrored);
+                }
+            }
+
+            // Reconcile Antigravity `conversation_summaries.db` project_ids & `agyhub_summaries_proto.pb`
+            // right after an Antigravity pass (skipping proto rewrite if `language_server` is running
+            // and flagging pending reconciliation for the LS-exit watcher).
+            if target_slug == "antigravity" {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.reconcile_antigravity_mirrors(true)
+                })) {
+                    Ok(Ok(rep)) => {
+                        if rep.language_server_running && harness_mirrored > 0 {
+                            self.mark_antigravity_proto_reconcile_pending();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        crate::sync_service::append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[auto-mirror] warning: Antigravity summary reconciliation failed: {err}"
+                            ),
+                        );
+                    }
+                    Err(panic_payload) => {
+                        let panic_msg =
+                            crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                        crate::sync_service::append_sync_log(
+                            &self.paths.v2_sync_log_path,
+                            &format!(
+                                "[auto-mirror] warning: Antigravity summary reconciliation panicked: {panic_msg}"
+                            ),
+                        );
+                    }
+                }
+            }
         }
 
         Ok(report)
@@ -2500,6 +2817,7 @@ impl V2Engine {
         same_family: &[&str],
         device_paths: &HashMap<String, Vec<String>>,
         has_remote: bool,
+        shared_mode_a_engine: &mut Option<(String, huma_storage::mode_a::ModeASyncEngine)>,
         cand: &AutoMirrorCandidate,
     ) -> AutoMirrorCandidateOutcome {
         let Ok(sid) = SessionId::from_str(&cand.session_id) else {
@@ -2523,27 +2841,49 @@ impl V2Engine {
         let needs_binary_mirror = requires_native_binary_mirror(target_slug);
 
         // Same-family binary mirrors (Antigravity / Agy-CLI): require native `.db`/`.pb` mirror
-        // artifacts and hydrate them lazily from the default remote on demand.
+        // artifacts and hydrate them lazily from the default remote on demand using a single
+        // shared ModeASyncEngine per harness pass.
         if needs_binary_mirror {
             if head.native_mirror_redacted || !head.has_native_mirror {
                 return AutoMirrorCandidateOutcome::Skipped;
             }
             let missing_chunks = count_missing_local_chunks(db, cas, &head).unwrap_or(0);
-            if !head.native_mirror_hydrated || missing_chunks > 0 {
+            if missing_chunks == 0 {
+                if !head.native_mirror_hydrated {
+                    let mut updated = head.clone();
+                    updated.native_mirror_hydrated = true;
+                    let _ = db.upsert_head(&updated);
+                }
+            } else {
                 if !has_remote {
                     return AutoMirrorCandidateOutcome::Skipped;
                 }
-                match self
-                    .hydrate_head(&cand.session_id, &cand.head_id, None)
-                    .await
-                {
-                    Ok(hres) if hres.hydrated => {}
-                    Ok(_) => return AutoMirrorCandidateOutcome::Skipped,
-                    Err(err) => {
-                        return AutoMirrorCandidateOutcome::Failed(format!(
-                            "hydrate_head: {}",
-                            crate::sync_service::format_ipc_error_readable(&err)
-                        ));
+                if shared_mode_a_engine.is_none() {
+                    match crate::remotes::build_mode_a_engine(&self.paths, None).await {
+                        Ok((rname, eng, _mode)) => {
+                            *shared_mode_a_engine = Some((rname, eng));
+                        }
+                        Err(err) => {
+                            return AutoMirrorCandidateOutcome::Failed(format!(
+                                "build_mode_a_engine: {}",
+                                crate::sync_service::format_ipc_error_readable(&err)
+                            ));
+                        }
+                    }
+                }
+                if let Some((ref resolved_name, ref sync_engine)) = shared_mode_a_engine.as_ref() {
+                    match self
+                        .hydrate_head_with_engine(db, cas, resolved_name, sync_engine, &head)
+                        .await
+                    {
+                        Ok(hres) if hres.hydrated => {}
+                        Ok(_) => return AutoMirrorCandidateOutcome::Skipped,
+                        Err(err) => {
+                            return AutoMirrorCandidateOutcome::Failed(format!(
+                                "hydrate_head: {}",
+                                crate::sync_service::format_ipc_error_readable(&err)
+                            ));
+                        }
                     }
                 }
             }
@@ -2829,7 +3169,7 @@ impl V2Engine {
                 .map_err(|e| format!("upsert_auto_mirror_record: {e}"))?;
             db.upsert_binding(&LocalHeadBinding {
                 harness: target_hid,
-                source_conversation_id: final_conv_id,
+                source_conversation_id: final_conv_id.clone(),
                 session_id: sid,
                 head_id: hid.clone(),
                 bound_project_id: session.project_id.clone(),
@@ -2838,11 +3178,11 @@ impl V2Engine {
                 bound_at: now,
             })
             .map_err(|e| format!("upsert_binding: {e}"))?;
-            Ok::<(), String>(())
+            Ok::<String, String>(final_conv_id)
         }));
 
         match persist_res {
-            Ok(Ok(())) => AutoMirrorCandidateOutcome::Mirrored,
+            Ok(Ok(target_conv_id)) => AutoMirrorCandidateOutcome::Mirrored { target_conv_id },
             Ok(Err(msg)) => AutoMirrorCandidateOutcome::Failed(msg),
             Err(panic_payload) => AutoMirrorCandidateOutcome::Failed(format!(
                 "persist mirror record panicked: {}",
@@ -4852,7 +5192,7 @@ pub fn is_tcc_safe_watch_path(path: &Path, home_dir: &Path) -> bool {
 }
 
 enum AutoMirrorCandidateOutcome {
-    Mirrored,
+    Mirrored { target_conv_id: String },
     Skipped,
     Failed(String),
 }
