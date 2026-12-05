@@ -9710,3 +9710,796 @@ async fn sync_service_cold_pull_catchup_on_autosync_enable_and_remote_bind_with_
     );
     svc_c.stop(false).await.expect("stop svc_c");
 }
+
+// ---------------------------------------------------------------------------
+// 37. v2.1.9 Real-Time Pull Progress, Phase Transitions, SyncPulled Events,
+//     Remote Session/Device Counts & Session originDeviceId
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pull_progress_report_daemon_state_and_tray_label_contracts() {
+    use crate::tray::format_daemon_status_label;
+    use crate::types::{DaemonStateFile, DaemonStatusReport, PullProgressReport, SyncPulledEvent};
+    use huma_storage::PullProgress;
+
+    let report = PullProgressReport::from_storage(
+        "gdrive",
+        PullProgress {
+            stage: "downloading-packs".to_string(),
+            completed_waves: 3,
+            total_waves: 10,
+            completed_objects: 48,
+            total_objects: 120,
+            downloaded_bytes: 128 * 1024 * 1024,
+            total_bytes: 512 * 1024 * 1024,
+            pulled_events: 180,
+            pulled_sessions: 42,
+            pulled_turns: 310,
+            remote_devices: 2,
+        },
+    );
+    let report_json = serde_json::to_value(&report).expect("serialize PullProgressReport");
+    assert_eq!(report_json["remoteName"], "gdrive");
+    assert_eq!(report_json["stage"], "downloading-packs");
+    assert_eq!(report_json["completedWaves"], 3);
+    assert_eq!(report_json["totalWaves"], 10);
+    assert_eq!(report_json["completedObjects"], 48);
+    assert_eq!(report_json["totalObjects"], 120);
+    assert_eq!(report_json["downloadedBytes"], 128 * 1024 * 1024);
+    assert_eq!(report_json["totalBytes"], 512 * 1024 * 1024);
+    assert_eq!(report_json["pulledEvents"], 180);
+    assert_eq!(report_json["pulledSessions"], 42);
+    assert_eq!(report_json["pulledTurns"], 310);
+    assert_eq!(report_json["remoteDevices"], 2);
+    let roundtrip: PullProgressReport =
+        serde_json::from_value(report_json).expect("deserialize PullProgressReport");
+    assert_eq!(roundtrip, report);
+
+    let pulled_ev = SyncPulledEvent {
+        remote_name: "gdrive".to_string(),
+        pulled_sessions: 42,
+        pulled_turns: 310,
+        completed_waves: 3,
+        total_waves: 10,
+    };
+    let pulled_ev_json = serde_json::to_value(&pulled_ev).expect("serialize SyncPulledEvent");
+    assert_eq!(
+        pulled_ev_json,
+        json!({
+            "remoteName": "gdrive",
+            "pulledSessions": 42,
+            "pulledTurns": 310,
+            "completedWaves": 3,
+            "totalWaves": 10,
+        })
+    );
+
+    // Backward-compatible deserialization of legacy DaemonStateFile without new pull fields
+    let legacy_json = json!({
+        "status": "running",
+        "pid": 1234,
+        "startedAt": "2026-12-05T00:00:00Z",
+        "stoppedAt": null,
+        "intervalMs": 300000,
+        "remoteName": "gdrive",
+        "autoPush": true,
+        "totalTicks": 1,
+        "totalCommits": 0,
+        "totalSyncs": 1,
+        "lastTickAt": "2026-12-05T00:01:00Z",
+        "lastSync": null,
+        "lastError": null,
+        "phase": "idle",
+        "paused": false,
+        "idleSeconds": 180,
+        "pendingUpload": false,
+        "pendingUploadCommits": 0,
+        "pendingUploadSessions": 0,
+        "lastActivityAt": null,
+        "lastUploadAt": null,
+        "trackedSessionsCount": 5,
+        "lastSyncNowNonce": null,
+        "sseActive": false,
+        "uploadProgress": null,
+        "activeRemote": null,
+    });
+    let mut parsed: DaemonStateFile =
+        serde_json::from_value(legacy_json).expect("deserialize legacy DaemonStateFile");
+    assert!(parsed.pull_progress.is_none());
+    assert!(parsed.last_pull_at.is_none());
+    assert!(parsed.last_pull_sessions.is_none());
+    assert!(parsed.last_pull_turns.is_none());
+    assert!(parsed.remote_sessions_count.is_none());
+    assert!(parsed.remote_devices_count.is_none());
+
+    let serialized_empty = serde_json::to_value(&parsed).expect("serialize DaemonStateFile");
+    let obj = serialized_empty.as_object().unwrap();
+    assert!(!obj.contains_key("pullProgress"));
+    assert!(!obj.contains_key("lastPullAt"));
+    assert!(!obj.contains_key("lastPullSessions"));
+    assert!(!obj.contains_key("lastPullTurns"));
+    assert!(!obj.contains_key("remoteSessionsCount"));
+    assert!(!obj.contains_key("remoteDevicesCount"));
+
+    parsed.phase = "pulling".to_string();
+    parsed.pull_progress = Some(report);
+    parsed.last_pull_at = Some("2026-12-05T00:02:00Z".to_string());
+    parsed.last_pull_sessions = Some(42);
+    parsed.last_pull_turns = Some(310);
+    parsed.remote_sessions_count = Some(42);
+    parsed.remote_devices_count = Some(2);
+    let serialized_full = serde_json::to_value(&parsed).expect("serialize full DaemonStateFile");
+    assert_eq!(serialized_full["phase"], "pulling");
+    assert_eq!(serialized_full["pullProgress"]["pulledSessions"], 42);
+    assert_eq!(serialized_full["lastPullAt"], "2026-12-05T00:02:00Z");
+    assert_eq!(serialized_full["lastPullSessions"], 42);
+    assert_eq!(serialized_full["lastPullTurns"], 310);
+    assert_eq!(serialized_full["remoteSessionsCount"], 42);
+    assert_eq!(serialized_full["remoteDevicesCount"], 2);
+
+    // Tray menu status label supports `"pulling"` in both zh-CN and en
+    let pulling_status = DaemonStatusReport {
+        running: true,
+        stale_pid_cleaned: false,
+        pid: Some(1234),
+        state: Some(serialized_full),
+        log_path: "/tmp/sync.log".to_string(),
+    };
+    assert_eq!(
+        format_daemon_status_label(&pulling_status, true),
+        "后台同步：正在拉取…"
+    );
+    assert_eq!(
+        format_daemon_status_label(&pulling_status, false),
+        "Daemon: Pulling…"
+    );
+}
+
+#[tokio::test]
+async fn sync_service_pulling_to_uploading_to_idle_transitions_and_sync_pulled_events() {
+    use crate::types::SyncPulledEvent;
+    use huma_storage::mode_a::{BidirectionalSyncReport, PullProgress, PullReport, PushProgress};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-origin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-pull-trans"), Some("Pull Transition Mac"))
+        .await
+        .expect("init_huma");
+    upsert_remote(
+        &paths,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert remote");
+
+    let svc = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+    let state_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let state_cb_ref = Arc::clone(&state_events);
+    svc.set_state_change_callback(Arc::new(move |rep| {
+        if let Some(st) = rep.state {
+            state_cb_ref.lock().unwrap().push(st);
+        }
+    }));
+    let pulled_events = Arc::new(std::sync::Mutex::new(Vec::<SyncPulledEvent>::new()));
+    let pulled_cb_ref = Arc::clone(&pulled_events);
+    svc.set_sync_pulled_callback(Arc::new(move |ev| {
+        pulled_cb_ref.lock().unwrap().push(ev);
+    }));
+
+    // 1. snapshotting -> pulling
+    let _snap_gen = svc.begin_manual_remote_sync("origin", "snapshotting").await;
+    assert_eq!(svc.status().await.state.unwrap()["phase"], "snapshotting");
+
+    let sync_gen = svc.set_manual_remote_pulling("origin").await;
+    let pull_cb = svc.make_pull_progress_callback("origin".to_string(), sync_gen);
+    let push_cb = svc.make_upload_progress_callback("origin".to_string(), sync_gen);
+
+    let after_start_pull = svc.status().await.state.unwrap();
+    assert_eq!(after_start_pull["phase"], "pulling");
+    assert_eq!(after_start_pull["activeRemote"], "origin");
+    assert!(after_start_pull["pullProgress"].is_null());
+    assert!(after_start_pull["uploadProgress"].is_null());
+
+    // 2. Listing + downloading-packs (0 sessions committed yet -> no sync:pulled emitted)
+    pull_cb(PullProgress {
+        stage: "listing".to_string(),
+        ..PullProgress::default()
+    });
+    pull_cb(PullProgress {
+        stage: "downloading-packs".to_string(),
+        completed_waves: 0,
+        total_waves: 2,
+        completed_objects: 2,
+        total_objects: 6,
+        downloaded_bytes: 4096,
+        total_bytes: 12288,
+        pulled_events: 0,
+        pulled_sessions: 0,
+        pulled_turns: 0,
+        remote_devices: 1,
+    });
+    assert!(
+        pulled_events.lock().unwrap().is_empty(),
+        "sync:pulled must not fire before pulled_sessions > 0"
+    );
+
+    // 3. Wave 1 commits 3 sessions -> sync:pulled fires & sync.log records wave 1/2
+    pull_cb(PullProgress {
+        stage: "applying".to_string(),
+        completed_waves: 1,
+        total_waves: 2,
+        completed_objects: 3,
+        total_objects: 6,
+        downloaded_bytes: 6144,
+        total_bytes: 12288,
+        pulled_events: 15,
+        pulled_sessions: 3,
+        pulled_turns: 12,
+        remote_devices: 1,
+    });
+    let after_w1 = svc.status().await.state.unwrap();
+    assert_eq!(after_w1["phase"], "pulling");
+    assert_eq!(after_w1["pullProgress"]["remoteName"], "origin");
+    assert_eq!(after_w1["pullProgress"]["stage"], "applying");
+    assert_eq!(after_w1["pullProgress"]["completedWaves"], 1);
+    assert_eq!(after_w1["pullProgress"]["totalWaves"], 2);
+    assert_eq!(after_w1["pullProgress"]["pulledSessions"], 3);
+    assert_eq!(after_w1["lastPullSessions"], 3);
+    assert_eq!(after_w1["lastPullTurns"], 12);
+    assert!(after_w1["lastPullAt"].is_string());
+    assert_eq!(pulled_events.lock().unwrap().len(), 1);
+    assert_eq!(
+        pulled_events.lock().unwrap()[0],
+        SyncPulledEvent {
+            remote_name: "origin".to_string(),
+            pulled_sessions: 3,
+            pulled_turns: 12,
+            completed_waves: 1,
+            total_waves: 2,
+        }
+    );
+
+    // Duplicate progress with same pulled_sessions=3 does NOT re-emit sync:pulled
+    pull_cb(PullProgress {
+        stage: "downloading-packs".to_string(),
+        completed_waves: 1,
+        total_waves: 2,
+        completed_objects: 4,
+        total_objects: 6,
+        downloaded_bytes: 8192,
+        total_bytes: 12288,
+        pulled_events: 15,
+        pulled_sessions: 3,
+        pulled_turns: 12,
+        remote_devices: 1,
+    });
+    assert_eq!(pulled_events.lock().unwrap().len(), 1);
+
+    // Wave 2 commits 5 total sessions -> second sync:pulled emitted
+    pull_cb(PullProgress {
+        stage: "applying".to_string(),
+        completed_waves: 2,
+        total_waves: 2,
+        completed_objects: 6,
+        total_objects: 6,
+        downloaded_bytes: 12288,
+        total_bytes: 12288,
+        pulled_events: 28,
+        pulled_sessions: 5,
+        pulled_turns: 20,
+        remote_devices: 2,
+    });
+    assert_eq!(pulled_events.lock().unwrap().len(), 2);
+    assert_eq!(pulled_events.lock().unwrap()[1].pulled_sessions, 5);
+    assert_eq!(pulled_events.lock().unwrap()[1].pulled_turns, 20);
+
+    let logs = svc.read_logs_sync(50);
+    assert!(
+        logs.lines
+            .iter()
+            .any(|l| l.contains("[pull] remote=origin wave=1/2")),
+        "sync.log must log wave 1/2 pull progress: {:?}",
+        logs.lines
+    );
+    assert!(
+        logs.lines
+            .iter()
+            .any(|l| l.contains("[pull] remote=origin wave=2/2")),
+        "sync.log must log wave 2/2 pull progress: {:?}",
+        logs.lines
+    );
+
+    // 4. pulling -> uploading: first PushProgress clears pullProgress & switches phase to uploading
+    push_cb(PushProgress {
+        remote_name: "origin".to_string(),
+        stage: "uploading".to_string(),
+        completed_objects: 1,
+        total_objects: 2,
+        completed_bytes: 1024,
+        total_bytes: 2048,
+        completed_events: 2,
+        total_events: 4,
+        wave_index: 1,
+        total_waves: 1,
+        detail: Some("Uploading wave 1/1".to_string()),
+    });
+    let during_upload = svc.status().await.state.unwrap();
+    assert_eq!(during_upload["phase"], "uploading");
+    assert!(
+        during_upload["pullProgress"].is_null(),
+        "pullProgress must be cleared immediately when transitioning to uploading"
+    );
+    assert_eq!(during_upload["uploadProgress"]["stage"], "uploading");
+    assert_eq!(during_upload["lastPullSessions"], 5);
+    assert_eq!(during_upload["lastPullTurns"], 20);
+
+    // 5. uploading -> idle
+    let stats = svc
+        .finish_manual_remote_sync(
+            "origin",
+            Ok(&BidirectionalSyncReport {
+                pull: PullReport {
+                    events_pulled: 28,
+                    turns_indexed: 20,
+                    heads_advanced: 5,
+                    ..PullReport::default()
+                },
+                ..BidirectionalSyncReport::default()
+            }),
+        )
+        .await;
+    assert_eq!(stats.pulled_sessions, 5);
+    assert_eq!(stats.pulled_turns, 20);
+    // Final sync:pulled should NOT duplicate since wave 2 already emitted 5
+    assert_eq!(pulled_events.lock().unwrap().len(), 2);
+
+    let final_state = svc.status().await.state.unwrap();
+    assert_eq!(final_state["phase"], "idle");
+    assert!(final_state["pullProgress"].is_null());
+    assert!(final_state["uploadProgress"].is_null());
+    assert!(final_state["activeRemote"].is_null());
+    assert_eq!(final_state["lastPullSessions"], 5);
+    assert_eq!(final_state["lastPullTurns"], 20);
+    assert!(final_state["lastPullAt"].is_string());
+
+    // 6. Manual git_pull path: set_manual_remote_pulling -> finish_manual_remote_pull (without wave callback)
+    //    must still emit a final sync:pulled when heads_advanced > 0
+    let _manual_pull_gen = svc.set_manual_remote_pulling("origin").await;
+    assert_eq!(svc.status().await.state.unwrap()["phase"], "pulling");
+    let pull_stats = svc
+        .finish_manual_remote_pull(
+            "origin",
+            Ok(&PullReport {
+                events_pulled: 6,
+                turns_indexed: 4,
+                heads_advanced: 2,
+                ..PullReport::default()
+            }),
+        )
+        .await;
+    assert_eq!(pull_stats.pulled_sessions, 2);
+    assert_eq!(pull_stats.pulled_turns, 4);
+    assert_eq!(pulled_events.lock().unwrap().len(), 3);
+    assert_eq!(pulled_events.lock().unwrap()[2].pulled_sessions, 2);
+    assert_eq!(svc.status().await.state.unwrap()["phase"], "idle");
+    assert!(svc.status().await.state.unwrap()["pullProgress"].is_null());
+}
+
+#[tokio::test]
+async fn sync_phase_reset_guard_and_reload_clear_pull_progress_on_drop_and_panic() {
+    use huma_storage::PullProgress;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let remote_dir = tmp.path().join("remote-guard");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-pull-guard"), Some("Pull Guard Mac"))
+        .await
+        .expect("init_huma");
+    upsert_remote(
+        &paths,
+        UpsertRemoteParams {
+            name: "origin".to_string(),
+            mode: "add".to_string(),
+            provider: "local-folder".to_string(),
+            url: remote_dir.to_string_lossy().into_owned(),
+            set_as_default: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upsert remote");
+
+    let svc = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+
+    // 1. Armed guard dropped early (e.g. early return / cancellation) clears pullProgress & phase
+    let gen1 = svc.set_manual_remote_pulling("origin").await;
+    let pull_cb1 = svc.make_pull_progress_callback("origin".to_string(), gen1);
+    pull_cb1(PullProgress {
+        stage: "downloading-packs".to_string(),
+        completed_waves: 1,
+        total_waves: 4,
+        completed_objects: 10,
+        total_objects: 40,
+        downloaded_bytes: 1024,
+        total_bytes: 4096,
+        pulled_events: 10,
+        pulled_sessions: 2,
+        pulled_turns: 5,
+        remote_devices: 1,
+    });
+    assert_eq!(svc.status().await.state.unwrap()["phase"], "pulling");
+    assert!(!svc.status().await.state.unwrap()["pullProgress"].is_null());
+
+    {
+        let _guard = svc.phase_reset_guard(Some("origin".to_string()));
+    }
+    let after_drop = svc.status().await.state.unwrap();
+    assert_eq!(after_drop["phase"], "idle");
+    assert!(after_drop["pullProgress"].is_null());
+    assert!(after_drop["activeRemote"].is_null());
+
+    // Stale callback from prior generation must be ignored after guard drop
+    pull_cb1(PullProgress {
+        stage: "applying".to_string(),
+        completed_waves: 2,
+        total_waves: 4,
+        ..PullProgress::default()
+    });
+    let after_stale = svc.status().await.state.unwrap();
+    assert_eq!(after_stale["phase"], "idle");
+    assert!(after_stale["pullProgress"].is_null());
+
+    // 2. Armed guard dropped during panic unwind clears pullProgress & transitions to error
+    let gen2 = svc.set_manual_remote_pulling("origin").await;
+    let pull_cb2 = svc.make_pull_progress_callback("origin".to_string(), gen2);
+    pull_cb2(PullProgress {
+        stage: "downloading-wal".to_string(),
+        completed_waves: 0,
+        total_waves: 3,
+        ..PullProgress::default()
+    });
+    let guard = svc.phase_reset_guard(Some("origin".to_string()));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = guard;
+        panic!("simulated pull panic");
+    }));
+    assert!(caught.is_err());
+    let after_panic = svc.status().await.state.unwrap();
+    assert_eq!(after_panic["phase"], "error");
+    assert!(after_panic["pullProgress"].is_null());
+    assert!(after_panic["activeRemote"].is_null());
+    assert!(after_panic["lastError"].is_string());
+
+    // 3. reload_config_from_disk heals a stale "pulling" phase when no remote sync is in flight
+    let gen3 = svc.set_manual_remote_pulling("origin").await;
+    let pull_cb3 = svc.make_pull_progress_callback("origin".to_string(), gen3);
+    pull_cb3(PullProgress {
+        stage: "downloading-packs".to_string(),
+        completed_waves: 1,
+        total_waves: 2,
+        ..PullProgress::default()
+    });
+    assert_eq!(svc.status().await.state.unwrap()["phase"], "pulling");
+    svc.reload_config_from_disk().await;
+    let after_reload = svc.status().await.state.unwrap();
+    assert_eq!(after_reload["phase"], "idle");
+    assert!(after_reload["pullProgress"].is_null());
+    assert!(after_reload["activeRemote"].is_null());
+}
+
+#[tokio::test]
+async fn end_to_end_pull_tracks_remote_sessions_remote_devices_origin_device_id_and_events() {
+    use crate::types::SyncPulledEvent;
+    use huma_core::dlp::DefaultDlpScanner;
+    use huma_core::fingerprint::ProjectIdentity;
+    use huma_core::ids::{HarnessId, ProjectId};
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{ProjectKind, SnapshotKind, TurnRole, TurnStatus, TurnType};
+    use huma_core::traits::DlpPolicy;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_a = tmp.path().join("home-a");
+    let home_b = tmp.path().join("home-b");
+    let home_c = tmp.path().join("home-c");
+    let remote_dir = tmp.path().join("shared-remote");
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+    fs::create_dir_all(&home_c).unwrap();
+    fs::create_dir_all(&remote_dir).unwrap();
+
+    let proj = ProjectIdentity {
+        project_id: ProjectId::new("git-12345678abcdef90").unwrap(),
+        name: "multi-device-proj".to_string(),
+        kind: ProjectKind::Git,
+        root_path: None,
+        git_root_commit: Some("12345678abcdef9012345678abcdef9012345678".to_string()),
+        git_remote_url: Some("github.com/huma-test/multi-device".to_string()),
+        raw_git_remote_url: None,
+        code_commit_sha: None,
+        code_branch: None,
+    };
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::enterprise_default();
+
+    // Helper to initialize a device & mount shared remote
+    async fn setup_device(
+        home: &std::path::Path,
+        device_id: &str,
+        remote_dir: &std::path::Path,
+    ) -> (HumaPaths, Arc<V2Engine>) {
+        let paths = HumaPaths::from_home(home.join(".huma"));
+        let engine = Arc::new(V2Engine::with_adapter_env(
+            paths.clone(),
+            AdapterEnv::with_home(home),
+        ));
+        engine
+            .init_huma(None, Some(device_id), Some(device_id))
+            .await
+            .expect("init_huma");
+        upsert_remote(
+            &paths,
+            UpsertRemoteParams {
+                name: "origin".to_string(),
+                mode: "add".to_string(),
+                provider: "local-folder".to_string(),
+                url: remote_dir.to_string_lossy().into_owned(),
+                set_as_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert remote");
+        (paths, engine)
+    }
+
+    let (paths_a, engine_a) = setup_device(&home_a, "dev-mac-a", &remote_dir).await;
+    let (paths_b, engine_b) = setup_device(&home_b, "dev-linux-b", &remote_dir).await;
+    let (paths_c, engine_c) = setup_device(&home_c, "dev-local-c", &remote_dir).await;
+
+    // Device A ingests 2 sessions and pushes
+    {
+        let (db_a, cas_a, clock_a) = engine_a.open_store().unwrap();
+        for idx in 1..=2usize {
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "dev-mac-a".to_string(),
+                    harness: HarnessId::ClaudeCode,
+                    conversation_id: Some(format!("conv-a-{idx}")),
+                    title: format!("Mac A Session #{idx}"),
+                    project_identity_override: Some(proj.clone()),
+                    created_at: format!("2026-12-05T01:0{idx}:00Z"),
+                    updated_at: format!("2026-12-05T01:0{idx}:10Z"),
+                    turns: vec![IngestTurn {
+                        step_index: Some(0),
+                        role: TurnRole::User,
+                        turn_type: TurnType::Message,
+                        content: format!("Hello from Mac A session {idx}"),
+                        thinking: None,
+                        tool_calls: Vec::new(),
+                        model: None,
+                        status: TurnStatus::Completed,
+                        usage: None,
+                        code_provenance: None,
+                        created_at: format!("2026-12-05T01:0{idx}:05Z"),
+                        metadata: None,
+                    }],
+                    artifacts: Vec::new(),
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db_a,
+                cas_a.as_ref(),
+                &clock_a,
+                &dlp,
+                &policy,
+            )
+            .expect("ingest A");
+        }
+        crate::remotes::push_remote(&paths_a, &engine_a, Some("origin"))
+            .await
+            .expect("push A");
+    }
+
+    // Device B ingests 1 session and pushes
+    {
+        let (db_b, cas_b, clock_b) = engine_b.open_store().unwrap();
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-linux-b".to_string(),
+                harness: HarnessId::Codex,
+                conversation_id: Some("conv-b-1".to_string()),
+                title: "Linux B Session #1".to_string(),
+                project_identity_override: Some(proj.clone()),
+                created_at: "2026-12-05T02:00:00Z".to_string(),
+                updated_at: "2026-12-05T02:00:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Hello from Linux B".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-05T02:00:05Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_b,
+            cas_b.as_ref(),
+            &clock_b,
+            &dlp,
+            &policy,
+        )
+        .expect("ingest B");
+        crate::remotes::push_remote(&paths_b, &engine_b, Some("origin"))
+            .await
+            .expect("push B");
+    }
+
+    // Device C has 1 local session before pulling
+    {
+        let (db_c, cas_c, clock_c) = engine_c.open_store().unwrap();
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-local-c".to_string(),
+                harness: HarnessId::GeminiCli,
+                conversation_id: Some("conv-c-local".to_string()),
+                title: "Local C Session".to_string(),
+                project_identity_override: Some(proj.clone()),
+                created_at: "2026-12-05T03:00:00Z".to_string(),
+                updated_at: "2026-12-05T03:00:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Local turn on Device C".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-05T03:00:05Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db_c,
+            cas_c.as_ref(),
+            &clock_c,
+            &dlp,
+            &policy,
+        )
+        .expect("ingest C");
+    }
+
+    assert_eq!(engine_c.count_remote_sessions().unwrap(), (0, 0));
+
+    let svc_c = Arc::new(SyncService::new(paths_c.clone(), Arc::clone(&engine_c)));
+    let init_state = svc_c.status().await.state.unwrap();
+    assert_eq!(init_state["remoteSessionsCount"].as_u64(), Some(0));
+    assert_eq!(init_state["remoteDevicesCount"].as_u64(), Some(0));
+
+    let state_events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let state_cb = Arc::clone(&state_events);
+    svc_c.set_state_change_callback(Arc::new(move |rep| {
+        if let Some(st) = rep.state {
+            state_cb.lock().unwrap().push(st);
+        }
+    }));
+    let pulled_events = Arc::new(std::sync::Mutex::new(Vec::<SyncPulledEvent>::new()));
+    let pulled_cb = Arc::clone(&pulled_events);
+    svc_c.set_sync_pulled_callback(Arc::new(move |ev| {
+        pulled_cb.lock().unwrap().push(ev);
+    }));
+
+    // Run bidirectional sync on Device C -> pulls 3 remote sessions from 2 devices + pushes local C session
+    let res = svc_c
+        .sync_now(Some("origin".to_string()), Some(true))
+        .await
+        .expect("Device C sync_now");
+    assert!(res.completed);
+
+    // Must have observed `"pulling"` phase during sync
+    {
+        let evs = state_events.lock().unwrap();
+        assert!(
+            evs.iter().any(|s| s["phase"] == "pulling"),
+            "sync_now must transition through phase=\"pulling\""
+        );
+        assert!(
+            evs.iter()
+                .any(|s| s["phase"] == "pulling" && s["pullProgress"].is_object()),
+            "sync_now must emit non-null pullProgress while pulling"
+        );
+    }
+
+    // Must have emitted `sync:pulled` live event
+    {
+        let pevs = pulled_events.lock().unwrap();
+        assert!(
+            !pevs.is_empty(),
+            "sync:pulled event must fire when remote sessions are pulled"
+        );
+        let last_ev = pevs.last().unwrap();
+        assert_eq!(last_ev.remote_name, "origin");
+        assert_eq!(last_ev.pulled_sessions, 3);
+        assert!(last_ev.pulled_turns >= 3);
+    }
+
+    // Fast SQLite aggregation & DaemonState counts must accurately reflect 3 remote sessions / 2 remote devices
+    assert_eq!(engine_c.count_remote_sessions().unwrap(), (3, 2));
+    let final_state = svc_c.status().await.state.unwrap();
+    assert_eq!(final_state["phase"], "idle");
+    assert!(final_state["pullProgress"].is_null());
+    assert!(final_state["uploadProgress"].is_null());
+    assert!(final_state["lastPullAt"].is_string());
+    assert_eq!(final_state["lastPullSessions"].as_u64(), Some(3));
+    assert!(final_state["lastPullTurns"].as_u64().unwrap_or(0) >= 3);
+    assert_eq!(final_state["remoteSessionsCount"].as_u64(), Some(3));
+    assert_eq!(final_state["remoteDevicesCount"].as_u64(), Some(2));
+    assert_eq!(final_state["trackedSessionsCount"].as_u64(), Some(4));
+
+    // list_sessions must include `originDeviceId` on every session summary
+    let listed = engine_c
+        .list_sessions(None, None, false, true)
+        .await
+        .expect("list_sessions on C");
+    assert_eq!(listed.sessions.len(), 4);
+    let mut origin_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for s in &listed.sessions {
+        let origin = s["originDeviceId"]
+            .as_str()
+            .expect("each session summary must include originDeviceId")
+            .to_string();
+        *origin_counts.entry(origin).or_insert(0) += 1;
+    }
+    assert_eq!(origin_counts.get("dev-mac-a").copied(), Some(2));
+    assert_eq!(origin_counts.get("dev-linux-b").copied(), Some(1));
+    assert_eq!(origin_counts.get("dev-local-c").copied(), Some(1));
+
+    // Fresh SyncService startup & reload_config_from_disk must immediately populate remote counts
+    let svc_c2 = Arc::new(SyncService::new(paths_c.clone(), Arc::clone(&engine_c)));
+    let startup_state = svc_c2.status().await.state.unwrap();
+    assert_eq!(startup_state["remoteSessionsCount"].as_u64(), Some(3));
+    assert_eq!(startup_state["remoteDevicesCount"].as_u64(), Some(2));
+    svc_c2.reload_config_from_disk().await;
+    let reloaded_state = svc_c2.status().await.state.unwrap();
+    assert_eq!(reloaded_state["remoteSessionsCount"].as_u64(), Some(3));
+    assert_eq!(reloaded_state["remoteDevicesCount"].as_u64(), Some(2));
+}

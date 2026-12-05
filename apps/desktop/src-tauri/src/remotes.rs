@@ -32,8 +32,9 @@ use huma_core::model::{EncTier, HwalEventPayload, KeyScope};
 use huma_core::traits::KeyProvider;
 use huma_core::wal::outbox_record_to_hwal_event;
 use huma_storage::mode_a::{
-    BidirectionalSyncReport, HydrationMode, ModeACatalog, ModeASyncEngine, PullReport, PushOptions,
-    PushProgress, PushProgressCallback, PushReport, VaultEncryptionConfig,
+    BidirectionalSyncReport, HydrationMode, ModeACatalog, ModeASyncEngine, PullProgress,
+    PullProgressCallback, PullReport, PushOptions, PushProgress, PushProgressCallback, PushReport,
+    VaultEncryptionConfig,
 };
 use huma_storage::mode_b::{
     resolve_mode_b_passphrase_cipher, CipherMode, ModeBConfig, ModeBServerCatalog,
@@ -2350,26 +2351,50 @@ pub async fn verify_remote(
     }
 }
 
-/// Pulls Mode A or Mode B (`huma-server`) updates into local SQLite + CAS.
-pub async fn pull_remote(
+/// Pulls Mode A or Mode B (`huma-server`) updates into local SQLite + CAS, streaming live
+/// [`PullProgress`] updates when `on_pull_progress` is provided.
+pub async fn pull_remote_with_progress(
     paths: &HumaPaths,
     engine: &V2Engine,
     remote_name: Option<&str>,
+    on_pull_progress: Option<PullProgressCallback>,
 ) -> IpcResult<(String, PullReport)> {
     let spec = resolve_remote_spec(paths, remote_name)?;
     let (db, cas, clock) = engine.open_store()?;
 
     if spec.kind == "huma-server" {
+        if let Some(ref cb) = on_pull_progress {
+            cb(PullProgress {
+                stage: "listing".to_string(),
+                ..PullProgress::default()
+            });
+        }
         let (resolved_name, sync_engine, hydration_mode) =
             build_mode_b_engine(paths, engine, Some(&spec.name), None).await?;
         let (remote_projects, max_discovered_seq) =
             discover_mode_b_remote_projects(sync_engine.catalog(), &db, &resolved_name).await?;
 
+        let total_waves = remote_projects.len();
         let mut combined = PullReport {
             hydration_mode,
             ..PullReport::default()
         };
-        for pid in &remote_projects {
+        for (idx, pid) in remote_projects.iter().enumerate() {
+            if let Some(ref cb) = on_pull_progress {
+                cb(PullProgress {
+                    stage: "downloading-packs".to_string(),
+                    completed_waves: idx,
+                    total_waves,
+                    completed_objects: combined.packs_downloaded + combined.chunks_downloaded,
+                    total_objects: combined.packs_downloaded + combined.chunks_downloaded,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    pulled_events: combined.events_pulled,
+                    pulled_sessions: combined.heads_advanced,
+                    pulled_turns: combined.turns_indexed,
+                    remote_devices: 0,
+                });
+            }
             let rep = sync_engine
                 .pull_remote_with_hydration(&db, &cas, pid, hydration_mode)
                 .await
@@ -2381,6 +2406,22 @@ pub async fn pull_remote(
             combined.snapshots_indexed += rep.snapshots_indexed;
             combined.heads_advanced += rep.heads_advanced;
             combined.drift_warnings.extend(rep.drift_warnings);
+            if let Some(ref cb) = on_pull_progress {
+                let objs = combined.packs_downloaded + combined.chunks_downloaded;
+                cb(PullProgress {
+                    stage: "applying".to_string(),
+                    completed_waves: idx + 1,
+                    total_waves,
+                    completed_objects: objs,
+                    total_objects: objs,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    pulled_events: combined.events_pulled,
+                    pulled_sessions: combined.heads_advanced,
+                    pulled_turns: combined.turns_indexed,
+                    remote_devices: 0,
+                });
+            }
         }
         persist_mode_b_discovery_cursor(&db, &resolved_name, max_discovered_seq)?;
         return Ok((resolved_name, combined));
@@ -2389,10 +2430,26 @@ pub async fn pull_remote(
     let (resolved_name, sync_engine, hydration_mode) =
         build_mode_a_engine(paths, Some(&spec.name)).await?;
     let report = sync_engine
-        .pull_and_apply(&db, &cas, &clock, &resolved_name, hydration_mode)
+        .pull_and_apply_with_progress(
+            &db,
+            &cas,
+            &clock,
+            &resolved_name,
+            hydration_mode,
+            on_pull_progress,
+        )
         .await
         .map_err(map_storage_err)?;
     Ok((resolved_name, report))
+}
+
+/// Pulls Mode A or Mode B (`huma-server`) updates into local SQLite + CAS.
+pub async fn pull_remote(
+    paths: &HumaPaths,
+    engine: &V2Engine,
+    remote_name: Option<&str>,
+) -> IpcResult<(String, PullReport)> {
+    pull_remote_with_progress(paths, engine, remote_name, None).await
 }
 
 /// Pushes pending local outbox events to a Mode A or Mode B (`huma-server`) remote.
@@ -2481,37 +2538,28 @@ async fn sync_remote_bidirectional_inner(
     paths: &HumaPaths,
     engine: &V2Engine,
     spec: &ResolvedRemoteSpec,
-    on_progress: Option<PushProgressCallback>,
+    on_pull_progress: Option<PullProgressCallback>,
+    on_push_progress: Option<PushProgressCallback>,
 ) -> IpcResult<BidirectionalSyncReport> {
     let (db, cas, clock) = engine.open_store()?;
 
     if spec.kind == "huma-server" {
+        if let Some(ref cb) = on_pull_progress {
+            cb(PullProgress {
+                stage: "listing".to_string(),
+                ..PullProgress::default()
+            });
+        }
         let (resolved_name, sync_engine, hydration_mode) =
             build_mode_b_engine(paths, engine, Some(&spec.name), None).await?;
         let (remote_projects, max_discovered_seq) =
             discover_mode_b_remote_projects(sync_engine.catalog(), &db, &resolved_name).await?;
         let pending_projects = collect_pending_outbox_projects(&db, &resolved_name)?;
-        let all_projects: BTreeSet<String> = remote_projects
-            .union(&pending_projects)
+        let pull_only_projects: Vec<String> = remote_projects
+            .difference(&pending_projects)
             .cloned()
             .collect();
-
-        let total_waves = all_projects.len().max(1);
-        if let Some(ref cb) = on_progress {
-            cb(PushProgress {
-                remote_name: resolved_name.clone(),
-                stage: "preparing".to_string(),
-                completed_objects: 0,
-                total_objects: 0,
-                completed_bytes: 0,
-                total_bytes: 0,
-                completed_events: 0,
-                total_events: 0,
-                wave_index: 0,
-                total_waves,
-                detail: Some(format!("Preparing sync for {}", resolved_name)),
-            });
-        }
+        let push_projects: Vec<String> = pending_projects.iter().cloned().collect();
 
         let mut pull_rep = PullReport {
             hydration_mode,
@@ -2520,9 +2568,75 @@ async fn sync_remote_bidirectional_inner(
         let mut push_rep = PushReport::default();
         let mut max_seq: Option<u64> = None;
 
-        for (idx, pid) in all_projects.iter().enumerate() {
-            let wave_num = idx + 1;
-            if pending_projects.contains(pid) {
+        // 1. Pull remote-only projects first (monotonic `"pulling"` phase).
+        let pull_total_waves = pull_only_projects.len();
+        for (idx, pid) in pull_only_projects.iter().enumerate() {
+            if let Some(ref cb) = on_pull_progress {
+                let objs = pull_rep.packs_downloaded + pull_rep.chunks_downloaded;
+                cb(PullProgress {
+                    stage: "downloading-packs".to_string(),
+                    completed_waves: idx,
+                    total_waves: pull_total_waves,
+                    completed_objects: objs,
+                    total_objects: objs,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    pulled_events: pull_rep.events_pulled,
+                    pulled_sessions: pull_rep.heads_advanced,
+                    pulled_turns: pull_rep.turns_indexed,
+                    remote_devices: 0,
+                });
+            }
+            let rep = sync_engine
+                .pull_remote_with_hydration(&db, &cas, pid, hydration_mode)
+                .await
+                .map_err(map_storage_err)?;
+            pull_rep.events_pulled += rep.pulled_events;
+            pull_rep.packs_downloaded += rep.packs_downloaded;
+            pull_rep.chunks_downloaded += rep.chunks_downloaded;
+            pull_rep.turns_indexed += rep.turns_indexed;
+            pull_rep.snapshots_indexed += rep.snapshots_indexed;
+            pull_rep.heads_advanced += rep.heads_advanced;
+            pull_rep.drift_warnings.extend(rep.drift_warnings);
+            if let Some(ref cb) = on_pull_progress {
+                let objs = pull_rep.packs_downloaded + pull_rep.chunks_downloaded;
+                cb(PullProgress {
+                    stage: "applying".to_string(),
+                    completed_waves: idx + 1,
+                    total_waves: pull_total_waves,
+                    completed_objects: objs,
+                    total_objects: objs,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    pulled_events: pull_rep.events_pulled,
+                    pulled_sessions: pull_rep.heads_advanced,
+                    pulled_turns: pull_rep.turns_indexed,
+                    remote_devices: 0,
+                });
+            }
+        }
+
+        // 2. Sync & push projects with pending local outbox (`"uploading"` phase).
+        if !push_projects.is_empty() {
+            let total_waves = push_projects.len().max(1);
+            if let Some(ref cb) = on_push_progress {
+                cb(PushProgress {
+                    remote_name: resolved_name.clone(),
+                    stage: "preparing".to_string(),
+                    completed_objects: 0,
+                    total_objects: 0,
+                    completed_bytes: 0,
+                    total_bytes: 0,
+                    completed_events: 0,
+                    total_events: 0,
+                    wave_index: 0,
+                    total_waves,
+                    detail: Some(format!("Preparing sync for {}", resolved_name)),
+                });
+            }
+
+            for (idx, pid) in push_projects.iter().enumerate() {
+                let wave_num = idx + 1;
                 normalize_local_org_id_for_mode_b_push(
                     sync_engine.catalog(),
                     &db,
@@ -2530,85 +2644,85 @@ async fn sync_remote_bidirectional_inner(
                     pid,
                 )
                 .await?;
-            }
-            if let Some(ref cb) = on_progress {
-                cb(PushProgress {
-                    remote_name: resolved_name.clone(),
-                    stage: "uploading".to_string(),
-                    completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                    total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                    completed_bytes: push_rep.wire_bytes_uploaded,
-                    total_bytes: push_rep.wire_bytes_uploaded,
-                    completed_events: push_rep.events_pushed,
-                    total_events: push_rep.events_pushed,
-                    wave_index: wave_num,
-                    total_waves,
-                    detail: Some(format!("Syncing project {wave_num}/{total_waves}")),
-                });
-            }
-            let (uncached_packs, _) =
-                count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
-            let rep = sync_engine
-                .sync_once(&db, &cas, pid)
-                .await
-                .map_err(map_storage_err)?;
+                if let Some(ref cb) = on_push_progress {
+                    cb(PushProgress {
+                        remote_name: resolved_name.clone(),
+                        stage: "uploading".to_string(),
+                        completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                        total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                        completed_bytes: push_rep.wire_bytes_uploaded,
+                        total_bytes: push_rep.wire_bytes_uploaded,
+                        completed_events: push_rep.events_pushed,
+                        total_events: push_rep.events_pushed,
+                        wave_index: wave_num,
+                        total_waves,
+                        detail: Some(format!("Syncing project {wave_num}/{total_waves}")),
+                    });
+                }
+                let (uncached_packs, _) =
+                    count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
+                let rep = sync_engine
+                    .sync_once(&db, &cas, pid)
+                    .await
+                    .map_err(map_storage_err)?;
 
-            pull_rep.events_pulled += rep.pulled_events;
-            pull_rep.packs_downloaded += rep.downloaded_objects;
-            pull_rep.turns_indexed += rep.turns_indexed;
-            pull_rep.snapshots_indexed += rep.snapshots_indexed;
-            pull_rep.heads_advanced += rep.heads_advanced;
+                pull_rep.events_pulled += rep.pulled_events;
+                pull_rep.packs_downloaded += rep.downloaded_objects;
+                pull_rep.turns_indexed += rep.turns_indexed;
+                pull_rep.snapshots_indexed += rep.snapshots_indexed;
+                pull_rep.heads_advanced += rep.heads_advanced;
 
-            let p_up = rep.uploaded_objects.min(uncached_packs);
-            let c_up = rep.uploaded_objects.saturating_sub(p_up);
-            push_rep.events_pushed += rep.pushed_events;
-            push_rep.packs_uploaded += p_up;
-            push_rep.chunks_uploaded += c_up;
-            push_rep.packs_skipped_cached += rep.deduped_objects;
-            push_rep.wire_bytes_uploaded += rep.wire_bytes_uploaded;
-            if rep.server_seq > 0 {
-                max_seq = Some(max_seq.map_or(rep.server_seq, |cur| cur.max(rep.server_seq)));
-            }
+                let p_up = rep.uploaded_objects.min(uncached_packs);
+                let c_up = rep.uploaded_objects.saturating_sub(p_up);
+                push_rep.events_pushed += rep.pushed_events;
+                push_rep.packs_uploaded += p_up;
+                push_rep.chunks_uploaded += c_up;
+                push_rep.packs_skipped_cached += rep.deduped_objects;
+                push_rep.wire_bytes_uploaded += rep.wire_bytes_uploaded;
+                if rep.server_seq > 0 {
+                    max_seq = Some(max_seq.map_or(rep.server_seq, |cur| cur.max(rep.server_seq)));
+                }
 
-            // Drain any additional outbox batches (>500 events) for this project
-            if rep.pushed_events > 0 {
-                for _ in 0..999 {
-                    let (extra_packs, _) =
-                        count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
-                    let extra = sync_engine
-                        .push_pending(&db, &cas, pid)
-                        .await
-                        .map_err(map_storage_err)?;
-                    if extra.pushed_events == 0 {
-                        break;
-                    }
-                    let ep = extra.uploaded_objects.min(extra_packs);
-                    let ec = extra.uploaded_objects.saturating_sub(ep);
-                    push_rep.events_pushed += extra.pushed_events;
-                    push_rep.packs_uploaded += ep;
-                    push_rep.chunks_uploaded += ec;
-                    push_rep.packs_skipped_cached += extra.deduped_objects;
-                    push_rep.wire_bytes_uploaded += extra.wire_bytes_uploaded;
-                    if let Some(seq) = extra.server_seq {
-                        max_seq = Some(max_seq.map_or(seq, |cur| cur.max(seq)));
+                // Drain any additional outbox batches (>500 events) for this project
+                if rep.pushed_events > 0 {
+                    for _ in 0..999 {
+                        let (extra_packs, _) =
+                            count_uncached_pending_objects_for_project(&db, &resolved_name, pid);
+                        let extra = sync_engine
+                            .push_pending(&db, &cas, pid)
+                            .await
+                            .map_err(map_storage_err)?;
+                        if extra.pushed_events == 0 {
+                            break;
+                        }
+                        let ep = extra.uploaded_objects.min(extra_packs);
+                        let ec = extra.uploaded_objects.saturating_sub(ep);
+                        push_rep.events_pushed += extra.pushed_events;
+                        push_rep.packs_uploaded += ep;
+                        push_rep.chunks_uploaded += ec;
+                        push_rep.packs_skipped_cached += extra.deduped_objects;
+                        push_rep.wire_bytes_uploaded += extra.wire_bytes_uploaded;
+                        if let Some(seq) = extra.server_seq {
+                            max_seq = Some(max_seq.map_or(seq, |cur| cur.max(seq)));
+                        }
                     }
                 }
-            }
 
-            if let Some(ref cb) = on_progress {
-                cb(PushProgress {
-                    remote_name: resolved_name.clone(),
-                    stage: "committing".to_string(),
-                    completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                    total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
-                    completed_bytes: push_rep.wire_bytes_uploaded,
-                    total_bytes: push_rep.wire_bytes_uploaded,
-                    completed_events: push_rep.events_pushed,
-                    total_events: push_rep.events_pushed,
-                    wave_index: wave_num,
-                    total_waves,
-                    detail: Some(format!("Committed project {wave_num}/{total_waves}")),
-                });
+                if let Some(ref cb) = on_push_progress {
+                    cb(PushProgress {
+                        remote_name: resolved_name.clone(),
+                        stage: "committing".to_string(),
+                        completed_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                        total_objects: push_rep.packs_uploaded + push_rep.chunks_uploaded,
+                        completed_bytes: push_rep.wire_bytes_uploaded,
+                        total_bytes: push_rep.wire_bytes_uploaded,
+                        completed_events: push_rep.events_pushed,
+                        total_events: push_rep.events_pushed,
+                        wave_index: wave_num,
+                        total_waves,
+                        detail: Some(format!("Committed project {wave_num}/{total_waves}")),
+                    });
+                }
             }
         }
 
@@ -2625,12 +2739,18 @@ async fn sync_remote_bidirectional_inner(
         build_mode_a_engine(paths, Some(&spec.name)).await?;
     let (pending_before, _) = db.count_pending_outbox(&resolved_name).unwrap_or((0, 0));
     // Plan C (`v2.1.0`): `PushOptions::new` enables `use_packfiles: true` by default.
-    let mut push_opts = PushOptions::new(engine.resolve_device_id());
-    if let Some(cb) = on_progress {
-        push_opts = push_opts.with_progress(cb);
-    }
+    let push_opts = PushOptions::new(engine.resolve_device_id());
     let report = match sync_engine
-        .sync_bidirectional(&db, &cas, &clock, &resolved_name, hydration_mode, &push_opts)
+        .sync_with_progress_and_pull(
+            &db,
+            &cas,
+            &clock,
+            &resolved_name,
+            hydration_mode,
+            &push_opts,
+            on_pull_progress,
+            on_push_progress,
+        )
         .await
     {
         Ok(rep) => rep,
@@ -2650,16 +2770,53 @@ async fn sync_remote_bidirectional_inner(
 }
 
 /// Runs a full bidirectional sync (`pull` -> `push`) while the caller already holds the
-/// per-remote [`RemoteSyncGuard`], streaming live [`PushProgress`] updates when provided.
+/// per-remote [`RemoteSyncGuard`], streaming live [`PullProgress`] and [`PushProgress`] updates.
 pub async fn sync_remote_bidirectional_with_held_guard(
     paths: &HumaPaths,
     engine: &V2Engine,
     remote_name: Option<&str>,
-    on_progress: Option<PushProgressCallback>,
+    on_pull_progress: Option<PullProgressCallback>,
+    on_push_progress: Option<PushProgressCallback>,
 ) -> IpcResult<(String, BidirectionalSyncReport)> {
     let spec = resolve_remote_spec(paths, remote_name)?;
-    let report = sync_remote_bidirectional_inner(paths, engine, &spec, on_progress).await?;
+    let report = sync_remote_bidirectional_inner(
+        paths,
+        engine,
+        &spec,
+        on_pull_progress,
+        on_push_progress,
+    )
+    .await?;
     Ok((spec.name, report))
+}
+
+/// Runs a full bidirectional sync (`pull` -> `push`) guarded by the per-remote single-flight
+/// [`RemoteSyncGuard`], streaming both [`PullProgress`] and [`PushProgress`] callbacks.
+pub async fn sync_remote_bidirectional_with_pull_and_push_progress(
+    paths: &HumaPaths,
+    engine: &V2Engine,
+    remote_name: Option<&str>,
+    on_pull_progress: Option<PullProgressCallback>,
+    on_push_progress: Option<PushProgressCallback>,
+) -> IpcResult<BidirectionalSyncOutcome> {
+    let spec = resolve_remote_spec(paths, remote_name)?;
+    let Some(_guard) = RemoteSyncGuard::try_acquire(remote_sync_lock_key(paths, &spec.name)) else {
+        return Ok(BidirectionalSyncOutcome::AlreadyInProgress {
+            remote_name: spec.name,
+        });
+    };
+    let report = sync_remote_bidirectional_inner(
+        paths,
+        engine,
+        &spec,
+        on_pull_progress,
+        on_push_progress,
+    )
+    .await?;
+    Ok(BidirectionalSyncOutcome::Completed {
+        remote_name: spec.name,
+        report,
+    })
 }
 
 /// Runs a full bidirectional sync (`pull` -> `push`) guarded by the per-remote single-flight
@@ -2671,17 +2828,14 @@ pub async fn sync_remote_bidirectional_with_progress(
     remote_name: Option<&str>,
     on_progress: Option<PushProgressCallback>,
 ) -> IpcResult<BidirectionalSyncOutcome> {
-    let spec = resolve_remote_spec(paths, remote_name)?;
-    let Some(_guard) = RemoteSyncGuard::try_acquire(remote_sync_lock_key(paths, &spec.name)) else {
-        return Ok(BidirectionalSyncOutcome::AlreadyInProgress {
-            remote_name: spec.name,
-        });
-    };
-    let report = sync_remote_bidirectional_inner(paths, engine, &spec, on_progress).await?;
-    Ok(BidirectionalSyncOutcome::Completed {
-        remote_name: spec.name,
-        report,
-    })
+    sync_remote_bidirectional_with_pull_and_push_progress(
+        paths,
+        engine,
+        remote_name,
+        None,
+        on_progress,
+    )
+    .await
 }
 
 /// Runs a full bidirectional sync (`pull` -> `push`) for Mode A or Mode B (`huma-server`) remotes.
@@ -4169,6 +4323,13 @@ pub fn pull_report_to_json(remote: &str, report: &PullReport) -> Value {
         "pulled": report.events_pulled > 0,
         "pushed": false,
         "diverged": false,
+        "alreadyInProgress": false,
+        "eventsPulled": report.events_pulled,
+        "turnsIndexed": report.turns_indexed,
+        "snapshotsIndexed": report.snapshots_indexed,
+        "headsAdvanced": report.heads_advanced,
+        "packsDownloaded": report.packs_downloaded,
+        "chunksDownloaded": report.chunks_downloaded,
         "message": format!(
             "Pulled {} events ({} turns, {} snapshots) from {}",
             report.events_pulled, report.turns_indexed, report.snapshots_indexed, remote
@@ -4184,6 +4345,9 @@ pub fn push_report_to_json(remote: &str, report: &PushReport) -> Value {
         "pushed": report.events_pushed > 0,
         "pulled": false,
         "diverged": false,
+        "eventsPushed": report.events_pushed,
+        "packsUploaded": report.packs_uploaded,
+        "chunksUploaded": report.chunks_uploaded,
         "message": format!(
             "Pushed {} events ({} packs, {} chunks) to {}",
             report.events_pushed, report.packs_uploaded, report.chunks_uploaded, remote
@@ -4199,6 +4363,13 @@ pub fn bidirectional_report_to_json(remote: &str, report: &BidirectionalSyncRepo
         "pushed": report.push.events_pushed > 0,
         "diverged": false,
         "alreadyInProgress": false,
+        "eventsPulled": report.pull.events_pulled,
+        "turnsIndexed": report.pull.turns_indexed,
+        "snapshotsIndexed": report.pull.snapshots_indexed,
+        "headsAdvanced": report.pull.heads_advanced,
+        "eventsPushed": report.push.events_pushed,
+        "packsUploaded": report.push.packs_uploaded,
+        "chunksUploaded": report.push.chunks_uploaded,
         "message": format!(
             "Synced with {} (pulled {} events, pushed {} events)",
             remote, report.pull.events_pulled, report.push.events_pushed

@@ -533,7 +533,7 @@ pub fn set_macos_popover_appearance(popover: &tauri::WebviewWindow, theme: &str)
     });
 }
 
-fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> String {
+pub(crate) fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> String {
     if !report.running {
         return if is_zh {
             "后台同步：已停止".to_string()
@@ -563,6 +563,13 @@ fn format_daemon_status_label(report: &DaemonStatusReport, is_zh: bool) -> Strin
     }
 
     match phase {
+        "pulling" => {
+            if is_zh {
+                "后台同步：正在拉取…".to_string()
+            } else {
+                "Daemon: Pulling…".to_string()
+            }
+        }
         "uploading" => {
             if is_zh {
                 "后台同步：正在上传…".to_string()

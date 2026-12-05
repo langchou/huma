@@ -333,6 +333,27 @@ impl V2Engine {
         self.open_store_inner(false)
     }
 
+    /// Fast read-only SQLite aggregation on `read_conn` returning `(remote_sessions_count, remote_devices_count)`:
+    /// - `remote_sessions_count`: sessions whose non-empty `origin_device_id != local_device_id`
+    /// - `remote_devices_count`: distinct non-empty remote `origin_device_id` values in `sessions`
+    pub fn count_remote_sessions(&self) -> IpcResult<(usize, usize)> {
+        let local_device_id = self.resolve_device_id();
+        let (db, _, _) = self.open_store()?;
+        let (sessions_cnt, devices_cnt) = db
+            .with_read_connection(|conn| {
+                let row: (i64, i64) = conn.query_row(
+                    "SELECT COUNT(*), COUNT(DISTINCT origin_device_id)
+                     FROM sessions
+                     WHERE TRIM(origin_device_id) != '' AND origin_device_id != ?1",
+                    rusqlite::params![local_device_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((row.0.max(0) as usize, row.1.max(0) as usize))
+            })
+            .map_err(map_core_err)?;
+        Ok((sessions_cnt, devices_cnt))
+    }
+
     /// Initializes `~/.huma/v2/index.db`, `LocalCasStore`, and `~/.huma/config.json` in pure Rust.
     pub async fn init_huma(
         &self,
@@ -871,6 +892,14 @@ impl V2Engine {
                         .unwrap_or_else(|| proj_fp.clone());
 
                     let meta = session_to_legacy_meta(&item.session, primary_head, tags);
+                    let origin_device_id: Option<&str> = {
+                        let trimmed = item.session.origin_device_id.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    };
 
                     sessions.push(json!({
                         "projectFingerprint": proj_fp,
@@ -881,6 +910,7 @@ impl V2Engine {
                         "mergeCount": merge_count,
                         "lastTurnAt": last_turn_at,
                         "sessionId": sid.to_string(),
+                        "originDeviceId": origin_device_id,
                         "headCount": head_summaries.len(),
                         "heads": head_summaries,
                         "dlpRedactionsCount": dlp_redactions_count,
@@ -1139,9 +1169,19 @@ impl V2Engine {
             heads.iter().map(session_head_to_summary).collect();
         let meta = session_to_legacy_meta(&session, Some(&active_head), &tags);
 
+        let origin_device_id = {
+            let trimmed = session.origin_device_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
         Ok(SessionDetailResponse {
             project_fingerprint: session.project_id.as_str().to_string(),
             session_id: Some(sid.to_string()),
+            origin_device_id,
             active_head_id: Some(active_head.head_id.as_str().to_string()),
             heads: head_summaries,
             dlp_audit_events,

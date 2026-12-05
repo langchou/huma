@@ -200,6 +200,92 @@ impl From<huma_storage::mode_a::PushProgress> for UploadProgressReport {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PullProgressReport {
+    pub remote_name: String,
+    pub stage: String,
+    pub completed_waves: usize,
+    pub total_waves: usize,
+    pub completed_objects: usize,
+    pub total_objects: usize,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub pulled_events: usize,
+    pub pulled_sessions: usize,
+    pub pulled_turns: usize,
+    pub remote_devices: usize,
+}
+
+impl PullProgressReport {
+    pub fn from_storage(
+        remote_name: impl Into<String>,
+        progress: huma_storage::PullProgress,
+    ) -> Self {
+        Self {
+            remote_name: remote_name.into(),
+            stage: progress.stage,
+            completed_waves: progress.completed_waves,
+            total_waves: progress.total_waves,
+            completed_objects: progress.completed_objects,
+            total_objects: progress.total_objects,
+            downloaded_bytes: progress.downloaded_bytes,
+            total_bytes: progress.total_bytes,
+            pulled_events: progress.pulled_events,
+            pulled_sessions: progress.pulled_sessions,
+            pulled_turns: progress.pulled_turns,
+            remote_devices: progress.remote_devices,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStateFile {
+    pub status: String,
+    pub pid: Option<u32>,
+    pub started_at: Option<String>,
+    pub stopped_at: Option<String>,
+    pub interval_ms: u64,
+    pub remote_name: Option<String>,
+    pub auto_push: bool,
+    pub total_ticks: u64,
+    pub total_commits: u64,
+    pub total_syncs: u64,
+    pub last_tick_at: Option<String>,
+    pub last_sync: Option<Value>,
+    pub last_error: Option<String>,
+    pub phase: String,
+    pub paused: bool,
+    pub idle_seconds: u64,
+    pub pending_upload: bool,
+    pub pending_upload_commits: u64,
+    #[serde(default)]
+    pub pending_upload_sessions: u64,
+    pub last_activity_at: Option<String>,
+    pub last_upload_at: Option<String>,
+    pub tracked_sessions_count: u64,
+    pub last_sync_now_nonce: Option<String>,
+    #[serde(default)]
+    pub sse_active: bool,
+    #[serde(default)]
+    pub upload_progress: Option<UploadProgressReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_progress: Option<PullProgressReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pull_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pull_sessions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pull_turns: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sessions_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_devices_count: Option<usize>,
+    #[serde(default)]
+    pub active_remote: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonSyncNowResponse {
@@ -340,6 +426,8 @@ pub struct SessionDetailResponse {
     pub project_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_head_id: Option<String>,
     #[serde(default)]
@@ -980,6 +1068,16 @@ pub struct GitOperationStatusEvent {
     pub running: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPulledEvent {
+    pub remote_name: String,
+    pub pulled_sessions: usize,
+    pub pulled_turns: usize,
+    pub completed_waves: usize,
+    pub total_waves: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -685,12 +685,83 @@ pub async fn git_pull(
     _branch: Option<String>,
     _auto_merge: Option<bool>,
 ) -> IpcResult<Value> {
-    emit_git_op(&app, "pull", true, None);
-    let res = remotes::pull_remote(&state.paths, &state.engine, remote_name.as_deref())
-        .await
-        .map(|(remote, rep)| remotes::pull_report_to_json(&remote, &rep));
-    emit_git_op(&app, "pull", false, None);
-    res
+    let resolved_name = remotes::resolve_target_remote_name(&state.paths, remote_name.as_deref())?;
+    let lock_key = remotes::remote_sync_lock_key(&state.paths, &resolved_name);
+    let Some(_guard) = remotes::RemoteSyncGuard::try_acquire(lock_key) else {
+        return Ok(remotes::already_in_progress_sync_json(&resolved_name));
+    };
+
+    let mut op_guard = ManualSyncOpGuard::start(
+        app.clone(),
+        "pull",
+        Some(
+            state
+                .sync_service
+                .phase_reset_guard(Some(resolved_name.clone())),
+        ),
+    );
+    let pull_gen = state
+        .sync_service
+        .set_manual_remote_pulling(&resolved_name)
+        .await;
+    let pull_cb = state
+        .sync_service
+        .make_pull_progress_callback(resolved_name.clone(), pull_gen);
+
+    let pull_res = match std::panic::AssertUnwindSafe(remotes::pull_remote_with_progress(
+        &state.paths,
+        &state.engine,
+        Some(&resolved_name),
+        Some(pull_cb),
+    ))
+    .catch_unwind()
+    .await
+    {
+        Ok(res) => res,
+        Err(panic_payload) => {
+            let panic_msg = crate::sync_service::format_panic_payload(panic_payload.as_ref());
+            let msg = format!("[pull] manual remote={resolved_name} panicked: {panic_msg}");
+            eprintln!("{msg}");
+            crate::sync_service::append_sync_log(&state.paths.v2_sync_log_path, &msg);
+            Err(IpcError::internal(format!(
+                "Manual remote pull panicked: {panic_msg}"
+            )))
+        }
+    };
+
+    let pull_stats = match &pull_res {
+        Ok((_name, rep)) => {
+            let stats = state
+                .sync_service
+                .finish_manual_remote_pull(&resolved_name, Ok(rep))
+                .await;
+            op_guard.disarm_phase_guard();
+            Some(stats)
+        }
+        Err(err) => {
+            let _ = state
+                .sync_service
+                .finish_manual_remote_pull(&resolved_name, Err(err))
+                .await;
+            op_guard.disarm_phase_guard();
+            None
+        }
+    };
+
+    op_guard.finish();
+
+    pull_res.map(|(_name, rep)| {
+        let mut val = remotes::pull_report_to_json(&resolved_name, &rep);
+        if let (Some(obj), Some(stats)) = (val.as_object_mut(), pull_stats) {
+            obj.insert("pulledSessions".to_string(), json!(stats.pulled_sessions));
+            obj.insert("pulledTurns".to_string(), json!(stats.pulled_turns));
+            if stats.pulled_sessions > 0 {
+                obj.insert("pulled".to_string(), Value::Bool(true));
+                obj.insert("updated".to_string(), Value::Bool(true));
+            }
+        }
+        val
+    })
 }
 
 #[tauri::command]
@@ -746,7 +817,7 @@ pub async fn git_sync(
             if do_commit_first {
                 "snapshotting"
             } else {
-                "uploading"
+                "pulling"
             },
         )
         .await;
@@ -784,20 +855,24 @@ pub async fn git_sync(
         }
     }
 
-    let upload_gen = state
+    let sync_gen = state
         .sync_service
-        .set_manual_remote_uploading(&resolved_name)
+        .set_manual_remote_pulling(&resolved_name)
         .await;
-    let progress_cb = state
+    let pull_progress_cb = state
         .sync_service
-        .make_upload_progress_callback(resolved_name.clone(), upload_gen);
+        .make_pull_progress_callback(resolved_name.clone(), sync_gen);
+    let push_progress_cb = state
+        .sync_service
+        .make_upload_progress_callback(resolved_name.clone(), sync_gen);
 
     let sync_res = match std::panic::AssertUnwindSafe(
         remotes::sync_remote_bidirectional_with_held_guard(
             &state.paths,
             &state.engine,
             Some(&resolved_name),
-            Some(progress_cb),
+            Some(pull_progress_cb),
+            Some(push_progress_cb),
         ),
     )
     .catch_unwind()
@@ -815,9 +890,9 @@ pub async fn git_sync(
         }
     };
 
-    match &sync_res {
+    let pull_stats = match &sync_res {
         Ok((_name, rep)) => {
-            state
+            let stats = state
                 .sync_service
                 .finish_manual_remote_sync(&resolved_name, Ok(rep))
                 .await;
@@ -825,15 +900,17 @@ pub async fn git_sync(
             if rep.push.events_pushed > 0 || rep.push.wire_bytes_uploaded > 0 {
                 emit_quota_invalidated(&app, Some(&resolved_name));
             }
+            Some(stats)
         }
         Err(err) => {
-            state
+            let _ = state
                 .sync_service
                 .finish_manual_remote_sync(&resolved_name, Err(err))
                 .await;
             op_guard.disarm_phase_guard();
+            None
         }
-    }
+    };
 
     op_guard.finish();
 
@@ -844,6 +921,10 @@ pub async fn git_sync(
                 "localSnapshot".to_string(),
                 local_snapshot.unwrap_or(Value::Null),
             );
+            if let Some(stats) = pull_stats {
+                obj.insert("pulledSessions".to_string(), json!(stats.pulled_sessions));
+                obj.insert("pulledTurns".to_string(), json!(stats.pulled_turns));
+            }
         }
         val
     })

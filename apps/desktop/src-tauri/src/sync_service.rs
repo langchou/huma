@@ -20,12 +20,16 @@ use crate::remotes::{
     is_remote_sync_in_flight, remote_sync_lock_key, ModeBSseFingerprint, RemoteSyncGuard,
 };
 use crate::types::{
-    DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport, DaemonStopResponse,
-    DaemonSyncNowResponse, UploadProgressReport,
+    DaemonControlResponse, DaemonLogsResponse, DaemonStateFile, DaemonStatusReport,
+    DaemonStopResponse, DaemonSyncNowResponse, PullProgressReport, SyncPulledEvent,
+    UploadProgressReport,
 };
 use futures_util::FutureExt;
 use huma_core::model::SnapshotKind;
-use huma_storage::mode_a::{BidirectionalSyncReport, PushProgress, PushProgressCallback};
+use huma_storage::mode_a::{
+    BidirectionalSyncReport, PullProgress, PullProgressCallback, PullReport, PushProgress,
+    PushProgressCallback,
+};
 use huma_storage::mode_b::{ModeBServerCatalog, ModeBSseEvent};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
@@ -45,6 +49,7 @@ const SSE_PULL_DEBOUNCE: Duration = Duration::from_millis(200);
 const SSE_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const SSE_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
 const UPLOAD_PROGRESS_THROTTLE: Duration = Duration::from_millis(300);
+const PULL_PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
 const STARTUP_CATCHUP_DELAY: Duration = Duration::from_secs(5);
 const AUTO_MAINT_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_MAINT_MIN_WAL_SEGMENTS: usize = 16;
@@ -83,8 +88,9 @@ impl Drop for AbortHandleOnDrop {
     }
 }
 
-/// RAII guard guaranteeing `SyncService` never stays wedged in `"snapshotting"` / `"uploading"`
-/// with stale `active_remote` / `upload_progress` on early return, cancellation, or panic.
+/// RAII guard guaranteeing `SyncService` never stays wedged in `"snapshotting"` / `"pulling"` /
+/// `"uploading"` with stale `active_remote` / `pull_progress` / `upload_progress` on early return,
+/// cancellation, or panic.
 pub struct SyncPhaseResetGuard {
     svc: Arc<SyncService>,
     remote_name: Option<String>,
@@ -109,6 +115,8 @@ impl SyncPhaseResetGuard {
         if remote_name.is_none() || st.active_remote == *remote_name {
             st.active_remote = None;
             st.upload_progress = None;
+            st.pull_progress = None;
+            st.in_flight_pull = InFlightPullMetrics::default();
         } else if let Some(rname) = remote_name.as_deref() {
             if st
                 .upload_progress
@@ -117,9 +125,20 @@ impl SyncPhaseResetGuard {
             {
                 st.upload_progress = None;
             }
+            if st
+                .pull_progress
+                .as_ref()
+                .is_some_and(|p| p.remote_name == rname)
+            {
+                st.pull_progress = None;
+                st.in_flight_pull = InFlightPullMetrics::default();
+            }
         }
         if st.active_remote.is_none()
-            && (st.phase == "snapshotting" || st.phase == "uploading" || panicking)
+            && (st.phase == "snapshotting"
+                || st.phase == "pulling"
+                || st.phase == "uploading"
+                || panicking)
         {
             st.phase = if st.last_error.is_some() || panicking {
                 "error".to_string()
@@ -189,7 +208,35 @@ struct ProgressThrottleState {
     last_completed_events: usize,
 }
 
+#[derive(Debug, Default)]
+struct PullProgressThrottleState {
+    last_emit: Option<Instant>,
+    last_stage: String,
+    last_completed_waves: usize,
+    last_completed_objects: usize,
+    last_pulled_sessions: usize,
+    last_pulled_turns: usize,
+    last_emitted_pulled_sessions: usize,
+    last_logged_wave: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct InFlightPullMetrics {
+    pulled_sessions: usize,
+    pulled_turns: usize,
+    completed_waves: usize,
+    total_waves: usize,
+    emitted_pulled_sessions: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullCompletionStats {
+    pub pulled_sessions: usize,
+    pub pulled_turns: usize,
+}
+
 pub type StateChangeCallback = Arc<dyn Fn(DaemonStatusReport) + Send + Sync>;
+pub type SyncPulledCallback = Arc<dyn Fn(SyncPulledEvent) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct SyncServiceOptions {
@@ -283,7 +330,14 @@ struct InnerState {
     last_sync_now_nonce: Option<String>,
     sse_active: bool,
     upload_progress: Option<UploadProgressReport>,
+    pull_progress: Option<PullProgressReport>,
+    last_pull_at: Option<String>,
+    last_pull_sessions: Option<usize>,
+    last_pull_turns: Option<usize>,
+    remote_sessions_count: Option<usize>,
+    remote_devices_count: Option<usize>,
     active_remote: Option<String>,
+    in_flight_pull: InFlightPullMetrics,
 }
 
 impl InnerState {
@@ -310,7 +364,14 @@ impl InnerState {
             last_sync_now_nonce: None,
             sse_active: false,
             upload_progress: None,
+            pull_progress: None,
+            last_pull_at: None,
+            last_pull_sessions: None,
+            last_pull_turns: None,
+            remote_sessions_count: None,
+            remote_devices_count: None,
             active_remote: None,
+            in_flight_pull: InFlightPullMetrics::default(),
         }
     }
 
@@ -320,34 +381,41 @@ impl InnerState {
         } else {
             None
         };
-        json!({
-            "status": if self.running { "running" } else { "stopped" },
-            "pid": pid,
-            "startedAt": self.started_at,
-            "stoppedAt": self.stopped_at,
-            "intervalMs": self.options.interval_seconds.saturating_mul(1000),
-            "remoteName": self.options.remote_name,
-            "autoPush": self.options.auto_push,
-            "totalTicks": self.total_ticks,
-            "totalCommits": self.total_commits,
-            "totalSyncs": self.total_syncs,
-            "lastTickAt": self.last_tick_at,
-            "lastSync": self.last_sync,
-            "lastError": self.last_error,
-            "phase": self.phase,
-            "paused": self.paused,
-            "idleSeconds": self.options.idle_seconds,
-            "pendingUpload": self.pending_upload,
-            "pendingUploadCommits": self.pending_upload_commits,
-            "pendingUploadSessions": self.pending_upload_sessions,
-            "lastActivityAt": self.last_activity_at,
-            "lastUploadAt": self.last_upload_at,
-            "trackedSessionsCount": self.tracked_sessions_count,
-            "lastSyncNowNonce": self.last_sync_now_nonce,
-            "sseActive": self.sse_active,
-            "uploadProgress": self.upload_progress,
-            "activeRemote": self.active_remote,
-        })
+        let state_file = DaemonStateFile {
+            status: if self.running { "running" } else { "stopped" }.to_string(),
+            pid,
+            started_at: self.started_at.clone(),
+            stopped_at: self.stopped_at.clone(),
+            interval_ms: self.options.interval_seconds.saturating_mul(1000),
+            remote_name: self.options.remote_name.clone(),
+            auto_push: self.options.auto_push,
+            total_ticks: self.total_ticks,
+            total_commits: self.total_commits,
+            total_syncs: self.total_syncs,
+            last_tick_at: self.last_tick_at.clone(),
+            last_sync: self.last_sync.clone(),
+            last_error: self.last_error.clone(),
+            phase: self.phase.clone(),
+            paused: self.paused,
+            idle_seconds: self.options.idle_seconds,
+            pending_upload: self.pending_upload,
+            pending_upload_commits: self.pending_upload_commits,
+            pending_upload_sessions: self.pending_upload_sessions,
+            last_activity_at: self.last_activity_at.clone(),
+            last_upload_at: self.last_upload_at.clone(),
+            tracked_sessions_count: self.tracked_sessions_count,
+            last_sync_now_nonce: self.last_sync_now_nonce.clone(),
+            sse_active: self.sse_active,
+            upload_progress: self.upload_progress.clone(),
+            pull_progress: self.pull_progress.clone(),
+            last_pull_at: self.last_pull_at.clone(),
+            last_pull_sessions: self.last_pull_sessions,
+            last_pull_turns: self.last_pull_turns,
+            remote_sessions_count: self.remote_sessions_count,
+            remote_devices_count: self.remote_devices_count,
+            active_remote: self.active_remote.clone(),
+        };
+        serde_json::to_value(state_file).unwrap_or(Value::Null)
     }
 
     fn to_status_report(&self, paths: &HumaPaths) -> DaemonStatusReport {
@@ -406,6 +474,7 @@ pub struct SyncService {
     state: Arc<RwLock<InnerState>>,
     handle: tokio::sync::Mutex<Option<RunningHandle>>,
     on_state_change: Mutex<Option<StateChangeCallback>>,
+    on_sync_pulled: Mutex<Option<SyncPulledCallback>>,
     progress_gen: Arc<AtomicU64>,
     last_auto_maint: Mutex<HashMap<String, Instant>>,
     startup_catchup_delay: Duration,
@@ -415,13 +484,20 @@ pub struct SyncService {
 
 impl SyncService {
     pub fn new(paths: HumaPaths, engine: Arc<V2Engine>) -> Self {
-        let initial = InnerState::new(&paths);
+        let mut initial = InnerState::new(&paths);
+        if paths.is_initialized() {
+            if let Ok((remote_sessions, remote_devices)) = engine.count_remote_sessions() {
+                initial.remote_sessions_count = Some(remote_sessions);
+                initial.remote_devices_count = Some(remote_devices);
+            }
+        }
         Self {
             paths,
             engine,
             state: Arc::new(RwLock::new(initial)),
             handle: tokio::sync::Mutex::new(None),
             on_state_change: Mutex::new(None),
+            on_sync_pulled: Mutex::new(None),
             progress_gen: Arc::new(AtomicU64::new(0)),
             last_auto_maint: Mutex::new(HashMap::new()),
             startup_catchup_delay: STARTUP_CATCHUP_DELAY,
@@ -542,6 +618,11 @@ impl SyncService {
     fn query_pending_counts(&self, remote_name: Option<&str>) -> (u64, u64, u64) {
         self.try_query_pending_counts(remote_name)
             .unwrap_or((0, 0, 0))
+    }
+
+    /// Fallible fast SQLite query on `read_conn` returning `(remote_sessions_count, remote_devices_count)`.
+    fn try_query_remote_counts(&self) -> Option<(usize, usize)> {
+        self.engine.count_remote_sessions().ok()
     }
 
     /// Best-effort opportunistic background maintenance for Mode A remotes: runs at most once per
@@ -667,10 +748,25 @@ impl SyncService {
         }
     }
 
+    /// Registers a live pull-commit listener (used by `lib.rs` to emit `sync:pulled` per wave).
+    pub fn set_sync_pulled_callback(&self, cb: SyncPulledCallback) {
+        if let Ok(mut guard) = self.on_sync_pulled.lock() {
+            *guard = Some(cb);
+        }
+    }
+
     fn notify_state_changed(&self, report: DaemonStatusReport) {
         if let Ok(guard) = self.on_state_change.lock() {
             if let Some(cb) = guard.as_ref() {
                 cb(report);
+            }
+        }
+    }
+
+    fn notify_sync_pulled(&self, event: SyncPulledEvent) {
+        if let Ok(guard) = self.on_sync_pulled.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb(event);
             }
         }
     }
@@ -739,6 +835,7 @@ impl SyncService {
             if !existing.task.is_finished() {
                 let (tracked_count, pending_events, pending_sessions) =
                     self.query_pending_counts(opts.remote_name.as_deref());
+                let remote_counts = self.try_query_remote_counts();
                 {
                     let mut st = self.state.write().await;
                     st.options = opts.clone();
@@ -755,6 +852,10 @@ impl SyncService {
                     st.pending_upload_commits = pending_events;
                     st.pending_upload_sessions = pending_sessions;
                     st.pending_upload = pending_events > 0;
+                    if let Some((remote_sessions, remote_devices)) = remote_counts {
+                        st.remote_sessions_count = Some(remote_sessions);
+                        st.remote_devices_count = Some(remote_devices);
+                    }
                 }
                 let _ = existing.tx.send(ControlMsg::ReloadConfig(opts)).await;
                 let report = self.status().await;
@@ -769,6 +870,7 @@ impl SyncService {
         let now = now_iso_string();
         let (tracked_count, pending_events, pending_sessions) =
             self.query_pending_counts(opts.remote_name.as_deref());
+        let remote_counts = self.try_query_remote_counts();
 
         {
             let mut st = self.state.write().await;
@@ -783,6 +885,10 @@ impl SyncService {
             st.pending_upload_commits = pending_events;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_events > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
         }
 
         append_sync_log(
@@ -850,7 +956,9 @@ impl SyncService {
             st.sse_active = false;
             st.phase = "idle".to_string();
             st.upload_progress = None;
+            st.pull_progress = None;
             st.active_remote = None;
+            st.in_flight_pull = InFlightPullMetrics::default();
             st.stopped_at = Some(now_iso_string());
         }
 
@@ -942,13 +1050,16 @@ impl SyncService {
         }
         let (tracked_count, pending_events, pending_sessions) =
             self.query_pending_counts(opts.remote_name.as_deref());
+        let remote_counts = self.try_query_remote_counts();
         {
             let mut st = self.state.write().await;
             st.running = true;
-            if st.phase == "snapshotting" || st.phase == "uploading" {
+            if st.phase == "snapshotting" || st.phase == "pulling" || st.phase == "uploading" {
                 st.phase = "idle".to_string();
                 st.active_remote = None;
                 st.upload_progress = None;
+                st.pull_progress = None;
+                st.in_flight_pull = InFlightPullMetrics::default();
             } else if !st.paused && st.phase != "idle" {
                 st.phase = "watching".to_string();
             }
@@ -957,6 +1068,10 @@ impl SyncService {
             st.pending_upload_commits = pending_events;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_events > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
         }
         append_sync_log(
             &self.paths.v2_sync_log_path,
@@ -981,12 +1096,13 @@ impl SyncService {
     }
 
     /// Reloads runtime options (`resourceProfile`, `idleSeconds`, `intervalSeconds`, `autoSync`, `defaultRemote`).
-    /// Self-heals stale `"snapshotting"` / `"uploading"` phases when no remote sync is in flight,
+    /// Self-heals stale `"snapshotting"` / `"pulling"` / `"uploading"` phases when no remote sync is in flight,
     /// and respawns `run_loop` automatically if its stored task handle has unexpectedly finished.
     pub async fn reload_config_from_disk(self: &Arc<Self>) {
         let opts = SyncServiceOptions::from_config(&self.paths);
         let (tracked_count, pending_events, pending_sessions) =
             self.query_pending_counts(opts.remote_name.as_deref());
+        let remote_counts = self.try_query_remote_counts();
         let mut stale_phase_healed = false;
         {
             let mut st = self.state.write().await;
@@ -995,17 +1111,25 @@ impl SyncService {
             st.pending_upload_commits = pending_events;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_events > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
 
             let in_flight = st
                 .active_remote
                 .as_deref()
                 .or(opts.remote_name.as_deref())
                 .is_some_and(|r| is_remote_sync_in_flight(&self.paths, r));
-            if !in_flight && (st.phase == "snapshotting" || st.phase == "uploading") {
+            if !in_flight
+                && (st.phase == "snapshotting" || st.phase == "pulling" || st.phase == "uploading")
+            {
                 self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
                 st.phase = "idle".to_string();
                 st.active_remote = None;
                 st.upload_progress = None;
+                st.pull_progress = None;
+                st.in_flight_pull = InFlightPullMetrics::default();
                 stale_phase_healed = true;
             }
         }
@@ -1046,11 +1170,210 @@ impl SyncService {
         self.notify_state_changed(report);
     }
 
+    fn apply_pull_progress_update(
+        &self,
+        st: &mut InnerState,
+        report_progress: PullProgressReport,
+        refreshed_pending: Option<(u64, u64, u64)>,
+        refreshed_remote: Option<(usize, usize)>,
+        emitted_sessions: Option<usize>,
+    ) -> DaemonStatusReport {
+        if let Some((tracked, pending_commits, pending_sessions)) = refreshed_pending {
+            st.tracked_sessions_count = tracked;
+            st.pending_upload_commits = pending_commits;
+            st.pending_upload_sessions = pending_sessions;
+            st.pending_upload = pending_commits > 0;
+        }
+        if let Some((remote_sessions, remote_devices)) = refreshed_remote {
+            st.remote_sessions_count = Some(remote_sessions);
+            st.remote_devices_count = Some(remote_devices);
+        }
+        let pulled_sessions_advanced =
+            report_progress.pulled_sessions > st.in_flight_pull.pulled_sessions;
+        let pulled_turns_advanced = report_progress.pulled_turns > st.in_flight_pull.pulled_turns;
+        st.in_flight_pull.pulled_sessions = st
+            .in_flight_pull
+            .pulled_sessions
+            .max(report_progress.pulled_sessions);
+        st.in_flight_pull.pulled_turns = st
+            .in_flight_pull
+            .pulled_turns
+            .max(report_progress.pulled_turns);
+        st.in_flight_pull.completed_waves = st
+            .in_flight_pull
+            .completed_waves
+            .max(report_progress.completed_waves);
+        st.in_flight_pull.total_waves = st
+            .in_flight_pull
+            .total_waves
+            .max(report_progress.total_waves);
+        if let Some(emitted) = emitted_sessions {
+            st.in_flight_pull.emitted_pulled_sessions =
+                st.in_flight_pull.emitted_pulled_sessions.max(emitted);
+        }
+        if pulled_sessions_advanced || pulled_turns_advanced {
+            st.last_pull_at = Some(now_iso_string());
+            st.last_pull_sessions = Some(st.in_flight_pull.pulled_sessions);
+            st.last_pull_turns = Some(st.in_flight_pull.pulled_turns);
+        }
+        st.phase = "pulling".to_string();
+        st.active_remote = Some(report_progress.remote_name.clone());
+        st.upload_progress = None;
+        st.pull_progress = Some(report_progress);
+        st.to_status_report(&self.paths)
+    }
+
+    /// Builds a throttled (~150ms + immediate emit on stage/wave boundaries or newly committed
+    /// sessions) [`PullProgressCallback`] that sets `phase = "pulling"`, updates `pullProgress`,
+    /// logs per-wave progress to `sync.log`, emits `daemon:state-changed`, and emits `sync:pulled`
+    /// whenever `pulled_sessions` advances so the UI updates live during cold pulls.
+    pub fn make_pull_progress_callback(
+        self: &Arc<Self>,
+        remote_name: String,
+        generation: u64,
+    ) -> PullProgressCallback {
+        let svc = Arc::clone(self);
+        let throttle = Arc::new(Mutex::new(PullProgressThrottleState::default()));
+        Arc::new(move |progress: PullProgress| {
+            if svc.progress_gen.load(AtomicOrdering::SeqCst) != generation {
+                return;
+            }
+            let now = Instant::now();
+            let Some((should_refresh_counts, should_log_wave, pulled_event)) = ({
+                let mut t = throttle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let stage_changed = t.last_stage != progress.stage;
+                let wave_changed = t.last_completed_waves != progress.completed_waves;
+                let objects_changed = t.last_completed_objects != progress.completed_objects;
+                let sessions_advanced = progress.pulled_sessions > t.last_emitted_pulled_sessions;
+                let turns_advanced = progress.pulled_turns > t.last_pulled_turns;
+                let finished = (progress.total_waves > 0
+                    && progress.completed_waves >= progress.total_waves)
+                    || (progress.total_objects > 0
+                        && progress.completed_objects >= progress.total_objects);
+                let interval_elapsed = t
+                    .last_emit
+                    .is_none_or(|prev| now.duration_since(prev) >= PULL_PROGRESS_THROTTLE);
+
+                if stage_changed
+                    || wave_changed
+                    || sessions_advanced
+                    || finished
+                    || interval_elapsed
+                    || (objects_changed && t.last_emit.is_none())
+                {
+                    let log_wave = progress.completed_waves > t.last_logged_wave;
+                    if log_wave {
+                        t.last_logged_wave = progress.completed_waves;
+                    }
+                    let ev = if sessions_advanced {
+                        t.last_emitted_pulled_sessions = progress.pulled_sessions;
+                        Some(SyncPulledEvent {
+                            remote_name: remote_name.clone(),
+                            pulled_sessions: progress.pulled_sessions,
+                            pulled_turns: progress.pulled_turns,
+                            completed_waves: progress.completed_waves,
+                            total_waves: progress.total_waves,
+                        })
+                    } else {
+                        None
+                    };
+                    let refresh_counts =
+                        wave_changed || sessions_advanced || turns_advanced || finished;
+                    t.last_emit = Some(now);
+                    t.last_stage = progress.stage.clone();
+                    t.last_completed_waves = progress.completed_waves;
+                    t.last_completed_objects = progress.completed_objects;
+                    t.last_pulled_sessions = progress.pulled_sessions;
+                    t.last_pulled_turns = progress.pulled_turns;
+                    Some((refresh_counts, log_wave, ev))
+                } else {
+                    None
+                }
+            }) else {
+                return;
+            };
+
+            let report_progress = PullProgressReport::from_storage(remote_name.clone(), progress);
+            if should_log_wave {
+                append_sync_log(
+                    &svc.paths.v2_sync_log_path,
+                    &format!(
+                        "[pull] remote={} wave={}/{} stage={} objects={}/{} bytes={}/{} pulled_events={} pulled_sessions={} pulled_turns={} remote_devices={}",
+                        report_progress.remote_name,
+                        report_progress.completed_waves,
+                        report_progress.total_waves,
+                        report_progress.stage,
+                        report_progress.completed_objects,
+                        report_progress.total_objects,
+                        report_progress.downloaded_bytes,
+                        report_progress.total_bytes,
+                        report_progress.pulled_events,
+                        report_progress.pulled_sessions,
+                        report_progress.pulled_turns,
+                        report_progress.remote_devices,
+                    ),
+                );
+            }
+
+            let refreshed_pending = if should_refresh_counts {
+                svc.try_query_pending_counts(Some(report_progress.remote_name.as_str()))
+            } else {
+                None
+            };
+            let refreshed_remote = if should_refresh_counts {
+                svc.try_query_remote_counts()
+            } else {
+                None
+            };
+
+            if let Ok(mut st) = svc.state.try_write() {
+                if svc.progress_gen.load(AtomicOrdering::SeqCst) != generation {
+                    return;
+                }
+                let status = svc.apply_pull_progress_update(
+                    &mut st,
+                    report_progress,
+                    refreshed_pending,
+                    refreshed_remote,
+                    pulled_event.as_ref().map(|e| e.pulled_sessions),
+                );
+                drop(st);
+                svc.notify_state_changed(status);
+                if let Some(ev) = pulled_event {
+                    svc.notify_sync_pulled(ev);
+                }
+            } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let svc_async = Arc::clone(&svc);
+                handle.spawn(async move {
+                    let mut st = svc_async.state.write().await;
+                    if svc_async.progress_gen.load(AtomicOrdering::SeqCst) != generation {
+                        return;
+                    }
+                    let status = svc_async.apply_pull_progress_update(
+                        &mut st,
+                        report_progress,
+                        refreshed_pending,
+                        refreshed_remote,
+                        pulled_event.as_ref().map(|e| e.pulled_sessions),
+                    );
+                    drop(st);
+                    svc_async.notify_state_changed(status);
+                    if let Some(ev) = pulled_event {
+                        svc_async.notify_sync_pulled(ev);
+                    }
+                });
+            }
+        })
+    }
+
     fn apply_upload_progress_update(
         &self,
         st: &mut InnerState,
         report_progress: UploadProgressReport,
         refreshed_counts: Option<(u64, u64, u64)>,
+        refreshed_remote: Option<(usize, usize)>,
     ) -> (DaemonStatusReport, bool) {
         let mut pending_decreased = false;
         if let Some((tracked, pending_commits, pending_sessions)) = refreshed_counts {
@@ -1062,6 +1385,16 @@ impl SyncService {
             st.pending_upload_commits = pending_commits;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_commits > 0;
+        }
+        if let Some((remote_sessions, remote_devices)) = refreshed_remote {
+            st.remote_sessions_count = Some(remote_sessions);
+            st.remote_devices_count = Some(remote_devices);
+        }
+        if st.phase == "pulling" || st.pull_progress.is_some() {
+            st.pull_progress = None;
+            st.last_pull_at = Some(now_iso_string());
+            st.last_pull_sessions = Some(st.in_flight_pull.pulled_sessions);
+            st.last_pull_turns = Some(st.in_flight_pull.pulled_turns);
         }
         st.phase = "uploading".to_string();
         st.active_remote = Some(report_progress.remote_name.clone());
@@ -1138,13 +1471,22 @@ impl SyncService {
             } else {
                 None
             };
+            let refreshed_remote = if should_refresh_counts {
+                svc.try_query_remote_counts()
+            } else {
+                None
+            };
 
             if let Ok(mut st) = svc.state.try_write() {
                 if svc.progress_gen.load(AtomicOrdering::SeqCst) != generation {
                     return;
                 }
-                let (status, pending_decreased) =
-                    svc.apply_upload_progress_update(&mut st, report_progress, refreshed_counts);
+                let (status, pending_decreased) = svc.apply_upload_progress_update(
+                    &mut st,
+                    report_progress,
+                    refreshed_counts,
+                    refreshed_remote,
+                );
                 drop(st);
                 if should_invalidate_quota || pending_decreased {
                     crate::remotes::invalidate_quota_cache(&svc.paths, &effective_remote);
@@ -1161,6 +1503,7 @@ impl SyncService {
                         &mut st,
                         report_progress,
                         refreshed_counts,
+                        refreshed_remote,
                     );
                     drop(st);
                     if should_invalidate_quota || pending_decreased {
@@ -1183,7 +1526,38 @@ impl SyncService {
             st.phase = phase.to_string();
             st.active_remote = Some(remote_name.to_string());
             st.upload_progress = None;
+            st.pull_progress = None;
+            st.in_flight_pull = InFlightPullMetrics::default();
             st.last_error = None;
+            st.to_status_report(&self.paths)
+        };
+        self.notify_state_changed(report);
+        gen
+    }
+
+    /// Transitions an active manual remote sync or manual `git_pull` into `"pulling"` with a
+    /// fresh progress generation.
+    pub async fn set_manual_remote_pulling(&self, remote_name: &str) -> u64 {
+        let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let (tracked_count, pending_count, pending_sessions) =
+            self.query_pending_counts(Some(remote_name));
+        let remote_counts = self.try_query_remote_counts();
+        let report = {
+            let mut st = self.state.write().await;
+            st.phase = "pulling".to_string();
+            st.active_remote = Some(remote_name.to_string());
+            st.pull_progress = None;
+            st.upload_progress = None;
+            st.in_flight_pull = InFlightPullMetrics::default();
+            st.last_error = None;
+            st.tracked_sessions_count = tracked_count;
+            st.pending_upload_commits = pending_count;
+            st.pending_upload_sessions = pending_sessions;
+            st.pending_upload = pending_count > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
             st.to_status_report(&self.paths)
         };
         self.notify_state_changed(report);
@@ -1195,45 +1569,282 @@ impl SyncService {
         let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         let (tracked_count, pending_count, pending_sessions) =
             self.query_pending_counts(Some(remote_name));
+        let remote_counts = self.try_query_remote_counts();
         let report = {
             let mut st = self.state.write().await;
             st.phase = "uploading".to_string();
             st.active_remote = Some(remote_name.to_string());
+            st.pull_progress = None;
             st.last_error = None;
             st.tracked_sessions_count = tracked_count;
             st.pending_upload_commits = pending_count;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_count > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
             st.to_status_report(&self.paths)
         };
         self.notify_state_changed(report);
         gen
     }
 
-    /// Finalizes a manual remote sync (`git_sync`), clearing `uploadProgress` and `activeRemote`,
-    /// recording either the successful sync summary or clean readable error, and emitting
-    /// `daemon:state-changed`.
-    pub async fn finish_manual_remote_sync(
+    /// Finalizes a manual remote pull (`git_pull`), clearing `pullProgress` and `activeRemote`,
+    /// recording pull metrics + remote SQLite counts, emitting a final `sync:pulled` event if
+    /// new sessions committed, and emitting `daemon:state-changed`.
+    pub async fn finish_manual_remote_pull(
         &self,
         remote_name: &str,
-        outcome: Result<&BidirectionalSyncReport, &IpcError>,
-    ) {
+        outcome: Result<&PullReport, &IpcError>,
+    ) -> PullCompletionStats {
         self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
         let now = now_iso_string();
         let (tracked_count, pending_count, pending_sessions) =
             self.query_pending_counts(Some(remote_name));
+        let remote_counts = self.try_query_remote_counts();
+
+        let (report, stats, final_pulled_event) = match outcome {
+            Ok(rep) => {
+                let mut st = self.state.write().await;
+                let pulled_sessions = st
+                    .in_flight_pull
+                    .pulled_sessions
+                    .max(if rep.events_pulled > 0 {
+                        rep.heads_advanced
+                    } else {
+                        0
+                    });
+                let pulled_turns = rep.turns_indexed.max(st.in_flight_pull.pulled_turns);
+                let completed_waves = st
+                    .in_flight_pull
+                    .completed_waves
+                    .max(usize::from(pulled_sessions > 0));
+                let total_waves = st.in_flight_pull.total_waves.max(completed_waves);
+                let final_ev = if pulled_sessions > st.in_flight_pull.emitted_pulled_sessions {
+                    Some(SyncPulledEvent {
+                        remote_name: remote_name.to_string(),
+                        pulled_sessions,
+                        pulled_turns,
+                        completed_waves,
+                        total_waves,
+                    })
+                } else {
+                    None
+                };
+
+                let pulled = rep.events_pulled > 0 || pulled_sessions > 0;
+                let summary_json = json!({
+                    "at": now,
+                    "timestamp": now,
+                    "ok": true,
+                    "trigger": "manual-pull",
+                    "ingestedCreated": 0,
+                    "ingestedUpdated": 0,
+                    "turnsAdded": 0,
+                    "artifactsWritten": 0,
+                    "committed": false,
+                    "commitSha": Value::Null,
+                    "remoteName": remote_name,
+                    "pushed": false,
+                    "pulled": pulled,
+                    "eventsPulled": rep.events_pulled,
+                    "pulledSessions": pulled_sessions,
+                    "pulledTurns": pulled_turns,
+                    "turnsIndexed": rep.turns_indexed,
+                    "diverged": false,
+                    "error": Value::Null,
+                });
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!(
+                        "[pull] manual remote={remote_name} pulled={} events (sessions={}, turns={}, snapshots={})",
+                        rep.events_pulled, pulled_sessions, pulled_turns, rep.snapshots_indexed
+                    ),
+                );
+
+                st.total_syncs += 1;
+                st.last_tick_at = Some(now.clone());
+                st.last_pull_at = Some(now);
+                st.last_pull_sessions = Some(pulled_sessions);
+                st.last_pull_turns = Some(pulled_turns);
+                st.tracked_sessions_count = tracked_count;
+                st.pending_upload_commits = pending_count;
+                st.pending_upload_sessions = pending_sessions;
+                st.pending_upload = pending_count > 0;
+                if let Some((remote_sessions, remote_devices)) = remote_counts {
+                    st.remote_sessions_count = Some(remote_sessions);
+                    st.remote_devices_count = Some(remote_devices);
+                }
+                st.last_sync = Some(summary_json);
+                st.last_error = None;
+                st.in_flight_pull = InFlightPullMetrics::default();
+                if st.active_remote.as_deref() == Some(remote_name) {
+                    st.active_remote = None;
+                    st.pull_progress = None;
+                    st.upload_progress = None;
+                } else if st
+                    .pull_progress
+                    .as_ref()
+                    .is_some_and(|p| p.remote_name == remote_name)
+                {
+                    st.pull_progress = None;
+                }
+                if st.active_remote.is_none() {
+                    st.phase = resting_phase(&st, false);
+                }
+                (
+                    st.to_status_report(&self.paths),
+                    PullCompletionStats {
+                        pulled_sessions,
+                        pulled_turns,
+                    },
+                    final_ev,
+                )
+            }
+            Err(err) => {
+                let clean_err = format_ipc_error_readable(err);
+                let mut st = self.state.write().await;
+                let partial_sessions = st.in_flight_pull.pulled_sessions;
+                let partial_turns = st.in_flight_pull.pulled_turns;
+                let completed_waves = st.in_flight_pull.completed_waves;
+                let total_waves = st.in_flight_pull.total_waves;
+                let final_ev = if partial_sessions > st.in_flight_pull.emitted_pulled_sessions {
+                    Some(SyncPulledEvent {
+                        remote_name: remote_name.to_string(),
+                        pulled_sessions: partial_sessions,
+                        pulled_turns: partial_turns,
+                        completed_waves,
+                        total_waves,
+                    })
+                } else {
+                    None
+                };
+
+                let summary_json = json!({
+                    "at": now,
+                    "timestamp": now,
+                    "ok": false,
+                    "trigger": "manual-pull",
+                    "ingestedCreated": 0,
+                    "ingestedUpdated": 0,
+                    "turnsAdded": 0,
+                    "artifactsWritten": 0,
+                    "committed": false,
+                    "commitSha": Value::Null,
+                    "remoteName": remote_name,
+                    "pushed": false,
+                    "pulled": partial_sessions > 0,
+                    "pulledSessions": partial_sessions,
+                    "pulledTurns": partial_turns,
+                    "diverged": false,
+                    "error": clean_err,
+                });
+                append_sync_log(
+                    &self.paths.v2_sync_log_path,
+                    &format!("[pull] manual remote={remote_name} error: {clean_err}"),
+                );
+                if partial_sessions > 0 || partial_turns > 0 {
+                    st.last_pull_at = Some(now.clone());
+                    st.last_pull_sessions = Some(partial_sessions);
+                    st.last_pull_turns = Some(partial_turns);
+                }
+                st.last_tick_at = Some(now);
+                st.tracked_sessions_count = tracked_count;
+                st.pending_upload_commits = pending_count;
+                st.pending_upload_sessions = pending_sessions;
+                st.pending_upload = pending_count > 0;
+                if let Some((remote_sessions, remote_devices)) = remote_counts {
+                    st.remote_sessions_count = Some(remote_sessions);
+                    st.remote_devices_count = Some(remote_devices);
+                }
+                st.last_sync = Some(summary_json);
+                st.last_error = Some(clean_err);
+                st.in_flight_pull = InFlightPullMetrics::default();
+                if st.active_remote.as_deref() == Some(remote_name) {
+                    st.active_remote = None;
+                    st.pull_progress = None;
+                    st.upload_progress = None;
+                } else if st
+                    .pull_progress
+                    .as_ref()
+                    .is_some_and(|p| p.remote_name == remote_name)
+                {
+                    st.pull_progress = None;
+                }
+                if st.active_remote.is_none() {
+                    st.phase = "error".to_string();
+                }
+                (
+                    st.to_status_report(&self.paths),
+                    PullCompletionStats {
+                        pulled_sessions: partial_sessions,
+                        pulled_turns: partial_turns,
+                    },
+                    final_ev,
+                )
+            }
+        };
+
+        self.notify_state_changed(report);
+        if let Some(ev) = final_pulled_event {
+            self.notify_sync_pulled(ev);
+        }
+        stats
+    }
+
+    /// Finalizes a manual remote sync (`git_sync`), clearing `pullProgress`, `uploadProgress`, and
+    /// `activeRemote`, recording either the successful sync summary or clean readable error,
+    /// updating pull/upload/remote metrics, and emitting `daemon:state-changed` + `sync:pulled`.
+    pub async fn finish_manual_remote_sync(
+        &self,
+        remote_name: &str,
+        outcome: Result<&BidirectionalSyncReport, &IpcError>,
+    ) -> PullCompletionStats {
+        self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
+        let now = now_iso_string();
+        let (tracked_count, pending_count, pending_sessions) =
+            self.query_pending_counts(Some(remote_name));
+        let remote_counts = self.try_query_remote_counts();
 
         let mut should_spawn_auto_maint = false;
-        let report = match outcome {
+        let (report, stats, final_pulled_event) = match outcome {
             Ok(rep) => {
                 let pushed = rep.push.events_pushed > 0 || rep.push.wire_bytes_uploaded > 0;
-                let pulled = rep.pull.events_pulled > 0;
                 if pushed {
                     crate::remotes::invalidate_quota_cache(&self.paths, remote_name);
                 }
                 if rep.push.events_pushed > 0 {
                     should_spawn_auto_maint = true;
                 }
+                let mut st = self.state.write().await;
+                let pulled_sessions = st
+                    .in_flight_pull
+                    .pulled_sessions
+                    .max(if rep.pull.events_pulled > 0 {
+                        rep.pull.heads_advanced
+                    } else {
+                        0
+                    });
+                let pulled_turns = rep.pull.turns_indexed.max(st.in_flight_pull.pulled_turns);
+                let completed_waves = st
+                    .in_flight_pull
+                    .completed_waves
+                    .max(usize::from(pulled_sessions > 0));
+                let total_waves = st.in_flight_pull.total_waves.max(completed_waves);
+                let final_ev = if pulled_sessions > st.in_flight_pull.emitted_pulled_sessions {
+                    Some(SyncPulledEvent {
+                        remote_name: remote_name.to_string(),
+                        pulled_sessions,
+                        pulled_turns,
+                        completed_waves,
+                        total_waves,
+                    })
+                } else {
+                    None
+                };
+                let pulled = rep.pull.events_pulled > 0 || pulled_sessions > 0;
+
                 let summary_json = json!({
                     "at": now,
                     "timestamp": now,
@@ -1249,6 +1860,8 @@ impl SyncService {
                     "pushed": pushed,
                     "pulled": pulled,
                     "eventsPulled": rep.pull.events_pulled,
+                    "pulledSessions": pulled_sessions,
+                    "pulledTurns": pulled_turns,
                     "turnsIndexed": rep.pull.turns_indexed,
                     "diverged": false,
                     "error": Value::Null,
@@ -1256,16 +1869,20 @@ impl SyncService {
                 append_sync_log(
                     &self.paths.v2_sync_log_path,
                     &format!(
-                        "[sync] manual remote={remote_name} pulled={} events pushed={} events (packs={}, chunks={})",
+                        "[sync] manual remote={remote_name} pulled={} events (sessions={}, turns={}) pushed={} events (packs={}, chunks={})",
                         rep.pull.events_pulled,
+                        pulled_sessions,
+                        pulled_turns,
                         rep.push.events_pushed,
                         rep.push.packs_uploaded,
                         rep.push.chunks_uploaded
                     ),
                 );
-                let mut st = self.state.write().await;
                 st.total_syncs += 1;
                 st.last_tick_at = Some(now.clone());
+                st.last_pull_at = Some(now.clone());
+                st.last_pull_sessions = Some(pulled_sessions);
+                st.last_pull_turns = Some(pulled_turns);
                 if pushed {
                     st.last_upload_at = Some(now);
                 }
@@ -1273,31 +1890,64 @@ impl SyncService {
                 st.pending_upload_commits = pending_count;
                 st.pending_upload_sessions = pending_sessions;
                 st.pending_upload = pending_count > 0;
+                if let Some((remote_sessions, remote_devices)) = remote_counts {
+                    st.remote_sessions_count = Some(remote_sessions);
+                    st.remote_devices_count = Some(remote_devices);
+                }
                 st.last_sync = Some(summary_json);
                 st.last_error = None;
+                st.in_flight_pull = InFlightPullMetrics::default();
                 if st.active_remote.as_deref() == Some(remote_name) {
                     st.active_remote = None;
                     st.upload_progress = None;
-                } else if st
-                    .upload_progress
-                    .as_ref()
-                    .is_some_and(|p| p.remote_name == remote_name)
-                {
-                    st.upload_progress = None;
+                    st.pull_progress = None;
+                } else {
+                    if st
+                        .upload_progress
+                        .as_ref()
+                        .is_some_and(|p| p.remote_name == remote_name)
+                    {
+                        st.upload_progress = None;
+                    }
+                    if st
+                        .pull_progress
+                        .as_ref()
+                        .is_some_and(|p| p.remote_name == remote_name)
+                    {
+                        st.pull_progress = None;
+                    }
                 }
                 if st.active_remote.is_none() {
-                    st.phase = if st.paused {
-                        "paused".to_string()
-                    } else if st.running {
-                        "watching".to_string()
-                    } else {
-                        "idle".to_string()
-                    };
+                    st.phase = resting_phase(&st, false);
                 }
-                st.to_status_report(&self.paths)
+                (
+                    st.to_status_report(&self.paths),
+                    PullCompletionStats {
+                        pulled_sessions,
+                        pulled_turns,
+                    },
+                    final_ev,
+                )
             }
             Err(err) => {
                 let clean_err = format_ipc_error_readable(err);
+                let mut st = self.state.write().await;
+                let partial_sessions = st.in_flight_pull.pulled_sessions;
+                let partial_turns = st.in_flight_pull.pulled_turns;
+                let completed_waves = st.in_flight_pull.completed_waves;
+                let total_waves = st.in_flight_pull.total_waves;
+                let final_ev = if partial_sessions > st.in_flight_pull.emitted_pulled_sessions {
+                    Some(SyncPulledEvent {
+                        remote_name: remote_name.to_string(),
+                        pulled_sessions: partial_sessions,
+                        pulled_turns: partial_turns,
+                        completed_waves,
+                        total_waves,
+                    })
+                } else {
+                    None
+                };
+
                 let summary_json = json!({
                     "at": now,
                     "timestamp": now,
@@ -1311,7 +1961,9 @@ impl SyncService {
                     "commitSha": Value::Null,
                     "remoteName": remote_name,
                     "pushed": false,
-                    "pulled": false,
+                    "pulled": partial_sessions > 0,
+                    "pulledSessions": partial_sessions,
+                    "pulledTurns": partial_turns,
                     "diverged": false,
                     "error": clean_err,
                 });
@@ -1319,41 +1971,71 @@ impl SyncService {
                     &self.paths.v2_sync_log_path,
                     &format!("[sync] manual remote={remote_name} error: {clean_err}"),
                 );
-                let mut st = self.state.write().await;
                 let partial_committed = pending_count < st.pending_upload_commits;
                 if partial_committed {
                     crate::remotes::invalidate_quota_cache(&self.paths, remote_name);
                     st.last_upload_at = Some(now.clone());
+                }
+                if partial_sessions > 0 || partial_turns > 0 {
+                    st.last_pull_at = Some(now.clone());
+                    st.last_pull_sessions = Some(partial_sessions);
+                    st.last_pull_turns = Some(partial_turns);
                 }
                 st.last_tick_at = Some(now);
                 st.tracked_sessions_count = tracked_count;
                 st.pending_upload_commits = pending_count;
                 st.pending_upload_sessions = pending_sessions;
                 st.pending_upload = pending_count > 0;
+                if let Some((remote_sessions, remote_devices)) = remote_counts {
+                    st.remote_sessions_count = Some(remote_sessions);
+                    st.remote_devices_count = Some(remote_devices);
+                }
                 st.last_sync = Some(summary_json);
                 st.last_error = Some(clean_err);
+                st.in_flight_pull = InFlightPullMetrics::default();
                 if st.active_remote.as_deref() == Some(remote_name) {
                     st.active_remote = None;
                     st.upload_progress = None;
-                } else if st
-                    .upload_progress
-                    .as_ref()
-                    .is_some_and(|p| p.remote_name == remote_name)
-                {
-                    st.upload_progress = None;
+                    st.pull_progress = None;
+                } else {
+                    if st
+                        .upload_progress
+                        .as_ref()
+                        .is_some_and(|p| p.remote_name == remote_name)
+                    {
+                        st.upload_progress = None;
+                    }
+                    if st
+                        .pull_progress
+                        .as_ref()
+                        .is_some_and(|p| p.remote_name == remote_name)
+                    {
+                        st.pull_progress = None;
+                    }
                 }
                 if st.active_remote.is_none() {
                     st.phase = "error".to_string();
                 }
-                st.to_status_report(&self.paths)
+                (
+                    st.to_status_report(&self.paths),
+                    PullCompletionStats {
+                        pulled_sessions: partial_sessions,
+                        pulled_turns: partial_turns,
+                    },
+                    final_ev,
+                )
             }
         };
 
         self.notify_state_changed(report);
+        if let Some(ev) = final_pulled_event {
+            self.notify_sync_pulled(ev);
+        }
 
         if should_spawn_auto_maint {
             self.maybe_spawn_auto_maintenance(remote_name).await;
         }
+        stats
     }
 
     /// Triggers an immediate sync cycle (ingest + optional Mode A/B bidirectional remote sync).
@@ -1792,17 +2474,29 @@ impl SyncService {
 
     async fn execute_sse_pull(self: &Arc<Self>, remote_name: &str) {
         let mut phase_guard = self.phase_reset_guard(Some(remote_name.to_string()));
+        let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
         {
             let mut st = self.state.write().await;
-            st.phase = "uploading".to_string();
+            st.phase = "pulling".to_string();
             st.active_remote = Some(remote_name.to_string());
+            st.pull_progress = None;
+            st.upload_progress = None;
+            st.in_flight_pull = InFlightPullMetrics::default();
             st.last_error = None;
         }
         self.notify_state_changed(self.status().await);
 
+        let pull_cb = self.make_pull_progress_callback(remote_name.to_string(), gen);
         let now = now_iso_string();
-        let (pulled, events_pulled, turns_indexed, sync_error) =
-            match crate::remotes::pull_remote(&self.paths, &self.engine, Some(remote_name)).await {
+        let (pulled, events_pulled, turns_indexed, heads_advanced, sync_error) =
+            match crate::remotes::pull_remote_with_progress(
+                &self.paths,
+                &self.engine,
+                Some(remote_name),
+                Some(pull_cb),
+            )
+            .await
+            {
                 Ok((resolved, rep)) => {
                     append_sync_log(
                         &self.paths.v2_sync_log_path,
@@ -1815,6 +2509,7 @@ impl SyncService {
                         rep.events_pulled > 0,
                         rep.events_pulled,
                         rep.turns_indexed,
+                        rep.heads_advanced,
                         None,
                     )
                 }
@@ -1823,55 +2518,95 @@ impl SyncService {
                         &self.paths.v2_sync_log_path,
                         &format!("[sse] remote={remote_name} pull error: {}", err.message),
                     );
-                    (false, 0, 0, Some(err.message))
+                    (false, 0, 0, 0, Some(err.message))
                 }
             };
+        self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst);
 
         let (tracked_count, pending_count, pending_sessions) =
             self.query_pending_counts(Some(remote_name));
+        let remote_counts = self.try_query_remote_counts();
 
-        let summary_json = json!({
-            "at": now,
-            "timestamp": now,
-            "ok": sync_error.is_none(),
-            "trigger": "sse",
-            "ingestedCreated": 0,
-            "ingestedUpdated": 0,
-            "turnsAdded": 0,
-            "artifactsWritten": 0,
-            "committed": false,
-            "commitSha": Value::Null,
-            "remoteName": remote_name,
-            "pulled": pulled,
-            "pushed": false,
-            "eventsPulled": events_pulled,
-            "turnsIndexed": turns_indexed,
-            "diverged": false,
-            "error": sync_error,
-        });
-
-        let report = {
+        let (report, final_pulled_event) = {
             let mut st = self.state.write().await;
+            let pulled_sessions = st
+                .in_flight_pull
+                .pulled_sessions
+                .max(if events_pulled > 0 { heads_advanced } else { 0 });
+            let pulled_turns = turns_indexed.max(st.in_flight_pull.pulled_turns);
+            let completed_waves = st
+                .in_flight_pull
+                .completed_waves
+                .max(usize::from(pulled_sessions > 0));
+            let total_waves = st.in_flight_pull.total_waves.max(completed_waves);
+            let final_ev = if pulled_sessions > st.in_flight_pull.emitted_pulled_sessions {
+                Some(SyncPulledEvent {
+                    remote_name: remote_name.to_string(),
+                    pulled_sessions,
+                    pulled_turns,
+                    completed_waves,
+                    total_waves,
+                })
+            } else {
+                None
+            };
+
+            let summary_json = json!({
+                "at": now,
+                "timestamp": now,
+                "ok": sync_error.is_none(),
+                "trigger": "sse",
+                "ingestedCreated": 0,
+                "ingestedUpdated": 0,
+                "turnsAdded": 0,
+                "artifactsWritten": 0,
+                "committed": false,
+                "commitSha": Value::Null,
+                "remoteName": remote_name,
+                "pulled": pulled || pulled_sessions > 0,
+                "pushed": false,
+                "eventsPulled": events_pulled,
+                "pulledSessions": pulled_sessions,
+                "pulledTurns": pulled_turns,
+                "turnsIndexed": turns_indexed,
+                "diverged": false,
+                "error": sync_error,
+            });
+
             st.total_syncs += 1;
-            st.last_tick_at = Some(now);
+            st.last_tick_at = Some(now.clone());
+            if sync_error.is_none() || pulled_sessions > 0 || pulled_turns > 0 {
+                st.last_pull_at = Some(now);
+                st.last_pull_sessions = Some(pulled_sessions);
+                st.last_pull_turns = Some(pulled_turns);
+            }
             st.tracked_sessions_count = tracked_count;
             st.pending_upload_commits = pending_count;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_count > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
             st.last_sync = Some(summary_json);
             st.last_error = sync_error.clone();
+            st.in_flight_pull = InFlightPullMetrics::default();
             if st.active_remote.as_deref() == Some(remote_name) {
                 st.active_remote = None;
+                st.pull_progress = None;
                 st.upload_progress = None;
             }
             if st.active_remote.is_none() {
                 st.phase = resting_phase(&st, sync_error.is_some());
             }
-            st.to_status_report(&self.paths)
+            (st.to_status_report(&self.paths), final_ev)
         };
         phase_guard.disarm();
 
         self.notify_state_changed(report);
+        if let Some(ev) = final_pulled_event {
+            self.notify_sync_pulled(ev);
+        }
     }
 
     async fn build_tcc_safe_watcher(
@@ -1954,6 +2689,8 @@ impl SyncService {
             st.last_error = Some(err_msg.to_string());
             st.active_remote = None;
             st.upload_progress = None;
+            st.pull_progress = None;
+            st.in_flight_pull = InFlightPullMetrics::default();
             st.phase = "error".to_string();
             st.to_status_report(&self.paths)
         };
@@ -2160,10 +2897,13 @@ impl SyncService {
             st.pending_upload = pending_before_push > 0;
         }
 
-        // 2. Optional remote Mode A / Mode B bidirectional sync with live PushProgress streaming
+        // 2. Optional remote Mode A / Mode B bidirectional sync with live PullProgress + PushProgress streaming
         let mut pushed = false;
         let mut events_pushed = 0usize;
         let mut pulled = false;
+        let mut events_pulled = 0usize;
+        let mut turns_indexed = 0usize;
+        let mut heads_advanced = 0usize;
         let mut sync_error: Option<String> = None;
         let mut sync_ipc_error: Option<IpcError> = None;
         let mut did_remote_sync = false;
@@ -2174,19 +2914,23 @@ impl SyncService {
                 let gen = self.progress_gen.fetch_add(1, AtomicOrdering::SeqCst) + 1;
                 {
                     let mut st = self.state.write().await;
-                    st.phase = "uploading".to_string();
+                    st.phase = "pulling".to_string();
                     st.active_remote = Some(rname.clone());
+                    st.pull_progress = None;
                     st.upload_progress = None;
+                    st.in_flight_pull = InFlightPullMetrics::default();
                 }
                 self.notify_state_changed(self.status().await);
 
-                let progress_cb = self.make_upload_progress_callback(rname.clone(), gen);
+                let pull_progress_cb = self.make_pull_progress_callback(rname.clone(), gen);
+                let push_progress_cb = self.make_upload_progress_callback(rname.clone(), gen);
 
                 let sync_res = crate::remotes::sync_remote_bidirectional_with_held_guard(
                     &self.paths,
                     &self.engine,
                     Some(rname.as_str()),
-                    Some(progress_cb),
+                    Some(pull_progress_cb),
+                    Some(push_progress_cb),
                 )
                 .await;
 
@@ -2194,6 +2938,9 @@ impl SyncService {
 
                 match sync_res {
                     Ok((_resolved, rep)) => {
+                        events_pulled = rep.pull.events_pulled;
+                        turns_indexed = rep.pull.turns_indexed;
+                        heads_advanced = rep.pull.heads_advanced;
                         pulled = rep.pull.events_pulled > 0;
                         events_pushed = rep.push.events_pushed;
                         pushed = rep.push.events_pushed > 0 || rep.push.wire_bytes_uploaded > 0;
@@ -2203,8 +2950,10 @@ impl SyncService {
                         append_sync_log(
                             &self.paths.v2_sync_log_path,
                             &format!(
-                                "[sync] remote={rname} pulled={} events pushed={} events (packs={}, chunks={})",
+                                "[sync] remote={rname} pulled={} events (turns={}, heads={}) pushed={} events (packs={}, chunks={})",
                                 rep.pull.events_pulled,
+                                rep.pull.turns_indexed,
+                                rep.pull.heads_advanced,
                                 rep.push.events_pushed,
                                 rep.push.packs_uploaded,
                                 rep.push.chunks_uploaded
@@ -2235,6 +2984,7 @@ impl SyncService {
         let now = now_iso_string();
         let (tracked_count, pending_count, pending_sessions) =
             self.query_pending_counts(resolved_remote.as_deref());
+        let remote_counts = self.try_query_remote_counts();
         let partial_upload_committed =
             sync_error.is_some() && pending_count < pending_before_push;
         if partial_upload_committed {
@@ -2243,30 +2993,65 @@ impl SyncService {
             }
         }
 
-        let summary_json = json!({
-            "at": now,
-            "timestamp": now,
-            "ok": sync_error.is_none(),
-            "trigger": if manual_trigger { "manual" } else { "auto" },
-            "ingestedCreated": batch.created,
-            "ingestedUpdated": batch.updated,
-            "turnsAdded": batch.total_turns_added,
-            "artifactsWritten": batch.total_artifacts_written,
-            "committed": committed,
-            "commitSha": batch.latest_snapshot_hash,
-            "remoteName": resolved_remote,
-            "pushed": pushed,
-            "pulled": pulled,
-            "diverged": false,
-            "error": sync_error,
-        });
-
-        let report = {
+        let (report, summary_json, final_pulled_event) = {
             let mut st = self.state.write().await;
+            let pulled_sessions = st
+                .in_flight_pull
+                .pulled_sessions
+                .max(if events_pulled > 0 { heads_advanced } else { 0 });
+            let pulled_turns = turns_indexed.max(st.in_flight_pull.pulled_turns);
+            let completed_waves = st
+                .in_flight_pull
+                .completed_waves
+                .max(usize::from(pulled_sessions > 0));
+            let total_waves = st.in_flight_pull.total_waves.max(completed_waves);
+            let final_ev = if did_remote_sync
+                && pulled_sessions > st.in_flight_pull.emitted_pulled_sessions
+            {
+                resolved_remote.as_ref().map(|rname| SyncPulledEvent {
+                    remote_name: rname.clone(),
+                    pulled_sessions,
+                    pulled_turns,
+                    completed_waves,
+                    total_waves,
+                })
+            } else {
+                None
+            };
+            let did_pull_any = pulled || pulled_sessions > 0;
+
+            let summary_json = json!({
+                "at": now,
+                "timestamp": now,
+                "ok": sync_error.is_none(),
+                "trigger": if manual_trigger { "manual" } else { "auto" },
+                "ingestedCreated": batch.created,
+                "ingestedUpdated": batch.updated,
+                "turnsAdded": batch.total_turns_added,
+                "artifactsWritten": batch.total_artifacts_written,
+                "committed": committed,
+                "commitSha": batch.latest_snapshot_hash,
+                "remoteName": resolved_remote,
+                "pushed": pushed,
+                "pulled": did_pull_any,
+                "eventsPulled": events_pulled,
+                "pulledSessions": pulled_sessions,
+                "pulledTurns": pulled_turns,
+                "turnsIndexed": turns_indexed,
+                "diverged": false,
+                "error": sync_error,
+            });
+
             if committed {
                 st.total_commits += 1;
             }
             st.total_syncs += 1;
+            if did_remote_sync && (sync_error.is_none() || pulled_sessions > 0 || pulled_turns > 0)
+            {
+                st.last_pull_at = Some(now.clone());
+                st.last_pull_sessions = Some(pulled_sessions);
+                st.last_pull_turns = Some(pulled_turns);
+            }
             if pushed || partial_upload_committed {
                 st.last_upload_at = Some(now.clone());
             }
@@ -2274,16 +3059,22 @@ impl SyncService {
             st.pending_upload_commits = pending_count;
             st.pending_upload_sessions = pending_sessions;
             st.pending_upload = pending_count > 0;
+            if let Some((remote_sessions, remote_devices)) = remote_counts {
+                st.remote_sessions_count = Some(remote_sessions);
+                st.remote_devices_count = Some(remote_devices);
+            }
             st.last_sync = Some(summary_json.clone());
             st.last_error = sync_error.clone();
+            st.in_flight_pull = InFlightPullMetrics::default();
             if resolved_remote.is_none() || st.active_remote == resolved_remote {
+                st.pull_progress = None;
                 st.upload_progress = None;
                 st.active_remote = None;
             }
             if st.active_remote.is_none() {
                 st.phase = resting_phase(&st, sync_error.is_some());
             }
-            st.to_status_report(&self.paths)
+            (st.to_status_report(&self.paths), summary_json, final_ev)
         };
         phase_guard.disarm();
 
@@ -2301,6 +3092,9 @@ impl SyncService {
             ),
         );
         self.notify_state_changed(report.clone());
+        if let Some(ev) = final_pulled_event {
+            self.notify_sync_pulled(ev);
+        }
 
         drop(_remote_guard);
 

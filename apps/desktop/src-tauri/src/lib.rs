@@ -248,6 +248,11 @@ pub fn run() {
                 refresh_tray_menu(&app_for_sync_events);
             }));
 
+            let app_for_pull_events = app.handle().clone();
+            sync_service.set_sync_pulled_callback(Arc::new(move |event| {
+                let _ = app_for_pull_events.emit("sync:pulled", &event);
+            }));
+
             let updater = Arc::new(
                 UpdaterManager::new(
                     paths.clone(),
