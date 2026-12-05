@@ -2,6 +2,32 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.7] - 2026-12-05
+
+<!-- lang:en -->
+### Popover & Overview Polish
+
+- **Searchable Agent Dropdown Selector (`AgentSelect`)**: Replaced the horizontal-scrolling and wrapping agent pill strips in both the Menubar Popover and Desktop **Overview** with a compact searchable `AgentSelect` dropdown that scales cleanly to 34+ agents with instant filtering, full keyboard navigation, and one-click return to **All**.
+- **Edge-Safe Chart Tooltips & Balanced Vertical Rhythm**: Anchored heatmap and histogram tooltips safely within container bounds to eliminate left/right edge clipping in the 368×468 Popover and Desktop Overview, and rebalanced the vertical spacing between histogram bars and the `Daily / Weekly / Cumulative` mode pills.
+
+### Linux Storage & OAuth Reliability
+
+- **Retry `rclone` Subprocess Spawn on Linux `ETXTBSY`**: Added bounded retry handling for transient `ETXTBSY` (`Text file busy`) spawn errors in `rclone` storage and Google Drive OAuth flows, alongside serialized global OAuth test execution for deterministic CI runs.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 菜单栏浮窗与总览页体验优化
+
+- **可搜索 Agent 下拉选择器（`AgentSelect`）**：将菜单栏浮窗与桌面端 **总览（Overview）** 中原本横向滚动或换行堆叠的 Agent 胶囊条统一替换为紧凑的可搜索 `AgentSelect` 下拉选择器，轻松适配 34+ Agent 规模，支持即时搜索过滤、完整键盘导航以及一键切回 **全部（All）**。
+- **防裁切图表提示框与均衡垂直间距**：为热力图与柱状图提示框增加边缘安全定位逻辑，彻底消除 368×468 菜单栏浮窗及桌面总览页中的左右边缘裁切问题，并重新平衡了柱状图柱体与 `Daily / Weekly / Cumulative` 切换胶囊之间的垂直节奏。
+
+### Linux 存储与 OAuth 稳定性加固
+
+- **Linux `rclone` 子进程启动 `ETXTBSY` 重试**：在 `rclone` 云存储与 Google Drive OAuth 流程中为偶发的 Linux `ETXTBSY`（文本文件正忙）子进程启动错误加入有界重试保护，并串行化全局 OAuth 测试以提升 CI 稳定性。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.6] - 2026-12-05
 
 <!-- lang:en -->
