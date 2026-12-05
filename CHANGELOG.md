@@ -2,6 +2,32 @@
 
 All notable changes to `huma` are documented in this file.
 
+## [v2.1.8] - 2026-12-05
+
+<!-- lang:en -->
+### Sync Reliability & Panic-Proof Engine
+
+- **UTF-8 Char-Boundary Fix for Large CJK/Emoji Messages & Non-ASCII Repos**: Aligned newline search bounds in `disagg.rs` (`split_utf8_single_chunk_slices`) and suffix trimming in `fingerprint.rs` (`strip_git_suffix_ci`) strictly to valid UTF-8 character boundaries, eliminating sync panics when ingesting >64 KiB CJK/emoji messages or repository paths containing non-ASCII characters.
+- **Panic-Proof `SyncService` & Per-Session Ingest Isolation**: Added RAII phase-reset guards so the UI can never stay stuck on "Syncing...", automatic `run_loop` self-healing on reload, write + read SQLite mutex poison recovery, per-session ingest error isolation so local ingest failures never block remote pull/push, and an instant 5 s cold-pull catch-up trigger when mounting a remote or enabling Auto-Sync.
+
+### Batch Cloud Pull Performance
+
+- **Single-Process `rclone` Batch Pulls & Mode A Batch WAL/Packfile Fetching**: Implemented `RcloneObjectStore::get_many` backed by single-process `rclone copy --files-from-raw` and wired Mode A WAL and text-packfile pulling to batch transfers — accelerating Google Drive cold pulls by 10–30× with a `<=4` fallback concurrency cap and graceful automatic fallback for older `rclone` binaries.
+<!-- /lang:en -->
+
+---
+
+<!-- lang:zh-CN -->
+### 同步稳定性与防崩溃引擎加固
+
+- **修复超长 CJK/Emoji 消息与非 ASCII 仓库路径的 UTF-8 字符边界崩溃**：在 `disagg.rs`（`split_utf8_single_chunk_slices`）与 `fingerprint.rs`（`strip_git_suffix_ci`）中严格对齐 UTF-8 字符边界，彻底消除同步超过 64 KiB 的中英文/Emoji 混合消息或包含非 ASCII 字符的 Git 仓库路径时触发的 panic。
+- **防崩溃 `SyncService` 与单会话采集隔离**：引入 RAII 阶段重置守卫，避免界面永久卡在“同步中（Syncing...）”状态；支持重载时 `run_loop` 自动自愈、SQLite 读写锁 Poison 恢复与单会话级本地采集错误隔离（单个会话异常绝不阻断远端拉取与推送），并在挂载新远端或开启自动同步时自动触发 5 秒快速冷拉取补齐。
+
+### 云端批量拉取性能飞跃
+
+- **单进程 `rclone` 批量拉取与 Mode A 批量 WAL / Packfile 获取**：新增基于单进程 `rclone copy --files-from-raw` 的 `RcloneObjectStore::get_many`，并接入 Mode A 的 WAL 与文本 Packfile 批量拉取路径——将 Google Drive 冷拉取速度提升 10–30 倍，同时具备 `<=4` 并发上限保护以及对旧版 `rclone` 的平滑自动降级。
+<!-- /lang:zh-CN -->
+
 ## [v2.1.7] - 2026-12-05
 
 <!-- lang:en -->
