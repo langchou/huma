@@ -1615,15 +1615,15 @@ fn export_v2_thread(
                                     metadata: build_turn_metadata(run_id.as_deref(), None),
                                 });
                             }
-                            "run_interrupt_result" => {
-                                if !pending.is_empty() && pending.run_id == run_id {
-                                    let mapped = map_turn_status(Some(&status_str));
-                                    pending.status = if mapped == TurnStatus::Completed {
-                                        TurnStatus::Cancelled
-                                    } else {
-                                        mapped
-                                    };
-                                }
+                            "run_interrupt_result"
+                                if !pending.is_empty() && pending.run_id == run_id =>
+                            {
+                                let mapped = map_turn_status(Some(&status_str));
+                                pending.status = if mapped == TurnStatus::Completed {
+                                    TurnStatus::Cancelled
+                                } else {
+                                    mapped
+                                };
                             }
                             "checkpoint" => {
                                 // Internal git diff checkpoint marker — non-conversational.
