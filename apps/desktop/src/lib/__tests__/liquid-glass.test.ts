@@ -135,13 +135,13 @@ describe("Liquid Glass Main Desktop GUI ('gui'), Vibrancy Scoping, Performance &
     expect(nativeShellRule).toContain("background: var(--glass-canvas-vibrancy);");
 
     expect(appCss).toContain("html.native-vibrancy:not(.popover-mode)");
-    expect(extractCssRule(appCss, ".main-column")).toContain("background: transparent;");
+    expect(extractCssRule(appCss, ".main-column")).toContain("background: var(--island);");
     expect(extractCssRule(appCss, ".workspace")).toContain("background: transparent;");
     expect(extractCssRule(appCss, ".topbar")).toContain("background: transparent;");
 
     const sidebarRule = extractCssRule(appCss, ".sidebar");
-    expect(sidebarRule).toContain("background: var(--glass-sidebar);");
-    expect(sidebarRule).toContain("backdrop-filter:");
+    expect(sidebarRule).toContain("background: var(--island);");
+    expect(sidebarRule).toContain("border-radius: var(--island-radius);");
 
     expect(mainTsx).toContain("native-vibrancy");
     expect(mainTsx).toContain("isTauriRuntime()");
@@ -152,8 +152,7 @@ describe("Liquid Glass Main Desktop GUI ('gui'), Vibrancy Scoping, Performance &
     const heroGrid = extractCssRule(appCss, ".overview-hero-grid");
     expect(heroGrid).toContain("minmax(0, 1fr) minmax(248px, 288px)");
     expect(heroGrid).toContain("gap: 0;");
-    expect(heroGrid).toContain("background: var(--glass-sheet);");
-    expect(heroGrid).toContain("backdrop-filter:");
+    expect(heroGrid).toContain("background: var(--surface);");
 
     const heroCard = extractCssRule(appCss, ".bento-hero-card");
     expect(heroCard).toContain("background: transparent;");

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   HumaBirdMark,
@@ -14,6 +14,7 @@ import {
   IconSync,
   IconX,
 } from "../components/Icons.tsx";
+import "../styles/manage-spotify.css";
 import {
   resolveAuditEntryHarness,
   shortenHomePath,
@@ -79,6 +80,7 @@ interface SettingsViewProps {
   onReopenOnboarding: () => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onOpenUpdateModal: () => void;
+  onNavigateAgents?: () => void;
   onCopyText: (text: string) => void;
   onNotify: (msg: string, tone?: "info" | "success" | "error") => void;
 }
@@ -111,6 +113,7 @@ export function SettingsView({
   onReopenOnboarding,
   onCheckUpdates,
   onOpenUpdateModal,
+  onNavigateAgents,
   onCopyText,
   onNotify,
 }: SettingsViewProps) {
@@ -119,6 +122,12 @@ export function SettingsView({
   const [proxy, setProxy] = useState(config?.update?.proxy ?? "");
   const [idleDelay, setIdleDelay] = useState(config?.idleSeconds ?? 45);
   const [pollInterval, setPollInterval] = useState(config?.intervalSeconds ?? 10);
+
+  const idleDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSavedIdleRef = useRef(config?.idleSeconds ?? 45);
+  const lastSavedPollRef = useRef(config?.intervalSeconds ?? 10);
+  const isZh = /[\u4e00-\u9fff]/.test(tr.settings.title);
 
   const [daemonLogs, setDaemonLogs] = useState<DaemonLogsResult | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
@@ -146,9 +155,93 @@ export function SettingsView({
     setDeviceName(config?.deviceName ?? "");
     setMirror(config?.update?.mirror ?? "");
     setProxy(config?.update?.proxy ?? "");
-    setIdleDelay(config?.idleSeconds ?? 45);
-    setPollInterval(config?.intervalSeconds ?? 10);
+    const nextIdle = config?.idleSeconds ?? 45;
+    const nextPoll = config?.intervalSeconds ?? 10;
+    setIdleDelay(nextIdle);
+    setPollInterval(nextPoll);
+    lastSavedIdleRef.current = nextIdle;
+    lastSavedPollRef.current = nextPoll;
   }, [config]);
+
+  useEffect(() => {
+    return () => {
+      if (idleDebounceRef.current) clearTimeout(idleDebounceRef.current);
+      if (pollDebounceRef.current) clearTimeout(pollDebounceRef.current);
+    };
+  }, []);
+
+  const commitIdleDelay = (nextValue: number) => {
+    if (idleDebounceRef.current) {
+      clearTimeout(idleDebounceRef.current);
+      idleDebounceRef.current = null;
+    }
+    if (nextValue !== lastSavedIdleRef.current) {
+      lastSavedIdleRef.current = nextValue;
+      void onUpdateConfig({ idleSeconds: nextValue });
+    }
+  };
+
+  const scheduleIdleDelaySave = (nextValue: number) => {
+    if (idleDebounceRef.current) clearTimeout(idleDebounceRef.current);
+    idleDebounceRef.current = setTimeout(() => {
+      idleDebounceRef.current = null;
+      commitIdleDelay(nextValue);
+    }, 320);
+  };
+
+  const commitPollInterval = (nextValue: number) => {
+    if (pollDebounceRef.current) {
+      clearTimeout(pollDebounceRef.current);
+      pollDebounceRef.current = null;
+    }
+    if (nextValue !== lastSavedPollRef.current) {
+      lastSavedPollRef.current = nextValue;
+      void onUpdateConfig({ intervalSeconds: nextValue });
+    }
+  };
+
+  const schedulePollIntervalSave = (nextValue: number) => {
+    if (pollDebounceRef.current) clearTimeout(pollDebounceRef.current);
+    pollDebounceRef.current = setTimeout(() => {
+      pollDebounceRef.current = null;
+      commitPollInterval(nextValue);
+    }, 320);
+  };
+
+  const handleOpenMainAgents = () => {
+    if (onNavigateAgents) {
+      onNavigateAgents();
+      return;
+    }
+    const navButtons = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".sidebar-nav .nav-item"),
+    );
+    const target = navButtons.find((btn) =>
+      (btn.textContent || "").trim().startsWith(tr.nav.agents),
+    );
+    target?.click();
+  };
+
+  const handleTabListKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") {
+      return;
+    }
+    const idx = tabs.findIndex(([id]) => id === tab);
+    if (idx === -1) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    const nextTabId = tabs[nextIdx]?.[0];
+    if (nextTabId) {
+      onSelectTab(nextTabId);
+      requestAnimationFrame(() => {
+        document.getElementById(`settings-tab-${nextTabId}`)?.focus();
+      });
+    }
+  };
 
   const loadLogs = async () => {
     setLoadingLogs(true);
@@ -347,16 +440,30 @@ export function SettingsView({
     localCoalesceResult?.dryRun && localCoalesceHasReclaimable,
   );
 
+  const closeToTrayEnabled = config?.closeToTray ?? bootstrap?.closeToTray ?? true;
+  const autoCheckEnabled = config?.update?.autoCheck ?? true;
+  const autoDownloadEnabled = config?.update?.autoDownload ?? true;
+
   return (
-    <div className="page-scroll">
-      <div className="page-wrap narrow">
+    <div className="page-scroll mg-view mg-view-settings">
+      <div className="page-wrap">
         <div className="page-header">
           <h1 className="page-title">{tr.settings.title}</h1>
-          <div className="segmented chrome">
+          <div
+            className="segmented mg-settings-tabs chrome"
+            role="tablist"
+            aria-label={tr.settings.title}
+            onKeyDown={handleTabListKeyDown}
+          >
             {tabs.map(([id, label]) => (
               <button
                 key={id}
+                id={`settings-tab-${id}`}
                 type="button"
+                role="tab"
+                aria-selected={tab === id}
+                aria-controls={`settings-panel-${id}`}
+                tabIndex={tab === id ? 0 : -1}
                 className={`seg-btn ${tab === id ? "active" : ""}`}
                 onClick={() => onSelectTab(id)}
               >
@@ -368,542 +475,664 @@ export function SettingsView({
 
         {/* Tab 1: General */}
         {tab === "general" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="list">
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.theme}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.themeDesc}
-                </div>
+          <div
+            role="tabpanel"
+            id="settings-panel-general"
+            aria-labelledby="settings-tab-general"
+            className="mg-settings-panel"
+          >
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "外观与偏好" : "Appearance & Preferences"}
+                </h2>
               </div>
-              <div className="segmented chrome">
-                <button
-                  type="button"
-                  className={`seg-btn ${theme === "system" ? "active" : ""}`}
-                  onClick={() => onChangeTheme("system")}
-                >
-                  {tr.top.themeSystem}
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${theme === "light" ? "active" : ""}`}
-                  onClick={() => onChangeTheme("light")}
-                >
-                  {tr.top.themeLight}
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${theme === "dark" ? "active" : ""}`}
-                  onClick={() => onChangeTheme("dark")}
-                >
-                  {tr.top.themeDark}
-                </button>
-              </div>
-            </div>
-
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.language}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.languageDesc}
-                </div>
-              </div>
-              <div className="segmented chrome">
-                <button
-                  type="button"
-                  className={`seg-btn ${languagePref === "zh-CN" ? "active" : ""}`}
-                  onClick={() => void onChangeLanguage("zh-CN")}
-                >
-                  简体中文
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${languagePref === "en" ? "active" : ""}`}
-                  onClick={() => void onChangeLanguage("en")}
-                >
-                  English
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${languagePref === "auto" ? "active" : ""}`}
-                  onClick={() => void onChangeLanguage("auto")}
-                >
-                  {tr.settings.langAuto}
-                </button>
-              </div>
-            </div>
-
-            <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
-              <div style={{ flex: 1, minWidth: 240 }}>
-                <div style={{ fontWeight: 540 }}>{tr.settings.resourceProfile}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2, maxWidth: "60ch" }}>
-                  {tr.settings.resourceProfileDesc}
-                </div>
-              </div>
-              <div
-                className="segmented chrome"
-                role="radiogroup"
-                aria-label={tr.settings.resourceProfile}
-              >
-                {(
-                  [
-                    ["eco", tr.settings.resourceProfileEco],
-                    ["balanced", tr.settings.resourceProfileBalanced],
-                    ["fast", tr.settings.resourceProfileFast],
-                  ] as const
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    role="radio"
-                    aria-checked={resourceProfile === id}
-                    className={`seg-btn ${resourceProfile === id ? "active" : ""}`}
-                    onClick={() => void onUpdateConfig({ resourceProfile: id })}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.deviceName}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.deviceNameDesc}
-                </div>
-              </div>
-              <input
-                className="input mono"
-                style={{ width: 210 }}
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-                onBlur={saveGeneralIdentity}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") saveGeneralIdentity();
-                }}
-              />
-            </div>
-
-            <label className="list-row" style={{ cursor: "pointer" }}>
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontWeight: 540 }}>{tr.settings.launchAtLogin}</span>
-                  {autostart?.daemonLaunchAgentSupported && autostart.daemonLaunchAgentInstalled && (
-                    <span className="pill pill-green">{tr.settings.launchAgentBadge}</span>
-                  )}
-                </div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.launchAtLoginDesc}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                className="toggle-check"
-                checked={Boolean(autostart?.appAutostartEnabled)}
-                onChange={(e) => void onToggleAutostart(e.target.checked)}
-              />
-            </label>
-
-            <label className="list-row" style={{ cursor: "pointer" }}>
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.closeToTray}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.closeToTrayDesc}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                className="toggle-check"
-                checked={config?.closeToTray ?? bootstrap?.closeToTray ?? true}
-                onChange={(e) => void onUpdateConfig({ closeToTray: e.target.checked })}
-              />
-            </label>
-          </div>
-
-          {/* Data Migration & Git Layout Export (v2 Pure Rust) */}
-          <div>
-            <div className="section-bar">
-              <span className="section-label">{tr.migration.sectionTitle}</span>
-            </div>
-            <div className="list">
-              <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
-                <div style={{ flex: 1, minWidth: 240 }}>
-                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
-                    <span style={{ fontWeight: 540 }}>{tr.migration.v1RowTitle}</span>
-                    {migrationStatus?.migrated || bootstrap?.v2Migrated ? (
-                      <span className="pill pill-green">{tr.migration.migratedBadge}</span>
-                    ) : migrationStatus?.v1RepoExists || bootstrap?.v1RepoExists ? (
-                      <span className="pill pill-amber">{tr.migration.pendingBadge}</span>
-                    ) : null}
+              <div className="list mg-editorial-group">
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <div className="mg-row-title">{tr.settings.theme}</div>
+                    <div className="mg-desc">{tr.settings.themeDesc}</div>
                   </div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
-                    {migrationStatus?.migrated || bootstrap?.v2Migrated
-                      ? tr.migration.v1RowMigrated
-                      : migrationStatus?.v1RepoExists || bootstrap?.v1RepoExists
-                        ? tr.migration.v1RowDetected
-                        : tr.migration.v1RowClean}
-                  </div>
-                </div>
-                {(migrationStatus?.v1RepoExists ||
-                  bootstrap?.v1RepoExists ||
-                  migrationStatus?.migrated) && (
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${
-                      migrationStatus?.migrated || bootstrap?.v2Migrated ? "" : "btn-primary"
-                    } chrome`}
-                    onClick={onOpenMigrationWizard}
+                  <div
+                    className="segmented chrome"
+                    role="radiogroup"
+                    aria-label={tr.settings.theme}
                   >
-                    {tr.migration.openWizardBtn}
-                  </button>
-                )}
-              </div>
-
-              <div
-                className="list-row"
-                style={{ flexDirection: "column", alignItems: "stretch", gap: 10, padding: "12px 16px" }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                  }}
-                >
-                  <div style={{ flex: 1, minWidth: 240 }}>
-                    <div style={{ fontWeight: 540 }}>{tr.migration.gitExportTitle}</div>
-                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
-                      {tr.migration.gitExportDesc}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    disabled={exportingGit}
-                    onClick={() => void handleExportGitLayout()}
-                  >
-                    <IconFolder size={12} />
-                    <span>
-                      {exportingGit
-                        ? tr.migration.gitExportingBtn
-                        : tr.migration.gitExportBtn}
-                    </span>
-                  </button>
-                </div>
-
-                {gitExportResult && (
-                  <div className="notice-box notice-green">
-                    <IconCheck size={14} />
-                    <div
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        flex: 1,
-                        minWidth: 0,
-                      }}
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={theme === "system"}
+                      className={`seg-btn ${theme === "system" ? "active" : ""}`}
+                      onClick={() => onChangeTheme("system")}
                     >
-                      <div className="tabular" style={{ fontWeight: 560 }}>
-                        {tr.migration.gitExportSummary(
-                          gitExportResult.projectsExported,
-                          gitExportResult.sessionsExported,
-                          gitExportResult.headsExported,
-                          gitExportResult.turnsExported,
-                          gitExportResult.artifactsExported,
-                        )}
-                      </div>
-                      <div className="mono selectable truncate" style={{ fontSize: 11.5 }}>
-                        {shortenHomePath(gitExportResult.outDir)}
-                      </div>
-                      {gitExportResult.skippedUnhydrated > 0 && (
-                        <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                          {tr.migration.gitExportSkippedUnhydrated(
-                            gitExportResult.skippedUnhydrated,
-                          )}
-                        </div>
-                      )}
-                      <div>
-                        <button
-                          type="button"
-                          className="btn-link chrome"
-                          style={{ paddingLeft: 0 }}
-                          onClick={() =>
-                            void humaApi
-                              .revealInFileManager(gitExportResult.outDir)
-                              .catch((err) => onNotify(formatIpcError(err), "error"))
-                          }
-                        >
-                          <IconFolder size={11} />
-                          <span>{tr.migration.revealExportBtn}</span>
-                        </button>
-                      </div>
-                    </div>
+                      {tr.top.themeSystem}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={theme === "light"}
+                      className={`seg-btn ${theme === "light" ? "active" : ""}`}
+                      onClick={() => onChangeTheme("light")}
+                    >
+                      {tr.top.themeLight}
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={theme === "dark"}
+                      className={`seg-btn ${theme === "dark" ? "active" : ""}`}
+                      onClick={() => onChangeTheme("dark")}
+                    >
+                      {tr.top.themeDark}
+                    </button>
                   </div>
-                )}
-              </div>
+                </div>
 
-              {/* Plan C (v2.1.0): Lossless Local Snapshot Coalescing & Orphan CAS Cleanup */}
-              <div
-                className="list-row"
-                style={{
-                  flexDirection: "column",
-                  alignItems: "stretch",
-                  gap: 10,
-                  padding: "12px 16px",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                  }}
-                >
-                  <div style={{ flex: 1, minWidth: 240 }}>
-                    <div style={{ fontWeight: 540 }}>{tr.migration.localOptimizeTitle}</div>
-                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
-                      {tr.migration.localOptimizeDesc}
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <div className="mg-row-title">{tr.settings.language}</div>
+                    <div className="mg-desc">
+                      {isZh
+                        ? "修改后立即生效，并保存在本机偏好设置中"
+                        : "Applies immediately and saves to your local preferences"}
                     </div>
                   </div>
+                  <div
+                    className="segmented chrome"
+                    role="radiogroup"
+                    aria-label={tr.settings.language}
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={languagePref === "zh-CN"}
+                      className={`seg-btn ${languagePref === "zh-CN" ? "active" : ""}`}
+                      onClick={() => void onChangeLanguage("zh-CN")}
+                    >
+                      简体中文
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={languagePref === "en"}
+                      className={`seg-btn ${languagePref === "en" ? "active" : ""}`}
+                      onClick={() => void onChangeLanguage("en")}
+                    >
+                      English
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={languagePref === "auto"}
+                      className={`seg-btn ${languagePref === "auto" ? "active" : ""}`}
+                      onClick={() => void onChangeLanguage("auto")}
+                    >
+                      {tr.settings.langAuto}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap", gap: 14 }}>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div className="mg-row-title">{tr.settings.resourceProfile}</div>
+                    <div className="mg-desc">
+                      {isZh
+                        ? "平衡后台扫描与上传节奏，在安静省电与即时同步之间按需切换"
+                        : "Balances background scanning and upload speed against battery life"}
+                    </div>
+                  </div>
+                  <div
+                    className="segmented chrome"
+                    role="radiogroup"
+                    aria-label={tr.settings.resourceProfile}
+                  >
+                    {(
+                      [
+                        ["eco", tr.settings.resourceProfileEco],
+                        ["balanced", tr.settings.resourceProfileBalanced],
+                        ["fast", tr.settings.resourceProfileFast],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        role="radio"
+                        aria-checked={resourceProfile === id}
+                        className={`seg-btn ${resourceProfile === id ? "active" : ""}`}
+                        onClick={() => void onUpdateConfig({ resourceProfile: id })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <label htmlFor="settings-device-name" className="mg-row-label">
+                      {tr.settings.deviceName}
+                    </label>
+                    <div id="settings-device-name-desc" className="mg-desc">
+                      {isZh
+                        ? "用于在跨设备会话列表中识别这台电脑"
+                        : "Identifies this computer in your cross-device session history"}
+                    </div>
+                  </div>
+                  <input
+                    id="settings-device-name"
+                    aria-describedby="settings-device-name-desc"
+                    className="input"
+                    style={{ width: 200 }}
+                    value={deviceName}
+                    onChange={(e) => setDeviceName(e.target.value)}
+                    onBlur={saveGeneralIdentity}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") saveGeneralIdentity();
+                    }}
+                  />
+                </div>
+
+                <div className="list-row">
+                  <div>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <label
+                        id="settings-launch-at-login-label"
+                        htmlFor="settings-launch-at-login"
+                        className="mg-row-label"
+                      >
+                        {tr.settings.launchAtLogin}
+                      </label>
+                      {autostart?.daemonLaunchAgentSupported &&
+                        autostart.daemonLaunchAgentInstalled && (
+                          <span className="pill pill-live">{tr.settings.launchAgentBadge}</span>
+                        )}
+                    </div>
+                    <div id="settings-launch-at-login-desc" className="mg-desc">
+                      {tr.settings.launchAtLoginDesc}
+                    </div>
+                  </div>
+                  <button
+                    id="settings-launch-at-login"
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(autostart?.appAutostartEnabled)}
+                    aria-labelledby="settings-launch-at-login-label"
+                    aria-describedby="settings-launch-at-login-desc"
+                    className={`mac-switch chrome ${autostart?.appAutostartEnabled ? "on" : ""}`}
+                    onClick={() => void onToggleAutostart(!autostart?.appAutostartEnabled)}
+                  >
+                    <span className="mac-switch-thumb" />
+                  </button>
+                </div>
+
+                <div className="list-row">
+                  <div>
+                    <label
+                      id="settings-close-to-tray-label"
+                      htmlFor="settings-close-to-tray"
+                      className="mg-row-label"
+                    >
+                      {tr.settings.closeToTray}
+                    </label>
+                    <div id="settings-close-to-tray-desc" className="mg-desc">
+                      {tr.settings.closeToTrayDesc}
+                    </div>
+                  </div>
+                  <button
+                    id="settings-close-to-tray"
+                    type="button"
+                    role="switch"
+                    aria-checked={closeToTrayEnabled}
+                    aria-labelledby="settings-close-to-tray-label"
+                    aria-describedby="settings-close-to-tray-desc"
+                    className={`mac-switch chrome ${closeToTrayEnabled ? "on" : ""}`}
+                    onClick={() => void onUpdateConfig({ closeToTray: !closeToTrayEnabled })}
+                  >
+                    <span className="mac-switch-thumb" />
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* Data & Maintenance Editorial Section */}
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "数据与维护" : "Data & Maintenance"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                <div className="list-row mg-row-stacked">
                   <div
                     style={{
                       display: "flex",
                       flexWrap: "wrap",
                       alignItems: "center",
-                      gap: 8,
-                      flexShrink: 0,
+                      justifyContent: "space-between",
+                      gap: 14,
                     }}
                   >
+                    <div style={{ flex: 1, minWidth: 220 }}>
+                      <div className="mg-row-title">{tr.migration.gitExportTitle}</div>
+                      <div className="mg-desc">{tr.migration.gitExportDesc}</div>
+                    </div>
                     <button
                       type="button"
-                      className="btn btn-sm chrome"
-                      disabled={localCoalesceBusy !== null}
-                      onClick={() => void handleCompactLocalStorage(true)}
+                      className="btn btn-sm mg-btn-surface chrome"
+                      data-kubai-trigger=""
+                      disabled={exportingGit}
+                      onClick={() => void handleExportGitLayout()}
                     >
-                      <IconSliders size={12} />
+                      <IconFolder size={12} />
                       <span>
-                        {localCoalesceBusy === "preview"
-                          ? tr.migration.localOptimizePreviewingBtn
-                          : tr.migration.localOptimizePreviewBtn}
+                        {exportingGit
+                          ? tr.migration.gitExportingBtn
+                          : tr.migration.gitExportBtn}
                       </span>
                     </button>
-                    {canConfirmLocalCoalesce && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary chrome"
-                        disabled={localCoalesceBusy !== null}
-                        onClick={() => void handleCompactLocalStorage(false)}
-                      >
-                        <IconCheck size={12} />
-                        <span>
-                          {localCoalesceBusy === "apply"
-                            ? tr.migration.localOptimizeRunningBtn
-                            : tr.migration.localOptimizeConfirmBtn}
-                        </span>
-                      </button>
-                    )}
                   </div>
+
+                  {gitExportResult && (
+                    <div className="notice-box notice-green">
+                      <IconCheck size={14} />
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        <div className="tabular" style={{ fontWeight: 560 }}>
+                          {tr.migration.gitExportSummary(
+                            gitExportResult.projectsExported,
+                            gitExportResult.sessionsExported,
+                            gitExportResult.headsExported,
+                            gitExportResult.turnsExported,
+                            gitExportResult.artifactsExported,
+                          )}
+                        </div>
+                        <div className="mono selectable truncate" style={{ fontSize: 12 }}>
+                          {shortenHomePath(gitExportResult.outDir)}
+                        </div>
+                        {gitExportResult.skippedUnhydrated > 0 && (
+                          <div className="mg-desc" style={{ marginTop: 0 }}>
+                            {tr.migration.gitExportSkippedUnhydrated(
+                              gitExportResult.skippedUnhydrated,
+                            )}
+                          </div>
+                        )}
+                        <div>
+                          <button
+                            type="button"
+                            className="btn-link chrome"
+                            style={{ paddingLeft: 0 }}
+                            onClick={() =>
+                              void humaApi
+                                .revealInFileManager(gitExportResult.outDir)
+                                .catch((err) => onNotify(formatIpcError(err), "error"))
+                            }
+                          >
+                            <IconFolder size={11} />
+                            <span>{tr.migration.revealExportBtn}</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                {localCoalesceResult && (
+                {/* Lossless Local Snapshot Coalescing & Orphan Cache Cleanup */}
+                <div className="list-row mg-row-stacked">
                   <div
-                    className={`notice-box ${
-                      localCoalesceResult.dryRun && localCoalesceHasReclaimable
-                        ? "quota-preview-box"
-                        : "notice-green"
-                    }`}
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 14,
+                    }}
                   >
-                    {localCoalesceResult.dryRun && localCoalesceHasReclaimable ? (
-                      <IconSliders size={14} />
-                    ) : (
-                      <IconCheck size={14} />
-                    )}
+                    <div style={{ flex: 1, minWidth: 220 }}>
+                      <div className="mg-row-title">{tr.migration.localOptimizeTitle}</div>
+                      <div className="mg-desc">
+                        {isZh
+                          ? "合并重复自动快照并回收孤儿分块，不删除任何对话轮次"
+                          : "Coalesces duplicate auto-snapshots and reclaims orphan chunks without removing any conversation turns"}
+                      </div>
+                    </div>
                     <div
                       style={{
                         display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                        flex: 1,
-                        minWidth: 0,
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: 8,
+                        flexShrink: 0,
                       }}
                     >
-                      {!localCoalesceHasReclaimable ? (
-                        <div style={{ fontWeight: 540 }}>
-                          {tr.migration.localOptimizeNothingNote}
-                        </div>
-                      ) : (
-                        <>
-                          <div style={{ fontWeight: 580 }}>
-                            {localCoalesceResult.dryRun
-                              ? tr.migration.localOptimizePreviewTitle
-                              : tr.migration.localOptimizeDoneTitle}
-                          </div>
-                          <div className="quota-breakdown tabular">
-                            <span>
-                              {tr.migration.localOptimizeSnapshotsStat(
-                                localCoalesceResult.snapshotsRemoved,
-                                localCoalesceResult.identicalSnapshotsRemoved,
-                              )}
-                            </span>
-                            <span className="quota-sep" aria-hidden="true">
-                              ·
-                            </span>
-                            <span>
-                              {tr.migration.localOptimizeOutboxStat(
-                                localCoalesceResult.outboxEventsPruned,
-                              )}
-                            </span>
-                            <span className="quota-sep" aria-hidden="true">
-                              ·
-                            </span>
-                            <span>
-                              {localCoalesceResult.dryRun
-                                ? tr.migration.localOptimizeOrphansStat(
-                                    localCoalesceResult.orphanPacksRemoved,
-                                    localCoalesceResult.orphanChunksRemoved,
-                                    formatQuotaBytes(localCoalesceResult.bytesReclaimed),
-                                  )
-                                : tr.migration.localOptimizeOrphansDoneStat(
-                                    localCoalesceResult.orphanPacksRemoved,
-                                    localCoalesceResult.orphanChunksRemoved,
-                                    formatQuotaBytes(localCoalesceResult.bytesReclaimed),
-                                  )}
-                            </span>
-                          </div>
-                          <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                            {tr.migration.localOptimizeSafetyNote}
-                          </div>
-                        </>
+                      <button
+                        type="button"
+                        className="btn btn-sm mg-btn-surface chrome"
+                        data-kubai-trigger=""
+                        disabled={localCoalesceBusy !== null}
+                        onClick={() => void handleCompactLocalStorage(true)}
+                      >
+                        <IconSliders size={12} />
+                        <span>
+                          {localCoalesceBusy === "preview"
+                            ? tr.migration.localOptimizePreviewingBtn
+                            : isZh
+                              ? "预览清理方案"
+                              : "Preview Cleanup"}
+                        </span>
+                      </button>
+                      {canConfirmLocalCoalesce && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary mg-btn-cta-sm chrome"
+                          data-kubai-trigger=""
+                          disabled={localCoalesceBusy !== null}
+                          onClick={() => void handleCompactLocalStorage(false)}
+                        >
+                          <IconCheck size={12} />
+                          <span>
+                            {localCoalesceBusy === "apply"
+                              ? tr.migration.localOptimizeRunningBtn
+                              : tr.migration.localOptimizeConfirmBtn}
+                          </span>
+                        </button>
                       )}
                     </div>
                   </div>
-                )}
-              </div>
-            </div>
-          </div>
 
-          <div className="list">
-            <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
-              <div style={{ flex: 1, minWidth: 240 }}>
-                <div style={{ fontWeight: 540 }}>{tr.settings.uninstallTitle}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
-                  {tr.settings.uninstallDesc}
+                  {localCoalesceResult && (
+                    <div
+                      className={`notice-box ${
+                        localCoalesceResult.dryRun && localCoalesceHasReclaimable
+                          ? "quota-preview-box"
+                          : "notice-green"
+                      }`}
+                    >
+                      {localCoalesceResult.dryRun && localCoalesceHasReclaimable ? (
+                        <IconSliders size={14} />
+                      ) : (
+                        <IconCheck size={14} />
+                      )}
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          flex: 1,
+                          minWidth: 0,
+                        }}
+                      >
+                        {!localCoalesceHasReclaimable ? (
+                          <div style={{ fontWeight: 540 }}>
+                            {tr.migration.localOptimizeNothingNote}
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ fontWeight: 580 }}>
+                              {localCoalesceResult.dryRun
+                                ? isZh
+                                  ? "扫描完成（尚未修改本地数据）"
+                                  : "Scan complete (no local files modified yet)"
+                                : tr.migration.localOptimizeDoneTitle}
+                            </div>
+                            <div className="quota-breakdown tabular">
+                              <span>
+                                {tr.migration.localOptimizeSnapshotsStat(
+                                  localCoalesceResult.snapshotsRemoved,
+                                  localCoalesceResult.identicalSnapshotsRemoved,
+                                )}
+                              </span>
+                              <span className="quota-sep" aria-hidden="true">
+                                ·
+                              </span>
+                              <span>
+                                {tr.migration.localOptimizeOutboxStat(
+                                  localCoalesceResult.outboxEventsPruned,
+                                )}
+                              </span>
+                              <span className="quota-sep" aria-hidden="true">
+                                ·
+                              </span>
+                              <span>
+                                {localCoalesceResult.dryRun
+                                  ? tr.migration.localOptimizeOrphansStat(
+                                      localCoalesceResult.orphanPacksRemoved,
+                                      localCoalesceResult.orphanChunksRemoved,
+                                      formatQuotaBytes(localCoalesceResult.bytesReclaimed),
+                                    )
+                                  : tr.migration.localOptimizeOrphansDoneStat(
+                                      localCoalesceResult.orphanPacksRemoved,
+                                      localCoalesceResult.orphanChunksRemoved,
+                                      formatQuotaBytes(localCoalesceResult.bytesReclaimed),
+                                    )}
+                              </span>
+                            </div>
+                            <div className="mg-desc" style={{ marginTop: 0 }}>
+                              {tr.migration.localOptimizeSafetyNote}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap", gap: 14 }}>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <span className="mg-row-title">{tr.migration.v1RowTitle}</span>
+                      {migrationStatus?.migrated || bootstrap?.v2Migrated ? (
+                        <span className="pill pill-live">{tr.migration.migratedBadge}</span>
+                      ) : migrationStatus?.v1RepoExists || bootstrap?.v1RepoExists ? (
+                        <span className="pill pill-amber">{tr.migration.pendingBadge}</span>
+                      ) : null}
+                    </div>
+                    <div className="mg-desc">
+                      {migrationStatus?.migrated || bootstrap?.v2Migrated
+                        ? tr.migration.v1RowMigrated
+                        : migrationStatus?.v1RepoExists || bootstrap?.v1RepoExists
+                          ? tr.migration.v1RowDetected
+                          : tr.migration.v1RowClean}
+                    </div>
+                  </div>
+                  {(migrationStatus?.v1RepoExists ||
+                    bootstrap?.v1RepoExists ||
+                    migrationStatus?.migrated) && (
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${
+                        migrationStatus?.migrated || bootstrap?.v2Migrated
+                          ? "mg-btn-surface"
+                          : "btn-primary mg-btn-cta-sm"
+                      } chrome`}
+                      onClick={onOpenMigrationWizard}
+                    >
+                      {tr.migration.openWizardBtn}
+                    </button>
+                  )}
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap", gap: 14 }}>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div className="mg-row-title">{tr.settings.uninstallTitle}</div>
+                    <div className="mg-desc">{tr.settings.uninstallDesc}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger chrome"
+                    onClick={openUninstallModal}
+                  >
+                    {tr.settings.uninstallTriggerBtn}
+                  </button>
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm btn-danger chrome"
-                onClick={openUninstallModal}
-              >
-                {tr.settings.uninstallTriggerBtn}
-              </button>
-            </div>
-          </div>
+            </section>
           </div>
         )}
 
         {/* Tab 2: Sync & Daemon */}
         {tab === "daemon" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="list">
-              <label className="list-row" style={{ cursor: "pointer" }}>
-                <div>
-                  <div style={{ fontWeight: 540 }}>{tr.settings.autoSync}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                    {tr.settings.autoSyncDesc}
+          <div
+            role="tabpanel"
+            id="settings-panel-daemon"
+            aria-labelledby="settings-tab-daemon"
+            className="mg-settings-panel"
+          >
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "自动同步与扫描" : "Auto-Sync & Polling"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                <div className="list-row">
+                  <div>
+                    <label
+                      id="settings-auto-sync-label"
+                      htmlFor="settings-auto-sync"
+                      className="mg-row-label"
+                    >
+                      {tr.settings.autoSync}
+                    </label>
+                    <div id="settings-auto-sync-desc" className="mg-desc">
+                      {isZh
+                        ? "检测到新对话后先保存在本地，电脑空闲片刻即自动加密同步至云端"
+                        : "Saves new conversations locally first, then encrypts and syncs to the cloud once idle"}
+                    </div>
                   </div>
-                </div>
-                <input
-                  type="checkbox"
-                  className="toggle-check"
-                  checked={Boolean(config?.autoSync)}
-                  onChange={(e) => void onUpdateConfig({ autoSync: e.target.checked })}
-                />
-              </label>
-
-              <div className="list-row" style={{ flexWrap: "wrap" }}>
-                <div style={{ fontWeight: 540 }}>{tr.settings.idleDelay}</div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="range"
-                    min={15}
-                    max={180}
-                    step={15}
-                    value={idleDelay}
-                    style={{ width: 150, accentColor: "var(--accent)" }}
-                    onChange={(e) => setIdleDelay(Number(e.target.value))}
-                    onMouseUp={() => void onUpdateConfig({ idleSeconds: idleDelay })}
-                    onTouchEnd={() => void onUpdateConfig({ idleSeconds: idleDelay })}
-                  />
-                  <span
-                    className="mono tabular"
-                    style={{ width: 42, textAlign: "right", fontSize: 12 }}
-                  >
-                    {idleDelay}
-                    {tr.settings.seconds}
-                  </span>
-                </div>
-              </div>
-
-              <div className="list-row" style={{ flexWrap: "wrap" }}>
-                <div style={{ fontWeight: 540 }}>{tr.settings.pollInterval}</div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <input
-                    type="range"
-                    min={5}
-                    max={60}
-                    step={5}
-                    value={pollInterval}
-                    style={{ width: 150, accentColor: "var(--accent)" }}
-                    onChange={(e) => setPollInterval(Number(e.target.value))}
-                    onMouseUp={() => void onUpdateConfig({ intervalSeconds: pollInterval })}
-                    onTouchEnd={() => void onUpdateConfig({ intervalSeconds: pollInterval })}
-                  />
-                  <span
-                    className="mono tabular"
-                    style={{ width: 42, textAlign: "right", fontSize: 12 }}
-                  >
-                    {pollInterval}
-                    {tr.settings.seconds}
-                  </span>
-                </div>
-              </div>
-
-              <div className="list-row" style={{ flexWrap: "wrap" }}>
-                <div style={{ fontWeight: 540 }}>{tr.settings.humaHome}</div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span
-                    className="mono selectable"
-                    style={{ fontSize: 12, color: "var(--muted)" }}
-                  >
-                    {displayHumaHome}
-                  </span>
                   <button
+                    id="settings-auto-sync"
                     type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() =>
-                      void humaApi
-                        .revealInFileManager(bootstrap?.humaHome ?? "~/.huma")
-                        .catch((err) => onNotify(formatIpcError(err), "error"))
-                    }
+                    role="switch"
+                    aria-checked={Boolean(config?.autoSync)}
+                    aria-labelledby="settings-auto-sync-label"
+                    aria-describedby="settings-auto-sync-desc"
+                    className={`mac-switch chrome ${config?.autoSync ? "on" : ""}`}
+                    onClick={() => void onUpdateConfig({ autoSync: !config?.autoSync })}
                   >
-                    <IconFolder size={12} />
-                    <span>{tr.settings.revealFolder}</span>
+                    <span className="mac-switch-thumb" />
                   </button>
                 </div>
-              </div>
-            </div>
 
-            <div>
-              <div className="section-bar">
-                <span className="section-label">{tr.settings.daemonLogTitle}</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <label htmlFor="settings-idle-delay" className="mg-row-label">
+                      {tr.settings.idleDelay}
+                    </label>
+                    <div className="mg-desc">
+                      {isZh
+                        ? "停止操作后等待这段时间再自动上传，避免编辑过程中频繁同步"
+                        : "Waits this long after your last activity before automatically uploading"}
+                    </div>
+                  </div>
+                  <div className="mg-range-wrap">
+                    <input
+                      id="settings-idle-delay"
+                      type="range"
+                      className="mg-range"
+                      min={15}
+                      max={180}
+                      step={15}
+                      value={idleDelay}
+                      aria-valuemin={15}
+                      aria-valuemax={180}
+                      aria-valuenow={idleDelay}
+                      aria-valuetext={`${idleDelay}${tr.settings.seconds}`}
+                      onChange={(e) => {
+                        const nextVal = Number(e.target.value);
+                        setIdleDelay(nextVal);
+                        scheduleIdleDelaySave(nextVal);
+                      }}
+                      onMouseUp={(e) => commitIdleDelay(Number(e.currentTarget.value))}
+                      onTouchEnd={(e) => commitIdleDelay(Number(e.currentTarget.value))}
+                      onKeyUp={(e) => commitIdleDelay(Number(e.currentTarget.value))}
+                      onBlur={(e) => commitIdleDelay(Number(e.currentTarget.value))}
+                    />
+                    <span className="mono tabular mg-range-val">
+                      {idleDelay}
+                      {tr.settings.seconds}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <label htmlFor="settings-poll-interval" className="mg-row-label">
+                      {tr.settings.pollInterval}
+                    </label>
+                    <div className="mg-desc">
+                      {isZh
+                        ? "后台每隔多久检查一次本地 AI 工具是否有新的对话更新"
+                        : "How often Huma checks local AI coding tools for new conversation updates"}
+                    </div>
+                  </div>
+                  <div className="mg-range-wrap">
+                    <input
+                      id="settings-poll-interval"
+                      type="range"
+                      className="mg-range"
+                      min={5}
+                      max={60}
+                      step={5}
+                      value={pollInterval}
+                      aria-valuemin={5}
+                      aria-valuemax={60}
+                      aria-valuenow={pollInterval}
+                      aria-valuetext={`${pollInterval}${tr.settings.seconds}`}
+                      onChange={(e) => {
+                        const nextVal = Number(e.target.value);
+                        setPollInterval(nextVal);
+                        schedulePollIntervalSave(nextVal);
+                      }}
+                      onMouseUp={(e) => commitPollInterval(Number(e.currentTarget.value))}
+                      onTouchEnd={(e) => commitPollInterval(Number(e.currentTarget.value))}
+                      onKeyUp={(e) => commitPollInterval(Number(e.currentTarget.value))}
+                      onBlur={(e) => commitPollInterval(Number(e.currentTarget.value))}
+                    />
+                    <span className="mono tabular mg-range-val">
+                      {pollInterval}
+                      {tr.settings.seconds}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div className="mg-row-title">{tr.settings.humaHome}</div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span
+                      className="mono selectable"
+                      style={{ fontSize: 12.5, color: "var(--mg-muted)" }}
+                    >
+                      {displayHumaHome}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm mg-btn-surface chrome"
+                      data-kubai-trigger=""
+                      onClick={() =>
+                        void humaApi
+                          .revealInFileManager(bootstrap?.humaHome ?? "~/.huma")
+                          .catch((err) => onNotify(formatIpcError(err), "error"))
+                      }
+                    >
+                      <IconFolder size={12} />
+                      <span>{tr.settings.revealFolder}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">{tr.settings.daemonLogTitle}</h2>
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <button
                     type="button"
                     className="btn-link chrome"
@@ -926,40 +1155,65 @@ export function SettingsView({
                   ? daemonLogs.lines.join("\n")
                   : tr.settings.noLogs}
               </pre>
-            </div>
+            </section>
           </div>
         )}
 
         {/* Tab 3: Agents */}
         {tab === "agents" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <span style={{ fontSize: 12, color: "var(--muted)" }}>{tr.settings.agentsDesc}</span>
-              <button
-                type="button"
-                className="btn btn-sm chrome"
-                onClick={() => void onRescanHarnesses()}
-              >
-                {tr.settings.rescanAgents}
-              </button>
+          <div
+            role="tabpanel"
+            id="settings-panel-agents"
+            aria-labelledby="settings-tab-agents"
+            className="mg-settings-panel"
+          >
+            <div className="mg-settings-callout">
+              <div style={{ flex: 1, minWidth: 220 }}>
+                <div className="mg-row-title">
+                  {isZh ? "高级接入路径与 Skill 配置" : "Advanced Agent Paths & Skill Setup"}
+                </div>
+                <div className="mg-desc">
+                  {isZh
+                    ? "此处用于查看扫描路径、快速开关接入及安装 Antigravity Skill；如需配置自动镜像、跨 Agent 同步或批量镜像，请前往主「Agent」视图。"
+                    : "Manage scan paths, quick connection switches, and Antigravity Skill setup here. Open the main Agents view for auto-mirroring and batch mirror controls."}
+                </div>
+              </div>
+              <div className="mg-header-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary mg-btn-cta-sm chrome"
+                  data-kubai-trigger=""
+                  onClick={handleOpenMainAgents}
+                >
+                  <span>{isZh ? "前往主 Agent 视图" : "Open Agents View"}</span>
+                  <IconChevronRight size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm mg-btn-card-quiet chrome"
+                  onClick={() => void onRescanHarnesses()}
+                >
+                  {tr.settings.rescanAgents}
+                </button>
+              </div>
             </div>
 
             {detectedAgents.length === 0 ? (
-              <div className="list">
-                <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+              <div className="list mg-editorial-group">
+                <div className="list-row" style={{ color: "var(--mg-muted)", fontSize: 13 }}>
                   {tr.settings.noDetectedAgents}
                 </div>
               </div>
             ) : (
               <>
                 {connectedAgents.length > 0 && (
-                  <div>
-                    <div className="section-bar">
-                      <span className="section-label tabular">
+                  <section className="mg-settings-section">
+                    <div className="mg-settings-section-bar">
+                      <h2 className="mg-settings-section-title tabular">
                         {tr.agents.connectedHeading} ({connectedAgents.length})
-                      </span>
+                      </h2>
                     </div>
-                    <div className="list">
+                    <div className="list mg-editorial-group">
                       {connectedAgents.map((agent) => {
                         const vis = getHarnessMeta(agent.harness);
                         const name = agent.displayName || vis.displayName;
@@ -970,21 +1224,15 @@ export function SettingsView({
                         return (
                           <div
                             key={agent.harness}
-                            className="list-row agent-connect-row"
+                            className="list-row"
                             title={pathTip}
                           >
                             <div className="agent-connect-main">
                               <AgentIcon harness={agent.harness} variant="badge" size={20} />
                               <div className="agent-connect-copy">
-                                <div className="agent-connect-name truncate">{name}</div>
-                                <div className="agent-connect-status tabular">
-                                  <span
-                                    className="status-dot green"
-                                    style={{ width: 6, height: 6 }}
-                                  />
-                                  <span className="truncate">
-                                    {tr.agents.connectedStatus(count)}
-                                  </span>
+                                <div className="mg-row-title truncate">{name}</div>
+                                <div className="mg-desc tabular" style={{ marginTop: 1 }}>
+                                  {tr.agents.connectedStatus(count)}
                                 </div>
                               </div>
                             </div>
@@ -1002,17 +1250,17 @@ export function SettingsView({
                         );
                       })}
                     </div>
-                  </div>
+                  </section>
                 )}
 
                 {disconnectedAgents.length > 0 && (
-                  <div>
-                    <div className="section-bar">
-                      <span className="section-label tabular">
+                  <section className="mg-settings-section">
+                    <div className="mg-settings-section-bar">
+                      <h2 className="mg-settings-section-title tabular">
                         {tr.agents.disconnectedHeading} ({disconnectedAgents.length})
-                      </span>
+                      </h2>
                     </div>
-                    <div className="list">
+                    <div className="list mg-editorial-group">
                       {disconnectedAgents.map((agent) => {
                         const vis = getHarnessMeta(agent.harness);
                         const name = agent.displayName || vis.displayName;
@@ -1022,19 +1270,15 @@ export function SettingsView({
                         return (
                           <div
                             key={agent.harness}
-                            className="list-row agent-connect-row disconnected"
+                            className="list-row"
                             title={pathTip}
                           >
                             <div className="agent-connect-main">
                               <AgentIcon harness={agent.harness} variant="badge" size={20} />
                               <div className="agent-connect-copy">
-                                <div className="agent-connect-name truncate">{name}</div>
-                                <div className="agent-connect-status">
-                                  <span
-                                    className="status-dot muted"
-                                    style={{ width: 6, height: 6 }}
-                                  />
-                                  <span className="truncate">{tr.agents.disconnectedStatus}</span>
+                                <div className="mg-row-title truncate">{name}</div>
+                                <div className="mg-desc" style={{ marginTop: 1 }}>
+                                  {tr.agents.disconnectedStatus}
                                 </div>
                               </div>
                             </div>
@@ -1052,172 +1296,203 @@ export function SettingsView({
                         );
                       })}
                     </div>
-                  </div>
+                  </section>
                 )}
               </>
             )}
 
             {otherSupportedAgents.length > 0 && (
-              <div className="list">
-                <button
-                  type="button"
-                  className="list-row list-row-btn disclosure-row chrome"
-                  aria-expanded={showOtherAgents}
-                  onClick={() => setShowOtherAgents((prev) => !prev)}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                    {showOtherAgents ? (
-                      <IconChevronDown size={12} />
-                    ) : (
-                      <IconChevronRight size={12} />
-                    )}
-                    <span className="tabular">
-                      {showOtherAgents
-                        ? tr.settings.hideOtherSupportedAgents(otherSupportedAgents.length)
-                        : tr.settings.showOtherSupportedAgents(otherSupportedAgents.length)}
+              <section className="mg-settings-section">
+                <div className="list mg-editorial-group">
+                  <button
+                    type="button"
+                    className="list-row list-row-btn disclosure-row chrome"
+                    aria-expanded={showOtherAgents}
+                    onClick={() => setShowOtherAgents((prev) => !prev)}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                      {showOtherAgents ? (
+                        <IconChevronDown size={12} />
+                      ) : (
+                        <IconChevronRight size={12} />
+                      )}
+                      <span className="tabular">
+                        {showOtherAgents
+                          ? tr.settings.hideOtherSupportedAgents(otherSupportedAgents.length)
+                          : tr.settings.showOtherSupportedAgents(otherSupportedAgents.length)}
+                      </span>
                     </span>
-                  </span>
-                </button>
+                  </button>
 
-                {showOtherAgents &&
-                  otherSupportedAgents.map((agent) => {
-                    const vis = getHarnessMeta(agent.harness);
-                    const pathTip = agent.dataDir
-                      ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
-                      : undefined;
-                    return (
-                      <div
-                        key={agent.harness}
-                        className="list-row agent-row-compact disclosure-item"
-                        title={pathTip}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                          <AgentIcon harness={agent.harness} variant="badge" />
-                          <span className="truncate" style={{ fontWeight: 500, color: "var(--fg-2)" }}>
-                            {agent.displayName || vis.displayName}
-                          </span>
+                  {showOtherAgents &&
+                    otherSupportedAgents.map((agent) => {
+                      const vis = getHarnessMeta(agent.harness);
+                      const pathTip = agent.dataDir
+                        ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                        : undefined;
+                      return (
+                        <div
+                          key={agent.harness}
+                          className="list-row agent-row-compact disclosure-item"
+                          title={pathTip}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                            <AgentIcon harness={agent.harness} variant="badge" />
+                            <span className="truncate" style={{ fontWeight: 500, color: "var(--mg-fg-2)" }}>
+                              {agent.displayName || vis.displayName}
+                            </span>
+                          </div>
+                          <span className="pill">{tr.overview.notDetected}</span>
                         </div>
-                        <span className="pill">{tr.overview.notDetected}</span>
-                      </div>
-                    );
-                  })}
-              </div>
+                      );
+                    })}
+                </div>
+              </section>
             )}
 
-            <div className="list">
-              <div className="list-row" style={{ flexWrap: "wrap" }}>
-                <div>
-                  <div style={{ fontWeight: 540 }}>{tr.settings.agySkill}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                    {tr.settings.agySkillDesc}
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "扩展集成" : "Extensions"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <div className="mg-row-title">{tr.settings.agySkill}</div>
+                    <div className="mg-desc">{tr.settings.agySkillDesc}</div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm mg-btn-surface chrome"
+                      onClick={() => void onSetupAntigravitySkill(false)}
+                    >
+                      {tr.settings.agySkillInstall}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger chrome"
+                      onClick={() => void onSetupAntigravitySkill(true)}
+                    >
+                      {tr.settings.agySkillUninstall}
+                    </button>
                   </div>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() => void onSetupAntigravitySkill(false)}
-                  >
-                    {tr.settings.agySkillInstall}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-danger chrome"
-                    onClick={() => void onSetupAntigravitySkill(true)}
-                  >
-                    {tr.settings.agySkillUninstall}
-                  </button>
-                </div>
               </div>
-            </div>
+            </section>
           </div>
         )}
 
         {/* Tab 4: Permissions & Privacy */}
         {tab === "permissions" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="list">
-              {isMac && (
-                <div className="list-row" style={{ flexWrap: "wrap", alignItems: "flex-start", padding: "12px 14px" }}>
-                  <div style={{ flex: 1, minWidth: 260 }}>
-                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontWeight: 540 }}>{tr.permissions.settingsFdaTitle}</span>
-                      <span className={`pill ${fdaGranted ? "pill-green" : ""}`}>
-                        <span
-                          className={`status-dot ${fdaGranted ? "green" : "muted"}`}
-                          style={{ width: 6, height: 6 }}
-                        />
-                        <span>
-                          {fdaGranted
-                            ? tr.onboardingModal.fdaGranted
-                            : tr.onboardingModal.fdaNotGranted}
+          <div
+            role="tabpanel"
+            id="settings-panel-permissions"
+            aria-labelledby="settings-tab-permissions"
+            className="mg-settings-panel"
+          >
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "系统权限" : "System Permissions"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                {isMac && (
+                  <div className="list-row mg-row-top" style={{ flexWrap: "wrap" }}>
+                    <div style={{ flex: 1, minWidth: 240 }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                        <span className="mg-row-title">{tr.permissions.settingsFdaTitle}</span>
+                        <span className={`pill ${fdaGranted ? "pill-live" : ""}`}>
+                          <span
+                            className={`status-dot ${fdaGranted ? "green" : "muted"}`}
+                            style={{ width: 6, height: 6 }}
+                          />
+                          <span>
+                            {fdaGranted
+                              ? tr.onboardingModal.fdaGranted
+                              : tr.onboardingModal.fdaNotGranted}
+                          </span>
                         </span>
-                      </span>
+                      </div>
+                      <div className="mg-desc">{tr.permissions.settingsFdaDesc}</div>
                     </div>
-                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4, maxWidth: "66ch" }}>
-                      {tr.permissions.settingsFdaDesc}
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm mg-btn-surface chrome"
+                        data-kubai-trigger=""
+                        onClick={() => void onRefreshPermissions()}
+                        disabled={checkingPermissions}
+                      >
+                        <IconSync size={11} className={checkingPermissions ? "spin" : undefined} />
+                        <span>{tr.permissions.recheck}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${fdaGranted ? "mg-btn-surface" : "btn-primary mg-btn-cta-sm"} chrome`}
+                        data-kubai-trigger=""
+                        onClick={() => void onOpenPermissionSettings("fullDiskAccess")}
+                      >
+                        <IconExternalLink size={11} />
+                        <span>{tr.permissions.openSystemSettings}</span>
+                      </button>
                     </div>
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm chrome"
-                      onClick={() => void onRefreshPermissions()}
-                      disabled={checkingPermissions}
-                    >
-                      <IconSync size={11} className={checkingPermissions ? "spin" : undefined} />
-                      <span>{tr.permissions.recheck}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-sm ${fdaGranted ? "" : "btn-primary"} chrome`}
-                      onClick={() => void onOpenPermissionSettings("fullDiskAccess")}
-                    >
-                      <IconExternalLink size={11} />
-                      <span>{tr.permissions.openSystemSettings}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
+                )}
 
-              <div className="list-row" style={{ flexWrap: "wrap" }}>
-                <div style={{ flex: 1, minWidth: 240 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontWeight: 540 }}>{tr.permissions.loginItemsTitle}</span>
-                    {autostart?.daemonLaunchAgentSupported && autostart.daemonLaunchAgentInstalled && (
-                      <span className="pill pill-green">{tr.settings.launchAgentBadge}</span>
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div style={{ flex: 1, minWidth: 220 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <label
+                        id="settings-login-items-label"
+                        htmlFor="settings-login-items-switch"
+                        className="mg-row-label"
+                      >
+                        {tr.permissions.loginItemsTitle}
+                      </label>
+                      {autostart?.daemonLaunchAgentSupported && autostart.daemonLaunchAgentInstalled && (
+                        <span className="pill pill-live">{tr.settings.launchAgentBadge}</span>
+                      )}
+                    </div>
+                    <div id="settings-login-items-desc" className="mg-desc">
+                      {tr.permissions.loginItemsDesc}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    {isMac && (
+                      <button
+                        type="button"
+                        className="btn btn-sm mg-btn-surface chrome"
+                        data-kubai-trigger=""
+                        onClick={() => void onOpenPermissionSettings("loginItems")}
+                      >
+                        <IconExternalLink size={11} />
+                        <span>{tr.permissions.openLoginItems}</span>
+                      </button>
                     )}
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>
-                    {tr.permissions.loginItemsDesc}
-                  </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  {isMac && (
                     <button
+                      id="settings-login-items-switch"
                       type="button"
-                      className="btn btn-sm chrome"
-                      onClick={() => void onOpenPermissionSettings("loginItems")}
+                      role="switch"
+                      aria-checked={Boolean(autostart?.appAutostartEnabled)}
+                      aria-labelledby="settings-login-items-label"
+                      aria-describedby="settings-login-items-desc"
+                      className={`mac-switch chrome ${autostart?.appAutostartEnabled ? "on" : ""}`}
+                      onClick={() => void onToggleAutostart(!autostart?.appAutostartEnabled)}
                     >
-                      <IconExternalLink size={11} />
-                      <span>{tr.permissions.openLoginItems}</span>
+                      <span className="mac-switch-thumb" />
                     </button>
-                  )}
-                  <input
-                    type="checkbox"
-                    className="toggle-check"
-                    aria-label={tr.permissions.loginItemsTitle}
-                    checked={Boolean(autostart?.appAutostartEnabled)}
-                    onChange={(e) => void onToggleAutostart(e.target.checked)}
-                  />
+                  </div>
                 </div>
               </div>
-            </div>
+            </section>
 
             {/* Local Directory Readability Audit */}
-            <div>
-              <div className="section-bar">
-                <span className="section-label">{tr.permissions.auditHeading}</span>
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">{tr.permissions.auditHeading}</h2>
                 <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                   {permissions && (
                     <span className="section-hint tabular">
@@ -1239,13 +1514,13 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="list">
+              <div className="list mg-editorial-group">
                 {!permissions ? (
-                  <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                  <div className="list-row" style={{ color: "var(--mg-muted)", fontSize: 12.5 }}>
                     {tr.permissions.auditChecking}
                   </div>
                 ) : activeAuditDirs.length === 0 && notFoundAuditDirs.length === 0 ? (
-                  <div className="list-row" style={{ color: "var(--muted)", fontSize: 12 }}>
+                  <div className="list-row" style={{ color: "var(--mg-muted)", fontSize: 12.5 }}>
                     {tr.permissions.auditEmpty}
                   </div>
                 ) : (
@@ -1267,7 +1542,7 @@ export function SettingsView({
                                 width: 20,
                                 height: 20,
                                 flexShrink: 0,
-                                color: "var(--fg-2)",
+                                color: "var(--mg-fg-2)",
                               }}
                               aria-hidden="true"
                             >
@@ -1282,10 +1557,10 @@ export function SettingsView({
                               )}
                             </span>
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ fontWeight: 540 }}>{entry.label}</div>
+                              <div className="mg-row-title">{entry.label}</div>
                               <div
                                 className="mono selectable truncate"
-                                style={{ fontSize: 11.5, color: "var(--muted)" }}
+                                style={{ fontSize: 12, color: "var(--mg-muted)" }}
                               >
                                 {shortPath}
                               </div>
@@ -1294,7 +1569,7 @@ export function SettingsView({
                           <span
                             className={`pill ${
                               entry.status === "readable"
-                                ? "pill-green"
+                                ? "pill-live"
                                 : entry.status === "permission_denied"
                                   ? "pill-amber"
                                   : ""
@@ -1334,263 +1609,328 @@ export function SettingsView({
                   </>
                 )}
               </div>
-            </div>
+            </section>
 
             {/* Least-Privilege & Onboarding Reset */}
-            <div className="list">
-              <div className="list-row" style={{ flexWrap: "wrap", alignItems: "flex-start", padding: "12px 14px" }}>
-                <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flex: 1, minWidth: 260 }}>
-                  <span style={{ color: "var(--green)", display: "inline-flex", marginTop: 2 }}>
-                    <IconShieldCheck size={15} />
-                  </span>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                      <span style={{ fontWeight: 540 }}>{tr.permissions.guaranteeTitle}</span>
-                      {(permissions?.requestedAuxiliaryPermissions.length ?? 0) === 0 && (
-                        <span className="pill pill-green tabular">{tr.permissions.zeroAuxBadge}</span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4, maxWidth: "66ch" }}>
-                      {tr.permissions.guaranteeDesc}
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "隐私保障与引导" : "Privacy & Onboarding"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                <div className="list-row mg-row-top" style={{ flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 10, flex: 1, minWidth: 240 }}>
+                    <span style={{ color: "var(--mg-live-text)", display: "inline-flex", marginTop: 2 }}>
+                      <IconShieldCheck size={16} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                        <span className="mg-row-title">{tr.permissions.guaranteeTitle}</span>
+                        {(permissions?.requestedAuxiliaryPermissions.length ?? 0) === 0 && (
+                          <span className="pill pill-live tabular">{tr.permissions.zeroAuxBadge}</span>
+                        )}
+                      </div>
+                      <div className="mg-desc">{tr.permissions.guaranteeDesc}</div>
                     </div>
                   </div>
+                  {isMac && (
+                    <button
+                      type="button"
+                      className="btn btn-sm mg-btn-surface chrome"
+                      data-kubai-trigger=""
+                      onClick={() => void onOpenPermissionSettings("privacySecurity")}
+                    >
+                      <IconExternalLink size={11} />
+                      <span>{tr.permissions.openPrivacySecurity}</span>
+                    </button>
+                  )}
                 </div>
-                {isMac && (
+
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <div className="mg-row-title">{tr.permissions.reopenOnboardingTitle}</div>
+                    <div className="mg-desc">{tr.permissions.reopenOnboardingDesc}</div>
+                  </div>
                   <button
                     type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() => void onOpenPermissionSettings("privacySecurity")}
+                    className="btn btn-sm mg-btn-surface chrome"
+                    onClick={() => void onReopenOnboarding()}
                   >
-                    <IconExternalLink size={11} />
-                    <span>{tr.permissions.openPrivacySecurity}</span>
+                    {tr.permissions.reopenOnboardingBtn}
                   </button>
-                )}
-              </div>
-
-              <div className="list-row" style={{ flexWrap: "wrap" }}>
-                <div>
-                  <div style={{ fontWeight: 540 }}>{tr.permissions.reopenOnboardingTitle}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                    {tr.permissions.reopenOnboardingDesc}
-                  </div>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-sm chrome"
-                  onClick={() => void onReopenOnboarding()}
-                >
-                  {tr.permissions.reopenOnboardingBtn}
-                </button>
               </div>
-            </div>
+            </section>
           </div>
         )}
 
         {/* Tab 5: Updates & About */}
         {tab === "updates" && (
-          <div className="list">
-            <div className="list-row" style={{ padding: "14px 16px", flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <span className="huma-inline-mark huma-inline-mark-lg" aria-hidden="true">
-                  <HumaBirdMark size={24} />
-                </span>
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 600 }}>
-                    Huma Desktop{" "}
-                    <span
-                      className="mono tabular"
-                      style={{ fontSize: 12, fontWeight: 450, color: "var(--muted)" }}
+          <div
+            role="tabpanel"
+            id="settings-panel-updates"
+            aria-labelledby="settings-tab-updates"
+            className="mg-settings-panel"
+          >
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "版本与自动更新" : "Version & Updates"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <span className="huma-inline-mark huma-inline-mark-lg" aria-hidden="true">
+                      <HumaBirdMark size={24} />
+                    </span>
+                    <div>
+                      <div style={{ fontSize: 15, fontWeight: 600, color: "var(--mg-fg)" }}>
+                        Huma Desktop{" "}
+                        <span
+                          className="mono tabular"
+                          style={{ fontSize: 12.5, fontWeight: 450, color: "var(--mg-muted)" }}
+                        >
+                          v{currentVersion}
+                        </span>
+                      </div>
+                      <div className="tabular" style={{ fontSize: 12.5, color: "var(--mg-muted)", marginTop: 2 }}>
+                        {updatePhase === "checking" ? (
+                          tr.settings.checking
+                        ) : updatePhase === "readyToRestart" && updateState?.latestVersion ? (
+                          <span style={{ color: "var(--mg-live-text)" }}>
+                            {tr.settings.updateReadyInline(updateState.latestVersion)}
+                          </span>
+                        ) : (updatePhase === "downloading" ||
+                            updatePhase === "reconnecting" ||
+                            updatePhase === "verifying" ||
+                            updatePhase === "unpacking") &&
+                          updateState?.latestVersion ? (
+                          <span>
+                            v{updateState.latestVersion} ·{" "}
+                            {updateState.totalBytes
+                              ? `${Math.round(((updateState.bytesDownloaded ?? 0) / updateState.totalBytes) * 100)}%`
+                              : "…"}
+                            {updateState.bytesPerSecond
+                              ? ` · ${formatSpeed(updateState.bytesPerSecond)}`
+                              : ""}
+                          </span>
+                        ) : updatePhase === "available" && updateState?.latestVersion ? (
+                          <span style={{ color: "var(--mg-live-text)", fontWeight: 600 }}>
+                            {tr.settings.updateAvailInline(
+                              updateState.latestVersion,
+                              updateState.assetSizeBytes
+                                ? formatBytes(updateState.assetSizeBytes)
+                                : "",
+                            )}
+                          </span>
+                        ) : updatePhase === "error" && updateState?.error ? (
+                          <span style={{ color: "var(--mg-red)" }}>
+                            {tr.settings.updateErrInline(updateState.error)}
+                          </span>
+                        ) : (
+                          tr.settings.upToDate
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    {(updatePhase === "available" ||
+                      updatePhase === "downloading" ||
+                      updatePhase === "reconnecting" ||
+                      updatePhase === "verifying" ||
+                      updatePhase === "unpacking" ||
+                      updatePhase === "readyToRestart") && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary mg-btn-cta-sm chrome"
+                        onClick={onOpenUpdateModal}
+                      >
+                        {updatePhase === "readyToRestart"
+                          ? tr.updateModal.restartNow
+                          : updatePhase === "available"
+                            ? tr.updateModal.downloadInstall
+                            : tr.settings.viewProgress}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm mg-btn-surface chrome"
+                      onClick={() => void onCheckUpdates()}
+                      disabled={updatePhase === "checking"}
                     >
-                      v{currentVersion}
+                      {updatePhase === "checking" ? tr.settings.checking : tr.settings.checkUpdate}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap" }}>
+                  <div>
+                    <label
+                      id="settings-auto-check-label"
+                      htmlFor="settings-auto-check"
+                      className="mg-row-label"
+                    >
+                      {tr.settings.autoCheck}
+                    </label>
+                    <div className="mg-desc">
+                      {isZh
+                        ? "定期在后台检查新版本并在有更新时通知你"
+                        : "Periodically checks for new releases and lets you know when one is ready"}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <select
+                      id="settings-update-interval"
+                      aria-label={tr.settings.checkInterval}
+                      className="select select-sm"
+                      value={String(checkIntervalHours)}
+                      onChange={(e) =>
+                        void onUpdateConfig({
+                          update: {
+                            ...(config?.update ?? {}),
+                            checkIntervalHours: Number(e.target.value),
+                          },
+                        })
+                      }
+                    >
+                      <option value="1">1h</option>
+                      <option value="6">6h</option>
+                      <option value="24">24h</option>
+                    </select>
+                    <button
+                      id="settings-auto-check"
+                      type="button"
+                      role="switch"
+                      aria-checked={autoCheckEnabled}
+                      aria-labelledby="settings-auto-check-label"
+                      className={`mac-switch chrome ${autoCheckEnabled ? "on" : ""}`}
+                      onClick={() =>
+                        void onUpdateConfig({
+                          update: {
+                            ...(config?.update ?? {}),
+                            autoCheck: !autoCheckEnabled,
+                          },
+                        })
+                      }
+                    >
+                      <span className="mac-switch-thumb" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="list-row">
+                  <div>
+                    <label
+                      id="settings-auto-download-label"
+                      htmlFor="settings-auto-download"
+                      className="mg-row-label"
+                    >
+                      {tr.settings.autoDownload}
+                    </label>
+                    <div id="settings-auto-download-desc" className="mg-desc">
+                      {tr.settings.autoDownloadDesc}
+                    </div>
+                  </div>
+                  <button
+                    id="settings-auto-download"
+                    type="button"
+                    role="switch"
+                    aria-checked={autoDownloadEnabled}
+                    aria-labelledby="settings-auto-download-label"
+                    aria-describedby="settings-auto-download-desc"
+                    className={`mac-switch chrome ${autoDownloadEnabled ? "on" : ""}`}
+                    onClick={() =>
+                      void onUpdateConfig({
+                        update: {
+                          ...(config?.update ?? {}),
+                          autoDownload: !autoDownloadEnabled,
+                        },
+                      })
+                    }
+                  >
+                    <span className="mac-switch-thumb" />
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section className="mg-settings-section">
+              <div className="mg-settings-section-bar">
+                <h2 className="mg-settings-section-title">
+                  {isZh ? "网络与校验" : "Network & Verification"}
+                </h2>
+              </div>
+              <div className="list mg-editorial-group">
+                <div className="list-row mg-row-stacked">
+                  <div>
+                    <label htmlFor="settings-update-mirror" className="mg-row-label">
+                      {tr.settings.mirrorLabel}
+                    </label>
+                    <div id="settings-update-mirror-desc" className="mg-desc">
+                      {tr.settings.mirrorDesc}
+                    </div>
+                  </div>
+                  <input
+                    id="settings-update-mirror"
+                    aria-describedby="settings-update-mirror-desc"
+                    className="input mono"
+                    value={mirror}
+                    onChange={(e) => setMirror(e.target.value)}
+                    onBlur={saveUpdateNetwork}
+                    placeholder="https://gh-proxy.example.com/"
+                  />
+                </div>
+
+                <div className="list-row mg-row-stacked">
+                  <div>
+                    <label htmlFor="settings-update-proxy" className="mg-row-label">
+                      {tr.settings.proxyLabel}
+                    </label>
+                    <div id="settings-update-proxy-desc" className="mg-desc">
+                      {tr.settings.proxyDesc}
+                    </div>
+                  </div>
+                  <input
+                    id="settings-update-proxy"
+                    aria-describedby="settings-update-proxy-desc"
+                    className="input mono"
+                    value={proxy}
+                    onChange={(e) => setProxy(e.target.value)}
+                    onBlur={saveUpdateNetwork}
+                    placeholder="http://127.0.0.1:7890"
+                  />
+                </div>
+
+                <div className="list-row" style={{ flexWrap: "wrap", fontSize: 12.5, color: "var(--mg-muted)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flex: 1, minWidth: 220 }}>
+                    <span style={{ color: "var(--mg-live-text)", display: "inline-flex" }}>
+                      <IconLock size={14} />
+                    </span>
+                    <span>
+                      {isZh
+                        ? "所有更新包均经过官方签名与校验和验证，安装失败时会自动回滚至原版本"
+                        : "Every update is verified with signed checksums and rolls back automatically if installation fails"}
                     </span>
                   </div>
-                  <div className="tabular" style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-                    {updatePhase === "checking" ? (
-                      tr.settings.checking
-                    ) : updatePhase === "readyToRestart" && updateState?.latestVersion ? (
-                      <span style={{ color: "var(--green)" }}>
-                        {tr.settings.updateReadyInline(updateState.latestVersion)}
-                      </span>
-                    ) : (updatePhase === "downloading" ||
-                        updatePhase === "reconnecting" ||
-                        updatePhase === "verifying" ||
-                        updatePhase === "unpacking") &&
-                      updateState?.latestVersion ? (
-                      <span>
-                        v{updateState.latestVersion} ·{" "}
-                        {updateState.totalBytes
-                          ? `${Math.round(((updateState.bytesDownloaded ?? 0) / updateState.totalBytes) * 100)}%`
-                          : "…"}
-                        {updateState.bytesPerSecond
-                          ? ` · ${formatSpeed(updateState.bytesPerSecond)}`
-                          : ""}
-                      </span>
-                    ) : updatePhase === "available" && updateState?.latestVersion ? (
-                      <span style={{ color: "var(--accent)" }}>
-                        {tr.settings.updateAvailInline(
-                          updateState.latestVersion,
-                          updateState.assetSizeBytes
-                            ? formatBytes(updateState.assetSizeBytes)
-                            : "",
-                        )}
-                      </span>
-                    ) : updatePhase === "error" && updateState?.error ? (
-                      <span style={{ color: "var(--red)" }}>
-                        {tr.settings.updateErrInline(updateState.error)}
-                      </span>
-                    ) : (
-                      tr.settings.upToDate
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {(updatePhase === "available" ||
-                  updatePhase === "downloading" ||
-                  updatePhase === "reconnecting" ||
-                  updatePhase === "verifying" ||
-                  updatePhase === "unpacking" ||
-                  updatePhase === "readyToRestart") && (
                   <button
                     type="button"
-                    className="btn btn-primary chrome"
-                    onClick={onOpenUpdateModal}
+                    className="btn-link chrome"
+                    onClick={() =>
+                      void humaApi
+                        .openExternalUrl(
+                          updateState?.releaseUrl ?? "https://github.com/langchou/huma/releases",
+                        )
+                        .catch((err) => onNotify(formatIpcError(err), "error"))
+                    }
                   >
-                    {updatePhase === "readyToRestart"
-                      ? tr.updateModal.restartNow
-                      : updatePhase === "available"
-                        ? tr.updateModal.downloadInstall
-                        : tr.settings.viewProgress}
+                    {tr.settings.viewRelease}
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="btn chrome"
-                  onClick={() => void onCheckUpdates()}
-                  disabled={updatePhase === "checking"}
-                >
-                  {updatePhase === "checking" ? tr.settings.checking : tr.settings.checkUpdate}
-                </button>
-              </div>
-            </div>
-
-            <div className="list-row" style={{ flexWrap: "wrap" }}>
-              <div style={{ fontWeight: 540 }}>{tr.settings.autoCheck}</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <select
-                  className="select select-sm"
-                  value={String(checkIntervalHours)}
-                  onChange={(e) =>
-                    void onUpdateConfig({
-                      update: {
-                        ...(config?.update ?? {}),
-                        checkIntervalHours: Number(e.target.value),
-                      },
-                    })
-                  }
-                >
-                  <option value="1">1h</option>
-                  <option value="6">6h</option>
-                  <option value="24">24h</option>
-                </select>
-                <input
-                  type="checkbox"
-                  className="toggle-check"
-                  checked={config?.update?.autoCheck ?? true}
-                  onChange={(e) =>
-                    void onUpdateConfig({
-                      update: {
-                        ...(config?.update ?? {}),
-                        autoCheck: e.target.checked,
-                      },
-                    })
-                  }
-                />
-              </div>
-            </div>
-
-            <label className="list-row" style={{ cursor: "pointer" }}>
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.autoDownload}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.autoDownloadDesc}
                 </div>
               </div>
-              <input
-                type="checkbox"
-                className="toggle-check"
-                checked={config?.update?.autoDownload ?? true}
-                onChange={(e) =>
-                  void onUpdateConfig({
-                    update: {
-                      ...(config?.update ?? {}),
-                      autoDownload: e.target.checked,
-                    },
-                  })
-                }
-              />
-            </label>
-
-            <div
-              className="list-row"
-              style={{ flexDirection: "column", alignItems: "stretch", gap: 6, padding: "11px 14px" }}
-            >
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.mirrorLabel}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.mirrorDesc}
-                </div>
-              </div>
-              <input
-                className="input mono"
-                value={mirror}
-                onChange={(e) => setMirror(e.target.value)}
-                onBlur={saveUpdateNetwork}
-                placeholder="https://gh-proxy.example.com/"
-              />
-            </div>
-
-            <div
-              className="list-row"
-              style={{ flexDirection: "column", alignItems: "stretch", gap: 6, padding: "11px 14px" }}
-            >
-              <div>
-                <div style={{ fontWeight: 540 }}>{tr.settings.proxyLabel}</div>
-                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                  {tr.settings.proxyDesc}
-                </div>
-              </div>
-              <input
-                className="input mono"
-                value={proxy}
-                onChange={(e) => setProxy(e.target.value)}
-                onBlur={saveUpdateNetwork}
-                placeholder="http://127.0.0.1:7890"
-              />
-            </div>
-
-            <div className="list-row" style={{ flexWrap: "wrap", fontSize: 12, color: "var(--muted)" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 7, flex: 1, minWidth: 220 }}>
-                <span style={{ color: "var(--green)", display: "inline-flex" }}>
-                  <IconLock size={13} />
-                </span>
-                <span>{tr.settings.trustNote}</span>
-              </div>
-              <button
-                type="button"
-                className="btn-link chrome"
-                onClick={() =>
-                  void humaApi
-                    .openExternalUrl(
-                      updateState?.releaseUrl ?? "https://github.com/langchou/huma/releases",
-                    )
-                    .catch((err) => onNotify(formatIpcError(err), "error"))
-                }
-              >
-                {tr.settings.viewRelease}
-              </button>
-            </div>
+            </section>
           </div>
         )}
       </div>
@@ -1634,26 +1974,41 @@ export function SettingsView({
 
               {/* Uninstall Options */}
               <div className="onboard-section-list">
-                <label className="onboard-row uninstall-opt-row">
+                <div className="onboard-row uninstall-opt-row">
                   <div className="uninstall-opt-copy">
                     <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 7 }}>
-                      <span className="onboard-row-title">{tr.settings.uninstallPurgeDataLabel}</span>
+                      <label
+                        id="settings-uninstall-purge-label"
+                        htmlFor="settings-uninstall-purge-switch"
+                        className="onboard-row-title"
+                        style={{ cursor: "pointer" }}
+                      >
+                        {tr.settings.uninstallPurgeDataLabel}
+                      </label>
                       {uninstallPreview && uninstallPreview.dataSizeBytes > 0 && (
                         <span className="pill tabular">
                           {formatBytes(uninstallPreview.dataSizeBytes)}
                         </span>
                       )}
                     </div>
-                    <div className="onboard-row-sub">{tr.settings.uninstallPurgeDataSafeHint}</div>
+                    <div id="settings-uninstall-purge-desc" className="onboard-row-sub">
+                      {tr.settings.uninstallPurgeDataSafeHint}
+                    </div>
                   </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-check"
-                    checked={uninstallPurgeData}
+                  <button
+                    id="settings-uninstall-purge-switch"
+                    type="button"
+                    role="switch"
+                    aria-checked={uninstallPurgeData}
+                    aria-labelledby="settings-uninstall-purge-label"
+                    aria-describedby="settings-uninstall-purge-desc"
                     disabled={uninstalling || Boolean(uninstallExecResult?.started)}
-                    onChange={(e) => setUninstallPurgeData(e.target.checked)}
-                  />
-                </label>
+                    className={`mac-switch chrome ${uninstallPurgeData ? "on" : ""}`}
+                    onClick={() => setUninstallPurgeData((v) => !v)}
+                  >
+                    <span className="mac-switch-thumb" />
+                  </button>
+                </div>
               </div>
 
               {uninstallPurgeData && (
@@ -1760,7 +2115,7 @@ export function SettingsView({
             </div>
 
             <div className="update-modal-footer">
-              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+              <span style={{ fontSize: 12.5, color: "var(--mg-muted)" }}>
                 {tr.settings.uninstallRemoteSafeNote}
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>

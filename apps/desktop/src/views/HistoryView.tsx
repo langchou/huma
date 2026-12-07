@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "../styles/sessions-history-spotify.css";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   IconArrowDown,
@@ -11,6 +12,7 @@ import {
   IconSearch,
   IconSync,
   IconTag,
+  IconX,
 } from "../components/Icons.tsx";
 import { buildDagLayout, DAG_LANE_COLORS, type DagRowLayout } from "../lib/dag-layout.ts";
 import {
@@ -28,6 +30,7 @@ import type {
 } from "../lib/types.ts";
 
 interface HistoryViewProps {
+  embedded?: boolean;
   refs: GitRefsResult | null;
   commits: GitLogEntry[];
   hasMore: boolean;
@@ -186,6 +189,7 @@ function classifyRefPill(refLabel: string): { kind: "head" | "device" | "tag" | 
 }
 
 export function HistoryView({
+  embedded = false,
   refs,
   commits,
   hasMore,
@@ -207,6 +211,7 @@ export function HistoryView({
   onNotify,
   refreshToken,
 }: HistoryViewProps) {
+  const isZh = locale === "zh-CN";
   const [branchFilter, setBranchFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [diffTab, setDiffTab] = useState<"semantic" | "raw">("semantic");
@@ -217,6 +222,16 @@ export function HistoryView({
   const [showCheckpointBar, setShowCheckpointBar] = useState(false);
   const [cpName, setCpName] = useState("");
   const [cpMsg, setCpMsg] = useState("");
+
+  // Safe two-step confirmation for branch switch / merge actions from the narrow refs rail
+  const [pendingRefAction, setPendingRefAction] = useState<{
+    kind: "merge" | "switch";
+    refName: string;
+  } | null>(null);
+  const [confirmingRefOp, setConfirmingRefOp] = useState(false);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const commitGraphRef = useRef<HTMLDivElement | null>(null);
 
   const filteredCommits = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -325,77 +340,193 @@ export function HistoryView({
     );
   }, [detail]);
 
-  return (
-    <div className="history-layout">
-      {/* Top Git Action Toolbar */}
-      <div className="git-toolbar">
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-          <button
-            type="button"
-            className="btn btn-sm chrome"
-            onClick={onSnapshot}
-            disabled={busyOp !== null}
-          >
-            <IconCamera size={13} />
-            <span>{tr.history.snapshot}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm chrome"
-            onClick={onPull}
-            disabled={busyOp !== null}
-          >
-            <IconArrowDown size={13} />
-            <span>{tr.history.pull}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm chrome"
-            onClick={onPush}
-            disabled={busyOp !== null}
-          >
-            <IconArrowUp size={13} />
-            <span>{tr.history.push}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-primary chrome"
-            onClick={onSync}
-            disabled={busyOp !== null}
-          >
-            <IconSync size={13} className={busyOp === "sync" ? "spin" : undefined} />
-            <span>{tr.history.sync}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm chrome"
-            onClick={() => setShowCheckpointBar((v) => !v)}
-            disabled={busyOp !== null}
-          >
-            <IconTag size={13} />
-            <span>{tr.history.checkpoint}</span>
-          </button>
-        </div>
+  // Escape closes pending branch switch / merge confirmation dialog
+  useEffect(() => {
+    if (!pendingRefAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !confirmingRefOp) {
+        e.preventDefault();
+        setPendingRefAction(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingRefAction, confirmingRefOp]);
 
-        <div className="search-wrap" style={{ width: 228 }}>
-          <IconSearch size={13} />
-          <input
-            type="text"
-            className="input input-sm"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={tr.history.searchPlaceholder}
-          />
+  const navigateCommitByKey = useCallback(
+    (key: string): boolean => {
+      if (filteredCommits.length === 0) return false;
+      if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") {
+        return false;
+      }
+      const curIdx = activeCommit
+        ? filteredCommits.findIndex((c) => c.sha === activeCommit.sha)
+        : -1;
+      let nextIdx = 0;
+      if (key === "ArrowDown") {
+        nextIdx = curIdx < 0 ? 0 : Math.min(filteredCommits.length - 1, curIdx + 1);
+      } else if (key === "ArrowUp") {
+        nextIdx = curIdx < 0 ? 0 : Math.max(0, curIdx - 1);
+      } else if (key === "End") {
+        nextIdx = filteredCommits.length - 1;
+      }
+      const nextCommit = filteredCommits[nextIdx];
+      if (!nextCommit) return false;
+      onSelectCommitSha(nextCommit.sha);
+      const container = commitGraphRef.current;
+      if (container) {
+        const rowEl = container.querySelector<HTMLElement>(
+          `button.commit-row[data-commit-sha="${nextCommit.sha}"]`,
+        );
+        rowEl?.scrollIntoView({ block: "nearest" });
+      }
+      return true;
+    },
+    [filteredCommits, activeCommit, onSelectCommitSha],
+  );
+
+  const handleConfirmRefAction = async () => {
+    if (!pendingRefAction || confirmingRefOp) return;
+    setConfirmingRefOp(true);
+    try {
+      if (pendingRefAction.kind === "merge") {
+        await onMergeRef(pendingRefAction.refName);
+      } else {
+        await onSwitchBranch(pendingRefAction.refName);
+      }
+      setPendingRefAction(null);
+    } finally {
+      setConfirmingRefOp(false);
+    }
+  };
+
+  const currentBranchName = refs?.headBranch || "main";
+
+  const searchControl = (
+    <div className="search-wrap" style={{ width: embedded ? 240 : 264, maxWidth: "100%" }}>
+      <IconSearch size={13} />
+      <input
+        ref={searchInputRef}
+        type="text"
+        className={`input input-sm ${search ? "has-clear" : ""}`}
+        aria-label={tr.history.searchPlaceholder}
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && search.length > 0) {
+            e.preventDefault();
+            setSearch("");
+            return;
+          }
+          if ((e.key === "ArrowDown" || e.key === "ArrowUp") && navigateCommitByKey(e.key)) {
+            e.preventDefault();
+          }
+        }}
+        placeholder={tr.history.searchPlaceholder}
+      />
+      {search.length > 0 && (
+        <button
+          type="button"
+          className="sp-search-clear"
+          aria-label={isZh ? "清空过滤" : "Clear filter"}
+          onClick={() => {
+            setSearch("");
+            searchInputRef.current?.focus();
+          }}
+        >
+          <IconX size={10} />
+        </button>
+      )}
+    </div>
+  );
+
+  const toolbarActions = (
+    <div className="sp-history-actions-group">
+      <button
+        type="button"
+        className="btn btn-sm chrome"
+        data-kubai-trigger=""
+        onClick={onSnapshot}
+        disabled={busyOp !== null}
+      >
+        <IconCamera size={13} />
+        <span>{tr.history.snapshot}</span>
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm chrome"
+        data-kubai-trigger=""
+        onClick={onPull}
+        disabled={busyOp !== null}
+      >
+        <IconArrowDown size={13} />
+        <span>{tr.history.pull}</span>
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm chrome"
+        data-kubai-trigger=""
+        onClick={onPush}
+        disabled={busyOp !== null}
+      >
+        <IconArrowUp size={13} />
+        <span>{tr.history.push}</span>
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm btn-primary chrome"
+        data-kubai-trigger=""
+        onClick={onSync}
+        disabled={busyOp !== null}
+      >
+        <IconSync size={13} className={busyOp === "sync" ? "spin" : undefined} />
+        <span>{tr.history.sync}</span>
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm chrome"
+        data-kubai-trigger=""
+        onClick={() => setShowCheckpointBar((v) => !v)}
+        disabled={busyOp !== null}
+      >
+        <IconTag size={13} />
+        <span>{tr.history.checkpoint}</span>
+      </button>
+    </div>
+  );
+
+  return (
+    <div className={`history-layout${embedded ? " is-embedded" : ""}`}>
+      {embedded ? (
+        <div className="sp-history-embedded-bar">
+          {toolbarActions}
+          {searchControl}
         </div>
-      </div>
+      ) : (
+        <header className="sp-history-header">
+          <div className="sp-history-title-row">
+            <div className="sp-history-heading-group">
+              <h1 className="sp-history-title">{tr.history.title}</h1>
+              <span className="sp-history-head-meta tabular">
+                {currentBranchName} · {commits.length} {isZh ? "笔提交" : "commits"}
+              </span>
+            </div>
+
+            {searchControl}
+          </div>
+
+          <div className="git-toolbar">{toolbarActions}</div>
+        </header>
+      )}
 
       {showCheckpointBar && (
         <form className="checkpoint-bar" onSubmit={handleSubmitCheckpoint}>
-          <span style={{ fontSize: 12, fontWeight: 560 }}>{tr.history.checkpointPromptTitle}</span>
+          <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tr.history.checkpointPromptTitle}</span>
           <input
             type="text"
             className="input input-sm mono"
             style={{ width: 190 }}
+            aria-label={tr.history.checkpointNamePlaceholder}
             value={cpName}
             onChange={(e) => setCpName(e.target.value)}
             placeholder={tr.history.checkpointNamePlaceholder}
@@ -404,6 +535,7 @@ export function HistoryView({
             type="text"
             className="input input-sm"
             style={{ flex: 1, minWidth: 160 }}
+            aria-label={tr.history.checkpointMsgPlaceholder}
             value={cpMsg}
             onChange={(e) => setCpMsg(e.target.value)}
             placeholder={tr.history.checkpointMsgPlaceholder}
@@ -424,7 +556,7 @@ export function HistoryView({
       {/* 3-Pane Workspace */}
       <div className="history-body">
         {/* Left Refs Rail */}
-        <aside className="refs-rail chrome">
+        <aside className="refs-rail chrome" aria-label={tr.history.localBranches}>
           <div className="ref-group">
             <div className="ref-group-title">{tr.history.localBranches}</div>
             <div className={`ref-row ${branchFilter === "all" ? "active" : ""}`}>
@@ -435,7 +567,7 @@ export function HistoryView({
               >
                 <span className="truncate">{tr.history.allBranches}</span>
               </button>
-              <span className="nav-badge">{commits.length}</span>
+              <span className="nav-badge tabular">{commits.length}</span>
             </div>
 
             {(refs?.localBranches ?? []).map((b) => (
@@ -449,21 +581,17 @@ export function HistoryView({
                   onClick={() => setBranchFilter(b.name)}
                   title={`${b.name} (${b.shortSha})`}
                 >
-                  <IconBranch size={12} style={{ flexShrink: 0, color: "var(--muted)" }} />
+                  <IconBranch size={12} style={{ flexShrink: 0, color: "var(--sp-muted)" }} />
                   <span className="truncate">{b.name}</span>
-                  {b.isCurrent && (
-                    <span className="pill pill-accent" style={{ height: 16, padding: "0 5px", fontSize: 10 }}>
-                      HEAD
-                    </span>
-                  )}
+                  {b.isCurrent && <span className="sp-ref-head-badge">HEAD</span>}
                 </button>
                 {!b.isCurrent && (b.isDeviceBranch || (b.ahead ?? 0) > 0) ? (
                   <button
                     type="button"
-                    className="pill pill-accent"
-                    style={{ border: "none", cursor: "pointer", height: 20 }}
+                    className="sp-ref-action-btn"
                     title={tr.history.mergeIntoCurrent}
-                    onClick={() => onMergeRef(b.name)}
+                    aria-label={`${tr.history.mergeBtn} ${b.name}`}
+                    onClick={() => setPendingRefAction({ kind: "merge", refName: b.name })}
                     disabled={busyOp !== null}
                   >
                     {tr.history.mergeBtn}
@@ -471,9 +599,9 @@ export function HistoryView({
                 ) : !b.isCurrent ? (
                   <button
                     type="button"
-                    className="btn-link"
-                    style={{ fontSize: 11, padding: "0 3px" }}
-                    onClick={() => onSwitchBranch(b.name)}
+                    className="sp-ref-action-btn"
+                    aria-label={`${tr.history.switchBranch} ${b.name}`}
+                    onClick={() => setPendingRefAction({ kind: "switch", refName: b.name })}
                     disabled={busyOp !== null}
                   >
                     {tr.history.switchBranch}
@@ -497,16 +625,16 @@ export function HistoryView({
                     onClick={() => setBranchFilter(rb.fullName)}
                     title={rb.fullName}
                   >
-                    <IconRemotes size={12} style={{ flexShrink: 0, color: "var(--muted)" }} />
+                    <IconRemotes size={12} style={{ flexShrink: 0, color: "var(--sp-muted)" }} />
                     <span className="truncate">{rb.fullName}</span>
                   </button>
                   {rb.isDeviceBranch && (
                     <button
                       type="button"
-                      className="btn-link"
-                      style={{ fontSize: 11, padding: "0 3px" }}
+                      className="sp-ref-action-btn"
                       title={tr.history.mergeIntoCurrent}
-                      onClick={() => onMergeRef(rb.fullName)}
+                      aria-label={`${tr.history.mergeBtn} ${rb.fullName}`}
+                      onClick={() => setPendingRefAction({ kind: "merge", refName: rb.fullName })}
                       disabled={busyOp !== null}
                     >
                       {tr.history.mergeBtn}
@@ -534,7 +662,7 @@ export function HistoryView({
                     }}
                     title={`${cp.tagName} (${cp.shortSha})`}
                   >
-                    <IconTag size={12} style={{ flexShrink: 0, color: "var(--amber)" }} />
+                    <IconTag size={12} style={{ flexShrink: 0, color: "var(--sp-amber-fg)" }} />
                     <span className="truncate">{cp.tagName}</span>
                   </button>
                 </div>
@@ -545,7 +673,18 @@ export function HistoryView({
 
         {/* Center SVG DAG + Bottom Inspector */}
         <div className="history-center">
-          <div className="commit-graph-pane">
+          <div
+            ref={commitGraphRef}
+            className="commit-graph-pane"
+            role="listbox"
+            tabIndex={0}
+            aria-label={tr.history.title}
+            onKeyDown={(e) => {
+              if (navigateCommitByKey(e.key)) {
+                e.preventDefault();
+              }
+            }}
+          >
             {filteredCommits.length === 0 ? (
               <div className="empty-state">
                 <div className="empty-state-desc">{tr.history.noCommits}</div>
@@ -560,6 +699,9 @@ export function HistoryView({
                     <button
                       key={c.sha}
                       type="button"
+                      role="option"
+                      aria-selected={selected}
+                      data-commit-sha={c.sha}
                       className={`commit-row ${selected ? "selected" : ""}`}
                       onClick={() => onSelectCommitSha(c.sha)}
                     >
@@ -585,34 +727,15 @@ export function HistoryView({
                             </span>
                           );
                         })}
-                        <span
-                          className="truncate"
-                          style={{
-                            fontSize: 13,
-                            fontWeight: selected ? 560 : 450,
-                            color: "var(--fg)",
-                          }}
-                        >
-                          {c.subject}
-                        </span>
+                        <span className="truncate sp-commit-subject">{c.subject}</span>
                       </div>
 
-                      <div
-                        className="tabular"
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                          flexShrink: 0,
-                          fontSize: 11.5,
-                          color: "var(--muted)",
-                        }}
-                      >
-                        <span style={{ maxWidth: 100 }} className="truncate">
+                      <div className="tabular sp-commit-meta">
+                        <span style={{ maxWidth: 108 }} className="truncate">
                           {device}
                         </span>
                         <span className="mono">{c.shortSha}</span>
-                        <span style={{ width: 64, textAlign: "right" }}>
+                        <span style={{ width: 68, textAlign: "right" }}>
                           {formatRelativeTime(c.authoredAt, locale)}
                         </span>
                       </div>
@@ -644,39 +767,41 @@ export function HistoryView({
                   }}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontSize: 14, fontWeight: 600 }}>{activeCommit.subject}</div>
+                    <div style={{ fontSize: 15, fontWeight: 650, color: "var(--sp-fg)" }}>
+                      {activeCommit.subject}
+                    </div>
                     <div
                       className="tabular"
                       style={{
                         display: "flex",
                         flexWrap: "wrap",
                         alignItems: "center",
-                        gap: 8,
-                        marginTop: 4,
-                        fontSize: 11.5,
-                        color: "var(--muted)",
+                        gap: "4px 12px",
+                        marginTop: 5,
+                        fontSize: 12,
+                        color: "var(--sp-muted)",
                       }}
                     >
-                      <span className="mono selectable" style={{ color: "var(--fg)" }}>
+                      <span className="mono selectable" style={{ color: "var(--sp-fg)", fontWeight: 600 }}>
                         {activeCommit.shortSha}
                       </span>
                       <span>
-                        · {tr.history.deviceTrailer}:{" "}
+                        {tr.history.deviceTrailer}:{" "}
                         {activeCommit.trailers["Huma-Device"] || activeCommit.authorName}
                       </span>
                       {activeCommit.parents.length > 0 && (
                         <span>
-                          · {tr.history.parents}:{" "}
+                          {tr.history.parents}:{" "}
                           <span className="mono">
                             {activeCommit.parents.map((p) => p.slice(0, 7)).join(", ")}
                           </span>
                         </span>
                       )}
                       <span>
-                        · {detail?.files.length ?? activeCommit.filesCount} {tr.history.filesChanged}
+                        {detail?.files.length ?? activeCommit.filesCount} {tr.history.filesChanged}
                       </span>
-                      <span style={{ color: "var(--green)" }}>+{activeCommit.insertions}</span>
-                      <span style={{ color: "var(--red)" }}>-{activeCommit.deletions}</span>
+                      <span className="sp-diff-stat-add">+{activeCommit.insertions}</span>
+                      <span className="sp-diff-stat-del">-{activeCommit.deletions}</span>
                     </div>
                   </div>
 
@@ -684,14 +809,21 @@ export function HistoryView({
                     <button
                       type="button"
                       className="btn btn-sm chrome"
+                      data-kubai-trigger=""
                       onClick={() => onCopyText(activeCommit.sha)}
                     >
                       <IconCopy size={12} />
                       <span>{tr.history.copySha}</span>
                     </button>
-                    <div className="segmented chrome">
+                    <div
+                      className="segmented chrome"
+                      role="tablist"
+                      aria-label={isZh ? "提交变更视图" : "Commit diff mode"}
+                    >
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={diffTab === "semantic"}
                         className={`seg-btn ${diffTab === "semantic" ? "active" : ""}`}
                         onClick={() => setDiffTab("semantic")}
                       >
@@ -699,6 +831,8 @@ export function HistoryView({
                       </button>
                       <button
                         type="button"
+                        role="tab"
+                        aria-selected={diffTab === "raw"}
                         className={`seg-btn ${diffTab === "raw" ? "active" : ""}`}
                         onClick={() => setDiffTab("raw")}
                       >
@@ -709,12 +843,12 @@ export function HistoryView({
                 </div>
 
                 {loadingDetail ? (
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                  <div style={{ fontSize: 12.5, color: "var(--sp-muted)" }}>
                     {tr.history.loadingDetail}
                   </div>
                 ) : diffTab === "semantic" ? (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                    <div style={{ fontSize: 12, color: "var(--sp-muted)" }}>
                       {tr.history.compareNote}
                     </div>
 
@@ -753,34 +887,34 @@ export function HistoryView({
                                     <AgentIcon harness={harness} variant="bare" size={13} />
                                     <span>{getHarnessMeta(harness).displayName}</span>
                                   </span>
-                                  <span className="mono" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                                  <span className="mono" style={{ fontSize: 12, color: "var(--sp-muted)" }}>
                                     {projectName}
                                   </span>
-                                  <span style={{ fontSize: 13, fontWeight: 560 }} className="truncate">
+                                  <span style={{ fontSize: 13, fontWeight: 600 }} className="truncate">
                                     {session.title}
                                   </span>
                                 </div>
 
                                 {session.mergesAdded.map((m) => (
-                                  <div key={m.id} style={{ fontSize: 12, color: "var(--fg-2)" }}>
+                                  <div key={m.id} style={{ fontSize: 12, color: "var(--sp-fg-2)" }}>
                                     {m.summary} ({m.theirsBranch} → {m.oursBranch})
                                   </div>
                                 ))}
 
                                 {session.turns.length > 0 && (
-                                  <div style={{ fontSize: 12, color: "var(--muted)" }} className="truncate">
+                                  <div style={{ fontSize: 12, color: "var(--sp-muted)" }} className="truncate">
                                     {session.turns[session.turns.length - 1].contentPreview}
                                   </div>
                                 )}
 
                                 <div
                                   className="tabular"
-                                  style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, fontSize: 11.5 }}
+                                  style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, fontSize: 12 }}
                                 >
-                                  <span style={{ color: "var(--green)", fontWeight: 520 }}>
+                                  <span className="sp-diff-stat-add">
                                     +{addedTurns || session.turns.length} {tr.sessions.turnsUnit}
                                   </span>
-                                  <span style={{ color: "var(--muted)" }}>
+                                  <span style={{ color: "var(--sp-muted)" }}>
                                     {tr.sessions.artifactsHeading}:{" "}
                                     {session.artifacts.length > 0
                                       ? session.artifacts.map((a) => `${a.kind === "added" ? "+" : a.kind === "deleted" ? "-" : "~"}${a.artifactName}`).join(", ")
@@ -795,6 +929,7 @@ export function HistoryView({
                               <button
                                 type="button"
                                 className="btn btn-sm chrome"
+                                data-kubai-trigger=""
                                 onClick={() =>
                                   onOpenSession(session.projectFingerprint, session.sessionSlug)
                                 }
@@ -821,6 +956,7 @@ export function HistoryView({
                               <button
                                 type="button"
                                 className="btn btn-sm chrome"
+                                data-kubai-trigger=""
                                 onClick={() =>
                                   onOpenSession(parsed.projectFingerprint, parsed.sessionSlug)
                                 }
@@ -833,7 +969,7 @@ export function HistoryView({
                         })}
                       </div>
                     ) : (
-                      <div className="list" style={{ padding: "14px 16px", fontSize: 12, color: "var(--muted)" }}>
+                      <div className="list" style={{ padding: "14px 16px", fontSize: 12, color: "var(--sp-muted)" }}>
                         {tr.history.noSemantic}
                       </div>
                     )}
@@ -849,7 +985,7 @@ export function HistoryView({
                           style={{
                             minHeight: 34,
                             padding: "6px 12px",
-                            background: selectedFilePath === null ? "var(--sel)" : undefined,
+                            background: selectedFilePath === null ? "var(--sp-active-bg)" : undefined,
                           }}
                           onClick={() => setSelectedFilePath(null)}
                         >
@@ -861,10 +997,10 @@ export function HistoryView({
                       {(detail?.files ?? []).map((f) => {
                         const statusColor =
                           f.status === "A"
-                            ? "var(--green)"
+                            ? "var(--sp-live)"
                             : f.status === "D"
-                              ? "var(--red)"
-                              : "var(--amber)";
+                              ? "var(--sp-red)"
+                              : "var(--sp-amber-fg)";
                         const shortPath = f.path.split("/").slice(-2).join("/");
                         return (
                           <button
@@ -874,7 +1010,7 @@ export function HistoryView({
                             style={{
                               minHeight: 36,
                               padding: "6px 12px",
-                              background: selectedFilePath === f.path ? "var(--sel)" : undefined,
+                              background: selectedFilePath === f.path ? "var(--sp-active-bg)" : undefined,
                             }}
                             onClick={() =>
                               setSelectedFilePath((cur) => (cur === f.path ? null : f.path))
@@ -888,13 +1024,13 @@ export function HistoryView({
                               >
                                 {f.status}
                               </span>
-                              <span className="mono truncate selectable" style={{ fontSize: 11.5 }}>
+                              <span className="mono truncate selectable" style={{ fontSize: 12 }}>
                                 {shortPath}
                               </span>
                             </div>
                             <span
                               className="mono tabular"
-                              style={{ fontSize: 11, color: "var(--muted)", flexShrink: 0 }}
+                              style={{ fontSize: 12, color: "var(--sp-muted)", flexShrink: 0 }}
                             >
                               {f.binary ? tr.history.binaryFile : `+${f.insertions} -${f.deletions}`}
                             </span>
@@ -905,7 +1041,7 @@ export function HistoryView({
 
                     <div className="list" style={{ overflowX: "auto" }}>
                       {rawDiffLines.length === 0 ? (
-                        <div style={{ padding: "14px 16px", fontSize: 12, color: "var(--muted)" }}>
+                        <div style={{ padding: "14px 16px", fontSize: 12, color: "var(--sp-muted)" }}>
                           {tr.history.noRawDiff}
                         </div>
                       ) : (
@@ -942,6 +1078,116 @@ export function HistoryView({
           </div>
         </div>
       </div>
+
+      {/* Two-step confirmation modal for branch merge & switch (Error Prevention) */}
+      {pendingRefAction && (
+        <div
+          className="sp-sh-modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !confirmingRefOp) {
+              setPendingRefAction(null);
+            }
+          }}
+        >
+          <div
+            className="sp-sh-modal sp-confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="history-ref-confirm-title"
+          >
+            <div className="sp-sh-modal-head">
+              <h2 id="history-ref-confirm-title" className="sp-sh-modal-title">
+                {pendingRefAction.kind === "merge"
+                  ? isZh
+                    ? "确认合并分支"
+                    : "Confirm branch merge"
+                  : isZh
+                    ? "确认切换分支"
+                    : "Confirm branch switch"}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn plain chrome"
+                aria-label={tr.history.cancel}
+                disabled={confirmingRefOp}
+                onClick={() => setPendingRefAction(null)}
+              >
+                <IconX size={11} />
+              </button>
+            </div>
+
+            <div className="sp-sh-modal-body">
+              <div className="sp-sh-branch-flow">
+                {pendingRefAction.kind === "merge" ? (
+                  <>
+                    <span className="sp-sh-branch-chip">
+                      <IconBranch size={12} />
+                      <span>{pendingRefAction.refName}</span>
+                    </span>
+                    <span aria-hidden="true">→</span>
+                    <span className="sp-sh-branch-chip target">
+                      <IconBranch size={12} />
+                      <span>{currentBranchName}</span>
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="sp-sh-branch-chip">
+                      <IconBranch size={12} />
+                      <span>{currentBranchName}</span>
+                    </span>
+                    <span aria-hidden="true">→</span>
+                    <span className="sp-sh-branch-chip target">
+                      <IconBranch size={12} />
+                      <span>{pendingRefAction.refName}</span>
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <p style={{ margin: 0 }}>
+                {pendingRefAction.kind === "merge"
+                  ? isZh
+                    ? `将把分支 ${pendingRefAction.refName} 的提交合并到当前分支 ${currentBranchName}。合并会生成新的提交记录，原有本地对话不会丢失。`
+                    : `Merge commits from ${pendingRefAction.refName} into the current branch ${currentBranchName}. A new merge commit will be created and existing local sessions remain untouched.`
+                  : isZh
+                    ? `将把工作区 HEAD 从 ${currentBranchName} 切换到 ${pendingRefAction.refName}，并刷新提交时间轴。`
+                    : `Switch workspace HEAD from ${currentBranchName} to ${pendingRefAction.refName} and refresh the commit timeline.`}
+              </p>
+            </div>
+
+            <div className="sp-sh-modal-foot">
+              <button
+                type="button"
+                className="btn btn-sm chrome"
+                disabled={confirmingRefOp}
+                onClick={() => setPendingRefAction(null)}
+              >
+                {tr.history.cancel}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary chrome"
+                disabled={confirmingRefOp}
+                onClick={() => void handleConfirmRefAction()}
+              >
+                {confirmingRefOp
+                  ? isZh
+                    ? "执行中…"
+                    : "Applying…"
+                  : pendingRefAction.kind === "merge"
+                    ? isZh
+                      ? "确认合并"
+                      : "Confirm merge"
+                    : isZh
+                      ? "确认切换"
+                      : "Confirm switch"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

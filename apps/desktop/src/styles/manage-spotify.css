@@ -1,0 +1,1729 @@
+/* ============================================================================
+   Huma Desktop — Approved Borderless Monochrome Craft (Agents, Remotes, Settings)
+   Owned by: AgentsView.tsx, RemotesView.tsx, SettingsView.tsx
+   Matches comp-03 / comp-04 / comp-05 · Zero wireframe cages · Zero row blur · AA >= 4.5:1
+   ============================================================================ */
+
+.mg-view {
+  --mg-island: var(--island, #ffffff);
+  --mg-surface: #f3f5f9;
+  --mg-surface-hover: #eaeef5;
+  --mg-surface-active: #e2e7f1;
+  --mg-surface-raised: #ffffff;
+  --mg-surface-subtle: #f8f9fc;
+  --mg-divider: rgba(15, 23, 42, 0.07);
+  --mg-divider-strong: rgba(15, 23, 42, 0.11);
+
+  --mg-fg: #111214;
+  --mg-fg-2: #3b4049;
+  --mg-muted: #5c6270;
+  --mg-faint: #6e7584;
+
+  /* Crisp Monochrome Primary CTA (Light: #111214 / #ffffff) */
+  --mg-cta-bg: #111214;
+  --mg-cta-fg: #ffffff;
+  --mg-cta-hover: #272930;
+
+  /* Surgical Restrained Semantic Accents */
+  --mg-live: #15803d;
+  --mg-live-hover: #166534;
+  --mg-live-soft: rgba(21, 128, 61, 0.1);
+  --mg-live-text: #166534;
+
+  --mg-blue: #1d4ed8;
+  --mg-blue-soft: rgba(29, 78, 216, 0.1);
+  --mg-amber: #b45309;
+  --mg-amber-fg: #92400e;
+  --mg-amber-soft: rgba(180, 83, 9, 0.09);
+  --mg-red: #b91c1c;
+  --mg-red-solid: #dc2626;
+  --mg-red-solid-hover: #b91c1c;
+  --mg-red-soft: rgba(185, 28, 28, 0.09);
+
+  /* Controls, Overlays & Switches */
+  --mg-quiet-bg: #f3f5f9;
+  --mg-quiet-hover: #eaeef5;
+  --mg-card-quiet-bg: #e2e7f1;
+  --mg-card-quiet-hover: #d7deec;
+  --mg-menu-bg: #ffffff;
+  --mg-menu-border: rgba(15, 23, 42, 0.1);
+  --mg-menu-shadow: 0 14px 36px rgba(15, 23, 42, 0.14), 0 2px 8px rgba(15, 23, 42, 0.07);
+  --mg-modal-bg: #ffffff;
+  --mg-modal-border: rgba(15, 23, 42, 0.08);
+  --mg-modal-backdrop: rgba(15, 23, 42, 0.42);
+  --mg-modal-shadow: 0 24px 60px rgba(15, 23, 42, 0.22), 0 4px 16px rgba(15, 23, 42, 0.1);
+
+  --mg-switch-off: rgba(15, 23, 42, 0.16);
+  --mg-switch-off-hover: rgba(15, 23, 42, 0.24);
+  --mg-switch-on: #15803d;
+  --mg-switch-thumb: #ffffff;
+
+  --mg-ambient: var(
+    --ambient,
+    radial-gradient(85% 300px at 18% 0%, rgba(15, 23, 42, 0.03) 0%, rgba(255, 255, 255, 0) 100%)
+  );
+}
+
+:root[data-theme="dark"] .mg-view {
+  --mg-island: var(--island, #121212);
+  --mg-surface: #181818;
+  --mg-surface-hover: #222222;
+  --mg-surface-active: #272727;
+  --mg-surface-raised: #242424;
+  --mg-surface-subtle: #151515;
+  --mg-divider: rgba(255, 255, 255, 0.06);
+  --mg-divider-strong: rgba(255, 255, 255, 0.1);
+
+  --mg-fg: #f5f5f7;
+  --mg-fg-2: #c8cbd0;
+  --mg-muted: #8a8f98;
+  --mg-faint: #676c78;
+
+  /* Crisp Monochrome Primary CTA (Dark: #ffffff / #0b0b0c) */
+  --mg-cta-bg: #ffffff;
+  --mg-cta-fg: #0b0b0c;
+  --mg-cta-hover: #e6e7ea;
+
+  --mg-live: #22c55e;
+  --mg-live-hover: #2bd469;
+  --mg-live-soft: rgba(34, 197, 94, 0.12);
+  --mg-live-text: #22c55e;
+
+  --mg-blue: #60a5fa;
+  --mg-blue-soft: rgba(96, 165, 250, 0.14);
+  --mg-amber: #eab308;
+  --mg-amber-fg: #facc15;
+  --mg-amber-soft: rgba(234, 179, 8, 0.11);
+  --mg-red: #f87171;
+  --mg-red-solid: #dc2626;
+  --mg-red-solid-hover: #ef4444;
+  --mg-red-soft: rgba(248, 113, 113, 0.12);
+
+  --mg-quiet-bg: #181818;
+  --mg-quiet-hover: #222222;
+  --mg-card-quiet-bg: #272727;
+  --mg-card-quiet-hover: #323232;
+  --mg-menu-bg: #242424;
+  --mg-menu-border: rgba(255, 255, 255, 0.1);
+  --mg-menu-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), 0 4px 14px rgba(0, 0, 0, 0.42);
+  --mg-modal-bg: #242424;
+  --mg-modal-border: rgba(255, 255, 255, 0.08);
+  --mg-modal-backdrop: rgba(0, 0, 0, 0.62);
+  --mg-modal-shadow: 0 28px 68px rgba(0, 0, 0, 0.72), 0 6px 18px rgba(0, 0, 0, 0.48);
+
+  --mg-switch-off: rgba(255, 255, 255, 0.16);
+  --mg-switch-off-hover: rgba(255, 255, 255, 0.24);
+  --mg-switch-on: #22c55e;
+  --mg-switch-thumb: #ffffff;
+
+  --mg-ambient: var(
+    --ambient,
+    radial-gradient(85% 320px at 18% 0%, rgba(255, 255, 255, 0.042) 0%, rgba(18, 18, 18, 0) 100%)
+  );
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .mg-view,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .mg-view {
+    --mg-island: var(--island, #121212);
+    --mg-surface: #181818;
+    --mg-surface-hover: #222222;
+    --mg-surface-active: #272727;
+    --mg-surface-raised: #242424;
+    --mg-surface-subtle: #151515;
+    --mg-divider: rgba(255, 255, 255, 0.06);
+    --mg-divider-strong: rgba(255, 255, 255, 0.1);
+
+    --mg-fg: #f5f5f7;
+    --mg-fg-2: #c8cbd0;
+    --mg-muted: #8a8f98;
+    --mg-faint: #676c78;
+
+    --mg-cta-bg: #ffffff;
+    --mg-cta-fg: #0b0b0c;
+    --mg-cta-hover: #e6e7ea;
+
+    --mg-live: #22c55e;
+    --mg-live-hover: #2bd469;
+    --mg-live-soft: rgba(34, 197, 94, 0.12);
+    --mg-live-text: #22c55e;
+
+    --mg-blue: #60a5fa;
+    --mg-blue-soft: rgba(96, 165, 250, 0.14);
+    --mg-amber: #eab308;
+    --mg-amber-fg: #facc15;
+    --mg-amber-soft: rgba(234, 179, 8, 0.11);
+    --mg-red: #f87171;
+    --mg-red-solid: #dc2626;
+    --mg-red-solid-hover: #ef4444;
+    --mg-red-soft: rgba(248, 113, 113, 0.12);
+
+    --mg-quiet-bg: #181818;
+    --mg-quiet-hover: #222222;
+    --mg-card-quiet-bg: #272727;
+    --mg-card-quiet-hover: #323232;
+    --mg-menu-bg: #242424;
+    --mg-menu-border: rgba(255, 255, 255, 0.1);
+    --mg-menu-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), 0 4px 14px rgba(0, 0, 0, 0.42);
+    --mg-modal-bg: #242424;
+    --mg-modal-border: rgba(255, 255, 255, 0.08);
+    --mg-modal-backdrop: rgba(0, 0, 0, 0.62);
+    --mg-modal-shadow: 0 28px 68px rgba(0, 0, 0, 0.72), 0 6px 18px rgba(0, 0, 0, 0.48);
+
+    --mg-switch-off: rgba(255, 255, 255, 0.16);
+    --mg-switch-off-hover: rgba(255, 255, 255, 0.24);
+    --mg-switch-on: #22c55e;
+    --mg-switch-thumb: #ffffff;
+
+    --mg-ambient: var(
+      --ambient,
+      radial-gradient(85% 320px at 18% 0%, rgba(255, 255, 255, 0.042) 0%, rgba(18, 18, 18, 0) 100%)
+    );
+  }
+}
+
+/* ============================================================================
+   View Containers, Display Headers & Shared Surface Primitives
+   ============================================================================ */
+
+.mg-view {
+  background-image: var(--mg-ambient);
+  background-repeat: no-repeat;
+  background-size: 100% 340px;
+  color: var(--mg-fg);
+}
+
+.mg-view .page-wrap {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 32px 36px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+.mg-view-settings .page-wrap {
+  max-width: 720px;
+  padding: 32px 36px 48px;
+  gap: 28px;
+}
+
+.mg-view .page-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.mg-view .page-title {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+  color: var(--mg-fg);
+}
+
+.mg-view .page-subtitle {
+  margin: 10px 0 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--mg-muted);
+  max-width: 68ch;
+}
+
+.mg-header-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* Shared Borderless Surface Box (used for empty states, wizard card, disclosures) */
+.mg-view .list {
+  border-radius: 12px;
+  border: none;
+  background: var(--mg-surface);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.mg-view .list.mg-overflow-safe {
+  overflow: visible;
+}
+
+.mg-view .list-row {
+  min-height: 52px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--mg-divider);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.mg-view .list-row:last-child {
+  border-bottom: none;
+}
+
+.mg-view .section-bar {
+  margin-top: 0;
+  margin-bottom: 10px;
+  padding: 0;
+}
+
+.mg-view .section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mg-muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.mg-view .section-hint {
+  font-size: 12px;
+  color: var(--mg-muted);
+}
+
+/* Typography Hierarchy */
+.mg-row-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--mg-fg);
+  line-height: 1.38;
+}
+
+.mg-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--mg-fg);
+  line-height: 1.38;
+  cursor: pointer;
+}
+
+.mg-desc {
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--mg-muted);
+  margin-top: 2px;
+  max-width: 64ch;
+}
+
+.mg-view .field-label {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--mg-muted);
+}
+
+/* Restrained Semantic Pills */
+.mg-view .pill {
+  height: auto;
+  min-height: 20px;
+  padding: 2px 8px;
+  border: none;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.25;
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg-2);
+}
+
+.mg-view .pill-live,
+.mg-view .pill-accent,
+.mg-view .pill-green {
+  background: var(--mg-live-soft);
+  color: var(--mg-live-text);
+}
+
+.mg-view .pill-amber {
+  background: var(--mg-amber-soft);
+  color: var(--mg-amber-fg);
+}
+
+.mg-view .pill-red {
+  background: var(--mg-red-soft);
+  color: var(--mg-red);
+}
+
+.mg-view .tag-chip {
+  min-height: 22px;
+  padding: 2px 9px;
+  border: none;
+  font-size: 12px;
+  font-weight: 520;
+  line-height: 1.25;
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg-2);
+}
+
+/* ============================================================================
+   Monochrome Primary CTAs, Surface Quiet Buttons & Unified 34×20 Switch
+   ============================================================================ */
+
+.mg-view .btn-primary,
+.mg-btn-cta {
+  height: 36px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-cta-bg);
+  color: var(--mg-cta-fg);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mg-view .btn-primary.btn-sm,
+.mg-btn-cta-sm {
+  height: 32px;
+  padding: 0 16px;
+  font-size: 12.5px;
+}
+
+.mg-view .btn-primary:hover:not(:disabled),
+.mg-btn-cta:hover:not(:disabled) {
+  background: var(--mg-cta-hover);
+  color: var(--mg-cta-fg);
+  border-color: transparent;
+  opacity: 1;
+}
+
+/* Quiet surface pill sitting over --mg-island (e.g., 重新扫描, 导出, 预览清理方案) */
+.mg-btn-surface {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-quiet-bg);
+  color: var(--mg-fg-2);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mg-btn-surface.btn-sm {
+  height: 32px;
+  padding: 0 16px;
+  font-size: 12.5px;
+  color: var(--mg-fg);
+}
+
+.mg-btn-surface:hover:not(:disabled) {
+  background: var(--mg-quiet-hover);
+  color: var(--mg-fg);
+}
+
+/* Quiet pill sitting inside a --mg-surface card (e.g., 编辑, 立即镜像, 取消) */
+.mg-btn-card-quiet {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg);
+  box-shadow: none;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mg-btn-card-quiet:hover:not(:disabled) {
+  background: var(--mg-card-quiet-hover);
+  color: var(--mg-fg);
+}
+
+.mg-btn-card-quiet.btn-active-soft {
+  background: var(--mg-cta-bg);
+  color: var(--mg-cta-fg);
+  font-weight: 600;
+}
+
+.mg-btn-card-quiet.btn-active-soft:hover:not(:disabled) {
+  background: var(--mg-cta-hover);
+  color: var(--mg-cta-fg);
+}
+
+.mg-view .btn-danger {
+  height: 32px;
+  padding: 0 16px;
+  border-radius: 999px;
+  background: var(--mg-red-soft);
+  border: none;
+  box-shadow: none;
+  color: var(--mg-red);
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.mg-view .btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mg-red-soft) 72%, var(--mg-red) 18%);
+  color: var(--mg-red);
+}
+
+.mg-view .btn-danger-solid {
+  height: 36px;
+  padding: 0 18px;
+  border-radius: 999px;
+  background: var(--mg-red-solid);
+  border: none;
+  box-shadow: none;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mg-view .btn-danger-solid:hover:not(:disabled) {
+  background: var(--mg-red-solid-hover);
+  color: #ffffff;
+}
+
+/* Unified 34×20 Switch matching comp-03 & comp-05 */
+.mg-view .mac-switch {
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-switch-off);
+  box-shadow: none;
+  transition: background-color 150ms ease;
+}
+
+.mg-view .mac-switch:hover:not(:disabled) {
+  background: var(--mg-switch-off-hover);
+}
+
+.mg-view .mac-switch.on {
+  background: var(--mg-switch-on);
+}
+
+.mg-view .mac-switch.on:hover:not(:disabled) {
+  background: var(--mg-live-hover);
+  opacity: 1;
+}
+
+.mg-view .mac-switch-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--mg-switch-thumb);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  transform: translateX(0);
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.mg-view .mac-switch.on .mac-switch-thumb {
+  background: var(--mg-switch-thumb);
+  transform: translateX(14px);
+}
+
+/* ============================================================================
+   Shared `•••` Overflow Menu
+   ============================================================================ */
+
+.mg-view .sp-overflow-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.mg-view .sp-overflow-trigger {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--mg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+.mg-view .sp-overflow-trigger.mg-overflow-pill {
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg);
+}
+
+.mg-view .sp-overflow-trigger:hover:not(:disabled),
+.mg-view .sp-overflow-trigger[aria-expanded="true"] {
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg);
+}
+
+.mg-view .sp-overflow-trigger.mg-overflow-pill:hover:not(:disabled),
+.mg-view .sp-overflow-trigger.mg-overflow-pill[aria-expanded="true"] {
+  background: var(--mg-card-quiet-hover);
+  color: var(--mg-fg);
+}
+
+.mg-view .sp-overflow-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mg-view .sp-overflow-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 184px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--mg-menu-bg);
+  border: 1px solid var(--mg-menu-border);
+  box-shadow: var(--mg-menu-shadow);
+  z-index: 48;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: mgMenuIn 130ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.mg-view .sp-overflow-item {
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mg-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 100ms ease-out, color 100ms ease-out;
+}
+
+.mg-view .sp-overflow-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mg-view .sp-overflow-item:hover:not(:disabled),
+.mg-view .sp-overflow-item:focus-visible {
+  background: var(--mg-surface-hover);
+  outline: none;
+}
+
+.mg-view .sp-overflow-item:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--mg-divider-strong);
+}
+
+.mg-view .sp-overflow-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mg-view .sp-overflow-item.is-danger {
+  color: var(--mg-red);
+}
+
+.mg-view .sp-overflow-item.is-danger:hover:not(:disabled),
+.mg-view .sp-overflow-item.is-danger:focus-visible {
+  background: var(--mg-red-soft);
+  color: var(--mg-red);
+}
+
+.mg-view .sp-overflow-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--mg-divider);
+}
+
+/* ============================================================================
+   P0 Opaque Destructive-Action Confirmation Modal (Esc & Backdrop Dismiss)
+   ============================================================================ */
+
+.mg-view .sp-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: var(--mg-modal-backdrop);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.mg-view .sp-confirm-modal {
+  width: 100%;
+  max-width: 420px;
+  border-radius: 14px;
+  background: var(--mg-modal-bg);
+  border: 1px solid var(--mg-modal-border);
+  box-shadow: var(--mg-modal-shadow);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: mgModalIn 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.mg-view .sp-confirm-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mg-view .sp-confirm-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  color: var(--mg-fg);
+}
+
+.mg-view .sp-confirm-target {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--mg-island);
+  min-width: 0;
+}
+
+.mg-view .sp-confirm-target-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mg-view .sp-confirm-target-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mg-fg);
+}
+
+.mg-view .sp-confirm-target-url {
+  font-size: 12.5px;
+  color: var(--mg-fg-2);
+}
+
+.mg-view .sp-confirm-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--mg-muted);
+}
+
+.mg-view .sp-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+/* ============================================================================
+   AgentsView — Independent Borderless #181818 Rows (comp-03-agents-dark.png)
+   ============================================================================ */
+
+.mg-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mg-batch-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--mg-live-soft);
+  color: var(--mg-fg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.mg-batch-status-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mg-batch-status-icon {
+  color: var(--mg-live-text);
+  flex-shrink: 0;
+}
+
+.mg-view-agents .agent-connect-row {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  min-height: 0;
+  padding: 14px 16px;
+  gap: 10px;
+  border-radius: 10px;
+  border: none;
+  border-bottom: none;
+  background: var(--mg-surface);
+  box-shadow: none;
+  transition: background-color 140ms ease;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.mg-view-agents .agent-connect-row:hover {
+  background: var(--mg-surface-hover);
+}
+
+.mg-view-agents .agent-connect-row.is-menu-open {
+  z-index: 25;
+  background: var(--mg-surface-hover);
+}
+
+.mg-view-agents .agent-connect-row.disconnected {
+  opacity: 0.84;
+}
+
+.mg-view-agents .agent-connect-row.disconnected:hover {
+  opacity: 1;
+}
+
+.mg-view-agents .agent-connect-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-width: 0;
+  width: 100%;
+}
+
+.mg-view-agents .agent-connect-main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mg-agent-icon-box {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  padding: 6px;
+  background: var(--mg-island);
+  color: var(--mg-fg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mg-view-agents .agent-connect-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mg-view-agents .agent-connect-name-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mg-view-agents .agent-connect-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--mg-fg);
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.mg-view-agents .agent-connect-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--mg-muted);
+  min-width: 0;
+}
+
+.mg-view-agents .agent-connect-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* Clean Restrained Mirror Status Text (matches comp-03 green "已镜像 4") */
+.mg-view-agents .agent-mirror-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: auto;
+  min-height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mg-view-agents .agent-mirror-badge.syncing {
+  padding: 2px 8px;
+  min-height: 20px;
+  background: var(--mg-blue-soft);
+  color: var(--mg-blue);
+}
+
+.mg-view-agents .agent-mirror-badge.mirrored,
+.mg-view-agents .agent-mirror-badge.active.cross-agent {
+  background: transparent;
+  color: var(--mg-live-text);
+}
+
+.mg-view-agents .agent-mirror-badge.mirrored.retained {
+  background: transparent;
+  color: var(--mg-muted);
+}
+
+/* Hover / Focus-Reveal Controls (Hidden cleanly at rest to match comp-03!) */
+.mg-view-agents .mg-hover-reveal {
+  opacity: 0;
+  transition: opacity 140ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.mg-view-agents .agent-connect-row:hover .mg-hover-reveal,
+.mg-view-agents .agent-connect-row:focus-within .mg-hover-reveal,
+.mg-view-agents .agent-connect-row.is-menu-open .mg-hover-reveal,
+.mg-view-agents .mg-hover-reveal.is-active,
+.mg-view-agents .mg-hover-reveal:focus-visible {
+  opacity: 1;
+}
+
+.mg-view-agents .agent-mirror-toggle {
+  height: 30px;
+  padding: 0 7px 0 11px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-card-quiet-bg);
+  box-shadow: none;
+  color: var(--mg-fg-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.mg-view-agents .agent-mirror-toggle:hover:not(:disabled) {
+  background: var(--mg-card-quiet-hover);
+  color: var(--mg-fg);
+}
+
+.mg-view-agents .agent-mirror-toggle.on {
+  background: var(--mg-live-soft);
+  color: var(--mg-live-text);
+}
+
+.mg-view-agents .agent-mirror-toggle.on:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mg-live-soft) 75%, var(--mg-live) 20%);
+  color: var(--mg-live-text);
+}
+
+.mg-view-agents .agent-mirror-toggle.on .agent-mirror-mini-track {
+  background: var(--mg-live);
+}
+
+.mg-view-agents .agent-mirror-now-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-card-quiet-bg);
+  box-shadow: none;
+  color: var(--mg-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mg-view-agents .agent-mirror-now-btn:hover:not(:disabled) {
+  background: var(--mg-cta-bg);
+  color: var(--mg-cta-fg);
+}
+
+.mg-view-agents .agent-mirror-resume-btn {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.mg-view-agents .agent-mirror-resume-btn:hover:not(:disabled) {
+  background: var(--mg-card-quiet-hover);
+}
+
+/* Indented 50px Warm Amber Antigravity Restart Callout & Inline Clear Confirm */
+.mg-view-agents .agent-mirror-subrow {
+  margin: 2px 0 0 50px;
+  padding: 8px 14px;
+  border-top: none;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mg-view-agents .agent-mirror-subrow.is-restart-pending {
+  background: var(--mg-amber-soft);
+  border: none;
+  color: var(--mg-amber-fg);
+}
+
+.mg-view-agents .agent-mirror-subrow.is-confirming {
+  background: var(--mg-red-soft);
+  border: none;
+}
+
+.mg-view-agents .agent-mirror-subrow.is-retained-only {
+  background: var(--mg-island);
+}
+
+.mg-view-agents .agent-mirror-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--mg-muted);
+}
+
+.mg-view-agents .agent-mirror-scope-text.restart {
+  color: var(--mg-amber-fg);
+  font-weight: 500;
+  font-size: 12.5px;
+}
+
+.mg-view-agents .agent-mirror-scope-text.confirm {
+  color: var(--mg-red);
+  font-weight: 500;
+  font-size: 12.5px;
+}
+
+.mg-view-agents .agent-mirror-scope-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mg-view-agents .agent-mirror-scope-dot.restart {
+  background: var(--mg-amber);
+}
+
+.mg-view-agents .agent-mirror-scope-dot.cross-agent {
+  background: var(--mg-live);
+}
+
+.mg-view-agents .agent-mirror-scope-dot.confirm {
+  background: var(--mg-red);
+}
+
+.mg-view-agents .agent-mirror-scope-dot.retained {
+  background: var(--mg-muted);
+}
+
+.mg-view-agents .agent-mirror-confirm-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: var(--mg-red-solid);
+  box-shadow: none;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.mg-view-agents .agent-mirror-confirm-btn:hover:not(:disabled) {
+  background: var(--mg-red-solid-hover);
+}
+
+.mg-view-agents .agent-mirror-cancel-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  color: var(--mg-fg-2);
+}
+
+.mg-view-agents .agent-mirror-cancel-btn:hover:not(:disabled) {
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg);
+}
+
+.mg-view-agents .agents-divider-line {
+  background: var(--mg-divider);
+}
+
+.mg-view-agents .agents-divider-btn {
+  color: var(--mg-muted);
+  font-size: 12px;
+}
+
+.mg-view-agents .agents-divider-btn:hover {
+  color: var(--mg-fg);
+}
+
+.mg-view-agents .disclosure-row,
+.mg-view-agents .disclosure-item {
+  background: transparent;
+}
+
+.mg-view-agents .disclosure-row:hover {
+  background: var(--mg-surface-hover);
+}
+
+/* ============================================================================
+   RemotesView — Borderless #181818 Cards, 3 Controls & Monochrome Bar (comp-04)
+   ============================================================================ */
+
+.mg-view-remotes.is-embedded {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: none;
+}
+
+.mg-view-remotes.is-embedded .page-wrap {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 24px 36px 40px;
+  gap: 16px;
+}
+
+@media (max-width: 920px) {
+  .mg-view-remotes.is-embedded .page-wrap {
+    padding: 20px 24px 32px;
+  }
+}
+
+.mg-remotes-embedded-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.mg-remotes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.mg-wizard-card {
+  border-radius: 12px;
+  border: none;
+  background: var(--mg-surface);
+  padding: 20px;
+  box-shadow: none;
+}
+
+.mg-view-remotes .remote-entry {
+  position: relative;
+  border-radius: 12px;
+  border: none;
+  border-bottom: none;
+  background: var(--mg-surface);
+  box-shadow: none;
+  transition: background-color 140ms ease;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.mg-view-remotes .remote-entry.is-menu-open {
+  z-index: 25;
+}
+
+.mg-view-remotes .remote-entry-head {
+  padding: 20px 20px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px 16px;
+}
+
+.mg-remote-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  flex: 1 1 260px;
+  min-width: min(260px, 100%);
+}
+
+.mg-remote-icon-box {
+  width: 40px;
+  height: 40px;
+  border-radius: 9px;
+  padding: 8px;
+  background: var(--mg-island);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.mg-remote-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mg-remote-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mg-remote-name {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--mg-fg);
+  line-height: 1.3;
+}
+
+.mg-remote-provider {
+  font-size: 12.5px;
+  color: var(--mg-muted);
+  line-height: 1.3;
+}
+
+.mg-remote-url {
+  font-size: 12.5px;
+  color: var(--mg-fg-2);
+  line-height: 1.4;
+  margin-top: 2px;
+}
+
+.mg-remote-meta {
+  font-size: 12px;
+  color: var(--mg-muted);
+  line-height: 1.4;
+  margin-top: 1px;
+}
+
+.mg-remote-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Inset Quota Section separated by 1px solid var(--mg-divider) + 4px Monochrome Bar */
+.mg-view-remotes .quota-strip {
+  margin: 0 20px;
+  padding: 13px 0 18px;
+  border-top: 1px solid var(--mg-divider);
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mg-view-remotes .quota-strip-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.mg-quota-left {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--mg-fg-2);
+  min-width: 0;
+}
+
+.mg-quota-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--mg-muted);
+  flex-shrink: 0;
+}
+
+.mg-quota-refresh-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  color: var(--mg-muted);
+  opacity: 0;
+  transition: opacity 140ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.mg-view-remotes .remote-entry:hover .mg-quota-refresh-btn,
+.mg-view-remotes .remote-entry:focus-within .mg-quota-refresh-btn,
+.mg-quota-refresh-btn:hover,
+.mg-quota-refresh-btn:focus-visible {
+  opacity: 1;
+  color: var(--mg-fg-2);
+}
+
+.mg-view-remotes .quota-usage-val {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--mg-fg-2);
+}
+
+.mg-view-remotes .quota-usage-val.tone-warn {
+  color: var(--mg-amber-fg);
+}
+
+.mg-view-remotes .quota-usage-val.tone-danger {
+  color: var(--mg-red);
+}
+
+.mg-view-remotes .quota-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--mg-divider-strong);
+  overflow: hidden;
+}
+
+.mg-view-remotes .quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mg-fg);
+  transition: width 220ms ease-out;
+}
+
+.mg-view-remotes .quota-fill.warn {
+  background: var(--mg-amber);
+}
+
+.mg-view-remotes .quota-fill.danger {
+  background: var(--mg-red);
+}
+
+.mg-quota-err-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--mg-amber-soft);
+  color: var(--mg-fg-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.mg-quota-err-text {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.mg-quota-err-icon {
+  color: var(--mg-amber-fg);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+/* Inline Drawers & Wizard Controls */
+.mg-view-remotes .remote-edit-drawer,
+.mg-view-remotes .quota-drawer {
+  padding: 18px 20px 20px;
+  background: var(--mg-surface-subtle);
+  border-top: 1px solid var(--mg-divider);
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+
+.mg-view-remotes .remote-edit-drawer-head {
+  border-bottom-color: var(--mg-divider);
+}
+
+.mg-view-remotes .provider-card {
+  background: var(--mg-island);
+  border: 1.5px solid transparent;
+  box-shadow: none;
+}
+
+.mg-view-remotes .provider-card:hover {
+  background: var(--mg-surface-hover);
+  border-color: var(--mg-divider-strong);
+}
+
+.mg-view-remotes .provider-card.active {
+  background: var(--mg-surface-active);
+  border-color: var(--mg-fg);
+  box-shadow: none;
+}
+
+.mg-view-remotes .gdrive-controls-row,
+.mg-view-remotes .gdrive-status-hint,
+.mg-view-remotes .gdrive-advanced-panel,
+.mg-view-remotes .gdrive-json-panel {
+  background: var(--mg-island);
+  border-color: var(--mg-divider);
+}
+
+.mg-view-remotes .checkbox-row input[type="checkbox"] {
+  accent-color: var(--mg-live);
+}
+
+/* ============================================================================
+   SettingsView — Editorial Single-Column Borderless Groups (comp-05-settings)
+   ============================================================================ */
+
+.mg-view-settings .page-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 18px;
+}
+
+/* Sleek Borderless Underline Tab Strip */
+.mg-view-settings .mg-settings-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 22px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--mg-divider);
+  box-shadow: none;
+}
+
+.mg-view-settings .mg-settings-tabs .seg-btn {
+  height: auto;
+  padding: 0 0 10px;
+  border-radius: 0;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  background: transparent;
+  color: var(--mg-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: none;
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.mg-view-settings .mg-settings-tabs .seg-btn:hover {
+  color: var(--mg-fg-2);
+}
+
+.mg-view-settings .mg-settings-tabs .seg-btn.active {
+  background: transparent;
+  color: var(--mg-fg);
+  font-weight: 600;
+  border-bottom-color: var(--mg-fg);
+  box-shadow: none;
+}
+
+.mg-view-settings .mg-settings-tabs .seg-btn:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--mg-fg);
+  outline-offset: 4px;
+}
+
+/* ZERO Boxed Card Cages around Editorial Setting Rows */
+.mg-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+}
+
+.mg-settings-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.mg-settings-section-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+}
+
+.mg-settings-section-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--mg-muted);
+}
+
+.mg-view-settings .mg-editorial-group {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
+  overflow: visible;
+}
+
+.mg-view-settings .mg-editorial-group .list-row {
+  min-height: 0;
+  padding: 16px 0;
+  gap: 24px;
+  background: transparent;
+  border-top: 1px solid var(--mg-divider);
+  border-bottom: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.mg-view-settings .mg-editorial-group .list-row.mg-row-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.mg-view-settings .mg-editorial-group .list-row.mg-row-top {
+  align-items: flex-start;
+}
+
+.mg-view-settings .mg-editorial-group .disclosure-row {
+  padding: 12px 0;
+  color: var(--mg-muted);
+}
+
+.mg-view-settings .mg-editorial-group .disclosure-row:hover {
+  background: transparent;
+  color: var(--mg-fg);
+}
+
+.mg-view-settings .mg-editorial-group .disclosure-item {
+  background: transparent;
+}
+
+/* Sleek Pill Segmented Controls inside Editorial Rows (matches comp-05 深色 | 浅色) */
+.mg-view-settings .mg-editorial-group .segmented {
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--mg-surface);
+  border: none;
+  box-shadow: none;
+  gap: 2px;
+}
+
+.mg-view-settings .mg-editorial-group .seg-btn {
+  height: 28px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--mg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.mg-view-settings .mg-editorial-group .seg-btn:hover {
+  color: var(--mg-fg);
+}
+
+.mg-view-settings .mg-editorial-group .seg-btn.active {
+  background: var(--mg-surface-active);
+  color: var(--mg-fg);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+/* Borderless Editorial Inputs & Selects (matches comp-05 MacBook-Pro input) */
+.mg-view-settings .input,
+.mg-view-settings .select {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 8px;
+  border: none;
+  background: var(--mg-surface);
+  color: var(--mg-fg);
+  font-size: 13px;
+  box-shadow: none;
+}
+
+.mg-view-settings .select.select-sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.mg-view-settings .input:focus,
+.mg-view-settings .select:focus {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--mg-divider-strong);
+}
+
+.mg-range-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.mg-range {
+  width: 164px;
+  height: 20px;
+  accent-color: var(--mg-live);
+  cursor: pointer;
+}
+
+.mg-range-val {
+  min-width: 44px;
+  text-align: right;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--mg-fg);
+}
+
+.mg-settings-callout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: var(--mg-surface);
+}
+
+.mg-view-settings .log-box {
+  border: none;
+  border-radius: 10px;
+  background: var(--mg-surface);
+  box-shadow: none;
+  padding: 14px 16px;
+  font-size: 12px;
+  color: var(--mg-fg-2);
+}
+
+.mg-view-settings .onboard-row-sub,
+.mg-view-settings .uninstall-plan-path,
+.mg-view-settings .uninstall-plan-status {
+  font-size: 12px;
+}
+
+/* Opaque Uninstall Modal Harmonization */
+.mg-view-settings .modal-backdrop {
+  background: var(--mg-modal-backdrop);
+}
+
+.mg-view-settings .uninstall-modal {
+  background: var(--mg-modal-bg);
+  border: 1px solid var(--mg-modal-border);
+  box-shadow: var(--mg-modal-shadow);
+  border-radius: 14px;
+}
+
+/* ============================================================================
+   Responsive Narrow Viewport Guardrails (<= 900px / 880×820 E2E Gate)
+   ============================================================================ */
+
+@media (max-width: 900px) {
+  .mg-view .page-wrap {
+    padding: 24px 22px 36px;
+    gap: 22px;
+  }
+
+  .mg-view-settings .page-wrap {
+    padding: 24px 22px 40px;
+  }
+
+  .mg-view-agents .agent-mirror-subrow {
+    margin-left: 0;
+  }
+}
+
+/* ============================================================================
+   Motion & Reduced-Motion Support
+   ============================================================================ */
+
+@keyframes mgMenuIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mgModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mg-view .sp-overflow-menu,
+  .mg-view .sp-confirm-backdrop,
+  .mg-view .sp-confirm-modal {
+    animation: none;
+  }
+
+  .mg-view .mac-switch,
+  .mg-view .mac-switch-thumb,
+  .mg-view-agents .mg-hover-reveal,
+  .mg-view-agents .agent-connect-row {
+    transition: none;
+  }
+}

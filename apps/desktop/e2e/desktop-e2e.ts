@@ -931,7 +931,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         const tBoot = performance.now();
         await mainPage.goto(`${server.url}/?theme=dark`);
         await mainPage.waitFor(
-          `Boolean(document.querySelector(".overview-hero-grid")) && Array.from(document.querySelectorAll(".sidebar-nav .nav-badge")).some((b) => (b.textContent || "").trim() === "850")`,
+          `Boolean(document.querySelector(".ov-jump-grid") && document.querySelector(".ov-agents-grid") && document.querySelector(".ov-pulse-card")) && Array.from(document.querySelectorAll(".sidebar-nav .nav-badge")).some((b) => (b.textContent || "").trim() === "850")`,
           { timeoutMs: 8_000, label: "OverviewView boot interactive with 850 sessions" },
         );
         await mainPage.waitFrames(2);
@@ -941,140 +941,127 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Boot latency ${bootMs}ms exceeded budget ${BUDGETS.bootMs}ms`,
         );
 
-        // Fused 3-in-1 .overview-hero-grid + compact stacked right rail + histogram + heatmap
+        // Verify approved 2-column floating island shell + borderless Overview craft + Kubai icons
         const ovCheck = await mainPage.eval<{
-          heroGridBg: string;
-          heroCardBg: string;
-          heroCardBorder: string;
-          kpiCardsCount: number;
-          barsCount: number;
+          hasTransportBar: boolean;
+          navItems: string[];
+          hasSearchBtn: boolean;
+          hasSyncAnchor: boolean;
+          primaryCtaBg: string;
+          jumpCardsCount: number;
+          jumpCardBorder: string;
+          agentTilesCount: number;
+          pulseCardBorder: string;
           heatCellsCount: number;
-          heroGridWidth: number;
-          sidePairWidth: number;
-          sidePairRatio: number;
-          cardsStackedVertically: boolean;
-          bandOverlaps: string[];
-          bandClips: string[];
+          storageRailVisible: boolean;
+          kubaiSvgCount: number;
         }>(`(() => {
-          const grid = document.querySelector(".overview-hero-grid");
-          const hero = document.querySelector(".bento-hero-card");
-          const sidePair = document.querySelector(".overview-hero-grid .bento-side-pair");
-          const cards = Array.from(document.querySelectorAll(".overview-hero-grid .bento-kpi-card"));
-          const gridRect = grid.getBoundingClientRect();
-          const sideRect = sidePair ? sidePair.getBoundingClientRect() : { width: 0 };
-          const c1 = cards[0]?.getBoundingClientRect();
-          const c2 = cards[1]?.getBoundingClientRect();
-          const cardsStackedVertically = Boolean(
-            c1 && c2 && c2.top >= c1.bottom - 1 && Math.abs(c1.left - c2.left) <= 1.5,
-          );
-          const bandOverlaps = [];
-          const bandClips = [];
-          const overlaps = (a, b) =>
-            a.width > 0 &&
-            b.width > 0 &&
-            a.height > 0 &&
-            b.height > 0 &&
-            a.right > b.left + 0.5 &&
-            b.right > a.left + 0.5 &&
-            a.bottom > b.top + 0.5 &&
-            b.bottom > a.top + 0.5;
-          cards.forEach((card, idx) => {
-            const cr = card.getBoundingClientRect();
-            for (const rowSel of [".bento-kpi-head", ".bento-kpi-metric-row"]) {
-              const row = card.querySelector(rowSel);
-              if (!row) continue;
-              const kids = Array.from(row.children).map((el) => ({
-                label: (el.textContent || el.tagName).trim().slice(0, 24),
-                rect: el.getBoundingClientRect(),
-              }));
-              for (let i = 0; i < kids.length; i += 1) {
-                const k = kids[i];
-                if (k.rect.right > cr.right + 1.5 || k.rect.left < cr.left - 1.5) {
-                  bandClips.push("band" + (idx + 1) + ":" + rowSel + ":" + k.label);
-                }
-                for (let j = i + 1; j < kids.length; j += 1) {
-                  if (overlaps(k.rect, kids[j].rect)) {
-                    bandOverlaps.push("band" + (idx + 1) + ":" + rowSel + ":" + k.label + "<->" + kids[j].label);
-                  }
-                }
-              }
-            }
-            const head = card.querySelector(".bento-kpi-head")?.getBoundingClientRect();
-            const metric = card.querySelector(".bento-kpi-metric-row")?.getBoundingClientRect();
-            const foot = card.querySelector(".bento-kpi-foot")?.getBoundingClientRect();
-            if (head && metric && overlaps(head, metric)) bandOverlaps.push("band" + (idx + 1) + ":head<->metric");
-            if (metric && foot && overlaps(metric, foot)) bandOverlaps.push("band" + (idx + 1) + ":metric<->foot");
-            const actionBtn = card.querySelector(".bento-kpi-action");
-            if (actionBtn) {
-              const br = actionBtn.getBoundingClientRect();
-              if (br.right > cr.right + 1 || actionBtn.scrollWidth > actionBtn.clientWidth + 1) {
-                bandClips.push("band" + (idx + 1) + ":actionBtn");
-              }
-            }
-          });
+          const navItems = Array.from(document.querySelectorAll(".sidebar-nav .nav-item .nav-item-left > .truncate")).map((el) => (el.textContent || "").trim());
+          const cta = document.querySelector(".ov-sync-primary-btn");
+          const jumpCard = document.querySelector(".ov-jump-card");
+          const pulseCard = document.querySelector(".ov-pulse-card");
+          const storageRail = document.querySelector(".ov-pulse-storage");
           return {
-            heroGridBg: getComputedStyle(grid).backgroundColor,
-            heroCardBg: getComputedStyle(hero).backgroundColor,
-            heroCardBorder: getComputedStyle(hero).borderTopWidth,
-            kpiCardsCount: cards.length,
-            barsCount: document.querySelectorAll(".ov-histogram .pop-bar-col").length,
+            hasTransportBar: Boolean(document.querySelector(".sync-transport-bar")),
+            navItems,
+            hasSearchBtn: Boolean(document.querySelector(".sidebar-search-btn")),
+            hasSyncAnchor: Boolean(document.querySelector(".side-sync-anchor")),
+            primaryCtaBg: cta ? getComputedStyle(cta).backgroundColor : "",
+            jumpCardsCount: document.querySelectorAll(".ov-jump-card").length,
+            jumpCardBorder: jumpCard ? getComputedStyle(jumpCard).borderTopWidth : "",
+            agentTilesCount: document.querySelectorAll(".ov-agent-tile").length,
+            pulseCardBorder: pulseCard ? getComputedStyle(pulseCard).borderTopWidth : "",
             heatCellsCount: document.querySelectorAll(".ov-heatmap button.pop-heatmap-cell").length,
-            heroGridWidth: Math.round(gridRect.width * 10) / 10,
-            sidePairWidth: Math.round(sideRect.width * 10) / 10,
-            sidePairRatio: gridRect.width > 0 ? Math.round((sideRect.width / gridRect.width) * 1000) / 1000 : 1,
-            cardsStackedVertically,
-            bandOverlaps,
-            bandClips,
+            storageRailVisible: Boolean(storageRail && storageRail.getBoundingClientRect().width >= 180),
+            kubaiSvgCount: document.querySelectorAll("[data-kubai-trigger] svg").length,
           };
         })()`);
 
+        assert(!ovCheck.hasTransportBar, "Legacy .sync-transport-bar must be removed");
         assert(
-          ovCheck.heroCardBg === "rgba(0, 0, 0, 0)" && ovCheck.heroCardBorder === "0px" && ovCheck.kpiCardsCount === 2,
-          `Overview 3-in-1 glass sheet check failed: ${JSON.stringify(ovCheck)}`,
+          ovCheck.navItems.length === 5 &&
+            ovCheck.navItems[0] === "总览" &&
+            ovCheck.navItems[1] === "会话" &&
+            ovCheck.navItems[2] === "Agent" &&
+            ovCheck.navItems[3] === "存储与版本" &&
+            ovCheck.navItems[4] === "设置",
+          `Expected 5-item sidebar nav [总览, 会话, Agent, 存储与版本, 设置], got ${JSON.stringify(ovCheck.navItems)}`,
         );
         assert(
-          ovCheck.sidePairRatio > 0.2 && ovCheck.sidePairRatio < 0.36,
-          `Overview right rail ratio expected <0.36 at 1200×820, got ${ovCheck.sidePairRatio} (${ovCheck.sidePairWidth}/${ovCheck.heroGridWidth})`,
+          ovCheck.hasSearchBtn && ovCheck.hasSyncAnchor && ovCheck.kubaiSvgCount >= 5,
+          `Sidebar quick search / sync anchor / kubai icons missing: ${JSON.stringify(ovCheck)}`,
         );
         assert(
-          ovCheck.cardsStackedVertically,
-          `Overview right rail cards expected stacked vertically at 1200×820: ${JSON.stringify(ovCheck)}`,
+          ovCheck.primaryCtaBg === "rgb(255, 255, 255)",
+          `Overview dark primary CTA must be monochrome white rgb(255, 255, 255), got ${ovCheck.primaryCtaBg}`,
         );
         assert(
-          ovCheck.bandOverlaps.length === 0 && ovCheck.bandClips.length === 0,
-          `Overview right rail overlap/clip detected: overlaps=${JSON.stringify(ovCheck.bandOverlaps)}, clips=${JSON.stringify(ovCheck.bandClips)}`,
+          ovCheck.jumpCardsCount >= 4 &&
+            ovCheck.jumpCardBorder === "0px" &&
+            ovCheck.agentTilesCount >= 5 &&
+            ovCheck.pulseCardBorder === "0px" &&
+            ovCheck.storageRailVisible,
+          `Overview borderless craft check failed: ${JSON.stringify(ovCheck)}`,
         );
-        assert(ovCheck.barsCount === 24, `Expected 24 histogram bars in Overview, got ${ovCheck.barsCount}`);
         assert(ovCheck.heatCellsCount >= 150, `Expected >=150 heatmap cells in Overview, got ${ovCheck.heatCellsCount}`);
 
-        // Heatmap mode switching
-        for (const label of ["每周", "累计", "每天"]) {
-          await clickByText(mainPage, ".ov-heatmap .pop-mode-pill", label, { exact: true });
-          await mainPage.waitFrames(1);
+        // Activity mode switching (每周 / 累计 / 柱状 [24 bars] / 每天)
+        for (const label of ["每周", "累计", "柱状", "每天"]) {
+          await clickByText(mainPage, ".ov-pulse-modes .pop-mode-pill", label, { exact: true });
+          await mainPage.waitFrames(2);
           const sel = await mainPage.eval<string>(
-            `(document.querySelector('.ov-heatmap .pop-mode-pill[aria-selected="true"]')?.textContent || "").trim()`,
+            `(document.querySelector('.ov-pulse-modes .pop-mode-pill[aria-selected="true"]')?.textContent || "").trim()`,
           );
-          assert(sel === label, `Overview heatmap mode expected "${label}", got "${sel}"`);
+          assert(sel === label, `Overview activity mode expected "${label}", got "${sel}"`);
+          if (label === "柱状") {
+            const barsCount = await mainPage.eval<number>(
+              `document.querySelectorAll(".ov-histogram .pop-bar-col").length`,
+            );
+            assert(barsCount === 24, `Expected 24 histogram bars in Overview 柱状 tab, got ${barsCount}`);
+          }
         }
 
         assertLayoutClean(await auditLayout(mainPage), "OverviewView/dark");
 
-        // Click 管理上游 -> RemotesView -> back to OverviewView
-        await clickByText(mainPage, ".page-header button", "管理上游");
-        await mainPage.waitFor(`(document.querySelector(".page-title")?.textContent || "").trim() === "上游挂载"`, {
-          label: "Overview -> Remotes via 管理上游",
-        });
+        // Verify Sidebar quick-search button focuses #sessions-search-input
+        await mainPage.eval(`document.querySelector(".sidebar-search-btn").click()`);
+        await mainPage.waitFor(
+          `document.activeElement?.id === "sessions-search-input"`,
+          { timeoutMs: 4_000, label: "Sidebar search focused #sessions-search-input" },
+        );
+        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".ov-jump-grid"))`);
+
+        // Verify Overview 最近会话 card jump -> SessionsView selects exact session
+        const clickedRecentTitle = await mainPage.eval<string>(`(() => {
+          const cards = document.querySelectorAll(".ov-jump-card");
+          const card = cards[1] || cards[0];
+          const title = (card.querySelector(".ov-jump-title")?.textContent || "").trim();
+          card.click();
+          return title;
+        })()`);
+        await mainPage.waitFor(
+          `(document.querySelector(".session-detail-pane h2")?.textContent || "").trim() === ${JSON.stringify(clickedRecentTitle)}`,
+          { timeoutMs: 5_000, label: `Overview jump opened "${clickedRecentTitle}"` },
+        );
+        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".ov-pulse-card"))`);
+
+        // Click 管理上游与加密 → -> 存储与版本 (云端上游) -> back to OverviewView
+        await clickByText(mainPage, ".ov-storage-link", "管理上游");
+        await mainPage.waitFor(
+          `(document.querySelector(".page-title")?.textContent || "").trim() === "存储与版本" && document.querySelector("#storage-tab-remotes")?.getAttribute("aria-selected") === "true"`,
+          { label: "Overview -> Storage & History (Remotes tab)" },
+        );
         viewSwitchMs.overview = await switchSidebarNav(
           mainPage,
           "总览",
-          `Boolean(document.querySelector(".overview-hero-grid"))`,
+          `Boolean(document.querySelector(".ov-pulse-card"))`,
         );
         assert(
           viewSwitchMs.overview < BUDGETS.viewSwitchMs,
           `Switch to OverviewView took ${viewSwitchMs.overview}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
         );
 
-        return `boot=${bootMs}ms, rail=${Math.round(ovCheck.sidePairRatio * 100)}% (${ovCheck.sidePairWidth}/${ovCheck.heroGridWidth}px), 24 bars + ${ovCheck.heatCellsCount} heatmap cells, 管理上游 round-trip OK`;
+        return `boot=${bootMs}ms, 5-item nav, monochrome CTA, ${ovCheck.jumpCardsCount} recent + ${ovCheck.agentTilesCount} agent tiles + ${ovCheck.heatCellsCount} heatmap cells + 24 bars, search/jump/storage round-trip OK`;
       });
 
       // Scenario 3: AgentsView (1200x820 Dark)
@@ -1090,21 +1077,23 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         );
 
         // 1. Verify default same-harness mode on Antigravity & Claude Code without manual toggling,
+        //    unified 立即镜像 action + overflow menu (no redundant idle badge when mirroredCount === 0),
         //    and verify handoff-only Claude Desktop renders NO toggle pill or subrow.
         const defaultsCheck = await mainPage.eval<{
-          bannerText: string;
+          subtitleText: string;
+          rowBorder: string;
           agyMode: string;
           agyToggleLabel: string;
           agyChecked: string;
           agyBadge: string;
-          agyHasSyncBtn: boolean;
+          agyHasMirrorBtn: boolean;
           claudeMode: string;
           claudeToggleLabel: string;
           claudeChecked: string;
           claudeBadge: string;
           claudeScope: string;
-          claudeHasSyncBtn: boolean;
-          claudeHasPauseBtn: boolean;
+          claudeHasMirrorBtn: boolean;
+          claudeHasOverflowBtn: boolean;
           handoffHasToggle: boolean;
           handoffHasBadge: boolean;
           handoffHasSubrow: boolean;
@@ -1115,19 +1104,20 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           const agyToggle = agyRow?.querySelector(".agent-mirror-toggle");
           const claudeToggle = claudeRow?.querySelector(".agent-mirror-toggle");
           return {
-            bannerText: (document.querySelector(".agents-mirror-banner")?.textContent || "").trim(),
+            subtitleText: (document.querySelector(".mg-view-agents .page-subtitle")?.textContent || "").trim(),
+            rowBorder: agyRow ? getComputedStyle(agyRow).borderTopWidth : "",
             agyMode: agyRow?.getAttribute("data-auto-mirror-mode") || "",
             agyToggleLabel: (agyToggle?.querySelector(".agent-mirror-toggle-label")?.textContent || "").trim(),
             agyChecked: agyToggle?.getAttribute("aria-checked") || "",
             agyBadge: (agyRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
-            agyHasSyncBtn: Boolean(agyRow?.querySelector('button[aria-label="立即同步会话到 Antigravity"]')),
+            agyHasMirrorBtn: Boolean(agyRow?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]')),
             claudeMode: claudeRow?.getAttribute("data-auto-mirror-mode") || "",
             claudeToggleLabel: (claudeToggle?.querySelector(".agent-mirror-toggle-label")?.textContent || "").trim(),
             claudeChecked: claudeToggle?.getAttribute("aria-checked") || "",
             claudeBadge: (claudeRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
             claudeScope: (claudeRow?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
-            claudeHasSyncBtn: Boolean(claudeRow?.querySelector('button[aria-label="立即同步会话到 Claude Code"]')),
-            claudeHasPauseBtn: Boolean(claudeRow?.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]')),
+            claudeHasMirrorBtn: Boolean(claudeRow?.querySelector('button[aria-label="立即镜像会话到 Claude Code"]')),
+            claudeHasOverflowBtn: Boolean(claudeRow?.querySelector('button[aria-label="Claude Code 更多操作"]')),
             handoffHasToggle: Boolean(handoffRow?.querySelector(".agent-mirror-toggle")),
             handoffHasBadge: Boolean(handoffRow?.querySelector(".agent-mirror-badge")),
             handoffHasSubrow: Boolean(handoffRow?.querySelector(".agent-mirror-subrow")),
@@ -1135,25 +1125,25 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         })()`);
 
         assert(
-          defaultsCheck.bannerText.includes("默认") && defaultsCheck.bannerText.includes("跨 Agent 镜像"),
-          `Agents banner copy missing default/opt-in guidance: "${defaultsCheck.bannerText}"`,
+          defaultsCheck.subtitleText.includes("自动备份") && defaultsCheck.rowBorder === "0px",
+          `Agents borderless row / subtitle copy check failed: ${JSON.stringify(defaultsCheck)}`,
         );
         assert(
           defaultsCheck.agyMode === "same-harness" &&
             defaultsCheck.agyToggleLabel === "同工具同步" &&
             defaultsCheck.agyChecked === "true" &&
-            defaultsCheck.agyBadge === "同工具同步" &&
-            defaultsCheck.agyHasSyncBtn,
+            defaultsCheck.agyBadge === "" &&
+            defaultsCheck.agyHasMirrorBtn,
           `Antigravity default same-harness state invalid: ${JSON.stringify(defaultsCheck)}`,
         );
         assert(
           defaultsCheck.claudeMode === "same-harness" &&
             defaultsCheck.claudeToggleLabel === "跨 Agent 镜像" &&
             defaultsCheck.claudeChecked === "false" &&
-            defaultsCheck.claudeBadge === "同工具同步" &&
-            defaultsCheck.claudeScope.includes("仅自动同步其他设备的同工具会话") &&
-            defaultsCheck.claudeHasSyncBtn &&
-            defaultsCheck.claudeHasPauseBtn,
+            defaultsCheck.claudeBadge === "" &&
+            defaultsCheck.claudeScope.includes("自动镜像其他设备的同工具会话") &&
+            defaultsCheck.claudeHasMirrorBtn &&
+            defaultsCheck.claudeHasOverflowBtn,
           `Claude Code default same-harness state invalid: ${JSON.stringify(defaultsCheck)}`,
         );
         assert(
@@ -1184,16 +1174,16 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           { label: "Antigravity live progress badge cleared on active:false" },
         );
 
-        // 3. Antigravity 立即同步 -> badge 已同步 4 + pendingAntigravityRestart inline notice -> cleared on auto-mirror:reconciled
-        await mainPage.eval(`document.querySelector('button[aria-label="立即同步会话到 Antigravity"]').click()`);
+        // 3. Antigravity 立即镜像 -> badge 已镜像 4 + pendingAntigravityRestart inline notice -> cleared on auto-mirror:reconciled
+        await mainPage.eval(`document.querySelector('button[aria-label="立即镜像会话到 Antigravity"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored");
             const restart = row?.querySelector(".agent-mirror-scope.restart-pending");
-            return Boolean(badge && (badge.textContent || "").trim() === "已同步 4" && restart);
+            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 4" && restart);
           })()`,
-          { label: "Antigravity synced badge & pending restart notice" },
+          { label: "Antigravity mirrored badge & pending restart notice" },
         );
         await mainPage.waitFrames(2);
 
@@ -1224,13 +1214,13 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           { label: "Antigravity pending restart hint cleared via auto-mirror:reconciled" },
         );
 
-        // Toggle Antigravity 同工具同步 OFF -> retained 已保留 4 -> back ON -> 已同步 4
+        // Toggle Antigravity 同工具同步 OFF -> retained 已保留 4 -> back ON -> 已镜像 4
         await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 同工具同步"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.retained");
-            return Boolean(badge && (badge.textContent || "").trim() === "已保留 4" && !row?.querySelector('button[aria-label="立即同步会话到 Antigravity"]'));
+            return Boolean(badge && (badge.textContent || "").trim() === "已保留 4" && !row?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]'));
           })()`,
           { label: "Antigravity 同工具同步 toggled OFF with retained badge" },
         );
@@ -1239,7 +1229,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.same-harness");
-            return Boolean(badge && (badge.textContent || "").trim() === "已同步 4" && row?.querySelector('button[aria-label="立即同步会话到 Antigravity"]'));
+            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 4" && row?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]'));
           })()`,
           { label: "Antigravity 同工具同步 toggled back ON" },
         );
@@ -1294,7 +1284,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           { label: "Claude Code badge transitions to 已镜像 6" },
         );
 
-        // Audit dark layout @1200x820 & @880x820 while Claude Code has 3 subrow buttons (立即镜像 + 暂停落盘 + 清理镜像)
+        // Audit dark layout @1200x820 & @880x820 with active mirrored badges & actions
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/1200x820");
         await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
@@ -1349,18 +1339,23 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
 
-        // Toggle 跨 Agent 镜像 back OFF on Claude Code -> returns to same-harness (已同步 6)
+        // Toggle 跨 Agent 镜像 back OFF on Claude Code -> returns to same-harness (已镜像 6)
         await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.same-harness");
-            return Boolean(badge && (badge.textContent || "").trim() === "已同步 6" && row?.querySelector('button[aria-label="立即同步会话到 Claude Code"]'));
+            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 6" && row?.querySelector('button[aria-label="立即镜像会话到 Claude Code"]'));
           })()`,
           { label: "Claude Code toggled back from cross-agent to same-harness" },
         );
 
-        // 5. Click 暂停落盘 on Claude Code -> mode=off, retained 已保留 6 + 开启同工具同步 + 清理副本
+        // 5. Open ••• overflow menu -> 暂停落盘 on Claude Code -> mode=off, retained 已保留 6 + 开启同工具同步
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 更多操作"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]'))`,
+          { label: "Claude Code overflow menu open with pause option" },
+        );
         await mainPage.eval(`document.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]').click()`);
         await mainPage.waitFor(
           `(() => {
@@ -1373,29 +1368,36 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
 
         const claudeOffState = await mainPage.eval<{
           pauseCalled: boolean;
-          hasClearBtn: boolean;
           hintText: string;
         }>(`(() => {
           const calls = window.__HUMA_E2E__.ipcCalls;
           const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
           return {
             pauseCalled: calls.some((c) => c.cmd === "set_harness_auto_mirror_mode" && c.args?.harness === "claude-code" && c.args?.mode === "off"),
-            hasClearBtn: Boolean(row?.querySelector('button[aria-label="清理 Claude Code 的未修改副本"]')),
             hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
           };
         })()`);
         assert(claudeOffState.pauseCalled, "set_harness_auto_mirror_mode(off) IPC not invoked for claude-code");
-        assert(claudeOffState.hasClearBtn, "Claude Code 清理副本 button missing when paused");
         assert(
           claudeOffState.hintText.includes("已暂停本地落盘") && claudeOffState.hintText.includes("6"),
           `Claude Code paused retained hint unexpected: "${claudeOffState.hintText}"`,
         );
 
-        // 6. Two-step inline confirm exclusivity & clean flow
+        // 6. Two-step inline confirm exclusivity & clean flow via ••• overflow menu
+        await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 更多操作"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="清理 Antigravity 的未修改副本"]'))`,
+          { label: "Antigravity overflow menu open with clean option" },
+        );
         await mainPage.eval(`document.querySelector('button[aria-label="清理 Antigravity 的未修改副本"]').click()`);
         await mainPage.waitFor(
           `Boolean(document.querySelector('button[aria-label="确认清理 Antigravity 的未修改副本"]'))`,
           { label: "Antigravity inline confirm open" },
+        );
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 更多操作"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="清理 Claude Code 的未修改副本"]'))`,
+          { label: "Claude Code overflow menu open with clean option" },
         );
         await mainPage.eval(`document.querySelector('button[aria-label="清理 Claude Code 的未修改副本"]').click()`);
         await mainPage.waitFor(
@@ -1412,7 +1414,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           return {
             confirmCount: document.querySelectorAll(".agent-mirror-confirm-btn").length,
             hasCancel: Boolean(document.querySelector('button[aria-label="取消清理 Claude Code 的副本"]')),
-            hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
+            hintText: (row?.querySelector(".agent-mirror-scope-text.confirm")?.textContent || "").trim(),
           };
         })()`);
         assert(
@@ -1435,14 +1437,14 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         const clearVerify = await mainPage.eval<{
           clearCalled: boolean;
           toastText: string;
-          agyStillSynced: boolean;
+          agyStillMirrored: boolean;
         }>(`(() => {
           const calls = window.__HUMA_E2E__.ipcCalls;
           const agyBadge = document.querySelector('.agent-connect-row[data-harness="antigravity"] .agent-mirror-badge')?.textContent || "";
           return {
             clearCalled: calls.some((c) => c.cmd === "clear_harness_auto_mirrors" && c.args?.harness === "claude-code"),
             toastText: (document.querySelector(".toast")?.textContent || "").trim(),
-            agyStillSynced: /已同步\\s+4/.test(agyBadge),
+            agyStillMirrored: /已镜像\\s+4/.test(agyBadge),
           };
         })()`);
         assert(clearVerify.clearCalled, "clear_harness_auto_mirrors IPC not invoked for claude-code");
@@ -1451,12 +1453,12 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
             clearVerify.toastText.includes("MB"),
           `Unexpected clear toast text: "${clearVerify.toastText}"`,
         );
-        assert(clearVerify.agyStillSynced, "Antigravity synced badge should remain untouched");
+        assert(clearVerify.agyStillMirrored, "Antigravity mirrored badge should remain untouched");
 
         // Resume Claude Code back to same-harness and re-arm Antigravity pending restart for the Light sweep
         await mainPage.eval(`document.querySelector('button[aria-label="开启 Claude Code 同工具同步"]').click()`);
         await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="立即同步会话到 Claude Code"]'))`,
+          `Boolean(document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]'))`,
           { label: "Claude Code resumed to same-harness" },
         );
         await mainPage.eval(`window.__HUMA_E2E__.setPendingAntigravityRestart(true)`);
@@ -1466,7 +1468,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         );
 
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark");
-        return `switch=${viewSwitchMs.agents}ms, defaults=same-harness, liveProgress=3/25, Antigravity=已同步 4+restart, Claude=cross-agent->已镜像 6->paused->cleaned->resumed`;
+        return `switch=${viewSwitchMs.agents}ms, defaults=same-harness, liveProgress=3/25, Antigravity=已镜像 4+restart, Claude=cross-agent->已镜像 6->paused->cleaned->resumed`;
       });
 
       // Scenario 4a: SessionsView Functional (850 rows, filters, FTS5, Detail Tabs, Duplicate Slugs)
@@ -1492,7 +1494,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         // Device filter: 本机 -> scrollTop === 0 & shrunk count
         await mainPage.eval(`document.querySelector(".sessions-list-pane").scrollTop = 3200`);
         await mainPage.waitFrames(2);
-        await clickByText(mainPage, ".sessions-device-filter .seg-btn", "本机", { exact: true });
+        await clickByText(mainPage, ".sessions-device-filter .seg-btn", "本机");
         await mainPage.waitFrames(2);
         const localFilterState = await mainPage.eval<{ scrollTop: number; canvasHeight: number }>(`(() => ({
           scrollTop: document.querySelector(".sessions-list-pane").scrollTop,
@@ -1501,27 +1503,27 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         assert(localFilterState.scrollTop === 0, `Device filter (本机) did not reset scrollTop to 0: ${localFilterState.scrollTop}`);
         assert(localFilterState.canvasHeight < fullCanvasHeight, "Device filter (本机) did not shrink list");
 
-        // Device filter: 其他设备 -> scrollTop === 0 & remote badges visible
+        // Device filter: 跨设备 -> scrollTop === 0 & remote badges visible
         await mainPage.eval(`document.querySelector(".sessions-list-pane").scrollTop = 2000`);
         await mainPage.waitFrames(2);
-        await clickByText(mainPage, ".sessions-device-filter .seg-btn", "其他设备");
+        await clickByText(mainPage, ".sessions-device-filter .seg-btn", "跨设备");
         await mainPage.waitFrames(2);
         const remoteFilterState = await mainPage.eval<{ scrollTop: number; canvasHeight: number; hasYskj: boolean }>(`(() => ({
           scrollTop: document.querySelector(".sessions-list-pane").scrollTop,
           canvasHeight: parseFloat(getComputedStyle(document.querySelector(".sessions-list-canvas")).height) || 0,
           hasYskj: (document.querySelector(".sessions-list-pane")?.textContent || "").includes("yskj0849-9927"),
         }))()`);
-        assert(remoteFilterState.scrollTop === 0, `Device filter (其他设备) did not reset scrollTop to 0: ${remoteFilterState.scrollTop}`);
-        assert(remoteFilterState.canvasHeight < fullCanvasHeight && remoteFilterState.canvasHeight > 0, "Device filter (其他设备) count invalid");
+        assert(remoteFilterState.scrollTop === 0, `Device filter (跨设备) did not reset scrollTop to 0: ${remoteFilterState.scrollTop}`);
+        assert(remoteFilterState.canvasHeight < fullCanvasHeight && remoteFilterState.canvasHeight > 0, "Device filter (跨设备) count invalid");
         assert(remoteFilterState.hasYskj, "Remote filter did not display yskj0849-9927 remote session");
 
-        // Restore 全部设备 -> scrollTop === 0 & full 850 rows restored
-        await clickByText(mainPage, ".sessions-device-filter .seg-btn", "全部设备", { exact: true });
+        // Restore 全部 -> scrollTop === 0 & full 850 rows restored
+        await clickByText(mainPage, ".sessions-device-filter .seg-btn", "全部");
         await mainPage.waitFrames(2);
         const restoredHeight = await mainPage.eval<number>(
           `parseFloat(getComputedStyle(document.querySelector(".sessions-list-canvas")).height) || 0`,
         );
-        assert(restoredHeight === fullCanvasHeight, `Restoring 全部设备 expected height ${fullCanvasHeight}, got ${restoredHeight}`);
+        assert(restoredHeight === fullCanvasHeight, `Restoring 全部 expected height ${fullCanvasHeight}, got ${restoredHeight}`);
 
         // FTS5 search: scroll down -> search -> snippet band + scrollTop === 0 -> clear cleanly
         await mainPage.eval(`document.querySelector(".sessions-list-pane").scrollTop = 3600`);
@@ -1558,8 +1560,8 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         await mainPage.waitFor(`Boolean(document.querySelector(".dlp-audit-list"))`, {
           label: "DLP audit banner expanded",
         });
-        for (const tabLabel of ["合并与提交记录", "对话与产物", "还原与迁移"]) {
-          await clickByText(mainPage, ".session-detail-pane .segmented .seg-btn", tabLabel);
+        for (const tabLabel of ["提交记录", "对话与产物", "还原到本地"]) {
+          await clickByText(mainPage, ".sp-detail-tabs .sp-detail-tab", tabLabel);
           await mainPage.waitFrames(2);
           const panelStats = await mainPage.eval<{
             headTreeH: number;
@@ -1586,7 +1588,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           );
         }
         await mainPage.eval(`document.querySelector(".dlp-banner-toggle")?.click()`);
-        await clickByText(mainPage, ".session-detail-pane .segmented .seg-btn", "合并与提交记录");
+        await clickByText(mainPage, ".sp-detail-tabs .sp-detail-tab", "提交记录");
 
         // Duplicate-slug selection: scroll to duplicate group #5 (indices 155, 156, 157), click 2nd & 3rd duplicate rows
         const dupTarget = await mainPage.eval<{
@@ -1698,17 +1700,29 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         return `p95=${wheelStress.rafP95Ms}ms, maxDom=${wheelStress.maxDomItems}, minVis=${wheelStress.minVisibleRows}, drift=0px, runaway=0, detailMut=0`;
       });
 
-      // Scenario 5: HistoryView (1200x820 Dark)
-      await runCheck("HistoryView — DAG Graph, Inspector & Hollow Merge Dots", async () => {
-        viewSwitchMs.history = await switchSidebarNav(
+      // Scenario 5: HistoryView via 存储与版本 › 版本时间轴 (1200x820 Dark)
+      await runCheck("Storage & History — 版本时间轴 DAG, Inspector & Hollow Merge Dots", async () => {
+        await switchSidebarNav(
           mainPage,
-          "提交历史",
-          `document.querySelectorAll(".commit-row").length >= 5 && Boolean(document.querySelector(".commit-inspector"))`,
+          "存储与版本",
+          `Boolean(document.querySelector("#storage-tab-history") && document.querySelectorAll(".remote-entry").length >= 2)`,
         );
+        const tHist = performance.now();
+        await mainPage.eval(`document.querySelector("#storage-tab-history").click()`);
+        await mainPage.waitFor(
+          `document.querySelectorAll(".commit-row").length >= 5 && Boolean(document.querySelector(".commit-inspector"))`,
+          { timeoutMs: 5_000, label: "HistoryView sub-tab mounted" },
+        );
+        await mainPage.waitFrames(2);
+        viewSwitchMs.history = Math.round((performance.now() - tHist) * 10) / 10;
         assert(
           viewSwitchMs.history < BUDGETS.viewSwitchMs,
-          `Switch to HistoryView took ${viewSwitchMs.history}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
+          `Switch to HistoryView sub-tab took ${viewSwitchMs.history}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
         );
+
+        // Verify embedded HistoryView does not render a duplicate h1
+        const h1Count = await mainPage.eval<number>(`document.querySelectorAll("h1").length`);
+        assert(h1Count === 1, `Expected single h1 inside 存储与版本 › 版本时间轴, got ${h1Count}`);
 
         // Click 2nd commit row and assert inspector updates
         const secondCommit = await mainPage.eval<{ sha: string; subject: string }>(`(() => {
@@ -1729,20 +1743,27 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         return `switch=${viewSwitchMs.history}ms, clicked ${secondCommit.sha}, ${hollowDotsCount} opaque hollow merge dots`;
       });
 
-      // Scenario 6: RemotesView (1200x820 + narrow 880x820, Dark)
-      await runCheck("RemotesView — 7 Personal Providers, Zero Mode B & Inline Edit", async () => {
-        viewSwitchMs.remotes = await switchSidebarNav(
-          mainPage,
-          "上游挂载",
-          `document.querySelectorAll(".remote-entry").length >= 2`,
-        );
+      // Scenario 6: RemotesView via 存储与版本 › 云端上游 (1200x820 + narrow 880x820, Dark)
+      await runCheck("Storage & History — 云端上游 7 Providers, Zero Mode B & Inline Edit", async () => {
+        const tRem = performance.now();
+        await mainPage.eval(`document.querySelector("#storage-tab-remotes").click()`);
+        await mainPage.waitFor(`document.querySelectorAll(".remote-entry").length >= 2`, {
+          timeoutMs: 5_000,
+          label: "RemotesView sub-tab mounted",
+        });
+        await mainPage.waitFrames(2);
+        viewSwitchMs.remotes = Math.round((performance.now() - tRem) * 10) / 10;
         assert(
           viewSwitchMs.remotes < BUDGETS.viewSwitchMs,
-          `Switch to RemotesView took ${viewSwitchMs.remotes}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
+          `Switch to RemotesView sub-tab took ${viewSwitchMs.remotes}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
         );
 
+        // Verify embedded RemotesView omits duplicate h1 & hosts + 挂载新上游 in header
+        const h1Count = await mainPage.eval<number>(`document.querySelectorAll("h1").length`);
+        assert(h1Count === 1, `Expected single h1 inside 存储与版本 › 云端上游, got ${h1Count}`);
+
         // Open + 挂载新上游 wizard -> assert EXACTLY 7 personal providers & 0 Mode B/enterprise terms
-        await clickByText(mainPage, ".page-header button", "挂载新上游");
+        await clickByText(mainPage, ".storage-shell-head button", "挂载新上游");
         await mainPage.waitFor(`Boolean(document.querySelector(".provider-card-grid"))`, {
           label: "Add Remote wizard opened",
         });
@@ -1801,6 +1822,29 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Inline remote edit invariant violated: ${JSON.stringify(editAudit)}`,
         );
 
+        // Verify Spotify ••• overflow menu + P0 Confirmation Modal safety guard on destructive actions
+        await mainPage.eval(`document.querySelector('button[aria-label="origin 更多操作"]').click()`);
+        await mainPage.waitFor(`Boolean(document.querySelector(".sp-overflow-menu"))`, {
+          label: "RemotesView ••• overflow menu open",
+        });
+        await clickByText(mainPage, ".sp-overflow-menu .sp-overflow-item", "移除上游");
+        await mainPage.waitFor(`Boolean(document.querySelector(".sp-confirm-modal"))`, {
+          label: "RemotesView P0 destructive confirmation modal open",
+        });
+        const confirmModalCheck = await mainPage.eval<{ title: string; removeCalled: boolean }>(`(() => ({
+          title: (document.querySelector("#remote-confirm-title")?.textContent || "").trim(),
+          removeCalled: window.__HUMA_E2E__.ipcCalls.some((c) => c.cmd === "remove_remote"),
+        }))()`);
+        assert(
+          confirmModalCheck.title.includes("origin") && !confirmModalCheck.removeCalled,
+          `RemotesView confirmation modal guard failed: ${JSON.stringify(confirmModalCheck)}`,
+        );
+        // Cancel modal cleanly without deleting remote
+        await clickByText(mainPage, ".sp-confirm-modal button", "取消", { exact: true });
+        await mainPage.waitFor(`!document.querySelector(".sp-confirm-modal")`, {
+          label: "RemotesView confirmation modal dismissed",
+        });
+
         assertLayoutClean(await auditLayout(mainPage), "RemotesView/dark/1200x820");
 
         // Narrow 880x820: 0 pill/button overlaps inside .remote-entry-head & 0 overflow
@@ -1856,7 +1900,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
       // Scenario 7b: Main window `nav:navigate` openUpdateModal handoff from bar
       await runCheck("Bar -> Main Window Update Modal Navigation", async () => {
         // Start from Overview and push available update state
-        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".overview-hero-grid"))`);
+        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".ov-pulse-card"))`);
         await mainPage.eval(
           `window.__HUMA_E2E__.setUpdateState(${JSON.stringify(E2E_AVAILABLE_UPDATE_STATE)})`,
         );
@@ -1904,7 +1948,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         });
 
         // 2. Shorthand `{ tab: "settings", openUpdateModal: true }` compatibility
-        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".overview-hero-grid"))`);
+        await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".ov-pulse-card"))`);
         await mainPage.eval(
           `window.__HUMA_E2E__.emitEvent("nav:navigate", { tab: "settings", openUpdateModal: true })`,
         );
@@ -1931,7 +1975,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
       });
 
       // Light Theme Cross-View Visual & Layout Integrity Gate (1200x820 + 880x820)
-      await runCheck("Light Theme — All 6 Views Layout & Narrow Integrity Sweep", async () => {
+      await runCheck("Light Theme — All Views & Storage Sub-Tabs Layout & Narrow Integrity Sweep", async () => {
         await clickByText(mainPage, ".list .segmented .seg-btn", "浅色", { exact: true });
         await mainPage.setColorScheme("light");
         await mainPage.waitFrames(3);
@@ -1943,20 +1987,19 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         // Settings Light
         assertLayoutClean(await auditLayout(mainPage), "SettingsView/light/1200x820");
 
-        // Overview Light (1200x820 + 880x820 horizontal 2-col rail check)
-        const ovMs = await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".overview-hero-grid"))`);
+        // Overview Light (1200x820 + 880x820 narrow check + monochrome obsidian primary CTA)
+        const ovMs = await switchSidebarNav(mainPage, "总览", `Boolean(document.querySelector(".ov-pulse-card"))`);
         assert(ovMs < BUDGETS.viewSwitchMs, `Light Overview switch ${ovMs}ms > ${BUDGETS.viewSwitchMs}ms`);
+        const lightCtaBg = await mainPage.eval<string>(
+          `getComputedStyle(document.querySelector(".ov-sync-primary-btn")).backgroundColor`,
+        );
+        assert(
+          lightCtaBg === "rgb(17, 18, 20)",
+          `Overview light primary CTA must be monochrome obsidian rgb(17, 18, 20), got ${lightCtaBg}`,
+        );
         assertLayoutClean(await auditLayout(mainPage), "OverviewView/light/1200x820");
         await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
-        const ovNarrowHorizontal = await mainPage.eval<boolean>(`(() => {
-          const cards = Array.from(document.querySelectorAll(".overview-hero-grid .bento-kpi-card"));
-          if (cards.length !== 2) return false;
-          const c1 = cards[0].getBoundingClientRect();
-          const c2 = cards[1].getBoundingClientRect();
-          return c2.left >= c1.right - 1 && Math.abs(c1.top - c2.top) <= 1.5;
-        })()`);
-        assert(ovNarrowHorizontal, "OverviewView/light/880x820 right rail expected horizontal 2-column strip");
         assertLayoutClean(await auditLayout(mainPage), "OverviewView/light/880x820");
         await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
@@ -1981,20 +2024,28 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
 
-        // History Light + opaque hollow merge dots
-        const hiMs = await switchSidebarNav(mainPage, "提交历史", `document.querySelectorAll(".commit-row").length >= 5`);
-        assert(hiMs < BUDGETS.viewSwitchMs, `Light History switch ${hiMs}ms > ${BUDGETS.viewSwitchMs}ms`);
-        await verifyHistoryHollowMergeDots(mainPage, "HistoryView/light");
-        assertLayoutClean(await auditLayout(mainPage), "HistoryView/light/1200x820");
-
-        // Remotes Light (1200x820 + 880x820 zero overlaps)
-        const reMs = await switchSidebarNav(mainPage, "上游挂载", `document.querySelectorAll(".remote-entry").length >= 2`);
-        assert(reMs < BUDGETS.viewSwitchMs, `Light Remotes switch ${reMs}ms > ${BUDGETS.viewSwitchMs}ms`);
+        // Storage & History Light -> Remotes sub-tab (1200x820 + 880x820 zero overlaps) + History sub-tab (opaque hollow merge dots)
+        const reMs = await switchSidebarNav(mainPage, "存储与版本", `document.querySelectorAll(".remote-entry").length >= 2`);
+        assert(reMs < BUDGETS.viewSwitchMs, `Light Storage/Remotes switch ${reMs}ms > ${BUDGETS.viewSwitchMs}ms`);
         assertLayoutClean(await auditLayout(mainPage), "RemotesView/light/1200x820");
         await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(3);
         await verifyRemoteEntryHeadZeroOverlaps(mainPage, "RemotesView/light/880x820");
         assertLayoutClean(await auditLayout(mainPage), "RemotesView/light/880x820");
+        await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
+
+        const tHiLight = performance.now();
+        await mainPage.eval(`document.querySelector("#storage-tab-history").click()`);
+        await mainPage.waitFor(`document.querySelectorAll(".commit-row").length >= 5`, {
+          timeoutMs: 5_000,
+          label: "Light History sub-tab mounted",
+        });
+        await mainPage.waitFrames(2);
+        const hiMs = Math.round((performance.now() - tHiLight) * 10) / 10;
+        assert(hiMs < BUDGETS.viewSwitchMs, `Light History sub-tab switch ${hiMs}ms > ${BUDGETS.viewSwitchMs}ms`);
+        await verifyHistoryHollowMergeDots(mainPage, "HistoryView/light");
+        assertLayoutClean(await auditLayout(mainPage), "HistoryView/light/1200x820");
 
         return `6/6 views clean @1200px & @880px (max light switch=${Math.max(ovMs, agMs, seMs, hiMs, reMs)}ms)`;
       });

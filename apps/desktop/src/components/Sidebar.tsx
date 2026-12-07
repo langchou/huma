@@ -1,18 +1,25 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
 import { stripAnsi } from "../lib/ipc.ts";
-import { computePullProgressPercent, formatQuotaBytes } from "../lib/quota-helpers.ts";
-import type { DaemonStatusReport, NavView } from "../lib/types.ts";
+import {
+  computePullProgressPercent,
+  formatQuotaBytes,
+  getQuotaMeterSummary,
+  isDaemonPulling,
+  isDaemonUploading,
+  resolveOverviewQuotaDisplay,
+} from "../lib/quota-helpers.ts";
+import type {
+  ConfiguredRemote,
+  DaemonStatusReport,
+  NavView,
+  RemoteQuotaReport,
+} from "../lib/types.ts";
 import {
   HumaBirdMark,
   IconAgents,
-  IconAlert,
-  IconArrowUp,
-  IconCheck,
-  IconHistory,
   IconOverview,
-  IconPause,
-  IconPower,
   IconRemotes,
+  IconSearch,
   IconSessions,
   IconSettings,
   IconSidebar,
@@ -25,14 +32,18 @@ interface SidebarProps {
   collapsed: boolean;
   connectedAgentsCount: number;
   sessionsCount: number;
-  commitsCount: number;
   remotesCount: number;
   daemon: DaemonStatusReport | null;
+  activeRemote: ConfiguredRemote | null;
   defaultRemote: string | null;
-  appVersion: string;
+  defaultRemoteQuota: RemoteQuotaReport | null;
+  syncing: boolean;
+  pulling: boolean;
   tr: TranslationBundle;
   onSelectNav: (nav: NavView) => void;
   onToggleSidebar: () => void;
+  onOpenSearch: () => void;
+  onSyncNow: () => void;
 }
 
 export type DaemonIndicatorIcon =
@@ -214,153 +225,253 @@ export function getDaemonIndicator(
   };
 }
 
-function renderDaemonIcon(indicator: DaemonIndicator) {
-  switch (indicator.icon) {
-    case "sync":
-      return <IconSync size={13} className={indicator.spinning ? "spin" : undefined} />;
-    case "check":
-      return <IconCheck size={13} />;
-    case "cloud":
-      return <IconRemotes size={13} />;
-    case "pause":
-      return <IconPause size={13} />;
-    case "pending":
-      return <IconArrowUp size={13} />;
-    case "alert":
-      return <IconAlert size={13} />;
-    case "stopped":
-      return <IconPower size={13} />;
-  }
-}
-
 export function Sidebar({
   platform,
   nav,
   collapsed,
   connectedAgentsCount,
   sessionsCount,
-  commitsCount,
   remotesCount,
   daemon,
+  activeRemote,
   defaultRemote,
-  appVersion,
+  defaultRemoteQuota,
+  syncing,
+  pulling,
   tr,
   onSelectNav,
   onToggleSidebar,
+  onOpenSearch,
+  onSyncNow,
 }: SidebarProps) {
   const navItems: Array<{
     id: NavView;
     label: string;
     icon: React.ReactNode;
     badge?: number;
+    isActive: boolean;
   }> = [
-    { id: "overview", label: tr.nav.overview, icon: <IconOverview size={15} /> },
     {
-      id: "agents",
-      label: tr.nav.agents,
-      icon: <IconAgents size={15} />,
-      badge: connectedAgentsCount,
+      id: "overview",
+      label: tr.nav.overview,
+      icon: <IconOverview size={16} />,
+      isActive: nav === "overview",
     },
     {
       id: "sessions",
       label: tr.nav.sessions,
-      icon: <IconSessions size={15} />,
+      icon: <IconSessions size={16} />,
       badge: sessionsCount,
+      isActive: nav === "sessions",
     },
     {
-      id: "history",
-      label: tr.nav.history,
-      icon: <IconHistory size={15} />,
-      badge: commitsCount,
+      id: "agents",
+      label: tr.nav.agents,
+      icon: <IconAgents size={16} />,
+      badge: connectedAgentsCount,
+      isActive: nav === "agents",
     },
     {
       id: "remotes",
-      label: tr.nav.remotes,
-      icon: <IconRemotes size={15} />,
+      label: tr.nav.storageAndHistory,
+      icon: <IconRemotes size={16} />,
       badge: remotesCount,
+      isActive: nav === "remotes" || nav === "history",
     },
-    { id: "settings", label: tr.nav.settings, icon: <IconSettings size={15} /> },
+    {
+      id: "settings",
+      label: tr.nav.settings,
+      icon: <IconSettings size={16} />,
+      isActive: nav === "settings",
+    },
   ];
 
   const indicator = getDaemonIndicator(daemon, tr);
+  const daemonPulling = pulling || isDaemonPulling(daemon?.state);
+  const daemonUploading = syncing || isDaemonUploading(daemon?.state);
+  const isTransferring = daemonPulling || daemonUploading || indicator.spinning;
+
+  const quotaSummary = defaultRemoteQuota
+    ? getQuotaMeterSummary(defaultRemoteQuota)
+    : null;
+  const quotaDisplay = resolveOverviewQuotaDisplay(
+    activeRemote,
+    defaultRemoteQuota,
+    quotaSummary,
+    tr,
+  );
+
+  const remoteName = activeRemote?.name ?? defaultRemote;
+  const anchorHeadline = remoteName
+    ? `${indicator.text} · ${remoteName}`
+    : indicator.text;
+  const providerLabel =
+    quotaDisplay.providerBadge?.label ??
+    (activeRemote ? activeRemote.name : tr.transport.noRemoteTitle);
+  const quotaReadout = quotaSummary
+    ? quotaSummary.compactLabel
+    : activeRemote
+      ? ""
+      : tr.transport.noRemoteSub;
+
+  const dotTone =
+    indicator.tone === "error"
+      ? "error"
+      : indicator.tone === "amber"
+        ? "amber"
+        : indicator.tone === "muted"
+          ? "muted"
+          : daemonPulling
+            ? "pull"
+            : "live";
+
+  const barPercent =
+    indicator.progressPercent !== null
+      ? Math.min(100, Math.max(4, indicator.progressPercent))
+      : quotaSummary?.displayPercent !== null && quotaSummary?.displayPercent !== undefined
+        ? Math.min(100, Math.max(quotaSummary.barPercent, 0))
+        : 0;
+
+  const barTone =
+    daemonPulling
+      ? "pull"
+      : quotaSummary?.tone === "danger"
+        ? "danger"
+        : quotaSummary?.tone === "warn"
+          ? "warn"
+          : "normal";
+
+  const anchorTooltip = activeRemote
+    ? `${anchorHeadline} — ${quotaDisplay.subtitleTooltip}`
+    : indicator.tooltip;
 
   return (
     <aside
       className={`sidebar chrome ${collapsed ? "collapsed" : ""}`}
       aria-hidden={collapsed}
     >
-      <div
-        className={`sidebar-head ${platform === "macos" ? "platform-macos" : ""}`}
-        data-tauri-drag-region
-      >
-        {platform !== "macos" && (
-          <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
-            <HumaBirdMark size={16} />
-          </span>
-        )}
-        <div className="sidebar-head-actions">
+      <div className="sidebar-top">
+        <div
+          className={`sidebar-head ${platform === "macos" ? "platform-macos" : ""}`}
+          data-tauri-drag-region
+        >
+          <div className="sidebar-brand" data-tauri-drag-region>
+            <span className="huma-inline-mark huma-inline-mark-sm" aria-hidden="true">
+              <HumaBirdMark size={17} />
+            </span>
+            <span className="sidebar-brand-wordmark">{tr.appName}</span>
+          </div>
+
           <button
             type="button"
-            className="icon-btn plain"
+            className="icon-btn plain sidebar-collapse-btn"
+            data-kubai-trigger
             onClick={onToggleSidebar}
             tabIndex={collapsed ? -1 : 0}
-            title={tr.top.collapseSidebar}
+            title={`${tr.top.collapseSidebar} (⌘\\)`}
             aria-label={tr.top.collapseSidebar}
           >
             <IconSidebar size={15} />
           </button>
-          {platform === "macos" && (
-            <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
-              <HumaBirdMark size={16} />
-            </span>
-          )}
         </div>
-      </div>
 
-      <div className="sidebar-body">
+        <div className="sidebar-search-wrap">
+          <button
+            type="button"
+            className="sidebar-search-btn"
+            data-kubai-trigger
+            onClick={onOpenSearch}
+            tabIndex={collapsed ? -1 : 0}
+            aria-label={tr.top.searchAria}
+            title={tr.top.searchAria}
+          >
+            <span className="sidebar-search-left">
+              <IconSearch size={14} className="sidebar-search-icon" />
+              <span className="truncate">{tr.top.searchShortPlaceholder}</span>
+            </span>
+            <kbd className="sidebar-search-kbd mono">{tr.top.searchShortcut}</kbd>
+          </button>
+        </div>
+
         <nav className="sidebar-nav" aria-label="Main navigation">
           {navItems.map((item) => (
             <button
               key={item.id}
               type="button"
-              className={`nav-item ${nav === item.id ? "active" : ""}`}
+              className={`nav-item ${item.isActive ? "active" : ""}`}
+              data-kubai-trigger
+              aria-current={item.isActive ? "page" : undefined}
               onClick={() => onSelectNav(item.id)}
               tabIndex={collapsed ? -1 : 0}
             >
               <span className="nav-item-left">
-                {item.icon}
+                <span className="nav-item-icon" aria-hidden="true">
+                  {item.icon}
+                </span>
                 <span className="truncate">{item.label}</span>
               </span>
-              {item.badge !== undefined && <span className="nav-badge">{item.badge}</span>}
+              {item.badge !== undefined && (
+                <span className="nav-badge tabular">{item.badge}</span>
+              )}
             </button>
           ))}
         </nav>
+      </div>
 
-        <div className="sidebar-foot">
+      <div className="sidebar-foot">
+        <div className="side-sync-anchor" title={anchorTooltip}>
+          <div className="side-sync-head">
+            <button
+              type="button"
+              className="side-sync-nav-btn"
+              onClick={() => onSelectNav("remotes")}
+              tabIndex={collapsed ? -1 : 0}
+            >
+              <span
+                className={`side-sync-dot tone-${dotTone} ${isTransferring ? "pulse" : ""}`}
+                aria-hidden="true"
+              />
+              <span className="side-sync-title truncate">{anchorHeadline}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`side-sync-trigger ${isTransferring ? "is-busy" : ""}`}
+              data-kubai-trigger
+              onClick={onSyncNow}
+              disabled={isTransferring}
+              tabIndex={collapsed ? -1 : 0}
+              title={`${tr.top.syncNow} (⌘R)`}
+              aria-label={tr.top.syncNow}
+            >
+              <IconSync size={12.5} className={isTransferring ? "spin" : undefined} />
+            </button>
+          </div>
+
           <button
             type="button"
-            className={`side-daemon-pill ${indicator.tone === "error" ? "tone-error" : ""}`}
-            onClick={() => onSelectNav("overview")}
-            title={indicator.tooltip}
+            className="side-sync-meta-btn"
+            onClick={() => onSelectNav("remotes")}
             tabIndex={collapsed ? -1 : 0}
           >
-            <div className="side-daemon-row">
-              <span className={`side-daemon-icon tone-${indicator.tone}`} aria-hidden="true">
-                {renderDaemonIcon(indicator)}
-              </span>
-              <span className="truncate tabular">{indicator.text}</span>
-            </div>
-            <div className="side-daemon-meta mono truncate tabular">
-              {defaultRemote ?? tr.daemon.noRemote} · v{appVersion}
-            </div>
-            {indicator.progressPercent !== null && (
-              <div className="side-daemon-progress" aria-hidden="true">
-                <div
-                  className="side-daemon-progress-fill"
-                  style={{ width: `${indicator.progressPercent}%` }}
-                />
-              </div>
-            )}
+            <span className="side-sync-meta tabular">
+              <span className="side-sync-provider truncate">{providerLabel}</span>
+              {quotaReadout && (
+                <span className="side-sync-quota">{quotaReadout}</span>
+              )}
+            </span>
+            <span className="side-sync-bar-track" aria-hidden="true">
+              <span
+                className={`side-sync-bar-fill tone-${barTone} ${
+                  isTransferring && indicator.progressPercent === null ? "indeterminate" : ""
+                }`}
+                style={
+                  !(isTransferring && indicator.progressPercent === null)
+                    ? { width: `${barPercent}%` }
+                    : undefined
+                }
+              />
+            </span>
           </button>
         </div>
       </div>

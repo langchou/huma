@@ -1,40 +1,45 @@
 import type { TranslationBundle } from "../lib/i18n.ts";
-import type { DesktopUpdateState, NavView } from "../lib/types.ts";
+import type { DesktopUpdateState } from "../lib/types.ts";
 import { formatTitleBarUpdatePill } from "../lib/update-helpers.ts";
-import { HumaBirdMark, IconArrowUp, IconSidebar, IconSync, IconX } from "./Icons.tsx";
+import { HumaBirdMark, IconArrowUp, IconSidebar, IconX } from "./Icons.tsx";
 
 interface TitleBarProps {
   platform: "macos" | "windows" | "linux";
-  nav: NavView;
   sidebarCollapsed: boolean;
-  syncing: boolean;
   updateState: DesktopUpdateState | null;
   tr: TranslationBundle;
   onToggleSidebar: () => void;
   onOpenUpdateModal: () => void;
   onSnoozeUpdate: () => void;
-  onSyncNow: () => void;
 }
 
 export function TitleBar({
   platform,
-  nav,
   sidebarCollapsed,
-  syncing,
   updateState,
   tr,
   onToggleSidebar,
   onOpenUpdateModal,
   onSnoozeUpdate,
-  onSyncNow,
 }: TitleBarProps) {
   const updatePillInfo = formatTitleBarUpdatePill(updateState, tr);
+  const hasVisibleChrome = sidebarCollapsed || Boolean(updatePillInfo);
 
-  const syncLabel = syncing ? tr.top.syncing : tr.top.syncNow;
+  if (!hasVisibleChrome) {
+    return (
+      <header
+        className={`topbar topbar-drag-strip chrome ${
+          platform === "macos" ? "platform-macos" : ""
+        }`}
+        data-tauri-drag-region
+        aria-hidden="true"
+      />
+    );
+  }
 
   return (
     <header
-      className={`topbar chrome ${platform === "macos" ? "platform-macos" : ""} ${
+      className={`topbar has-chrome chrome ${platform === "macos" ? "platform-macos" : ""} ${
         sidebarCollapsed ? "sidebar-collapsed" : ""
       }`}
       data-tauri-drag-region
@@ -45,22 +50,21 @@ export function TitleBar({
             <button
               type="button"
               className="icon-btn plain"
+              data-kubai-trigger
               onClick={onToggleSidebar}
-              title={tr.top.expandSidebar}
+              title={`${tr.top.expandSidebar} (⌘\\)`}
               aria-label={tr.top.expandSidebar}
             >
               <IconSidebar size={15} />
             </button>
-            <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
-              <HumaBirdMark size={16} />
+            <span className="topbar-collapsed-brand" aria-hidden="true">
+              <span className="huma-inline-mark huma-inline-mark-sm">
+                <HumaBirdMark size={15} />
+              </span>
+              <span className="topbar-brand-wordmark">{tr.appName}</span>
             </span>
-            <span className="topbar-crumb-divider" aria-hidden="true" />
           </div>
         )}
-
-        <span className="topbar-crumb truncate" data-tauri-drag-region>
-          {tr.nav[nav]}
-        </span>
       </div>
 
       <div className="topbar-right">
@@ -68,6 +72,7 @@ export function TitleBar({
           <div className="update-pill-wrap">
             <button
               type="button"
+              data-kubai-trigger
               onClick={onOpenUpdateModal}
               className={`update-pill tabular ${updatePillInfo.isError ? "error" : ""}`}
             >
@@ -78,6 +83,7 @@ export function TitleBar({
               <button
                 type="button"
                 className="update-snooze-x"
+                data-kubai-trigger
                 title={tr.top.snoozeTip}
                 aria-label={tr.top.snoozeTip}
                 onClick={(e) => {
@@ -90,17 +96,6 @@ export function TitleBar({
             )}
           </div>
         )}
-
-        <button
-          type="button"
-          className="icon-btn plain topbar-sync-btn"
-          onClick={onSyncNow}
-          disabled={syncing}
-          title={syncLabel}
-          aria-label={syncLabel}
-        >
-          <IconSync size={15} className={syncing ? "spin" : undefined} />
-        </button>
       </div>
     </header>
   );

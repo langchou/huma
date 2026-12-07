@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import {
   IconCheck,
@@ -6,10 +6,13 @@ import {
   IconChevronRight,
   IconChevronUp,
   IconLayers,
+  IconMoreHorizontal,
   IconPause,
   IconPlay,
   IconSync,
+  IconX,
 } from "../components/Icons.tsx";
+import "../styles/manage-spotify.css";
 import {
   shortenHomePath,
   splitCatalogAgents,
@@ -281,8 +284,66 @@ export function AgentsView({
   const [mirroringNow, setMirroringNow] = useState<Partial<Record<HarnessType, boolean>>>({});
   const [clearingMirror, setClearingMirror] = useState<Partial<Record<HarnessType, boolean>>>({});
   const [confirmingClear, setConfirmingClear] = useState<HarnessType | null>(null);
-  const [showDisconnected, setShowDisconnected] = useState(true);
+  const [openMenuHarness, setOpenMenuHarness] = useState<HarnessType | null>(null);
+  const [batchState, setBatchState] = useState<{
+    running: boolean;
+    completed: number;
+    total: number;
+    currentName: string;
+    mirroredTotal: number;
+    failedCount: number;
+  } | null>(null);
+  const [showDisconnected, setShowDisconnected] = useState(false);
   const [showOtherSupported, setShowOtherSupported] = useState(false);
+  const openMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const isZh = /[\u4e00-\u9fff]/.test(tr.agents.connectedHeading);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!openMenuHarness) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (openMenuWrapRef.current && !openMenuWrapRef.current.contains(e.target as Node)) {
+        setOpenMenuHarness(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenuHarness(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenuHarness]);
+
+  const handleOverflowMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      setOpenMenuHarness(null);
+      return;
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    const nextIdx =
+      cur === -1 ? (delta > 0 ? 0 : items.length - 1) : (cur + delta + items.length) % items.length;
+    items[nextIdx]?.focus();
+  };
 
   const { connected, disconnected } = splitDetectedByConnection(
     harnesses,
@@ -337,7 +398,7 @@ export function AgentsView({
     }
   };
 
-  const handleConfirmKeyDown = (e: KeyboardEvent<HTMLButtonElement>, busy: boolean) => {
+  const handleConfirmKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, busy: boolean) => {
     if (e.key === "Escape" && !busy) {
       e.stopPropagation();
       setConfirmingClear(null);
@@ -353,26 +414,151 @@ export function AgentsView({
     }
   };
 
+  const eligibleMirrorAgents = sortedConnected.filter(
+    (agent) => shouldShowMirrorToggle(agent) && resolveAutoMirrorMode(agent) !== "off",
+  );
+  const batchMirroring = Boolean(batchState?.running);
+
+  const handleMirrorAll = async () => {
+    if (batchMirroring || eligibleMirrorAgents.length === 0) return;
+    setOpenMenuHarness(null);
+    setConfirmingClear(null);
+    const targets = [...eligibleMirrorAgents];
+    let mirroredTotal = 0;
+    let failedCount = 0;
+
+    setBatchState({
+      running: true,
+      completed: 0,
+      total: targets.length,
+      currentName: targets[0]?.displayName || getHarnessMeta(targets[0].harness).displayName,
+      mirroredTotal: 0,
+      failedCount: 0,
+    });
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (!mountedRef.current) return;
+      const agent = targets[i];
+      const name = agent.displayName || getHarnessMeta(agent.harness).displayName;
+      setBatchState({
+        running: true,
+        completed: i,
+        total: targets.length,
+        currentName: name,
+        mirroredTotal,
+        failedCount,
+      });
+      setMirroringNow((prev) => ({ ...prev, [agent.harness]: true }));
+      try {
+        const report = await onRunAutoMirrorNow(agent.harness);
+        if (report) {
+          mirroredTotal += report.mirroredCount;
+          failedCount += report.failedCount;
+        }
+      } catch {
+        failedCount += 1;
+      } finally {
+        if (mountedRef.current) {
+          setMirroringNow((prev) => ({ ...prev, [agent.harness]: false }));
+        }
+      }
+    }
+
+    if (mountedRef.current) {
+      setBatchState({
+        running: false,
+        completed: targets.length,
+        total: targets.length,
+        currentName: "",
+        mirroredTotal,
+        failedCount,
+      });
+    }
+  };
+
   const hasAnyInstalled = sortedConnected.length > 0 || sortedDisconnected.length > 0;
 
   return (
-    <div className="page-scroll">
-      <div className="page-wrap narrow">
+    <div className="page-scroll mg-view mg-view-agents">
+      <div className="page-wrap">
         <div className="page-header">
           <div>
             <h1 className="page-title">{tr.agents.title}</h1>
-            <p className="page-subtitle">{tr.agents.subtitle}</p>
+            <p className="page-subtitle">
+              {isZh
+                ? "开启接入后自动备份与跨设备镜像；次要操作悬停显示，界面保持干净"
+                : "Auto-backups and cross-device mirroring when connected; secondary actions appear on hover"}
+            </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm chrome"
-            disabled={rescanning}
-            onClick={() => void handleRescan()}
-          >
-            <IconSync size={12} className={rescanning ? "spin" : undefined} />
-            <span>{tr.agents.rescan}</span>
-          </button>
+          <div className="mg-header-actions">
+            <button
+              type="button"
+              className="btn mg-btn-surface chrome"
+              data-kubai-trigger=""
+              disabled={rescanning || batchMirroring}
+              onClick={() => void handleRescan()}
+            >
+              {rescanning && <IconSync size={13} className="spin" />}
+              <span>{tr.agents.rescan}</span>
+            </button>
+            {eligibleMirrorAgents.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-primary mg-btn-cta chrome"
+                data-kubai-trigger=""
+                disabled={batchMirroring || rescanning}
+                aria-label={isZh ? "全部立即镜像" : "Mirror All Now"}
+                onClick={() => void handleMirrorAll()}
+              >
+                {batchMirroring && <IconSync size={13} className="spin" />}
+                <span>
+                  {batchMirroring && batchState
+                    ? isZh
+                      ? `镜像中 ${batchState.completed + 1}/${batchState.total}…`
+                      : `Mirroring ${batchState.completed + 1}/${batchState.total}…`
+                    : isZh
+                      ? "全部立即镜像"
+                      : "Mirror All Now"}
+                </span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {batchState && (
+          <div className="mg-batch-status tabular" role="status" aria-live="polite">
+            <span className="mg-batch-status-main">
+              {batchState.running ? (
+                <IconSync size={13} className="spin mg-batch-status-icon" />
+              ) : (
+                <IconCheck size={13} className="mg-batch-status-icon" />
+              )}
+              <span>
+                {batchState.running
+                  ? isZh
+                    ? `正在镜像 ${batchState.currentName}（${batchState.completed + 1}/${batchState.total}）…`
+                    : `Mirroring ${batchState.currentName} (${batchState.completed + 1}/${batchState.total})…`
+                  : batchState.mirroredTotal > 0
+                    ? isZh
+                      ? `已完成全部镜像：共检查 ${batchState.total} 个 Agent，写入 ${batchState.mirroredTotal} 个会话${batchState.failedCount > 0 ? `（${batchState.failedCount} 个跳过）` : ""}`
+                      : `Finished mirroring ${batchState.total} agents: ${batchState.mirroredTotal} sessions written${batchState.failedCount > 0 ? ` (${batchState.failedCount} skipped)` : ""}`
+                    : isZh
+                      ? `已检查全部 ${batchState.total} 个 Agent，本地镜像均为最新`
+                      : `Checked all ${batchState.total} agents — local mirrors are already up to date`}
+              </span>
+            </span>
+            {!batchState.running && (
+              <button
+                type="button"
+                className="icon-btn plain chrome"
+                aria-label={isZh ? "关闭提示" : "Dismiss"}
+                onClick={() => setBatchState(null)}
+              >
+                <IconX size={11} />
+              </button>
+            )}
+          </div>
+        )}
 
         {!hasAnyInstalled ? (
           <div className="list">
@@ -383,101 +569,523 @@ export function AgentsView({
           </div>
         ) : (
           <>
-            {/* Tier 1: Connected Agents (已接入) */}
+            {/* Tier 1: Connected Agents — Independent Borderless Rows (Zero Outer Wireframe Container) */}
             <section>
-              <div className="section-bar">
-                <h2 className="section-label tabular">
-                  {tr.agents.connectedHeading} ({sortedConnected.length})
-                </h2>
-              </div>
-
-              <div className="list">
-                {sortedConnected.length === 0 ? (
-                  <div className="list-row" style={{ color: "var(--muted)", fontSize: 12.5 }}>
+              {sortedConnected.length === 0 ? (
+                <div className="list">
+                  <div className="list-row" style={{ color: "var(--mg-muted)", fontSize: 13 }}>
                     {tr.agents.emptyConnectedHint}
                   </div>
-                ) : (
-                  <>
-                    <div className="agents-mirror-banner">
-                      <IconLayers size={13} className="agents-mirror-banner-icon" />
-                      <span>{tr.agents.autoMirrorBanner}</span>
-                    </div>
-                    {sortedConnected.map((agent) => {
+                </div>
+              ) : (
+                <div className="mg-agent-list">
+                  {sortedConnected.map((agent) => {
+                    const vis = getHarnessMeta(agent.harness);
+                    const name = agent.displayName || vis.displayName;
+                    const count = sessionCountsByHarness[agent.harness] ?? 0;
+                    const busy = Boolean(toggling[agent.harness]);
+                    const mirrorBusy = Boolean(togglingMirror[agent.harness]);
+                    const runBusy = Boolean(mirroringNow[agent.harness]);
+                    const clearBusy = Boolean(clearingMirror[agent.harness]);
+                    const progress = mirrorProgressByHarness?.[agent.harness] ?? null;
+                    const progressActive = Boolean(
+                      progress && progress.active && progress.total > 0,
+                    );
+                    const supportsCrossAgent = resolveAutoMirrorSupportsCrossAgent(agent);
+                    const showToggle = shouldShowMirrorToggle(agent);
+                    const mode = resolveAutoMirrorMode(agent);
+                    const mirroredCount = agent.mirroredSessionsCount ?? 0;
+                    const isConfirmingClear =
+                      confirmingClear === agent.harness && mirroredCount > 0;
+                    const isCrossAgent = mode === "cross-agent";
+                    const isSameHarness = mode === "same-harness";
+                    const isRestartPending =
+                      agent.harness === "antigravity" &&
+                      Boolean(agent.pendingAntigravityRestart) &&
+                      mode !== "off";
+                    const scopeCopy = getAutoMirrorScopeCopy(agent, tr);
+                    const isMenuOpen = openMenuHarness === agent.harness;
+
+                    const showRowBadge =
+                      shouldShowMirrorBadge(agent, progress) &&
+                      (progressActive || mirroredCount > 0);
+                    const showElevatedSubrow =
+                      shouldShowMirrorSubrow(agent, progress) &&
+                      (isConfirmingClear || isRestartPending);
+
+                    const mainToggleChecked = supportsCrossAgent
+                      ? isCrossAgent
+                      : isSameHarness;
+                    const mainToggleNextMode: AutoMirrorMode = supportsCrossAgent
+                      ? isCrossAgent
+                        ? "same-harness"
+                        : "cross-agent"
+                      : isSameHarness
+                        ? "off"
+                        : "same-harness";
+                    const mainToggleLabel = supportsCrossAgent
+                      ? tr.agents.crossAgentMirrorLabel
+                      : tr.agents.sameHarnessSyncLabel;
+                    const mainToggleAria = supportsCrossAgent
+                      ? tr.agents.crossAgentMirrorToggleAria(name)
+                      : tr.agents.sameHarnessSyncToggleAria(name);
+
+                    let badgeClass = "agent-mirror-badge tabular ";
+                    let badgeLabel = "";
+                    if (progressActive && progress) {
+                      badgeClass += "syncing";
+                      badgeLabel = tr.agents.autoMirrorProgressBadge(
+                        progress.completed,
+                        progress.total,
+                      );
+                    } else if (isCrossAgent) {
+                      badgeClass += "mirrored cross-agent";
+                      badgeLabel = tr.agents.autoMirrorMirroredBadge(mirroredCount);
+                    } else if (isSameHarness) {
+                      badgeClass += "mirrored same-harness";
+                      badgeLabel = tr.agents.autoMirrorMirroredBadge(mirroredCount);
+                    } else {
+                      badgeClass += "mirrored retained";
+                      badgeLabel = tr.agents.autoMirrorRetainedBadge(mirroredCount);
+                    }
+
+                    const countLabel =
+                      count > 0
+                        ? isZh
+                          ? `${count} 个会话`
+                          : `${count} sessions`
+                        : isZh
+                          ? "静默监听中"
+                          : "Listening";
+
+                    const conciseScopeSubtitle = !showToggle
+                      ? null
+                      : mode === "off"
+                        ? scopeCopy
+                        : isCrossAgent
+                          ? tr.agents.autoMirrorScopeCrossAgent
+                          : isZh
+                            ? "自动镜像其他设备的同工具会话"
+                            : "Auto-mirrors same-tool sessions from other devices";
+
+                    const restartBannerText =
+                      mirroredCount > 0
+                        ? isZh
+                          ? `已镜像 ${mirroredCount} 个新会话，重启 Antigravity 后即可在列表中看到`
+                          : `Mirrored ${mirroredCount} new sessions — restart Antigravity to see them in the list`
+                        : tr.agents.antigravityRestartPendingHint;
+
+                    const pathTip = agent.dataDir
+                      ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                      : undefined;
+
+                    return (
+                      <div
+                        key={agent.harness}
+                        data-harness={agent.harness}
+                        data-auto-mirror-mode={mode}
+                        className={`agent-connect-row connected${
+                          mode !== "off" ? " has-automirror" : ""
+                        }${showElevatedSubrow ? " has-mirror-subrow" : ""}${
+                          isMenuOpen ? " is-menu-open" : ""
+                        }`}
+                        title={pathTip}
+                      >
+                        <div className="agent-connect-row-top">
+                          <div className="agent-connect-main">
+                            <div className="mg-agent-icon-box" aria-hidden="true">
+                              <AgentIcon harness={agent.harness} variant="bare" size={22} />
+                            </div>
+                            <div className="agent-connect-copy">
+                              <div className="agent-connect-name-row">
+                                <span className="agent-connect-name truncate">{name}</span>
+                                {showRowBadge && (
+                                  <span className={badgeClass}>
+                                    {progressActive && <IconSync size={10} className="spin" />}
+                                    <span>{badgeLabel}</span>
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                className="agent-connect-status tabular"
+                                title={
+                                  conciseScopeSubtitle
+                                    ? `${countLabel} · ${conciseScopeSubtitle}`
+                                    : countLabel
+                                }
+                              >
+                                {isCrossAgent && (
+                                  <span
+                                    className="agent-mirror-scope-dot cross-agent"
+                                    aria-hidden="true"
+                                  />
+                                )}
+                                <span className="truncate agent-mirror-scope-text">
+                                  {countLabel}
+                                  {conciseScopeSubtitle ? ` · ${conciseScopeSubtitle}` : ""}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="agent-connect-actions">
+                            {showToggle && (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={mainToggleChecked}
+                                aria-label={mainToggleAria}
+                                title={scopeCopy}
+                                disabled={busy || mirrorBusy || clearBusy}
+                                className={`agent-mirror-toggle mg-hover-reveal chrome${
+                                  mainToggleChecked ? " on" : ""
+                                }${supportsCrossAgent ? " cross-agent" : " same-harness"}`}
+                                onClick={() =>
+                                  void handleSetMode(agent.harness, mainToggleNextMode)
+                                }
+                              >
+                                <span className="agent-mirror-toggle-label">
+                                  {mainToggleLabel}
+                                </span>
+                                <span className="agent-mirror-mini-track" aria-hidden="true">
+                                  <span className="agent-mirror-mini-thumb" />
+                                </span>
+                              </button>
+                            )}
+
+                            {showToggle && mode !== "off" && (
+                              <button
+                                type="button"
+                                className={`agent-mirror-now-btn mg-hover-reveal chrome${
+                                  runBusy || progressActive ? " is-active" : ""
+                                }`}
+                                data-kubai-trigger=""
+                                aria-label={tr.agents.autoMirrorNowAria(name)}
+                                disabled={
+                                  runBusy || progressActive || clearBusy || mirrorBusy || busy
+                                }
+                                onClick={() => void handleRunAutoMirror(agent.harness)}
+                              >
+                                {(runBusy || progressActive) && (
+                                  <IconSync size={11} className="spin" />
+                                )}
+                                <span>
+                                  {runBusy || progressActive
+                                    ? tr.agents.autoMirrorRunning
+                                    : tr.agents.autoMirrorNow}
+                                </span>
+                              </button>
+                            )}
+
+                            {showToggle && mode === "off" && supportsCrossAgent && (
+                              <button
+                                type="button"
+                                className="agent-mirror-resume-btn chrome"
+                                data-kubai-trigger=""
+                                aria-label={tr.agents.enableSameHarnessSyncAria(name)}
+                                disabled={clearBusy || mirrorBusy || busy}
+                                onClick={() =>
+                                  void handleSetMode(agent.harness, "same-harness")
+                                }
+                              >
+                                <IconPlay size={10} />
+                                <span>{isZh ? "恢复落盘" : "Resume Mirror"}</span>
+                              </button>
+                            )}
+
+                            <div
+                              className="sp-overflow-wrap"
+                              ref={isMenuOpen ? openMenuWrapRef : undefined}
+                            >
+                              <button
+                                type="button"
+                                className="sp-overflow-trigger chrome"
+                                data-kubai-trigger=""
+                                aria-haspopup="menu"
+                                aria-expanded={isMenuOpen}
+                                aria-label={
+                                  isZh ? `${name} 更多操作` : `More actions for ${name}`
+                                }
+                                disabled={busy || clearBusy}
+                                onClick={() =>
+                                  setOpenMenuHarness((prev) =>
+                                    prev === agent.harness ? null : agent.harness,
+                                  )
+                                }
+                              >
+                                <IconMoreHorizontal size={16} />
+                              </button>
+
+                              {isMenuOpen && (
+                                <div
+                                  className="sp-overflow-menu"
+                                  role="menu"
+                                  aria-label={
+                                    isZh ? `${name} 操作菜单` : `${name} actions`
+                                  }
+                                  onKeyDown={handleOverflowMenuKeyDown}
+                                >
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="sp-overflow-item chrome"
+                                    onClick={() => {
+                                      setOpenMenuHarness(null);
+                                      onOpenAgentSessions(agent.harness);
+                                    }}
+                                  >
+                                    <span className="sp-overflow-item-main">
+                                      <IconChevronRight size={13} />
+                                      <span>{tr.agents.viewSessions}</span>
+                                    </span>
+                                  </button>
+
+                                  {showToggle && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="sp-overflow-item chrome"
+                                      disabled={busy || mirrorBusy || clearBusy}
+                                      onClick={() => {
+                                        setOpenMenuHarness(null);
+                                        void handleSetMode(agent.harness, mainToggleNextMode);
+                                      }}
+                                    >
+                                      <span className="sp-overflow-item-main">
+                                        <IconLayers size={13} />
+                                        <span>
+                                          {supportsCrossAgent
+                                            ? isCrossAgent
+                                              ? isZh
+                                                ? "关闭跨 Agent 镜像"
+                                                : "Disable Cross-Agent Mirror"
+                                              : isZh
+                                                ? "切换跨 Agent 镜像"
+                                                : "Enable Cross-Agent Mirror"
+                                            : isSameHarness
+                                              ? isZh
+                                                ? "关闭自动镜像"
+                                                : "Pause Auto-Mirror"
+                                              : isZh
+                                                ? "开启自动镜像"
+                                                : "Enable Auto-Mirror"}
+                                        </span>
+                                      </span>
+                                      {mainToggleChecked && <IconCheck size={12} />}
+                                    </button>
+                                  )}
+
+                                  {showToggle && mode !== "off" && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="sp-overflow-item chrome"
+                                      disabled={
+                                        runBusy || progressActive || clearBusy || mirrorBusy || busy
+                                      }
+                                      onClick={() => {
+                                        setOpenMenuHarness(null);
+                                        void handleRunAutoMirror(agent.harness);
+                                      }}
+                                    >
+                                      <span className="sp-overflow-item-main">
+                                        <IconSync size={13} />
+                                        <span>{tr.agents.autoMirrorNow}</span>
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {supportsCrossAgent && mode !== "off" && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="sp-overflow-item chrome agent-mirror-pause-btn"
+                                      aria-label={tr.agents.pauseLocalSyncAria(name)}
+                                      title={tr.agents.pauseLocalSyncTooltip}
+                                      disabled={runBusy || clearBusy || mirrorBusy || busy}
+                                      onClick={() => {
+                                        setOpenMenuHarness(null);
+                                        void handleSetMode(agent.harness, "off");
+                                      }}
+                                    >
+                                      <span className="sp-overflow-item-main">
+                                        <IconPause size={12} />
+                                        <span>{tr.agents.pauseLocalSync}</span>
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {supportsCrossAgent && mode === "off" && (
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className="sp-overflow-item chrome"
+                                      disabled={clearBusy || mirrorBusy || busy}
+                                      onClick={() => {
+                                        setOpenMenuHarness(null);
+                                        void handleSetMode(agent.harness, "same-harness");
+                                      }}
+                                    >
+                                      <span className="sp-overflow-item-main">
+                                        <IconPlay size={12} />
+                                        <span>{isZh ? "恢复落盘" : "Resume Local Mirror"}</span>
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {mirroredCount > 0 && (
+                                    <>
+                                      <div className="sp-overflow-divider" role="separator" />
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="sp-overflow-item is-danger chrome agent-mirror-clear-btn"
+                                        aria-label={tr.agents.clearMirrorsAria(name)}
+                                        title={tr.agents.clearMirrorsTooltip}
+                                        disabled={runBusy || clearBusy || mirrorBusy || busy}
+                                        onClick={() => {
+                                          setOpenMenuHarness(null);
+                                          setConfirmingClear(agent.harness);
+                                        }}
+                                      >
+                                        <span className="sp-overflow-item-main">
+                                          <IconTrashMini />
+                                          <span>{isZh ? "清理本地镜像" : "Clean Local Mirrors"}</span>
+                                        </span>
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={true}
+                              aria-label={name}
+                              disabled={busy || clearBusy}
+                              className="mac-switch on chrome"
+                              onClick={() => void handleToggle(agent.harness, false)}
+                            >
+                              <span className="mac-switch-thumb" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {showElevatedSubrow && (
+                          <div
+                            className={`agent-mirror-subrow${
+                              isConfirmingClear ? " is-confirming" : ""
+                            }${isRestartPending && !isConfirmingClear ? " is-restart-pending" : ""}`}
+                          >
+                            {isConfirmingClear ? (
+                              <>
+                                <div
+                                  className="agent-mirror-scope"
+                                  title={tr.agents.clearMirrorsTooltip}
+                                >
+                                  <span
+                                    className="agent-mirror-scope-dot confirm"
+                                    aria-hidden="true"
+                                  />
+                                  <span className="agent-mirror-scope-text confirm">
+                                    {tr.agents.clearMirrorsConfirmHint}
+                                  </span>
+                                </div>
+
+                                <div className="agent-mirror-subrow-actions">
+                                  <button
+                                    type="button"
+                                    className="agent-mirror-confirm-btn chrome"
+                                    aria-label={tr.agents.clearMirrorsConfirmAria(name)}
+                                    title={tr.agents.clearMirrorsTooltip}
+                                    disabled={clearBusy || mirrorBusy || busy}
+                                    onClick={() => void handleConfirmClearMirrors(agent.harness)}
+                                    onKeyDown={(e) => handleConfirmKeyDown(e, clearBusy)}
+                                  >
+                                    {clearBusy ? (
+                                      <IconSync size={11} className="spin" />
+                                    ) : (
+                                      <IconTrashMini />
+                                    )}
+                                    <span>
+                                      {clearBusy
+                                        ? tr.agents.clearMirrorsRunning
+                                        : tr.agents.clearMirrorsConfirm}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="agent-mirror-cancel-btn chrome"
+                                    aria-label={tr.agents.clearMirrorsCancelAria(name)}
+                                    disabled={clearBusy}
+                                    onClick={() => setConfirmingClear(null)}
+                                    onKeyDown={(e) => handleConfirmKeyDown(e, clearBusy)}
+                                  >
+                                    {tr.agents.clearMirrorsCancel}
+                                  </button>
+                                </div>
+                              </>
+                            ) : (
+                              <div
+                                className="agent-mirror-scope restart-pending"
+                                role="status"
+                                title={tr.agents.antigravityRestartPendingHint}
+                              >
+                                <span
+                                  className="agent-mirror-scope-dot restart"
+                                  aria-hidden="true"
+                                />
+                                <span className="agent-mirror-scope-text restart">
+                                  {restartBannerText}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {/* Collapsible Section Divider + Tier 2: Not Connected (未接入) */}
+            {sortedDisconnected.length > 0 && (
+              <section style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                <div className="agents-divider-bar">
+                  <span className="agents-divider-line" aria-hidden="true" />
+                  <button
+                    type="button"
+                    className="agents-divider-btn chrome tabular"
+                    aria-expanded={showDisconnected}
+                    onClick={() => setShowDisconnected((v) => !v)}
+                  >
+                    <span>
+                      {showDisconnected
+                        ? tr.agents.collapseDisconnected
+                        : tr.agents.expandDisconnected(sortedDisconnected.length)}
+                    </span>
+                    {showDisconnected ? <IconChevronUp size={12} /> : <IconChevronDown size={12} />}
+                  </button>
+                  <span className="agents-divider-line" aria-hidden="true" />
+                </div>
+
+                {showDisconnected && (
+                  <div className="mg-agent-list">
+                    {sortedDisconnected.map((agent) => {
                       const vis = getHarnessMeta(agent.harness);
                       const name = agent.displayName || vis.displayName;
-                      const count = sessionCountsByHarness[agent.harness] ?? 0;
                       const busy = Boolean(toggling[agent.harness]);
-                      const mirrorBusy = Boolean(togglingMirror[agent.harness]);
-                      const runBusy = Boolean(mirroringNow[agent.harness]);
                       const clearBusy = Boolean(clearingMirror[agent.harness]);
-                      const progress = mirrorProgressByHarness?.[agent.harness] ?? null;
-                      const progressActive = Boolean(
-                        progress && progress.active && progress.total > 0,
-                      );
-                      const supportsCrossAgent = resolveAutoMirrorSupportsCrossAgent(agent);
-                      const showToggle = shouldShowMirrorToggle(agent);
-                      const mode = resolveAutoMirrorMode(agent);
                       const mirroredCount = agent.mirroredSessionsCount ?? 0;
-                      const showBadge = shouldShowMirrorBadge(agent, progress);
-                      const showSubrow = shouldShowMirrorSubrow(agent, progress);
+                      const hasRetainedMirrors = mirroredCount > 0;
                       const isConfirmingClear =
-                        confirmingClear === agent.harness && mirroredCount > 0;
-                      const isCrossAgent = mode === "cross-agent";
-                      const isSameHarness = mode === "same-harness";
-                      const isRestartPending =
-                        agent.harness === "antigravity" &&
-                        Boolean(agent.pendingAntigravityRestart) &&
-                        mode !== "off";
-                      const scopeCopy = getAutoMirrorScopeCopy(agent, tr);
-
-                      // Main row pill toggle:
-                      // - Text-native harnesses toggle opt-in Cross-Agent Mirror ("same-harness" <-> "cross-agent", or "off" -> "cross-agent")
-                      // - Same-family binary harnesses toggle Device Sync ("same-harness" <-> "off")
-                      const mainToggleChecked = supportsCrossAgent
-                        ? isCrossAgent
-                        : isSameHarness;
-                      const mainToggleNextMode: AutoMirrorMode = supportsCrossAgent
-                        ? isCrossAgent
-                          ? "same-harness"
-                          : "cross-agent"
-                        : isSameHarness
-                          ? "off"
-                          : "same-harness";
-                      const mainToggleLabel = supportsCrossAgent
-                        ? tr.agents.crossAgentMirrorLabel
-                        : tr.agents.sameHarnessSyncLabel;
-                      const mainToggleAria = supportsCrossAgent
-                        ? tr.agents.crossAgentMirrorToggleAria(name)
-                        : tr.agents.sameHarnessSyncToggleAria(name);
-
-                      // Badge state & copy
-                      let badgeClass = "agent-mirror-badge tabular ";
-                      let badgeLabel = "";
-                      if (progressActive && progress) {
-                        badgeClass += "syncing";
-                        badgeLabel = tr.agents.autoMirrorProgressBadge(
-                          progress.completed,
-                          progress.total,
-                        );
-                      } else if (isCrossAgent) {
-                        badgeClass +=
-                          mirroredCount > 0 ? "mirrored cross-agent" : "active cross-agent";
-                        badgeLabel =
-                          mirroredCount > 0
-                            ? tr.agents.autoMirrorMirroredBadge(mirroredCount)
-                            : tr.agents.autoMirrorActiveBadge;
-                      } else if (isSameHarness) {
-                        badgeClass +=
-                          mirroredCount > 0 ? "mirrored same-harness" : "active same-harness";
-                        badgeLabel =
-                          mirroredCount > 0
-                            ? tr.agents.autoMirrorSyncedBadge(mirroredCount)
-                            : tr.agents.autoMirrorSameHarnessBadge;
-                      } else {
-                        badgeClass += "mirrored retained";
-                        badgeLabel = tr.agents.autoMirrorRetainedBadge(mirroredCount);
-                      }
-
+                        confirmingClear === agent.harness && hasRetainedMirrors;
+                      const offRetainedHint = hasRetainedMirrors
+                        ? tr.agents.autoMirrorOffRetainedHint(mirroredCount)
+                        : "";
                       const pathTip = agent.dataDir
                         ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
                         : undefined;
@@ -486,94 +1094,55 @@ export function AgentsView({
                         <div
                           key={agent.harness}
                           data-harness={agent.harness}
-                          data-auto-mirror-mode={mode}
-                          className={`list-row agent-connect-row connected${
-                            mode !== "off" ? " has-automirror" : ""
-                          }${showSubrow ? " has-mirror-subrow" : ""}`}
+                          className={`agent-connect-row disconnected${
+                            hasRetainedMirrors ? " has-mirror-subrow" : ""
+                          }`}
                           title={pathTip}
                         >
                           <div className="agent-connect-row-top">
                             <div className="agent-connect-main">
-                              <AgentIcon harness={agent.harness} variant="badge" size={22} />
+                              <div className="mg-agent-icon-box" aria-hidden="true">
+                                <AgentIcon harness={agent.harness} variant="bare" size={22} />
+                              </div>
                               <div className="agent-connect-copy">
                                 <div className="agent-connect-name-row">
                                   <span className="agent-connect-name truncate">{name}</span>
-                                  {showBadge && (
-                                    <span className={badgeClass}>
-                                      {progressActive ? (
-                                        <IconSync size={10} className="spin" />
-                                      ) : mirroredCount > 0 ? (
-                                        <IconCheck size={10} />
-                                      ) : (
-                                        <span
-                                          className="agent-mirror-badge-dot"
-                                          aria-hidden="true"
-                                        />
-                                      )}
-                                      <span>{badgeLabel}</span>
+                                  {hasRetainedMirrors && (
+                                    <span className="agent-mirror-badge tabular mirrored retained">
+                                      <span>
+                                        {tr.agents.autoMirrorRetainedBadge(mirroredCount)}
+                                      </span>
                                     </span>
                                   )}
                                 </div>
-                                <div className="agent-connect-status tabular">
-                                  <span className="status-dot green" style={{ width: 6, height: 6 }} />
-                                  <span className="truncate">{tr.agents.connectedStatus(count)}</span>
+                                <div className="agent-connect-status">
+                                  <span className="truncate">
+                                    {tr.agents.disconnectedStatus}
+                                  </span>
                                 </div>
                               </div>
                             </div>
 
                             <div className="agent-connect-actions">
-                              {showToggle && (
-                                <button
-                                  type="button"
-                                  role="switch"
-                                  aria-checked={mainToggleChecked}
-                                  aria-label={mainToggleAria}
-                                  title={scopeCopy}
-                                  disabled={busy || mirrorBusy || clearBusy}
-                                  className={`agent-mirror-toggle chrome${
-                                    mainToggleChecked ? " on" : ""
-                                  }${supportsCrossAgent ? " cross-agent" : " same-harness"}`}
-                                  onClick={() =>
-                                    void handleSetMode(agent.harness, mainToggleNextMode)
-                                  }
-                                >
-                                  <span className="agent-mirror-toggle-label">
-                                    {mainToggleLabel}
-                                  </span>
-                                  <span className="agent-mirror-mini-track" aria-hidden="true">
-                                    <span className="agent-mirror-mini-thumb" />
-                                  </span>
-                                </button>
-                              )}
-
-                              <button
-                                type="button"
-                                className="agent-sessions-link chrome"
-                                onClick={() => onOpenAgentSessions(agent.harness)}
-                              >
-                                <span>{tr.agents.viewSessions}</span>
-                                <IconChevronRight size={12} />
-                              </button>
-
                               <button
                                 type="button"
                                 role="switch"
-                                aria-checked={true}
+                                aria-checked={false}
                                 aria-label={name}
                                 disabled={busy || clearBusy}
-                                className="mac-switch on chrome"
-                                onClick={() => void handleToggle(agent.harness, false)}
+                                className="mac-switch chrome"
+                                onClick={() => void handleToggle(agent.harness, true)}
                               >
                                 <span className="mac-switch-thumb" />
                               </button>
                             </div>
                           </div>
 
-                          {showSubrow && (
+                          {hasRetainedMirrors && (
                             <div
                               className={`agent-mirror-subrow${
-                                isConfirmingClear ? " is-confirming" : ""
-                              }${isRestartPending && !isConfirmingClear ? " is-restart-pending" : ""}`}
+                                isConfirmingClear ? " is-confirming" : " is-retained-only"
+                              }`}
                             >
                               {isConfirmingClear ? (
                                 <>
@@ -589,15 +1158,16 @@ export function AgentsView({
                                       {tr.agents.clearMirrorsConfirmHint}
                                     </span>
                                   </div>
-
                                   <div className="agent-mirror-subrow-actions">
                                     <button
                                       type="button"
                                       className="agent-mirror-confirm-btn chrome"
                                       aria-label={tr.agents.clearMirrorsConfirmAria(name)}
                                       title={tr.agents.clearMirrorsTooltip}
-                                      disabled={clearBusy || mirrorBusy || busy}
-                                      onClick={() => void handleConfirmClearMirrors(agent.harness)}
+                                      disabled={clearBusy || busy}
+                                      onClick={() =>
+                                        void handleConfirmClearMirrors(agent.harness)
+                                      }
                                       onKeyDown={(e) => handleConfirmKeyDown(e, clearBusy)}
                                     >
                                       {clearBusy ? (
@@ -623,131 +1193,29 @@ export function AgentsView({
                                     </button>
                                   </div>
                                 </>
-                              ) : mode !== "off" ? (
-                                <>
-                                  <div
-                                    className={`agent-mirror-scope${
-                                      isRestartPending ? " restart-pending" : ""
-                                    }`}
-                                    title={scopeCopy}
-                                  >
-                                    <span
-                                      className={`agent-mirror-scope-dot ${
-                                        isRestartPending
-                                          ? "restart"
-                                          : isCrossAgent
-                                            ? "cross-agent"
-                                            : "same-family"
-                                      }`}
-                                      aria-hidden="true"
-                                    />
-                                    <span
-                                      className={`agent-mirror-scope-text${
-                                        isRestartPending ? " restart" : ""
-                                      }`}
-                                    >
-                                      {scopeCopy}
-                                    </span>
-                                  </div>
-
-                                  <div className="agent-mirror-subrow-actions">
-                                    <button
-                                      type="button"
-                                      className="agent-mirror-now-btn chrome"
-                                      aria-label={
-                                        isCrossAgent
-                                          ? tr.agents.autoMirrorNowAria(name)
-                                          : tr.agents.sameHarnessSyncNowAria(name)
-                                      }
-                                      disabled={runBusy || progressActive || clearBusy || mirrorBusy || busy}
-                                      onClick={() => void handleRunAutoMirror(agent.harness)}
-                                    >
-                                      <IconSync
-                                        size={11}
-                                        className={runBusy || progressActive ? "spin" : undefined}
-                                      />
-                                      <span>
-                                        {runBusy || progressActive
-                                          ? isCrossAgent
-                                            ? tr.agents.autoMirrorRunning
-                                            : tr.agents.sameHarnessSyncRunning
-                                          : isCrossAgent
-                                            ? tr.agents.autoMirrorNow
-                                            : tr.agents.sameHarnessSyncNow}
-                                      </span>
-                                    </button>
-
-                                    {supportsCrossAgent && (
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-pause-btn chrome"
-                                        aria-label={tr.agents.pauseLocalSyncAria(name)}
-                                        title={tr.agents.pauseLocalSyncTooltip}
-                                        disabled={runBusy || clearBusy || mirrorBusy || busy}
-                                        onClick={() => void handleSetMode(agent.harness, "off")}
-                                      >
-                                        <IconPause size={10} />
-                                        <span>{tr.agents.pauseLocalSync}</span>
-                                      </button>
-                                    )}
-
-                                    {mirroredCount > 0 && (
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-clear-btn chrome"
-                                        aria-label={tr.agents.clearMirrorsAria(name)}
-                                        title={tr.agents.clearMirrorsTooltip}
-                                        disabled={runBusy || clearBusy || mirrorBusy || busy}
-                                        onClick={() => setConfirmingClear(agent.harness)}
-                                      >
-                                        <IconTrashMini />
-                                        <span>
-                                          {isCrossAgent
-                                            ? tr.agents.clearMirrors
-                                            : tr.agents.clearCopies}
-                                        </span>
-                                      </button>
-                                    )}
-                                  </div>
-                                </>
                               ) : (
                                 <>
-                                  <div className="agent-mirror-scope" title={scopeCopy}>
+                                  <div className="agent-mirror-scope" title={offRetainedHint}>
                                     <span
                                       className="agent-mirror-scope-dot retained"
                                       aria-hidden="true"
                                     />
-                                    <span className="agent-mirror-scope-text">{scopeCopy}</span>
+                                    <span className="agent-mirror-scope-text">
+                                      {offRetainedHint}
+                                    </span>
                                   </div>
-
                                   <div className="agent-mirror-subrow-actions">
-                                    {supportsCrossAgent && (
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-resume-btn chrome"
-                                        aria-label={tr.agents.enableSameHarnessSyncAria(name)}
-                                        disabled={clearBusy || mirrorBusy || busy}
-                                        onClick={() =>
-                                          void handleSetMode(agent.harness, "same-harness")
-                                        }
-                                      >
-                                        <IconPlay size={10} />
-                                        <span>{tr.agents.enableSameHarnessSync}</span>
-                                      </button>
-                                    )}
-                                    {mirroredCount > 0 && (
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-clear-btn chrome"
-                                        aria-label={tr.agents.clearMirrorsAria(name)}
-                                        title={tr.agents.clearMirrorsTooltip}
-                                        disabled={clearBusy || mirrorBusy || busy}
-                                        onClick={() => setConfirmingClear(agent.harness)}
-                                      >
-                                        <IconTrashMini />
-                                        <span>{tr.agents.clearCopies}</span>
-                                      </button>
-                                    )}
+                                    <button
+                                      type="button"
+                                      className="agent-mirror-clear-btn chrome"
+                                      aria-label={tr.agents.clearMirrorsAria(name)}
+                                      title={tr.agents.clearMirrorsTooltip}
+                                      disabled={clearBusy || busy}
+                                      onClick={() => setConfirmingClear(agent.harness)}
+                                    >
+                                      <IconTrashMini />
+                                      <span>{tr.agents.clearCopies}</span>
+                                    </button>
                                   </div>
                                 </>
                               )}
@@ -756,195 +1224,6 @@ export function AgentsView({
                         </div>
                       );
                     })}
-                  </>
-                )}
-              </div>
-            </section>
-
-            {/* Collapsible Section Divider + Tier 2: Not Connected (未接入) */}
-            {sortedDisconnected.length > 0 && (
-              <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="agents-divider-bar">
-                  <span className="agents-divider-line" aria-hidden="true" />
-                  <button
-                    type="button"
-                    className="agents-divider-btn chrome tabular"
-                    aria-expanded={showDisconnected}
-                    onClick={() => setShowDisconnected((v) => !v)}
-                  >
-                    <span>
-                      {showDisconnected
-                        ? tr.agents.collapseDisconnected
-                        : tr.agents.expandDisconnected(sortedDisconnected.length)}
-                    </span>
-                    {showDisconnected ? <IconChevronUp size={12} /> : <IconChevronDown size={12} />}
-                  </button>
-                  <span className="agents-divider-line" aria-hidden="true" />
-                </div>
-
-                {showDisconnected && (
-                  <div>
-                    <div className="section-bar">
-                      <h2 className="section-label tabular">
-                        {tr.agents.disconnectedHeading} ({sortedDisconnected.length})
-                      </h2>
-                    </div>
-
-                    <div className="list">
-                      {sortedDisconnected.map((agent) => {
-                        const vis = getHarnessMeta(agent.harness);
-                        const name = agent.displayName || vis.displayName;
-                        const busy = Boolean(toggling[agent.harness]);
-                        const clearBusy = Boolean(clearingMirror[agent.harness]);
-                        const mirroredCount = agent.mirroredSessionsCount ?? 0;
-                        const hasRetainedMirrors = mirroredCount > 0;
-                        const isConfirmingClear =
-                          confirmingClear === agent.harness && hasRetainedMirrors;
-                        const offRetainedHint = hasRetainedMirrors
-                          ? tr.agents.autoMirrorOffRetainedHint(mirroredCount)
-                          : "";
-                        const pathTip = agent.dataDir
-                          ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
-                          : undefined;
-
-                        return (
-                          <div
-                            key={agent.harness}
-                            data-harness={agent.harness}
-                            className={`list-row agent-connect-row disconnected${
-                              hasRetainedMirrors ? " has-mirror-subrow" : ""
-                            }`}
-                            title={pathTip}
-                          >
-                            <div className="agent-connect-row-top">
-                              <div className="agent-connect-main">
-                                <AgentIcon harness={agent.harness} variant="badge" size={22} />
-                                <div className="agent-connect-copy">
-                                  <div className="agent-connect-name-row">
-                                    <span className="agent-connect-name truncate">{name}</span>
-                                    {hasRetainedMirrors && (
-                                      <span className="agent-mirror-badge tabular mirrored retained">
-                                        <IconCheck size={10} />
-                                        <span>
-                                          {tr.agents.autoMirrorRetainedBadge(mirroredCount)}
-                                        </span>
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="agent-connect-status">
-                                    <span
-                                      className="status-dot muted"
-                                      style={{ width: 6, height: 6 }}
-                                    />
-                                    <span className="truncate">
-                                      {tr.agents.disconnectedStatus}
-                                    </span>
-                                  </div>
-                                </div>
-                              </div>
-
-                              <div className="agent-connect-actions">
-                                <button
-                                  type="button"
-                                  role="switch"
-                                  aria-checked={false}
-                                  aria-label={name}
-                                  disabled={busy || clearBusy}
-                                  className="mac-switch chrome"
-                                  onClick={() => void handleToggle(agent.harness, true)}
-                                >
-                                  <span className="mac-switch-thumb" />
-                                </button>
-                              </div>
-                            </div>
-
-                            {hasRetainedMirrors && (
-                              <div
-                                className={`agent-mirror-subrow${
-                                  isConfirmingClear ? " is-confirming" : ""
-                                }`}
-                              >
-                                {isConfirmingClear ? (
-                                  <>
-                                    <div
-                                      className="agent-mirror-scope"
-                                      title={tr.agents.clearMirrorsTooltip}
-                                    >
-                                      <span
-                                        className="agent-mirror-scope-dot confirm"
-                                        aria-hidden="true"
-                                      />
-                                      <span className="agent-mirror-scope-text confirm">
-                                        {tr.agents.clearMirrorsConfirmHint}
-                                      </span>
-                                    </div>
-                                    <div className="agent-mirror-subrow-actions">
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-confirm-btn chrome"
-                                        aria-label={tr.agents.clearMirrorsConfirmAria(name)}
-                                        title={tr.agents.clearMirrorsTooltip}
-                                        disabled={clearBusy || busy}
-                                        onClick={() =>
-                                          void handleConfirmClearMirrors(agent.harness)
-                                        }
-                                        onKeyDown={(e) => handleConfirmKeyDown(e, clearBusy)}
-                                      >
-                                        {clearBusy ? (
-                                          <IconSync size={11} className="spin" />
-                                        ) : (
-                                          <IconTrashMini />
-                                        )}
-                                        <span>
-                                          {clearBusy
-                                            ? tr.agents.clearMirrorsRunning
-                                            : tr.agents.clearMirrorsConfirm}
-                                        </span>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-cancel-btn chrome"
-                                        aria-label={tr.agents.clearMirrorsCancelAria(name)}
-                                        disabled={clearBusy}
-                                        onClick={() => setConfirmingClear(null)}
-                                        onKeyDown={(e) => handleConfirmKeyDown(e, clearBusy)}
-                                      >
-                                        {tr.agents.clearMirrorsCancel}
-                                      </button>
-                                    </div>
-                                  </>
-                                ) : (
-                                  <>
-                                    <div className="agent-mirror-scope" title={offRetainedHint}>
-                                      <span
-                                        className="agent-mirror-scope-dot retained"
-                                        aria-hidden="true"
-                                      />
-                                      <span className="agent-mirror-scope-text">
-                                        {offRetainedHint}
-                                      </span>
-                                    </div>
-                                    <div className="agent-mirror-subrow-actions">
-                                      <button
-                                        type="button"
-                                        className="agent-mirror-clear-btn chrome"
-                                        aria-label={tr.agents.clearMirrorsAria(name)}
-                                        title={tr.agents.clearMirrorsTooltip}
-                                        disabled={clearBusy || busy}
-                                        onClick={() => setConfirmingClear(agent.harness)}
-                                      >
-                                        <IconTrashMini />
-                                        <span>{tr.agents.clearCopies}</span>
-                                      </button>
-                                    </div>
-                                  </>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
                   </div>
                 )}
               </section>

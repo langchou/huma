@@ -6,10 +6,10 @@ import {
   IconArrowDown,
   IconArrowUp,
   IconBranch,
-  IconChevronLeft,
   IconChevronRight,
   IconChevronUp,
   IconCloudflare,
+  IconExternalWindow,
   IconGoogleDrive,
   IconLocalFolderColor,
   IconOssCloud,
@@ -849,10 +849,32 @@ export function TrayPopoverApp() {
       ),
     [isPulling, pullProgress, remoteSessionsCount, tr],
   );
+  const isZh = locale === "zh-CN";
   const lastPullRel = daemon?.state?.lastPullAt
     ? formatRelativeTime(daemon.state.lastPullAt, locale)
     : null;
-  const pullLaneValue = isPulling ? (pullPct !== null ? `${pullPct}%` : "") : (lastPullRel ?? "");
+  const idlePullSyncedLabel = lastPullRel
+    ? isZh
+      ? `已同步 · ${lastPullRel}`
+      : `Synced · ${lastPullRel}`
+    : null;
+  const idleCrossDeviceCompact =
+    remoteSessionsCount > 0
+      ? isZh
+        ? `${remoteSessionsCount} 跨设备`
+        : `${remoteSessionsCount} remote`
+      : null;
+  const pullLaneDetailText =
+    isPulling || isError
+      ? pullLaneText
+      : (idleCrossDeviceCompact ?? idlePullSyncedLabel ?? pullLaneText);
+  const pullLaneValue = isPulling
+    ? pullPct !== null
+      ? `${pullPct}%`
+      : ""
+    : idleCrossDeviceCompact
+      ? (idlePullSyncedLabel ?? "")
+      : "";
   const hasPullHistory = Boolean(daemon?.state?.lastPullAt) || remoteSessionsCount > 0;
 
   const updatePill = useMemo(
@@ -867,6 +889,7 @@ export function TrayPopoverApp() {
   const updatePillNode = updatePill ? (
     <button
       type="button"
+      data-kubai-trigger
       className={`pop-update-pill tabular${
         updatePill.tone === "error"
           ? " is-error"
@@ -944,6 +967,7 @@ export function TrayPopoverApp() {
         <div className="pop-action-left">
           <button
             type="button"
+            data-kubai-trigger
             className="pop-open-pill"
             onClick={() =>
               void openMainWindow(
@@ -952,7 +976,7 @@ export function TrayPopoverApp() {
               )
             }
           >
-            <IconChevronLeft size={12} />
+            <IconExternalWindow size={12} />
             <span>{tr.popover.openMainBtn}</span>
           </button>
           <span className="pop-action-title truncate">{tr.popover.syncInsightsTitle}</span>
@@ -961,6 +985,7 @@ export function TrayPopoverApp() {
         <div className="pop-action-right">
           <button
             type="button"
+            data-kubai-trigger
             className={`pop-circle-btn ${pinned ? "is-pinned" : ""}`}
             aria-pressed={pinned}
             aria-label={pinned ? tr.popover.unpinTip : tr.popover.pinTip}
@@ -971,6 +996,7 @@ export function TrayPopoverApp() {
           </button>
           <button
             type="button"
+            data-kubai-trigger
             className="pop-circle-btn"
             aria-label={tr.popover.collapseTip}
             title={tr.popover.collapseTip}
@@ -1010,6 +1036,7 @@ export function TrayPopoverApp() {
               {updatePillNode}
               <button
                 type="button"
+                data-kubai-trigger
                 className="pop-circle-btn"
                 title={tr.popover.menuSettings}
                 aria-label={tr.popover.menuSettings}
@@ -1085,6 +1112,7 @@ export function TrayPopoverApp() {
               <div className="pop-sync-head">
                 <button
                   type="button"
+                  data-kubai-trigger
                   className="pop-sync-remote-btn"
                   title={quotaDisplay.subtitleTooltip || tr.popover.openRemotesTip}
                   onClick={() => void openMainWindow("remotes")}
@@ -1138,7 +1166,13 @@ export function TrayPopoverApp() {
                     </div>
                     <div className="pop-progress-track" aria-hidden="true">
                       <span
-                        className={`pop-progress-fill tone-${uploadMetric.tone}`}
+                        className={`pop-progress-fill ${
+                          isError
+                            ? "tone-danger"
+                            : isUploading
+                              ? "tone-healthy is-active"
+                              : `tone-${uploadMetric.tone}`
+                        }`}
                         style={{
                           width: `${Math.min(100, Math.max(0, uploadMetric.barPercent))}%`,
                         }}
@@ -1162,7 +1196,7 @@ export function TrayPopoverApp() {
                               : pullLaneText
                           }
                         >
-                          {pullLaneText}
+                          {pullLaneDetailText}
                         </span>
                         {pullLaneValue && (
                           <span className={`pop-lane-value ${isPulling ? "" : "muted"}`}>
@@ -1175,19 +1209,17 @@ export function TrayPopoverApp() {
                       <span
                         className={`pop-progress-fill ${
                           isPulling
-                            ? `tone-pull ${pullPct === null ? "is-indeterminate" : ""}`
+                            ? `tone-healthy is-active ${pullPct === null ? "is-indeterminate" : ""}`
                             : isError
                               ? "tone-danger"
-                              : hasPullHistory
-                                ? "tone-healthy"
-                                : "tone-idle"
+                              : "tone-idle"
                         }`}
                         style={
                           isPulling
                             ? pullPct !== null
                               ? { width: `${Math.min(100, Math.max(2, pullPct))}%` }
                               : undefined
-                            : { width: hasPullHistory ? "100%" : "0%" }
+                            : { width: isError || hasPullHistory ? "100%" : "0%" }
                         }
                       />
                     </div>
@@ -1227,6 +1259,7 @@ export function TrayPopoverApp() {
 
                   <button
                     type="button"
+                    data-kubai-trigger
                     className="pop-local-cta"
                     onClick={() => void openMainWindow("remotes")}
                   >
@@ -1264,6 +1297,7 @@ export function TrayPopoverApp() {
               {updatePillNode}
               <button
                 type="button"
+                data-kubai-trigger
                 className="pop-circle-btn"
                 title={tr.popover.syncNowTip}
                 aria-label={tr.popover.syncNowTip}
@@ -1274,6 +1308,7 @@ export function TrayPopoverApp() {
               </button>
               <button
                 type="button"
+                data-kubai-trigger
                 className="pop-circle-btn"
                 title={tr.popover.menuSettings}
                 aria-label={tr.popover.menuSettings}

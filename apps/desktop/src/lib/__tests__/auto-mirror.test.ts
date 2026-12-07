@@ -570,28 +570,28 @@ describe("Auto-Mirror i18n en <-> zh-CN parity and AgentsView SSR", () => {
     expect(html).toContain('aria-label="Antigravity 同工具同步"');
     expect(html).toContain("新会话已同步，重启 Antigravity 后生效");
 
-    // Claude Code (default same-harness): 跨 Agent 镜像 toggle OFF + 立即同步 + 暂停落盘
+    // Claude Code (default same-harness): 跨 Agent 镜像 toggle OFF + 立即镜像 + 更多操作 overflow menu
     expect(html).toContain('aria-label="Claude Code 跨 Agent 镜像"');
-    expect(html).toContain("仅自动同步其他设备的同工具会话");
-    expect(html).toContain('aria-label="立即同步会话到 Claude Code"');
-    expect(html).toContain('aria-label="暂停 Claude Code 本地落盘"');
+    expect(html).toContain("自动镜像其他设备的同工具会话");
+    expect(html).toContain('aria-label="立即镜像会话到 Claude Code"');
+    expect(html).toContain('aria-label="Claude Code 更多操作"');
 
-    // Codex (cross-agent + 5 mirrored): 已镜像 5 + 立即镜像 + 清理镜像
+    // Codex (cross-agent + 5 mirrored): 已镜像 5 + 立即镜像 + overflow menu
     expect(html).toContain("已镜像 5");
     expect(html).toContain("自动同步同工具 + 跨 Agent 镜像");
     expect(html).toContain('aria-label="立即镜像会话到 Codex"');
 
-    // Pi (paused/off + 2 retained): 已保留 2 + 开启同工具同步 + 清理副本
+    // Pi (paused/off + 2 retained): 已保留 2 + 开启同工具同步 + overflow menu (no 立即镜像 while paused)
     expect(html).toContain("agent-mirror-badge tabular mirrored retained");
     expect(html).toContain("已保留 2");
     expect(html).toContain('aria-label="开启 Pi 同工具同步"');
-    expect(html).toContain('aria-label="清理 Pi 的未修改副本"');
-    expect(html).not.toContain('aria-label="立即同步会话到 Pi"');
+    expect(html).toContain('aria-label="Pi 更多操作"');
+    expect(html).not.toContain('aria-label="立即镜像会话到 Pi"');
 
-    // Claude Desktop (handoff-only): NO toggle pill and NO sync/clear actions
+    // Claude Desktop (handoff-only): NO toggle pill and NO mirror/clear actions
     expect(html).not.toContain('aria-label="Claude Desktop 同工具同步"');
     expect(html).not.toContain('aria-label="Claude Desktop 跨 Agent 镜像"');
-    expect(html).not.toContain('aria-label="立即同步会话到 Claude Desktop"');
+    expect(html).not.toContain('aria-label="立即镜像会话到 Claude Desktop"');
   });
 
   test("App.tsx wires setAutoMirrorMode, progress/reconciled events, and preserves CSS invariants", () => {

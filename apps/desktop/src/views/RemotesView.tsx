@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { QuotaDonutRing } from "../components/EditorialVisuals.tsx";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   IconAlert,
   IconBranch,
@@ -13,6 +12,7 @@ import {
   IconGoogleDrive,
   IconLocalFolderColor,
   IconLock,
+  IconMoreHorizontal,
   IconOssCloud,
   IconPlus,
   IconRclone,
@@ -22,6 +22,7 @@ import {
   IconWebDavNas,
   IconX,
 } from "../components/Icons.tsx";
+import "../styles/manage-spotify.css";
 import {
   buildGdriveRemoteUrl,
   parseGdriveRemoteUrl,
@@ -70,6 +71,7 @@ import type {
 } from "../lib/types.ts";
 
 interface RemotesViewProps {
+  embedded?: boolean;
   remotes: ConfiguredRemote[];
   tools: ToolAvailability | null;
   daemon?: DaemonStatusReport | null;
@@ -474,6 +476,7 @@ export function createWizardAttemptGuard(
 }
 
 export function RemotesView({
+  embedded = false,
   remotes,
   tools,
   daemon = null,
@@ -503,6 +506,62 @@ export function RemotesView({
   }>({ state: "idle" });
   const [testingName, setTestingName] = useState<string | null>(null);
   const [busyRemote, setBusyRemote] = useState<string | null>(null);
+  const [openMenuRemote, setOpenMenuRemote] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<{
+    kind: "clear-creds" | "remove";
+    remote: ConfiguredRemote;
+  } | null>(null);
+  const openMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const isZh = locale === "zh-CN";
+
+  useEffect(() => {
+    if (!openMenuRemote) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (openMenuWrapRef.current && !openMenuWrapRef.current.contains(e.target as Node)) {
+        setOpenMenuRemote(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenuRemote(null);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenuRemote]);
+
+  useEffect(() => {
+    if (!confirmAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && busyRemote !== confirmAction.remote.name) {
+        setConfirmAction(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmAction, busyRemote]);
+
+  const handleOverflowMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      setOpenMenuRemote(null);
+      return;
+    }
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    const nextIdx = cur === -1 ? (delta > 0 ? 0 : items.length - 1) : (cur + delta + items.length) % items.length;
+    items[nextIdx]?.focus();
+  };
 
   // Per-remote storage quota & one-click cloud storage optimization drawer state
   const [quotas, setQuotas] = useState<Record<string, RemoteQuotaReport>>(() => ({
@@ -825,18 +884,30 @@ export function RemotesView({
     setEditingRemoteName(null);
   };
 
-  const openAddWizard = () => {
+  const openAddWizard = useCallback(() => {
     cancelActiveWizardAttempt();
     const next = emptyWizard();
-    next.name = defaultRemoteNameForProvider(remotes, next.provider);
-    next.setAsDefault = remotes.length === 0;
+    next.name = defaultRemoteNameForProvider(remotesRef.current, next.provider);
+    next.setAsDefault = remotesRef.current.length === 0;
     setForm(next);
     setWizardError(null);
     setAdvancedGdriveOpen(false);
     resetGdriveJsonHelper(false);
     setEditingRemoteName(null);
     setWizardOpen(true);
-  };
+  }, [cancelActiveWizardAttempt]);
+
+  useEffect(() => {
+    const onOpenAdd = () => {
+      if (wizardOpen) {
+        closeWizard();
+      } else {
+        openAddWizard();
+      }
+    };
+    window.addEventListener("huma:open-add-remote", onOpenAdd);
+    return () => window.removeEventListener("huma:open-add-remote", onOpenAdd);
+  }, [wizardOpen, closeWizard, openAddWizard]);
 
   const openEditWizard = (remote: ConfiguredRemote) => {
     if (remote.providerHint === "git-remote") return;
@@ -1135,6 +1206,18 @@ export function RemotesView({
     } finally {
       setBusyRemote(null);
     }
+  };
+
+  const handleConfirmDestructiveAction = async () => {
+    if (!confirmAction) return;
+    const target = confirmAction;
+    if (busyRemote === target.remote.name) return;
+    if (target.kind === "clear-creds") {
+      await handleClearCreds(target.remote.name);
+    } else {
+      await handleRemove(target.remote.name);
+    }
+    setConfirmAction(null);
   };
 
   const currentSavePlan = resolveRemoteSavePlan(form);
@@ -1527,7 +1610,7 @@ export function RemotesView({
                 <span>{tr.remotes.pickFolder}</span>
               </button>
             </div>
-            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+            <span className="mg-desc" style={{ marginTop: 2 }}>
               {tr.remotes.localInitHint}
             </span>
           </div>
@@ -1595,7 +1678,7 @@ export function RemotesView({
               </button>
             </div>
           </div>
-          <div style={{ width: "100%", fontSize: 11.5, color: "var(--muted)" }}>
+          <div className="mg-desc" style={{ width: "100%", marginTop: 0 }}>
             {form.hydrationMode === "on-demand"
               ? tr.remotes.hydrationOnDemandHint
               : tr.remotes.hydrationEagerHint}
@@ -1644,7 +1727,7 @@ export function RemotesView({
               />
               <span style={{ fontWeight: 540 }}>{tr.remotes.wizardR2FreeCapCheck}</span>
             </label>
-            <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: 23 }}>
+            <div className="mg-desc" style={{ paddingLeft: 23, marginTop: 2 }}>
               {tr.remotes.wizardR2FreeCapHint}
             </div>
           </div>
@@ -1665,7 +1748,7 @@ export function RemotesView({
                   {tr.remotes.wizardGdriveFreeCapCheck}
                 </span>
               </label>
-              <div style={{ fontSize: 11.5, color: "var(--muted)", paddingLeft: 23 }}>
+              <div className="mg-desc" style={{ paddingLeft: 23, marginTop: 2 }}>
                 {tr.remotes.wizardGdriveFreeCapHint}
               </div>
             </div>
@@ -1810,13 +1893,13 @@ export function RemotesView({
                           />
                           <div
                             style={{
-                              fontSize: 11.5,
+                              fontSize: 12.5,
                               color:
                                 gdriveJsonStatus.state === "invalid"
-                                  ? "var(--red)"
+                                  ? "var(--mg-red)"
                                   : gdriveJsonStatus.state === "parsed"
-                                    ? "var(--green)"
-                                    : "var(--muted)",
+                                    ? "var(--mg-live-text)"
+                                    : "var(--mg-muted)",
                             }}
                           >
                             {gdriveJsonStatus.state === "invalid"
@@ -1934,8 +2017,10 @@ export function RemotesView({
                         }
                       />
                     </label>
-                    <div className="span-2" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                      {tr.remotes.gdriveManualHint}
+                    <div className="span-2 mg-desc" style={{ marginTop: 0 }}>
+                      {isZh
+                        ? "Google Drive 访问令牌仅保存在本机私密凭据存储中，不会写入共享配置或上传至第三方。"
+                        : "Google Drive tokens stay privately on this device and are never written to shared config files."}
                     </div>
                   </div>
                 )}
@@ -1952,8 +2037,10 @@ export function RemotesView({
             <span style={{ fontWeight: 580, color: "var(--fg)" }}>
               {tr.remotes.gdriveOauthWaiting}
             </span>
-            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-              {tr.remotes.gdriveOauthWaitingHint}
+            <span className="mg-desc" style={{ marginTop: 0 }}>
+              {isZh
+                ? "已在浏览器打开 Google 授权页。完成登录后 Huma 会自动接收回调并将令牌安全保存在本机。"
+                : "Your browser has opened the Google sign-in page. Once approved, Huma will save the token locally."}
             </span>
           </div>
         </div>
@@ -2033,30 +2120,41 @@ export function RemotesView({
     </>
   );
 
+  const addRemoteButton = (
+    <button
+      type="button"
+      className="btn btn-primary mg-btn-cta chrome"
+      data-kubai-trigger=""
+      onClick={() => (wizardOpen ? closeWizard() : openAddWizard())}
+    >
+      <IconPlus size={13} />
+      <span>{tr.remotes.addBtn}</span>
+    </button>
+  );
+
   return (
-    <div className="page-scroll">
-      <div className="page-wrap narrow">
-        <div className="page-header">
-          <div>
-            <h1 className="page-title">{tr.remotes.title}</h1>
-            <p className="page-subtitle">{tr.remotes.subtitle}</p>
+    <div className={`${embedded ? "" : "page-scroll "}mg-view mg-view-remotes${embedded ? " is-embedded" : ""}`}>
+      <div className="page-wrap">
+        {!embedded && (
+          <div className="page-header">
+            <div>
+              <h1 className="page-title">{tr.remotes.title}</h1>
+              <p className="page-subtitle">
+                {isZh
+                  ? "直接同步到你自己的云存储或本地目录，凭据与加密口令仅保存在本机"
+                  : "Sync directly to your own cloud storage or local folder — credentials and passphrases stay on this device"}
+              </p>
+            </div>
+            {addRemoteButton}
           </div>
-          <button
-            type="button"
-            className="btn btn-primary chrome"
-            onClick={() => (wizardOpen ? closeWizard() : openAddWizard())}
-          >
-            <IconPlus size={13} />
-            <span>{tr.remotes.addBtn}</span>
-          </button>
-        </div>
+        )}
 
         {/* Guided Mount Destination Wizard (Add Mode Only) */}
         {wizardOpen && (
-          <form className="list" style={{ padding: "16px 18px" }} onSubmit={handleSave}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <form className="mg-wizard-card" onSubmit={handleSave}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <h2 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+                <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600, color: "var(--mg-fg)" }}>
                   {tr.remotes.wizardTitleAdd}
                 </h2>
                 <button
@@ -2150,24 +2248,27 @@ export function RemotesView({
           </form>
         )}
 
-        {/* Configured Remotes Grouped List */}
-        <div className="list">
-          {remotes.length === 0 ? (
+        {/* Configured Remotes — Independent Borderless #181818 Cards (Zero Outer Wireframe Cage) */}
+        {remotes.length === 0 ? (
+          <div className="list">
             <div className="empty-state">
               <div className="empty-state-title">{tr.remotes.emptyTitle}</div>
               <div className="empty-state-desc">{tr.remotes.emptyDesc}</div>
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
-                style={{ marginTop: 8 }}
+                className="btn btn-primary btn-sm mg-btn-cta-sm chrome"
+                data-kubai-trigger=""
+                style={{ marginTop: 10 }}
                 onClick={openAddWizard}
               >
                 <IconPlus size={13} />
                 <span>{tr.remotes.addBtn}</span>
               </button>
             </div>
-          ) : (
-            remotes.map((r) => {
+          </div>
+        ) : (
+          <div className="mg-remotes-list">
+            {remotes.map((r) => {
               const quotaSupported = isQuotaSupportedRemote(r);
               const modeAMaintenance = supportsModeAMaintenance(r);
               const gdriveRemote = isGdriveRemote(r);
@@ -2185,24 +2286,6 @@ export function RemotesView({
               const optimizeResultMessage = optimizeResults[r.name] ?? null;
 
               const gdriveCapacity = gdriveRemote ? resolveGoogleDriveCapacity(report) : null;
-              const isGdriveFreeTier = Boolean(
-                report?.freeTier?.provider === "google-drive" || gdriveCapacity?.isFreeTier,
-              );
-              const showCapacityPill = Boolean(
-                report?.freeTier ||
-                  (gdriveRemote &&
-                    gdriveCapacity &&
-                    (gdriveCapacity.formattedTotal || gdriveCapacity.unlimited)),
-              );
-              const freeTierBadgeLabel = gdriveRemote
-                ? gdriveCapacity?.unlimited
-                  ? tr.quota.gdriveUnlimitedBadge
-                  : gdriveCapacity?.isFreeTier
-                    ? tr.quota.gdriveFreeBadge
-                    : gdriveCapacity?.formattedTotal
-                      ? tr.quota.gdriveStorageBadge(gdriveCapacity.formattedTotal)
-                      : tr.quota.gdriveGenericBadge
-                : tr.quota.r2FreeBadge;
               const freeTierContextLabel = report
                 ? gdriveRemote
                   ? gdriveCapacity?.unlimited
@@ -2234,12 +2317,10 @@ export function RemotesView({
                     ["unlimited", tr.quota.presetUnlimited],
                   ];
 
-              const encTierLabel =
-                r.encTier === "e2ee-x25519"
-                  ? tr.remotes.encTierE2eeX25519
-                  : r.hasEncryptionPassphrase || r.encTier === "e2ee-passphrase"
-                    ? tr.remotes.e2eeBadge
-                    : null;
+              const hasE2ee =
+                r.encTier === "e2ee-x25519" ||
+                r.hasEncryptionPassphrase ||
+                r.encTier === "e2ee-passphrase";
               const hydrationMode = r.hydrationMode ?? "on-demand";
               const breakdownItems = report
                 ? buildHumanQuotaBreakdownItems(report, freeTierContextLabel, tr)
@@ -2322,163 +2403,259 @@ export function RemotesView({
               const errorDismissKey = `${r.name}::${cleanDaemonError}`;
               const showRemoteError = errorMatchesRemote && !dismissedErrors[errorDismissKey];
 
+              const isMenuOpen = openMenuRemote === r.name;
+              const isRemoteBusy = busyRemote === r.name;
+              const pullMenuLabel = isPullingThis
+                ? tr.remotes.pulling
+                : isZh
+                  ? "拉取云端"
+                  : "Pull from Cloud";
+
+              const lastSyncTimestamp = r.isDefault
+                ? daemon?.state?.lastUploadAt || daemon?.state?.lastPullAt || r.updatedAt
+                : r.updatedAt;
+              const metaSegments: string[] = [
+                isZh
+                  ? `上次同步 ${formatRelativeTime(lastSyncTimestamp, locale)}`
+                  : `Last synced ${formatRelativeTime(lastSyncTimestamp, locale)}`,
+              ];
+              if (r.encTier === "e2ee-x25519") {
+                metaSegments.push(isZh ? "端到端加密已开启 (X25519)" : "E2EE enabled (X25519)");
+              } else if (hasE2ee) {
+                metaSegments.push(isZh ? "端到端加密已开启" : "E2EE enabled");
+              } else if (r.providerHint === "git-remote") {
+                metaSegments.push(tr.remotes.plainGitBadge);
+              }
+              metaSegments.push(
+                hydrationMode === "eager"
+                  ? tr.remotes.hydrationBadgeEager
+                  : tr.remotes.hydrationBadgeLazy,
+              );
+
+              const pctText =
+                meter && meter.displayPercent !== null
+                  ? meter.displayPercent >= 1 || meter.displayPercent === 0
+                    ? `${Math.round(meter.displayPercent)}%`
+                    : `${meter.displayPercent.toFixed(1)}%`
+                  : null;
+              const packfileBreakdown = breakdownItems.find((item) => item.key === "packfiles");
+              const rightQuotaParts: string[] = [];
+              if (packfileBreakdown && packfileBreakdown.label) {
+                rightQuotaParts.push(`${packfileBreakdown.label} ${packfileBreakdown.value}`);
+              } else if (breakdownItems[0]?.label && breakdownItems[0]?.value) {
+                rightQuotaParts.push(`${breakdownItems[0].label} ${breakdownItems[0].value}`);
+              }
+              if (pctText) {
+                rightQuotaParts.push(pctText);
+              } else if (meter && !meter.hasCap) {
+                rightQuotaParts.push(tr.quota.unlimitedLabel);
+              }
+              const quotaRightSummary = rightQuotaParts.join(" · ");
+
               return (
-                <div key={r.name} className="remote-entry">
-                  <div className="remote-entry-head" style={{ flexWrap: "wrap" }}>
-                    <div
-                      style={{
-                        minWidth: 0,
-                        flex: 1,
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                      }}
-                    >
-                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                        <span style={{ fontSize: 13.5, fontWeight: 600 }}>{r.name}</span>
-                        <span className="tag-chip">
-                          {renderProviderIcon(gdriveRemote ? "gdrive" : r.providerHint, 13)}
-                          <span>{tr.remotes.providers[r.providerHint] ?? r.kind}</span>
-                        </span>
-                        {r.isDefault && (
-                          <span className="pill pill-accent">{tr.remotes.defaultBadge}</span>
-                        )}
-                        {encTierLabel ? (
-                          <span className="pill pill-green">
-                            <IconLock size={11} />
-                            <span>{encTierLabel}</span>
-                          </span>
-                        ) : r.providerHint === "git-remote" ? (
-                          <span className="pill">{tr.remotes.plainGitBadge}</span>
-                        ) : null}
-                        <span className="pill" title={tr.remotes.hydrationModeLabel}>
-                          <IconCloudDownload size={10} />
-                          <span>
-                            {hydrationMode === "eager"
-                              ? tr.remotes.hydrationBadgeEager
-                              : tr.remotes.hydrationBadgeLazy}
-                          </span>
-                        </span>
-                        {r.hasStoredCredentials && (
-                          <span className="pill">{tr.remotes.credsStored}</span>
-                        )}
+                <div
+                  key={r.name}
+                  className={`remote-entry${isMenuOpen ? " is-menu-open" : ""}`}
+                >
+                  <div className="remote-entry-head">
+                    <div className="mg-remote-lead">
+                      <div className="mg-remote-icon-box" aria-hidden="true">
+                        {renderProviderIcon(gdriveRemote ? "gdrive" : r.providerHint, 22)}
                       </div>
+                      <div className="mg-remote-info">
+                        <div className="mg-remote-title-row">
+                          <span className="mg-remote-name">{r.name}</span>
+                          <span className="mg-remote-provider">
+                            {tr.remotes.providers[r.providerHint] ?? r.kind}
+                          </span>
+                          {r.isDefault && (
+                            <span className="pill pill-live">
+                              {isZh ? "默认" : "Default"}
+                            </span>
+                          )}
+                        </div>
 
-                      <div
-                        className="mono selectable truncate"
-                        style={{ fontSize: 12, color: "var(--muted)" }}
-                        title={r.url}
-                      >
-                        {r.url}
-                        {r.endpoint ? ` · ${r.endpoint}` : ""}
-                      </div>
+                        <div
+                          className="mono selectable truncate mg-remote-url"
+                          title={r.endpoint ? `${r.url} · ${r.endpoint}` : r.url}
+                        >
+                          {r.url}
+                          {r.endpoint ? ` · ${r.endpoint}` : ""}
+                        </div>
 
-                      <div className="tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                        {r.isDefault && daemon?.state?.lastPullAt ? (
-                          <>
-                            {tr.daemon.lastPull}:{" "}
-                            {formatRelativeTime(daemon.state.lastPullAt, locale)}
-                            {" · "}
-                            {tr.daemon.lastUpload}:{" "}
-                            {formatRelativeTime(daemon.state.lastUploadAt || r.updatedAt, locale)}
-                          </>
-                        ) : (
-                          <>
-                            {tr.daemon.lastUpload}: {formatRelativeTime(r.updatedAt, locale)}
-                          </>
-                        )}
+                        <div className="tabular mg-remote-meta">
+                          {metaSegments.join(" · ")}
+                        </div>
                       </div>
                     </div>
 
-                    <div
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        alignItems: "center",
-                        gap: 6,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {quotaSupported && (
-                        <button
-                          type="button"
-                          className={`btn btn-sm chrome ${isExpanded ? "btn-active-soft" : ""}`}
-                          onClick={() => toggleQuotaDrawer(r)}
-                          aria-expanded={isExpanded}
-                        >
-                          <IconSliders size={11} />
-                          <span>{tr.maintenance.toggleBtn}</span>
-                        </button>
-                      )}
+                    {/* Strictly 3 Clean Controls: Monochrome Sync + Quiet Edit + ••• Overflow Menu */}
+                    <div className="mg-remote-actions">
                       <button
                         type="button"
-                        className="btn btn-sm chrome"
-                        onClick={() => handleTest(r.name)}
-                        disabled={testingName === r.name || busyRemote === r.name}
-                      >
-                        {testingName === r.name ? tr.remotes.testing : tr.remotes.testConn}
-                      </button>
-                      {!r.isDefault && (
-                        <button
-                          type="button"
-                          className="btn btn-sm chrome"
-                          onClick={() => handleSetDefault(r.name)}
-                          disabled={busyRemote === r.name}
-                        >
-                          {tr.remotes.setDefault}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-sm chrome"
-                        onClick={() => void handlePullThis(r.name)}
-                        disabled={busyRemote === r.name || isPullingThis || isSyncingThis}
-                      >
-                        {isPullingThis ? (
-                          <IconSync size={12} className="spin" />
-                        ) : (
-                          <IconCloudDownload size={12} />
-                        )}
-                        <span>{isPullingThis ? tr.remotes.pulling : tr.remotes.pullThis}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm chrome"
+                        className="btn btn-primary btn-sm mg-btn-cta-sm chrome"
+                        data-kubai-trigger=""
                         onClick={() => void onSyncRemote(r.name)}
-                        disabled={busyRemote === r.name || isSyncingThis || isPullingThis}
+                        disabled={isRemoteBusy || isSyncingThis || isPullingThis}
                       >
                         {isSyncingThis && <IconSync size={12} className="spin" />}
                         <span>{isSyncingThis ? tr.remotes.syncing : tr.remotes.syncThis}</span>
                       </button>
+
                       {r.providerHint !== "git-remote" && (
                         <button
                           type="button"
-                          className={`btn btn-sm chrome ${isEditing ? "btn-active-soft" : ""}`}
+                          className={`btn btn-sm mg-btn-card-quiet chrome ${isEditing ? "btn-active-soft" : ""}`}
                           onClick={() => openEditWizard(r)}
-                          disabled={busyRemote === r.name}
+                          disabled={isRemoteBusy}
                           aria-expanded={isEditing}
                         >
                           {tr.remotes.edit}
                         </button>
                       )}
-                      {(r.hasStoredCredentials || r.hasEncryptionPassphrase) && (
+
+                      <div
+                        className="sp-overflow-wrap"
+                        ref={isMenuOpen ? openMenuWrapRef : undefined}
+                      >
                         <button
                           type="button"
-                          className="btn btn-sm chrome"
-                          onClick={() => handleClearCreds(r.name)}
-                          disabled={busyRemote === r.name}
+                          className="sp-overflow-trigger mg-overflow-pill chrome"
+                          data-kubai-trigger=""
+                          aria-haspopup="menu"
+                          aria-expanded={isMenuOpen}
+                          aria-label={isZh ? `${r.name} 更多操作` : `More actions for ${r.name}`}
+                          disabled={isRemoteBusy}
+                          onClick={() =>
+                            setOpenMenuRemote((prev) => (prev === r.name ? null : r.name))
+                          }
                         >
-                          {tr.remotes.clearCreds}
+                          <IconMoreHorizontal size={16} />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger chrome"
-                        onClick={() => handleRemove(r.name)}
-                        disabled={busyRemote === r.name}
-                      >
-                        {tr.remotes.remove}
-                      </button>
+
+                        {isMenuOpen && (
+                          <div
+                            className="sp-overflow-menu"
+                            role="menu"
+                            aria-label={isZh ? `${r.name} 操作菜单` : `${r.name} actions`}
+                            onKeyDown={handleOverflowMenuKeyDown}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="sp-overflow-item chrome"
+                              title={tr.remotes.pullThis}
+                              disabled={isRemoteBusy || isPullingThis || isSyncingThis}
+                              onClick={() => {
+                                setOpenMenuRemote(null);
+                                void handlePullThis(r.name);
+                              }}
+                            >
+                              <span className="sp-overflow-item-main">
+                                {isPullingThis ? (
+                                  <IconSync size={13} className="spin" />
+                                ) : (
+                                  <IconCloudDownload size={13} />
+                                )}
+                                <span>{pullMenuLabel}</span>
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="sp-overflow-item chrome"
+                              disabled={testingName === r.name || isRemoteBusy}
+                              onClick={() => {
+                                setOpenMenuRemote(null);
+                                void handleTest(r.name);
+                              }}
+                            >
+                              <span className="sp-overflow-item-main">
+                                <IconSync
+                                  size={13}
+                                  className={testingName === r.name ? "spin" : undefined}
+                                />
+                                <span>
+                                  {testingName === r.name ? tr.remotes.testing : tr.remotes.testConn}
+                                </span>
+                              </span>
+                            </button>
+
+                            {quotaSupported && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="sp-overflow-item chrome"
+                                onClick={() => {
+                                  setOpenMenuRemote(null);
+                                  toggleQuotaDrawer(r);
+                                }}
+                              >
+                                <span className="sp-overflow-item-main">
+                                  <IconSliders size={13} />
+                                  <span>{tr.maintenance.toggleBtn}</span>
+                                </span>
+                                {isExpanded && <IconCheck size={12} />}
+                              </button>
+                            )}
+
+                            {!r.isDefault && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="sp-overflow-item chrome"
+                                disabled={isRemoteBusy}
+                                onClick={() => {
+                                  setOpenMenuRemote(null);
+                                  void handleSetDefault(r.name);
+                                }}
+                              >
+                                <span className="sp-overflow-item-main">
+                                  <IconCheck size={13} />
+                                  <span>{tr.remotes.setDefault}</span>
+                                </span>
+                              </button>
+                            )}
+
+                            <div className="sp-overflow-divider" role="separator" />
+
+                            {(r.hasStoredCredentials || r.hasEncryptionPassphrase) && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="sp-overflow-item is-danger chrome"
+                                disabled={isRemoteBusy}
+                                onClick={() => {
+                                  setOpenMenuRemote(null);
+                                  setConfirmAction({ kind: "clear-creds", remote: r });
+                                }}
+                              >
+                                <span className="sp-overflow-item-main">
+                                  <IconLock size={13} />
+                                  <span>{`${tr.remotes.clearCreds}…`}</span>
+                                </span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="sp-overflow-item is-danger chrome"
+                              disabled={isRemoteBusy}
+                              onClick={() => {
+                                setOpenMenuRemote(null);
+                                setConfirmAction({ kind: "remove", remote: r });
+                              }}
+                            >
+                              <span className="sp-overflow-item-main">
+                                <IconX size={13} />
+                                <span>{isZh ? "移除上游…" : "Remove Remote…"}</span>
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
 
@@ -2660,22 +2837,15 @@ export function RemotesView({
                     </div>
                   )}
 
-                  {/* Live Storage Usage & Real Capacity Meter (R2 10 GB / Google Drive 30 TB & Unlimited) */}
+                  {/* Live Storage Usage & Crisp 4px Monochrome Capacity Bar (comp-04) */}
                   {quotaSupported && (
                     <div className="quota-strip">
-                      <div className="quota-strip-head">
-                        <div className="quota-strip-title-row">
-                          <QuotaDonutRing
-                            percent={meter?.displayPercent ?? null}
-                            tone={meter?.tone}
-                            size={24}
-                            strokeWidth={3.4}
-                          />
-                          <span className="quota-strip-label">{tr.quota.usageLabel}</span>
+                      <div className="quota-strip-head tabular">
+                        <div className="mg-quota-left">
                           {meter && report ? (
                             <>
                               <span
-                                className={`mono tabular quota-usage-val ${
+                                className={`quota-usage-val ${
                                   meter.tone === "danger"
                                     ? "tone-danger"
                                     : meter.tone === "warn"
@@ -2683,107 +2853,72 @@ export function RemotesView({
                                       : ""
                                 }`}
                               >
-                                {meter.compactLabel}
+                                {isZh ? `已用 ${meter.compactLabel}` : `Used ${meter.compactLabel}`}
                               </span>
-                              {meter.displayPercent !== null && (
-                                <span className="mono tabular quota-pct-muted">
-                                  {meter.displayPercent.toFixed(1)}%
-                                </span>
-                              )}
-                              {showCapacityPill && (
-                                <span
-                                  className="pill tabular"
-                                  title={freeTierContextLabel ?? undefined}
-                                >
-                                  {(isGdriveFreeTier || gdriveRemote) && (
-                                    <IconGoogleDrive size={11} />
-                                  )}
-                                  <span>{freeTierBadgeLabel}</span>
-                                </span>
-                              )}
                               {report.overCap ? (
                                 <span className="pill pill-red">{tr.quota.overCapBadge}</span>
                               ) : report.overWarning ? (
                                 <span className="pill pill-amber">{tr.quota.warnBadge}</span>
-                              ) : !meter.hasCap && !showCapacityPill ? (
-                                <span className="pill">{tr.quota.unlimitedLabel}</span>
                               ) : null}
                             </>
                           ) : isLoadingQuota ? (
-                            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                              {tr.quota.loading}
-                            </span>
+                            <span style={{ color: "var(--mg-muted)" }}>{tr.quota.loading}</span>
                           ) : quotaErr ? (
-                            <span style={{ fontSize: 11.5, color: "var(--muted)" }} title={quotaErr}>
-                              {tr.quota.loadError}
-                            </span>
-                          ) : null}
+                            <span style={{ color: "var(--mg-muted)" }}>{tr.quota.loadError}</span>
+                          ) : (
+                            <span style={{ color: "var(--mg-muted)" }}>{tr.quota.usageLabel}</span>
+                          )}
                         </div>
 
-                        <button
-                          type="button"
-                          className="icon-btn plain chrome"
-                          title={tr.quota.refresh}
-                          aria-label={tr.quota.refresh}
-                          disabled={isLoadingQuota}
-                          onClick={() => void loadQuota(r.name, { forceRefresh: true })}
-                        >
-                          <IconSync size={12} className={isLoadingQuota ? "spin" : undefined} />
-                        </button>
+                        <div className="mg-quota-right">
+                          {quotaRightSummary && (
+                            <span title={freeTierContextLabel ?? undefined}>
+                              {quotaRightSummary}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn plain mg-quota-refresh-btn chrome"
+                            data-kubai-trigger=""
+                            title={tr.quota.refresh}
+                            aria-label={tr.quota.refresh}
+                            disabled={isLoadingQuota}
+                            onClick={() => void loadQuota(r.name, { forceRefresh: true })}
+                          >
+                            <IconSync size={12} className={isLoadingQuota ? "spin" : undefined} />
+                          </button>
+                        </div>
                       </div>
 
-                      {meter && report && (
-                        <>
-                          {meter.capBytes !== null && (
-                            <div className="quota-track" aria-hidden="true">
-                              <div
-                                className={`quota-fill ${
-                                  meter.tone === "danger"
-                                    ? "danger"
-                                    : meter.tone === "warn"
-                                      ? "warn"
-                                      : ""
-                                }`}
-                                style={{ width: `${meter.barPercent}%` }}
-                              />
-                            </div>
-                          )}
+                      {quotaErr && !isLoadingQuota && (
+                        <div className="mg-quota-err-note" role="status">
+                          <span className="mg-quota-err-text selectable">
+                            <IconAlert size={13} className="mg-quota-err-icon" />
+                            <span>{quotaErr}</span>
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-link chrome"
+                            onClick={() => void loadQuota(r.name, { forceRefresh: true })}
+                          >
+                            {isZh ? "重新获取" : "Retry"}
+                          </button>
+                        </div>
+                      )}
 
-                          {breakdownItems.length > 0 && (
-                            <div className="quota-breakdown tabular">
-                              {breakdownItems.map((item, idx) => (
-                                <span
-                                  key={item.key}
-                                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                                >
-                                  {idx > 0 && (
-                                    <span className="quota-sep" aria-hidden="true">
-                                      ·
-                                    </span>
-                                  )}
-                                  {item.label ? (
-                                    <span>
-                                      {item.label}:{" "}
-                                      <strong className="mono">{item.value}</strong>
-                                      {item.mutedDetail && (
-                                        <>
-                                          {" "}
-                                          <span style={{ color: "var(--muted)" }}>
-                                            {item.mutedDetail}
-                                          </span>
-                                        </>
-                                      )}
-                                    </span>
-                                  ) : (
-                                    <span style={{ color: "var(--muted)" }}>
-                                      {item.mutedDetail}
-                                    </span>
-                                  )}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </>
+                      {meter && report && meter.capBytes !== null && (
+                        <div className="quota-track" aria-hidden="true">
+                          <div
+                            className={`quota-fill ${
+                              meter.tone === "danger"
+                                ? "danger"
+                                : meter.tone === "warn"
+                                  ? "warn"
+                                  : ""
+                            }`}
+                            style={{ width: `${meter.barPercent}%` }}
+                          />
+                        </div>
                       )}
                     </div>
                   )}
@@ -2911,7 +3046,7 @@ export function RemotesView({
                               </div>
                               <div className="maint-action-block">
                                 <div className="maint-action-copy">
-                                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                                  <div className="mg-desc" style={{ marginTop: 0 }}>
                                     {tr.maintenance.optimizeDesc}
                                   </div>
                                 </div>
@@ -2945,10 +3080,113 @@ export function RemotesView({
                   )}
                 </div>
               );
-            })
-          )}
-        </div>
+            })}
+          </div>
+        )}
       </div>
+
+      {/* P0 Safety Confirmation Modal for Destructive Remote Actions */}
+      {confirmAction && (
+        <div
+          className="sp-confirm-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && busyRemote !== confirmAction.remote.name) {
+              setConfirmAction(null);
+            }
+          }}
+        >
+          <div
+            className="sp-confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="remote-confirm-title"
+            aria-describedby="remote-confirm-desc"
+          >
+            <div className="sp-confirm-head">
+              <h2 id="remote-confirm-title" className="sp-confirm-title">
+                {confirmAction.kind === "clear-creds"
+                  ? isZh
+                    ? `清除「${confirmAction.remote.name}」的本地凭据？`
+                    : `Clear credentials for "${confirmAction.remote.name}"?`
+                  : isZh
+                    ? `移除上游「${confirmAction.remote.name}」？`
+                    : `Remove remote "${confirmAction.remote.name}"?`}
+              </h2>
+              <button
+                type="button"
+                className="icon-btn plain chrome"
+                aria-label={tr.remotes.wizardCancel}
+                disabled={busyRemote === confirmAction.remote.name}
+                onClick={() => setConfirmAction(null)}
+              >
+                <IconX size={12} />
+              </button>
+            </div>
+
+            <div className="sp-confirm-target">
+              {renderProviderIcon(
+                isGdriveRemote(confirmAction.remote)
+                  ? "gdrive"
+                  : confirmAction.remote.providerHint,
+                18,
+              )}
+              <div className="sp-confirm-target-copy">
+                <span className="sp-confirm-target-name truncate">
+                  {confirmAction.remote.name}
+                </span>
+                <span className="sp-confirm-target-url mono truncate">
+                  {confirmAction.remote.url}
+                </span>
+              </div>
+            </div>
+
+            <p id="remote-confirm-desc" className="sp-confirm-desc">
+              {confirmAction.kind === "clear-creds"
+                ? isZh
+                  ? "此操作会删除本机为该上游保存的 API 密钥、授权令牌及端到端加密口令，不会删除云端已备份的数据。下次同步前需在「编辑」中重新输入凭据。"
+                  : "This clears locally saved API keys, OAuth tokens, and the E2EE passphrase for this remote without touching cloud backups. Re-enter credentials under Edit before syncing again."
+                : isZh
+                  ? "仅从本机 Huma 解除挂载并停止同步至该上游，不会删除云端对象或历史备份。你可以随时重新挂载同一存储位置。"
+                  : "This unmounts the remote from Huma on this device and stops syncing to it without deleting any cloud objects or backup history. You can reconnect it anytime."}
+            </p>
+
+            <div className="sp-confirm-actions">
+              <button
+                type="button"
+                className="btn mg-btn-surface chrome"
+                disabled={busyRemote === confirmAction.remote.name}
+                onClick={() => setConfirmAction(null)}
+              >
+                {tr.remotes.wizardCancel}
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger-solid chrome"
+                disabled={busyRemote === confirmAction.remote.name}
+                onClick={() => void handleConfirmDestructiveAction()}
+              >
+                {busyRemote === confirmAction.remote.name ? (
+                  <>
+                    <IconSync size={12} className="spin" />
+                    <span>{isZh ? "处理中…" : "Working…"}</span>
+                  </>
+                ) : confirmAction.kind === "clear-creds" ? (
+                  isZh ? (
+                    "确认清除凭据"
+                  ) : (
+                    "Clear Credentials"
+                  )
+                ) : isZh ? (
+                  "确认移除上游"
+                ) : (
+                  "Remove Remote"
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

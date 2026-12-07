@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 import { buildRecentBars, formatCompactCount, type RecentActivityBar } from "../lib/activity.ts";
 import type { TranslationBundle } from "../lib/i18n.ts";
 import type { ActivityHeatmapDay } from "../lib/types.ts";
@@ -17,8 +17,9 @@ export interface ActivityHistogramProps {
 }
 
 /**
- * Row 4: 30-Day Activity Bar Chart Strip.
- * Left 30d KPI | Center 24-bar rounded monochrome histogram with interactive tooltip | Right 24h KPI.
+ * 30-Day Activity Bar Chart Strip.
+ * Left 30d KPI | Center 24-bar emerald-ramp histogram with roving-tabIndex keyboard
+ * navigation & edge-safe tooltip | Right 24h KPI.
  */
 export function ActivityHistogram({
   days,
@@ -33,6 +34,42 @@ export function ActivityHistogram({
 }: ActivityHistogramProps) {
   const bars = useMemo(() => buildRecentBars(days, barCount), [days, barCount]);
   const [hovered, setHovered] = useState<RecentActivityBar | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number | null>(null);
+  const barRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const rovingIndex =
+    focusedIndex !== null && focusedIndex >= 0 && focusedIndex < bars.length
+      ? focusedIndex
+      : Math.max(0, bars.length - 1);
+
+  const handleBarKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex = index;
+    switch (ev.key) {
+      case "ArrowLeft":
+      case "ArrowUp":
+        nextIndex = Math.max(0, index - 1);
+        break;
+      case "ArrowRight":
+      case "ArrowDown":
+        nextIndex = Math.min(bars.length - 1, index + 1);
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = bars.length - 1;
+        break;
+      default:
+        return;
+    }
+    ev.preventDefault();
+    const nextBar = bars[nextIndex];
+    if (nextBar) {
+      setFocusedIndex(nextIndex);
+      setHovered(nextBar);
+      barRefs.current[nextIndex]?.focus();
+    }
+  };
 
   const tooltipPos = hovered
     ? computeEdgeSafeTooltipPosition(hovered.index, bars.length)
@@ -50,11 +87,11 @@ export function ActivityHistogram({
         <span className="pop-bar-kpi-sub">{tr.popover.bar30dSub}</span>
       </div>
 
-      {/* Center Monochrome Histogram */}
+      {/* Center Emerald-Ramp Histogram */}
       <div
         className="pop-bars-stage"
         onMouseLeave={() => setHovered(null)}
-        role="img"
+        role="group"
         aria-label={tr.popover.bar30dLabel}
       >
         {hovered && (
@@ -88,11 +125,23 @@ export function ActivityHistogram({
             return (
               <button
                 key={bar.date}
+                ref={(el) => {
+                  barRefs.current[bar.index] = el;
+                }}
                 type="button"
+                tabIndex={bar.index === rovingIndex ? 0 : -1}
                 className={`pop-bar-col ${isActive ? "is-hovered" : ""}`}
                 onMouseEnter={() => setHovered(bar)}
-                onFocus={() => setHovered(bar)}
+                onClick={() => {
+                  setFocusedIndex(bar.index);
+                  setHovered(bar);
+                }}
+                onFocus={() => {
+                  setFocusedIndex(bar.index);
+                  setHovered(bar);
+                }}
                 onBlur={() => setHovered((prev) => (prev?.index === bar.index ? null : prev))}
+                onKeyDown={(ev) => handleBarKeyDown(ev, bar.index)}
                 aria-label={tr.popover.heatmapDailyTooltip(
                   bar.date,
                   bar.sessions,

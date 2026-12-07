@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import "../styles/sessions-history-spotify.css";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import { AgentSelect } from "../components/AgentSelect.tsx";
 import {
@@ -7,11 +8,8 @@ import {
   IconBranch,
   IconCamera,
   IconCheck,
-  IconChevronDown,
-  IconChevronRight,
   IconCloudDownload,
   IconFolder,
-  IconMonitor,
   IconSearch,
   IconShieldCheck,
   IconSync,
@@ -198,16 +196,11 @@ function parseTimestampMs(raw: string | null | undefined): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function renderSyncStatePill(st: LiveSyncState, sessionsTr: TranslationBundle["sessions"]) {
-  if (st === "synced") return <span className="pill pill-green">{sessionsTr.stateSynced}</span>;
-  if (st === "modified") return <span className="pill pill-amber">{sessionsTr.stateModified}</span>;
-  return <span className="pill">{sessionsTr.stateUntracked}</span>;
-}
-
 interface SessionListRowProps {
   row: UnifiedSessionRow;
   selected: boolean;
   locale: Locale;
+  localDeviceLabel: string | null;
   ftsSnippet: string | null;
   sessionsTr: TranslationBundle["sessions"];
   onSelect: (key: string) => void;
@@ -217,14 +210,22 @@ const SessionListRow = React.memo(function SessionListRow({
   row,
   selected,
   locale,
+  localDeviceLabel,
   ftsSnippet,
   sessionsTr,
   onSelect,
 }: SessionListRowProps) {
+  const isZh = locale === "zh-CN";
   const vis = getHarnessMeta(row.harness);
   const projectLabel = formatSessionProjectLabel(row.projectName);
   const projectTip = shortenHomePath(row.projectName);
-  const showBadges = hasRowExtraBadges(row);
+  const hasRemote = row.isCrossDevice && Boolean(row.primaryRemoteDevice);
+  const displayLocalDevice = !hasRemote ? (row.originDeviceId || localDeviceLabel) : null;
+  const hasExtras =
+    row.headCount > 1 ||
+    row.dlpRedactionsCount > 0 ||
+    row.hasUnhydratedMirror ||
+    row.state !== "synced";
   const handleClick = useCallback(() => {
     onSelect(row.key);
   }, [onSelect, row.key]);
@@ -232,92 +233,82 @@ const SessionListRow = React.memo(function SessionListRow({
   return (
     <button
       type="button"
+      role="option"
+      aria-selected={selected}
+      data-session-key={row.key}
       className={`session-row ${selected ? "selected" : ""}`}
       onClick={handleClick}
     >
       <div className="session-row-head">
-        <div
-          className="truncate"
-          style={{ minWidth: 0, fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
-        >
-          {row.title}
-        </div>
-        <span
-          className="tabular"
-          style={{ fontSize: 11.5, color: "var(--muted)", flexShrink: 0, whiteSpace: "nowrap" }}
-        >
+        <div className="truncate sp-session-row-title">{row.title}</div>
+        <span className="tabular sp-session-row-time">
           {formatRelativeTime(row.updatedAt, locale)}
         </span>
       </div>
 
       <div className="session-row-meta">
-        <span className="tag-chip" style={{ flexShrink: 0 }}>
-          <AgentIcon harness={row.harness} variant="bare" size={13} />
-          <span>{vis.displayName}</span>
-        </span>
-        <span
-          className="mono truncate"
-          title={projectTip !== projectLabel ? projectTip : undefined}
-          style={{ color: "var(--muted)", minWidth: 0, flex: "0 1 auto" }}
-        >
-          {projectLabel}
-        </span>
-        <span
-          className="tabular"
-          style={{ color: "var(--muted)", flexShrink: 0, whiteSpace: "nowrap" }}
-        >
-          · {row.turnsCount} {sessionsTr.turnsUnit}
+        <div className="sp-session-row-meta-left">
+          <AgentIcon harness={row.harness} variant="bare" size={14} />
+          <span className="sp-session-row-agent-name">{vis.displayName}</span>
+          <span className="sp-meta-sep" aria-hidden="true">
+            ·
+          </span>
+          <span
+            className="truncate sp-session-row-project"
+            title={projectTip !== projectLabel ? projectTip : undefined}
+          >
+            {projectLabel}
+          </span>
+          {hasRemote ? (
+            <>
+              <span className="sp-meta-sep" aria-hidden="true">
+                ·
+              </span>
+              <span
+                className="pill-remote-device"
+                title={sessionsTr.remoteDevicesTooltip(row.remoteDeviceIds.join(", "))}
+              >
+                <span className="truncate">{formatRemoteDeviceLabel(row)}</span>
+              </span>
+            </>
+          ) : displayLocalDevice ? (
+            <>
+              <span className="sp-meta-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="truncate sp-session-row-local-device">{displayLocalDevice}</span>
+            </>
+          ) : null}
+        </div>
+        <span className="tabular sp-session-row-turns">
+          {row.turnsCount} {isZh ? "轮" : "turns"}
         </span>
       </div>
 
-      {showBadges && (
-        <div className="session-row-badges">
-          {row.isCrossDevice && row.primaryRemoteDevice && (
-            <span
-              className="pill pill-remote-device"
-              title={sessionsTr.remoteDevicesTooltip(row.remoteDeviceIds.join(", "))}
-              style={{ minWidth: 0, maxWidth: 150 }}
-            >
-              <IconMonitor size={10} />
-              <span className="truncate">
-                {row.isFromRemoteOrigin
-                  ? sessionsTr.fromDeviceBadge(formatRemoteDeviceLabel(row))
-                  : sessionsTr.crossDeviceBadge(formatRemoteDeviceLabel(row))}
-              </span>
-            </span>
-          )}
+      {hasExtras && (
+        <div className="sp-session-row-extras">
           {row.headCount > 1 && (
-            <span className="pill pill-accent tabular">
-              <IconBranch size={10} />
-              <span>{sessionsTr.headsCountBadge(row.headCount)}</span>
-            </span>
+            <span className="tabular">{sessionsTr.headsCountBadge(row.headCount)}</span>
           )}
           {row.dlpRedactionsCount > 0 && (
-            <span className="pill pill-amber tabular">
-              <IconShieldCheck size={10} />
-              <span>{sessionsTr.dlpBadge(row.dlpRedactionsCount)}</span>
+            <span className="sp-meta-amber tabular">
+              {isZh
+                ? `DLP 已脱敏 ${row.dlpRedactionsCount}`
+                : `DLP redacted ${row.dlpRedactionsCount}`}
             </span>
           )}
           {row.hasUnhydratedMirror && (
-            <span className="pill tabular" title={sessionsTr.headOnDemand}>
-              <IconCloudDownload size={10} />
-              <span>{sessionsTr.cloudLazyBadge}</span>
+            <span title={sessionsTr.headOnDemand}>{sessionsTr.cloudLazyBadge}</span>
+          )}
+          {row.state !== "synced" && (
+            <span className={row.state === "modified" ? "sp-meta-amber" : undefined}>
+              {row.state === "modified" ? sessionsTr.stateModified : sessionsTr.stateUntracked}
             </span>
           )}
         </div>
       )}
 
       {ftsSnippet && <div className="session-fts-snippet truncate">{ftsSnippet}</div>}
-
-      <div className="session-row-foot">
-        <span
-          className="mono truncate"
-          style={{ minWidth: 0, fontSize: 11.5, color: "var(--muted)" }}
-        >
-          {row.slug}
-        </span>
-        {renderSyncStatePill(row.state, sessionsTr)}
-      </div>
     </button>
   );
 });
@@ -328,9 +319,11 @@ interface VirtualizedSessionListProps {
   filterKey: string;
   hasAnyBadgeRow: boolean;
   hasSearchQuery: boolean;
+  localDeviceLabel: string | null;
   ftsSnippetByKey: Map<string, string>;
   locale: Locale;
   sessionsTr: TranslationBundle["sessions"];
+  scrollToSelectionSeq: number;
   onSelectSessionKey: (key: string | null) => void;
 }
 
@@ -345,9 +338,11 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
   filterKey,
   hasAnyBadgeRow,
   hasSearchQuery,
+  localDeviceLabel,
   ftsSnippetByKey,
   locale,
   sessionsTr,
+  scrollToSelectionSeq,
   onSelectSessionKey,
 }: VirtualizedSessionListProps) {
   const { rowHeight, rowPitch } = computeSessionRowGeometry({
@@ -359,6 +354,7 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
   const scrollRafRef = useRef<number | null>(null);
   const lastUserClickedKeyRef = useRef<string | null>(null);
   const lastAutoScrolledKeyRef = useRef<string | null>(null);
+  const lastScrollToSeqRef = useRef<number>(scrollToSelectionSeq);
   const prevFilterKeyRef = useRef<string | null>(null);
 
   const [viewportHeight, setViewportHeight] = useState(0);
@@ -451,14 +447,16 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
     syncWindowFromDom();
   }, [rows.length, viewportHeight, rowPitch, syncWindowFromDom]);
 
-  // Snap programmatically selected rows (e.g. jump from Overview/Popover/History) into view synchronously
+  // Snap programmatically selected rows (e.g. jump from Overview/Popover/History or keyboard nav) into view synchronously
   useLayoutEffect(() => {
+    const forceScroll = lastScrollToSeqRef.current !== scrollToSelectionSeq;
+    lastScrollToSeqRef.current = scrollToSelectionSeq;
     if (!selectedKey || viewportHeight <= 0) return;
-    if (lastUserClickedKeyRef.current === selectedKey) {
+    if (!forceScroll && lastUserClickedKeyRef.current === selectedKey) {
       lastUserClickedKeyRef.current = null;
       return;
     }
-    if (lastAutoScrolledKeyRef.current === selectedKey) return;
+    if (!forceScroll && lastAutoScrolledKeyRef.current === selectedKey) return;
     const el = listPaneRef.current;
     if (!el) return;
     const idx = rows.findIndex((r) => r.key === selectedKey);
@@ -478,7 +476,7 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
     }
     el.scrollTop = targetTop;
     syncWindowFromDom(el.scrollTop);
-  }, [selectedKey, rows, viewportHeight, rowPitch, syncWindowFromDom]);
+  }, [selectedKey, rows, viewportHeight, rowPitch, scrollToSelectionSeq, syncWindowFromDom]);
 
   const handleListScroll = useCallback(() => {
     const el = listPaneRef.current;
@@ -519,6 +517,36 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
       onSelectSessionKey(key);
     },
     [onSelectSessionKey],
+  );
+
+  const handleListKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (rows.length === 0) return;
+      if (
+        e.key !== "ArrowDown" &&
+        e.key !== "ArrowUp" &&
+        e.key !== "Home" &&
+        e.key !== "End"
+      ) {
+        return;
+      }
+      e.preventDefault();
+      const currentIdx = selectedKey ? rows.findIndex((r) => r.key === selectedKey) : -1;
+      let nextIdx = 0;
+      if (e.key === "ArrowDown") {
+        nextIdx = currentIdx < 0 ? 0 : Math.min(rows.length - 1, currentIdx + 1);
+      } else if (e.key === "ArrowUp") {
+        nextIdx = currentIdx < 0 ? 0 : Math.max(0, currentIdx - 1);
+      } else if (e.key === "End") {
+        nextIdx = rows.length - 1;
+      }
+      const nextRow = rows[nextIdx];
+      if (!nextRow) return;
+      lastUserClickedKeyRef.current = null;
+      lastAutoScrolledKeyRef.current = null;
+      onSelectSessionKey(nextRow.key);
+    },
+    [rows, selectedKey, onSelectSessionKey],
   );
 
   const effectiveRange = useMemo<SessionWindowRange>(() => {
@@ -564,6 +592,7 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
           row={row}
           selected={selectedKey === row.key}
           locale={locale}
+          localDeviceLabel={localDeviceLabel}
           ftsSnippet={ftsSnippet}
           sessionsTr={sessionsTr}
           onSelect={handleSelectRow}
@@ -573,7 +602,15 @@ const VirtualizedSessionList = React.memo(function VirtualizedSessionList({
   }
 
   return (
-    <div ref={listPaneRef} className="sessions-list-pane" onScroll={handleListScroll}>
+    <div
+      ref={listPaneRef}
+      className="sessions-list-pane"
+      role="listbox"
+      tabIndex={0}
+      aria-label={sessionsTr.title}
+      onScroll={handleListScroll}
+      onKeyDown={handleListKeyDown}
+    >
       {rows.length === 0 ? (
         <div className="empty-state">
           <div className="empty-state-title">{sessionsTr.emptyTitle}</div>
@@ -718,11 +755,14 @@ export function SessionsView({
   onNotify,
   refreshToken,
 }: SessionsViewProps) {
+  const isZh = locale === "zh-CN";
   const [search, setSearch] = useState("");
   const [ftsResult, setFtsResult] = useState<SearchSessionsResult | null>(null);
   const [ftsSearching, setFtsSearching] = useState(false);
   const [stateFilter, setStateFilter] = useState<"all" | LiveSyncState>("all");
   const [internalDeviceFilter, setInternalDeviceFilter] = useState<SessionDeviceFilter>("all");
+  const [scrollToSelectionSeq, setScrollToSelectionSeq] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const activeDeviceFilter = controlledDeviceFilter ?? internalDeviceFilter;
   const setActiveDeviceFilter = useCallback(
     (next: SessionDeviceFilter) => {
@@ -763,13 +803,23 @@ export function SessionsView({
     [sessionsData, localDeviceId, localDeviceName],
   );
 
-  const remoteCount = useMemo(
-    () =>
-      allRows.filter(
-        (row) => (selectedAgent === "all" || row.harness === selectedAgent) && row.isCrossDevice,
-      ).length,
-    [allRows, selectedAgent],
-  );
+  const localDeviceLabel = useMemo(() => {
+    const label = (localDeviceName || localDeviceId || "").trim();
+    return label || null;
+  }, [localDeviceName, localDeviceId]);
+
+  const { agentScopedTotal, remoteCount, localCount } = useMemo(() => {
+    let total = 0;
+    let remote = 0;
+    let local = 0;
+    for (const row of allRows) {
+      if (selectedAgent !== "all" && row.harness !== selectedAgent) continue;
+      total += 1;
+      if (matchesSessionDeviceFilter(row, "remote")) remote += 1;
+      if (matchesSessionDeviceFilter(row, "local")) local += 1;
+    }
+    return { agentScopedTotal: total, remoteCount: remote, localCount: local };
+  }, [allRows, selectedAgent]);
 
   const countsByAgent = useMemo(() => {
     const map: Record<string, number> = {};
@@ -1023,8 +1073,6 @@ export function SessionsView({
     return items;
   }, [detail, tr]);
 
-  const renderStatePill = (st: LiveSyncState) => renderSyncStatePill(st, tr.sessions);
-
   const handleHydrateHead = useCallback(
     async (head: SessionHeadSummary) => {
       const sid = detail?.sessionId ?? currentRow?.sessionId ?? head.sessionId;
@@ -1141,42 +1189,227 @@ export function SessionsView({
     ? formatHeadLabel(activeHead, getHarnessMeta(activeHead.harness).displayName)
     : null;
 
+  const allRowsRef = useRef(allRows);
+  const filteredRef = useRef(filtered);
+  allRowsRef.current = allRows;
+  filteredRef.current = filtered;
+
+  // Global keyboard shortcut bridge: ⌘K / huma:focus-search & Overview Jump Back In / huma:open-session
+  useEffect(() => {
+    const onFocusSearch = () => {
+      const input = searchInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    };
+
+    const onOpenSession = (evt: Event) => {
+      const detailPayload = (
+        evt as CustomEvent<{
+          session?:
+            | (Partial<UnifiedSessionRow> & { meta?: { id?: string; slug?: string } })
+            | string;
+          key?: string;
+          sessionId?: string;
+          projectFingerprint?: string;
+          slug?: string;
+        }>
+      ).detail;
+      if (!detailPayload) return;
+
+      const rawSession = detailPayload.session;
+      const targetKey =
+        typeof rawSession === "string"
+          ? rawSession
+          : rawSession?.key ?? detailPayload.key ?? null;
+      const targetSessionId =
+        typeof rawSession === "object"
+          ? rawSession?.sessionId ?? rawSession?.meta?.id ?? detailPayload.sessionId ?? null
+          : detailPayload.sessionId ?? null;
+      const targetProject =
+        typeof rawSession === "object"
+          ? rawSession?.projectFingerprint ?? detailPayload.projectFingerprint ?? null
+          : detailPayload.projectFingerprint ?? null;
+      const targetSlug =
+        typeof rawSession === "object"
+          ? rawSession?.slug ?? rawSession?.meta?.slug ?? detailPayload.slug ?? null
+          : detailPayload.slug ?? null;
+
+      const rows = allRowsRef.current;
+      const matched =
+        (targetKey ? rows.find((r) => r.key === targetKey) : undefined) ??
+        (targetSessionId ? rows.find((r) => r.sessionId === targetSessionId) : undefined) ??
+        (targetProject && targetSlug
+          ? rows.find((r) => r.projectFingerprint === targetProject && r.slug === targetSlug)
+          : undefined) ??
+        (targetSlug ? rows.find((r) => r.slug === targetSlug) : undefined) ??
+        (targetKey
+          ? rows.find(
+              (r) =>
+                (r.sessionId && r.sessionId === targetKey) ||
+                `${r.projectFingerprint}/${r.slug}` === targetKey ||
+                r.slug === targetKey,
+            )
+          : undefined);
+
+      if (!matched) {
+        if (targetKey) {
+          onSelectSessionKey(targetKey);
+          setScrollToSelectionSeq((n) => n + 1);
+        }
+        return;
+      }
+
+      // If current filters hide the target session, relax them so Jump Back In always lands cleanly
+      if (!filteredRef.current.some((r) => r.key === matched.key)) {
+        setSearch("");
+        setStateFilter("all");
+        onSelectAgent("all");
+        setActiveDeviceFilter("all");
+      }
+      onSelectSessionKey(matched.key);
+      setScrollToSelectionSeq((n) => n + 1);
+    };
+
+    window.addEventListener("huma:focus-search", onFocusSearch);
+    window.addEventListener("huma:open-session", onOpenSession);
+    return () => {
+      window.removeEventListener("huma:focus-search", onFocusSearch);
+      window.removeEventListener("huma:open-session", onOpenSession);
+    };
+  }, [onSelectAgent, onSelectSessionKey, setActiveDeviceFilter]);
+
+  // Escape key closes the Synthesize modal safely
+  useEffect(() => {
+    if (!synthOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !synthesizing) {
+        e.preventDefault();
+        setSynthOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [synthOpen, synthesizing]);
+
+  const handleSearchKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === "Escape" && search.length > 0) {
+        e.preventDefault();
+        setSearch("");
+        return;
+      }
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && filtered.length > 0) {
+        e.preventDefault();
+        const curIdx = currentRow ? filtered.findIndex((r) => r.key === currentRow.key) : -1;
+        const nextIdx =
+          e.key === "ArrowDown"
+            ? curIdx < 0
+              ? 0
+              : Math.min(filtered.length - 1, curIdx + 1)
+            : curIdx < 0
+              ? 0
+              : Math.max(0, curIdx - 1);
+        const next = filtered[nextIdx];
+        if (next) {
+          onSelectSessionKey(next.key);
+          setScrollToSelectionSeq((n) => n + 1);
+        }
+      }
+    },
+    [search, filtered, currentRow, onSelectSessionKey],
+  );
+
+  const searchPlaceholder = useMemo(() => {
+    if (allRows.length > 0) {
+      return isZh
+        ? `搜索 ${allRows.length} 条会话标题、项目或内容…`
+        : `Search ${allRows.length} sessions by title, project, or content…`;
+    }
+    return tr.sessions.searchPlaceholder;
+  }, [allRows.length, isZh, tr.sessions.searchPlaceholder]);
+
+  const handleDetailTabKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const order: DetailTab[] = ["merges", "overview", "restore"];
+      const idx = order.indexOf(detailTab);
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        setDetailTab(order[(idx + 1) % order.length]);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        setDetailTab(order[(idx - 1 + order.length) % order.length]);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        setDetailTab(order[0]);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setDetailTab(order[order.length - 1]);
+      }
+    },
+    [detailTab],
+  );
+
+  const detailDeviceLabel = useMemo(() => {
+    if (!currentRow) return null;
+    if (currentRow.isCrossDevice && currentRow.primaryRemoteDevice) {
+      return null;
+    }
+    return currentRow.originDeviceId || localDeviceLabel;
+  }, [currentRow, localDeviceLabel]);
+
   return (
-    <div className="sessions-layout">
-      {/* Calm Single-Row Filter Toolbar (FTS5 Search + Custom AgentSelect + Sync State) */}
+    <div className="sessions-layout sessions-workspace">
+      {/* Single Clean Top Filter Bar */}
       <div className="sessions-toolbar">
         <div className="search-wrap sessions-search-wrap">
-          <IconSearch size={13} />
+          <IconSearch size={14} />
           <input
+            id="sessions-search-input"
+            ref={searchInputRef}
             type="text"
-            className="input input-sm"
+            className={`input input-sm ${search ? "has-clear" : ""}`}
+            aria-label={searchPlaceholder}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={tr.sessions.searchPlaceholder}
+            onKeyDown={handleSearchKeyDown}
+            placeholder={searchPlaceholder}
           />
+          {search.length > 0 && (
+            <button
+              type="button"
+              className="sp-search-clear"
+              aria-label={isZh ? "清空搜索" : "Clear search"}
+              onClick={() => {
+                setSearch("");
+                searchInputRef.current?.focus();
+              }}
+            >
+              <IconX size={10} />
+            </button>
+          )}
         </div>
 
         <div className="sessions-toolbar-filters">
           <div
-            className="segmented sessions-device-filter chrome"
+            className="sessions-device-filter chrome"
             role="group"
             aria-label={tr.sessions.filterByDevice}
           >
             <button
               type="button"
-              className={`seg-btn ${activeDeviceFilter === "all" ? "active" : ""}`}
+              className={`seg-btn tabular ${activeDeviceFilter === "all" ? "active" : ""}`}
               aria-pressed={activeDeviceFilter === "all"}
               onClick={() => setActiveDeviceFilter("all")}
             >
-              {tr.sessions.deviceAll}
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${activeDeviceFilter === "local" ? "active" : ""}`}
-              aria-pressed={activeDeviceFilter === "local"}
-              onClick={() => setActiveDeviceFilter("local")}
-            >
-              {tr.sessions.deviceLocal}
+              {isZh
+                ? agentScopedTotal > 0
+                  ? `全部 ${agentScopedTotal}`
+                  : "全部"
+                : agentScopedTotal > 0
+                  ? `All ${agentScopedTotal}`
+                  : "All"}
             </button>
             <button
               type="button"
@@ -1184,9 +1417,27 @@ export function SessionsView({
               aria-pressed={activeDeviceFilter === "remote"}
               onClick={() => setActiveDeviceFilter("remote")}
             >
-              {remoteCount > 0
-                ? tr.sessions.deviceRemoteCount(remoteCount)
-                : tr.sessions.deviceRemote}
+              {isZh
+                ? remoteCount > 0
+                  ? `跨设备 ${remoteCount}`
+                  : "跨设备"
+                : remoteCount > 0
+                  ? `Cross-device ${remoteCount}`
+                  : "Cross-device"}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn tabular ${activeDeviceFilter === "local" ? "active" : ""}`}
+              aria-pressed={activeDeviceFilter === "local"}
+              onClick={() => setActiveDeviceFilter("local")}
+            >
+              {isZh
+                ? localCount > 0
+                  ? `本机 ${localCount}`
+                  : "本机"
+                : localCount > 0
+                  ? `Local ${localCount}`
+                  : "Local"}
             </button>
           </div>
 
@@ -1202,6 +1453,7 @@ export function SessionsView({
 
           <select
             className="select select-sm"
+            aria-label={isZh ? "按同步状态筛选" : "Filter by sync status"}
             value={stateFilter}
             onChange={(e) => setStateFilter(e.target.value as "all" | LiveSyncState)}
           >
@@ -1216,7 +1468,7 @@ export function SessionsView({
       {/* Instant FTS5 Status Strip (shown cleanly when searching) */}
       {search.trim().length > 0 && (
         <div className="fts-search-strip tabular">
-          <IconSearch size={11} />
+          <IconSearch size={12} />
           <span>
             {ftsSearching
               ? tr.sessions.ftsSearching
@@ -1231,7 +1483,7 @@ export function SessionsView({
         </div>
       )}
 
-      {/* Master-Detail Split */}
+      {/* Luminance-Stepped 2-Pane Split */}
       <div className="sessions-split">
         <VirtualizedSessionList
           rows={filtered}
@@ -1239,13 +1491,15 @@ export function SessionsView({
           filterKey={filterKey}
           hasAnyBadgeRow={hasAnyBadgeRow}
           hasSearchQuery={hasSearchQuery}
+          localDeviceLabel={localDeviceLabel}
           ftsSnippetByKey={ftsSnippetByKey}
           locale={locale}
           sessionsTr={tr.sessions}
+          scrollToSelectionSeq={scrollToSelectionSeq}
           onSelectSessionKey={onSelectSessionKey}
         />
 
-        {/* Detail Pane */}
+        {/* Right Detail Pane — Airy, Title FIRST! */}
         <div className="session-detail-pane">
           {!currentRow ? (
             <div className="empty-state">
@@ -1253,133 +1507,141 @@ export function SessionsView({
             </div>
           ) : (
             <>
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "flex-start",
-                  justifyContent: "space-between",
-                  gap: 10,
-                }}
-              >
-                <div style={{ minWidth: "min(240px, 100%)", maxWidth: "100%", flex: "1 1 260px" }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      alignItems: "center",
-                      gap: 7,
-                      marginBottom: 6,
-                    }}
-                  >
-                    <span className="tag-chip">
-                      <AgentIcon
-                        harness={activeHead?.harness ?? currentRow.harness}
-                        variant="bare"
-                        size={14}
-                      />
-                      <span>
-                        {getHarnessMeta(activeHead?.harness ?? currentRow.harness).displayName}
-                      </span>
-                    </span>
-                    <span
-                      className="mono selectable truncate"
-                      title={shortenHomePath(currentRow.projectName)}
-                      style={{ fontSize: 11.5, color: "var(--muted)", maxWidth: 320 }}
+              {/* Title-First Header + Monochrome Primary CTA */}
+              <div className="sp-detail-header-wrap">
+                <div className="sp-detail-header">
+                  <div style={{ minWidth: "min(240px, 100%)", maxWidth: "100%", flex: "1 1 260px" }}>
+                    <h2 className="sp-session-detail-title">{currentRow.title}</h2>
+                  </div>
+
+                  <div className="sp-session-hero-actions">
+                    {!currentRow.isUntrackedLive && (
+                      <button
+                        type="button"
+                        className="btn btn-sm sp-detail-btn-secondary chrome"
+                        data-kubai-trigger=""
+                        title={tr.sessions.exportSessionGitBtn}
+                        onClick={() => void handleExportSessionGitLayout(currentRow)}
+                        disabled={exportingGit}
+                      >
+                        <IconFolder size={14} />
+                        <span>
+                          {exportingGit
+                            ? tr.migration.gitExportingBtn
+                            : isZh
+                              ? "导出"
+                              : "Export"}
+                        </span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary sp-detail-btn-primary chrome"
+                      data-kubai-trigger=""
+                      title={tr.sessions.snapshotSingle}
+                      onClick={() => void handleSnapshot(currentRow)}
+                      disabled={snapshotting}
                     >
-                      {formatSessionProjectLabel(currentRow.projectName)} / {currentRow.slug}
+                      <IconCamera size={14} />
+                      <span>
+                        {snapshotting
+                          ? tr.sessions.snapshotting
+                          : isZh
+                            ? "打快照"
+                            : "Snapshot"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="sp-session-hero-meta tabular">
+                  <span className="sp-hero-agent">
+                    <AgentIcon
+                      harness={activeHead?.harness ?? currentRow.harness}
+                      variant="bare"
+                      size={15}
+                    />
+                    <span>
+                      {getHarnessMeta(activeHead?.harness ?? currentRow.harness).displayName}
                     </span>
-                    {renderStatePill(currentRow.state)}
-                    {currentRow.isCrossDevice && currentRow.primaryRemoteDevice && (
+                  </span>
+                  <span className="sp-meta-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span
+                    className="mono selectable truncate sp-hero-slug"
+                    title={shortenHomePath(currentRow.projectName)}
+                  >
+                    {formatSessionProjectLabel(currentRow.projectName)} / {currentRow.slug}
+                  </span>
+                  {currentRow.isCrossDevice && currentRow.primaryRemoteDevice ? (
+                    <>
+                      <span className="sp-meta-sep" aria-hidden="true">
+                        ·
+                      </span>
                       <span
-                        className="pill pill-remote-device"
+                        className="pill-remote-device"
                         title={tr.sessions.remoteDevicesTooltip(
                           currentRow.remoteDeviceIds.join(", "),
                         )}
                       >
-                        <IconMonitor size={10} />
-                        <span className="truncate">
-                          {currentRow.isFromRemoteOrigin
-                            ? tr.sessions.fromDeviceBadge(formatRemoteDeviceLabel(currentRow))
-                            : tr.sessions.crossDeviceBadge(formatRemoteDeviceLabel(currentRow))}
-                        </span>
+                        <span className="truncate">{formatRemoteDeviceLabel(currentRow)}</span>
                       </span>
-                    )}
-                    {headTreeNodes.length > 1 && (
-                      <span className="pill pill-accent tabular">
-                        <IconBranch size={10} />
-                        <span>{tr.sessions.headsCountBadge(headTreeNodes.length)}</span>
+                    </>
+                  ) : detailDeviceLabel ? (
+                    <>
+                      <span className="sp-meta-sep" aria-hidden="true">
+                        ·
                       </span>
-                    )}
-                  </div>
-                  <h2
-                    style={{
-                      margin: 0,
-                      fontSize: 15,
-                      fontWeight: 620,
-                      letterSpacing: "-0.015em",
-                    }}
-                  >
-                    {currentRow.title}
-                  </h2>
-                </div>
-
-                <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                  {!currentRow.isUntrackedLive && (
-                    <button
-                      type="button"
-                      className="btn btn-sm chrome"
-                      onClick={() => void handleExportSessionGitLayout(currentRow)}
-                      disabled={exportingGit}
-                    >
-                      <IconFolder size={12} />
-                      <span>
-                        {exportingGit
-                          ? tr.migration.gitExportingBtn
-                          : tr.sessions.exportSessionGitBtn}
-                      </span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    onClick={() => void handleSnapshot(currentRow)}
-                    disabled={snapshotting}
-                  >
-                    <IconCamera size={13} />
-                    <span>
-                      {snapshotting ? tr.sessions.snapshotting : tr.sessions.snapshotSingle}
+                      <span>{detailDeviceLabel}</span>
+                    </>
+                  ) : null}
+                  <span className="sp-meta-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  {currentRow.state === "synced" ? (
+                    <span className="sp-hero-sync-inline">
+                      <span className="sp-hero-sync-dot" aria-hidden="true" />
+                      <span>{tr.sessions.stateSynced}</span>
                     </span>
-                  </button>
+                  ) : currentRow.state === "modified" ? (
+                    <span className="sp-hero-state-amber">{tr.sessions.stateModified}</span>
+                  ) : (
+                    <span className="sp-hero-state-muted">{tr.sessions.stateUntracked}</span>
+                  )}
                 </div>
               </div>
 
-              {/* Editorial Multi-Head Branch Switcher / Lineage Tree Bar */}
+              {/* Borderless Fork Tree Card */}
               {!currentRow.isUntrackedLive && headTreeNodes.length > 0 && (
                 <div className="head-tree-panel">
                   <div className="head-tree-header">
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-                      <IconBranch size={13} />
-                      <span className="section-label" style={{ margin: 0 }}>
-                        {tr.sessions.headsPanelTitle}
+                    <span className="sp-head-tree-title tabular">
+                      <IconBranch size={14} />
+                      <span>
+                        {isZh
+                          ? `多分支谱系 · ${headTreeNodes.length} 个分支`
+                          : `Fork Tree · ${headTreeNodes.length} ${headTreeNodes.length === 1 ? "branch" : "branches"}`}
                       </span>
-                      <span className="pill tabular">
-                        {tr.sessions.headsCountBadge(headTreeNodes.length)}
-                      </span>
-                    </div>
+                    </span>
                     {headTreeNodes.length >= 2 && (
                       <button
                         type="button"
-                        className="btn btn-sm chrome"
+                        className="btn btn-sm sp-head-synth-btn chrome"
+                        data-kubai-trigger=""
+                        title={tr.sessions.synthesizeBtn}
                         onClick={openSynthesizeModal}
                       >
-                        <IconSynthesize size={12} />
-                        <span>{tr.sessions.synthesizeBtn}</span>
+                        {isZh ? "汇总分支" : "Synthesize"}
                       </button>
                     )}
                   </div>
 
-                  <div className="head-tree-list" role="tablist" aria-label={tr.sessions.headsPanelTitle}>
+                  <div
+                    className="head-tree-list"
+                    role="tablist"
+                    aria-label={tr.sessions.headsPanelTitle}
+                  >
                     {headTreeNodes.map((node) => {
                       const h = node.head;
                       const isActive = activeHead?.headId === h.headId;
@@ -1394,11 +1656,23 @@ export function SessionsView({
                             ? tr.sessions.headArchived
                             : tr.sessions.headActive;
 
+                      const branchMetaParts: string[] = [
+                        `${h.turnCount} ${isZh ? "轮" : "turns"}`,
+                      ];
+                      if (node.isCrossHarnessFork) {
+                        branchMetaParts.push(tr.sessions.headCrossAgent);
+                      } else if (node.isCrossDeviceFork) {
+                        branchMetaParts.push(tr.sessions.headCrossDevice);
+                      }
+                      if (h.status !== "active") {
+                        branchMetaParts.push(statusLabel);
+                      }
+
                       return (
                         <div
                           key={h.headId}
                           className={`head-tree-row ${isActive ? "active" : ""}`}
-                          style={{ paddingLeft: 10 + Math.min(node.depth, 4) * 16 }}
+                          style={{ paddingLeft: 8 + Math.min(node.depth, 4) * 20 }}
                         >
                           <button
                             type="button"
@@ -1412,53 +1686,43 @@ export function SessionsView({
                                 └
                               </span>
                             )}
-                            <AgentIcon harness={h.harness} variant="bare" size={14} />
+                            <AgentIcon harness={h.harness} variant="bare" size={15} />
                             <span className="head-tree-label truncate">
                               {formatHeadLabel(h, vis.displayName)}
                             </span>
                             <span className="tabular head-tree-turns">
-                              {h.turnCount} {tr.sessions.turnsUnit}
+                              {branchMetaParts.join(" · ")}
                             </span>
-                            {node.isCrossHarnessFork && (
-                              <span className="tag-chip">{tr.sessions.headCrossAgent}</span>
-                            )}
-                            {!node.isCrossHarnessFork && node.isCrossDeviceFork && (
-                              <span className="tag-chip">{tr.sessions.headCrossDevice}</span>
-                            )}
-                            {h.status !== "active" && (
-                              <span className="pill">{statusLabel}</span>
-                            )}
-                            {h.nativeMirrorRedacted ? (
-                              <span className="pill pill-amber">
-                                <IconShieldCheck size={10} />
-                                <span>{tr.sessions.headDlpStripped}</span>
-                              </span>
-                            ) : h.hasNativeMirror && h.nativeMirrorHydrated ? (
-                              <span className="pill pill-green">{tr.sessions.headHydrated}</span>
-                            ) : needsHydration ? (
-                              <span className="pill">{tr.sessions.headOnDemand}</span>
-                            ) : null}
                           </button>
 
-                          {needsHydration && (
-                            <button
-                              type="button"
-                              className="btn btn-sm chrome"
-                              disabled={Boolean(hydratingHeadId)}
-                              onClick={() => void handleHydrateHead(h)}
-                            >
-                              {isHydrating ? (
-                                <IconSync size={11} className="spin" />
-                              ) : (
-                                <IconCloudDownload size={11} />
-                              )}
-                              <span>
-                                {isHydrating
-                                  ? tr.sessions.hydratingBtn
-                                  : tr.sessions.hydrateNowBtn}
+                          <div className="sp-head-row-status">
+                            {h.nativeMirrorRedacted ? (
+                              <span className="sp-head-status-amber">
+                                {tr.sessions.headDlpStripped}
                               </span>
-                            </button>
-                          )}
+                            ) : needsHydration ? (
+                              <button
+                                type="button"
+                                className="btn btn-sm sp-head-hydrate-btn chrome"
+                                data-kubai-trigger=""
+                                disabled={Boolean(hydratingHeadId)}
+                                onClick={() => void handleHydrateHead(h)}
+                              >
+                                {isHydrating && <IconSync size={12} className="spin" />}
+                                <span>
+                                  {isHydrating
+                                    ? tr.sessions.hydratingBtn
+                                    : isZh
+                                      ? "拉取镜像"
+                                      : "Pull mirror"}
+                                </span>
+                              </button>
+                            ) : h.hasNativeMirror && h.nativeMirrorHydrated ? (
+                              <span className="sp-head-status-ready">
+                                {isZh ? "本地就绪" : "Ready locally"}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
                       );
                     })}
@@ -1466,7 +1730,7 @@ export function SessionsView({
                 </div>
               )}
 
-              {/* Compact DLP Audit Disclosure Banner */}
+              {/* Soft Warm-Tinted Plain-Language DLP Banner */}
               {!currentRow.isUntrackedLive && dlpEvents.length > 0 && (
                 <div className="dlp-banner-card">
                   <button
@@ -1475,32 +1739,31 @@ export function SessionsView({
                     aria-expanded={dlpExpanded}
                     onClick={() => setDlpExpanded((v) => !v)}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                      <span style={{ color: "var(--amber)", display: "inline-flex" }}>
-                        <IconShieldCheck size={14} />
+                    <span className="sp-dlp-left">
+                      <span className="sp-dlp-icon" aria-hidden="true">
+                        <IconShieldCheck size={15} />
                       </span>
-                      <span className="truncate" style={{ fontWeight: 560 }}>
-                        {tr.sessions.dlpBannerTitle(dlpEvents.length)}
+                      <span className="sp-dlp-text">
+                        <span className="sp-dlp-title tabular">
+                          {isZh
+                            ? `已自动脱敏 ${dlpEvents.length} 处敏感信息`
+                            : `Redacted ${dlpEvents.length} sensitive items`}
+                        </span>
+                        <span className="sp-dlp-reassurance">
+                          {isZh
+                            ? "本地原文件未修改，仅云端副本在上传前自动脱敏。"
+                            : "Local originals are untouched; only cloud copies are redacted before upload."}
+                        </span>
                       </span>
                     </span>
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 4,
-                        fontSize: 11.5,
-                        color: "var(--muted)",
-                        flexShrink: 0,
-                      }}
-                    >
-                      <span>
-                        {dlpExpanded ? tr.sessions.dlpBannerHide : tr.sessions.dlpBannerShow}
-                      </span>
-                      {dlpExpanded ? (
-                        <IconChevronDown size={11} />
-                      ) : (
-                        <IconChevronRight size={11} />
-                      )}
+                    <span className="sp-dlp-action-label">
+                      {dlpExpanded
+                        ? isZh
+                          ? "收起明细 ↑"
+                          : "Hide details ↑"
+                        : isZh
+                          ? "查看明细 →"
+                          : "View details →"}
                     </span>
                   </button>
 
@@ -1508,7 +1771,15 @@ export function SessionsView({
                     <div className="dlp-audit-list">
                       {dlpEvents.map((evt) => (
                         <div key={evt.id} className="dlp-audit-row">
-                          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              flexWrap: "wrap",
+                              alignItems: "center",
+                              gap: 6,
+                              minWidth: 0,
+                            }}
+                          >
                             <span className="pill pill-amber mono">{evt.ruleId}</span>
                             <span className="tag-chip">
                               {tr.sessions.dlpTargetLabels[evt.targetKind] ?? evt.targetKind}
@@ -1526,7 +1797,7 @@ export function SessionsView({
                             </span>
                             <span
                               className="mono truncate"
-                              style={{ fontSize: 11.5, color: "var(--muted)", maxWidth: 240 }}
+                              style={{ fontSize: 12, color: "var(--sp-muted)", maxWidth: 240 }}
                               title={evt.targetRef}
                             >
                               {evt.targetRef}
@@ -1534,7 +1805,7 @@ export function SessionsView({
                           </div>
                           <span
                             className="tabular"
-                            style={{ fontSize: 11, color: "var(--muted)", flexShrink: 0 }}
+                            style={{ fontSize: 12, color: "var(--sp-muted)", flexShrink: 0 }}
                           >
                             ×{evt.matchCount} · {formatRelativeTime(evt.createdAt, locale)}
                           </span>
@@ -1545,61 +1816,68 @@ export function SessionsView({
                 </div>
               )}
 
-              {/* 3-Tab Segmented Switcher */}
-              <div className="segmented chrome" style={{ alignSelf: "flex-start" }}>
-                <button
-                  type="button"
-                  className={`seg-btn ${detailTab === "merges" ? "active" : ""}`}
-                  onClick={() => setDetailTab("merges")}
+              {/* Clean Underline Tab Bar + Detail Panels */}
+              <div className="sp-detail-tabs-section">
+                <div
+                  className="sp-detail-tabs chrome"
+                  role="tablist"
+                  aria-label={isZh ? "会话详情视图" : "Session detail views"}
+                  onKeyDown={handleDetailTabKeyDown}
                 >
-                  {tr.sessions.tabMerges}{" "}
-                  <span className="tabular" style={{ opacity: 0.72 }}>
-                    ({timelineEntries.length})
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${detailTab === "overview" ? "active" : ""}`}
-                  onClick={() => setDetailTab("overview")}
-                >
-                  {tr.sessions.tabOverview}
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${detailTab === "restore" ? "active" : ""}`}
-                  onClick={() => setDetailTab("restore")}
-                >
-                  {tr.sessions.tabRestore}
-                </button>
-              </div>
-
-              {loadingDetail ? (
-                <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "12px 0" }}>
-                  {tr.sessions.loadingDetail}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "merges"}
+                    className={`sp-detail-tab tabular ${detailTab === "merges" ? "active" : ""}`}
+                    onClick={() => setDetailTab("merges")}
+                  >
+                    {isZh
+                      ? `提交记录 (${timelineEntries.length})`
+                      : `Commits (${timelineEntries.length})`}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "overview"}
+                    className={`sp-detail-tab ${detailTab === "overview" ? "active" : ""}`}
+                    onClick={() => setDetailTab("overview")}
+                  >
+                    {tr.sessions.tabOverview}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "restore"}
+                    className={`sp-detail-tab ${detailTab === "restore" ? "active" : ""}`}
+                    onClick={() => setDetailTab("restore")}
+                  >
+                    {isZh ? "还原到本地" : "Restore locally"}
+                  </button>
                 </div>
-              ) : currentRow.isUntrackedLive ? (
-                <div className="list">
-                  <div className="empty-state">
-                    <div className="empty-state-desc">{tr.sessions.untrackedHint}</div>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ marginTop: 8 }}
-                      onClick={() => void handleSnapshot(currentRow)}
-                      disabled={snapshotting}
-                    >
-                      <IconCamera size={13} />
-                      <span>{tr.sessions.snapshotSingle}</span>
-                    </button>
-                  </div>
-                </div>
-              ) : detailTab === "merges" ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                    {tr.sessions.sessionHistoryDesc}
-                  </div>
 
-                  {timelineEntries.length === 0 ? (
+                {loadingDetail ? (
+                  <div style={{ fontSize: 12.5, color: "var(--sp-muted)", padding: "12px 0" }}>
+                    {tr.sessions.loadingDetail}
+                  </div>
+                ) : currentRow.isUntrackedLive ? (
+                  <div className="list">
+                    <div className="empty-state">
+                      <div className="empty-state-desc">{tr.sessions.untrackedHint}</div>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        data-kubai-trigger=""
+                        style={{ marginTop: 8 }}
+                        onClick={() => void handleSnapshot(currentRow)}
+                        disabled={snapshotting}
+                      >
+                        <IconCamera size={13} />
+                        <span>{isZh ? "打快照" : tr.sessions.snapshotSingle}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : detailTab === "merges" ? (
+                  timelineEntries.length === 0 ? (
                     <div className="list">
                       <div className="empty-state">
                         <div className="empty-state-desc">{tr.sessions.noHistory}</div>
@@ -1610,409 +1888,392 @@ export function SessionsView({
                           onClick={() => void handleSnapshot(currentRow)}
                           disabled={snapshotting}
                         >
-                          {tr.sessions.snapshotSingle}
+                          {isZh ? "打快照" : tr.sessions.snapshotSingle}
                         </button>
                       </div>
                     </div>
                   ) : (
-                    <div className="list">
-                      {timelineEntries.map((item) => (
-                        <div
-                          key={item.id}
-                          className="list-row"
-                          style={{
-                            flexDirection: "column",
-                            alignItems: "stretch",
-                            gap: 7,
-                            padding: "11px 14px",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              flexWrap: "wrap",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                            }}
-                          >
-                            <div
-                              style={{
-                                display: "flex",
-                                flexWrap: "wrap",
-                                alignItems: "center",
-                                gap: 6,
-                              }}
-                            >
-                              <span className="tag-chip mono selectable tabular">
-                                {item.shortSha}
+                    <div className="sp-commits-stack">
+                      {timelineEntries.map((item) => {
+                        const kindLabel = item.isMerge
+                          ? isZh
+                            ? "自动无损合并"
+                            : "Auto-merge"
+                          : isZh
+                            ? "自动快照"
+                            : "Auto snapshot";
+                        const deltaText = item.turnsDelta
+                          ? `${item.turnsDelta}${item.strategy && item.isMerge ? ` · ${item.strategy}` : ""}`
+                          : item.strategy;
+                        return (
+                          <div key={item.id} className="sp-commit-card">
+                            <div className="sp-commit-card-head tabular">
+                              <span className="mono selectable sp-commit-card-meta">
+                                {item.shortSha} · {kindLabel} · {item.device}
                               </span>
-                              {item.isMerge ? (
-                                <span className="pill pill-accent">
-                                  {tr.sessions.conflictResolved}
-                                </span>
-                              ) : (
-                                <span className="pill">{tr.sessions.snapshotBadge}</span>
-                              )}
+                              <span>{formatRelativeTime(item.time, locale)}</span>
+                            </div>
+
+                            <div className="sp-commit-card-subject">{item.subject}</div>
+
+                            <div className="sp-commit-card-foot tabular">
                               <span
-                                className="mono"
-                                style={{ fontSize: 11.5, color: "var(--muted)" }}
+                                className={
+                                  item.isMerge
+                                    ? "sp-commit-delta-live"
+                                    : "sp-commit-delta-muted"
+                                }
                               >
-                                {item.branch}
-                              </span>
-                            </div>
-                            <span
-                              className="tabular"
-                              style={{ fontSize: 11.5, color: "var(--muted)" }}
-                            >
-                              {formatRelativeTime(item.time, locale)} · {item.device}
-                            </span>
-                          </div>
-
-                          <div style={{ fontSize: 13, fontWeight: 520 }}>{item.subject}</div>
-
-                          <div
-                            style={{
-                              display: "flex",
-                              flexWrap: "wrap",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              fontSize: 12,
-                              color: "var(--muted)",
-                            }}
-                          >
-                            <div
-                              className="tabular"
-                              style={{ display: "flex", alignItems: "center", gap: 8 }}
-                            >
-                              {item.turnsDelta && (
-                                <span style={{ color: "var(--green)", fontWeight: 540 }}>
-                                  {tr.sessions.turnsAdded} {item.turnsDelta}
-                                </span>
-                              )}
-                              <span>{item.strategy}</span>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn-link chrome"
-                              onClick={() => onJumpToCommit(item.sha)}
-                            >
-                              <span>{tr.sessions.openInHistory}</span>
-                              <IconArrowUpRight size={12} />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ) : detailTab === "overview" ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-                  <div>
-                    <div className="section-bar">
-                      <span className="section-label">{tr.sessions.contextHeading}</span>
-                    </div>
-                    <div
-                      className="list selectable"
-                      style={{
-                        padding: "11px 14px",
-                        fontSize: 13,
-                        lineHeight: 1.55,
-                        whiteSpace: "pre-wrap",
-                      }}
-                    >
-                      {detail?.context?.trim() || (
-                        <span style={{ color: "var(--muted)" }}>{tr.sessions.noContext}</span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div>
-                    <div className="section-bar">
-                      <span className="section-label tabular">
-                        {tr.sessions.recentTurnsHeading} ({detail?.turns.length ?? 0})
-                      </span>
-                    </div>
-                    {!detail || detail.turns.length === 0 ? (
-                      <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                        {tr.sessions.noTurns}
-                      </div>
-                    ) : (
-                      <div className="list">
-                        {detail.turns.slice(-20).map((turn) => (
-                          <div
-                            key={turn.id}
-                            className="list-row"
-                            style={{
-                              flexDirection: "column",
-                              alignItems: "stretch",
-                              gap: 4,
-                              padding: "10px 14px",
-                            }}
-                          >
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                fontSize: 11.5,
-                              }}
-                            >
-                              <span
-                                style={{
-                                  fontWeight: 580,
-                                  color:
-                                    turn.role === "user"
-                                      ? "var(--fg)"
-                                      : turn.role === "assistant"
-                                        ? "var(--accent)"
-                                        : "var(--muted)",
-                                }}
-                              >
-                                {turn.role === "user"
-                                  ? "User"
-                                  : turn.role === "assistant"
-                                    ? getHarnessMeta(
-                                        turn.sourceHarness ||
-                                          activeHead?.harness ||
-                                          currentRow.harness,
-                                      ).displayName
-                                    : turn.role}
-                              </span>
-                              <span className="tabular" style={{ color: "var(--muted)" }}>
-                                #{turn.sequence} · {formatShortClock(turn.createdAt)}
-                              </span>
-                            </div>
-                            <div
-                              className="selectable"
-                              style={{
-                                fontSize: 13,
-                                lineHeight: 1.5,
-                                whiteSpace: "pre-wrap",
-                                wordBreak: "break-word",
-                              }}
-                            >
-                              {turn.content}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <div className="section-bar">
-                      <span className="section-label tabular">
-                        {tr.sessions.artifactsHeading} ({detail?.artifacts.length ?? 0})
-                      </span>
-                    </div>
-                    {!detail || detail.artifacts.length === 0 ? (
-                      <div style={{ fontSize: 12, color: "var(--muted)" }}>
-                        {tr.sessions.noArtifacts}
-                      </div>
-                    ) : (
-                      <div className="list">
-                        {detail.artifacts.map((art) => {
-                          const isDlpRedacted =
-                            Boolean(art.dlpRedacted) ||
-                            art.dlpStatus === "stripped_by_policy" ||
-                            art.dlpStatus === "redacted";
-                          const isNativeMirror =
-                            Boolean(art.isNativeMirror) ||
-                            art.artifactKind === "native_mirror";
-                          return (
-                            <div
-                              key={art.relativeName}
-                              className="list-row"
-                              style={{ minHeight: 38, padding: "7px 14px" }}
-                            >
-                              <span className="mono selectable truncate" style={{ fontSize: 12 }}>
-                                {art.relativeName}
-                              </span>
-                              <div
-                                className="tabular"
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  flexShrink: 0,
-                                }}
-                              >
-                                {isDlpRedacted && (
-                                  <span className="pill pill-amber">
-                                    {tr.sessions.headDlpStripped}
-                                  </span>
-                                )}
-                                {isNativeMirror && !isDlpRedacted && (
-                                  <span className={`pill ${art.hydrated === false ? "" : "pill-green"}`}>
-                                    {art.hydrated === false
-                                      ? tr.sessions.headOnDemand
-                                      : tr.sessions.headHydrated}
-                                  </span>
-                                )}
-                                {art.isBlobPointer && (
-                                  <span className="tag-chip">{tr.sessions.blobPointer}</span>
-                                )}
-                                <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                                  {formatBytes(art.sizeBytes)}
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                /* Tab 3: Pure-Rust In-Process Restore & Handoff (Zero CLI chrome) */
-                <div className="list" style={{ padding: "14px 16px" }}>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        flexWrap: "wrap",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                      }}
-                    >
-                      <div style={{ fontSize: 13.5, fontWeight: 580 }}>
-                        {tr.sessions.restoreTitle}
-                      </div>
-                      {activeHeadLabel && (
-                        <span className="tag-chip">
-                          <IconBranch size={11} />
-                          <span>{tr.sessions.restoreHeadContext(activeHeadLabel)}</span>
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="form-grid">
-                      <label className="field">
-                        <span className="field-label">{tr.sessions.targetMode}</span>
-                        <select
-                          className="select"
-                          value={restoreMode}
-                          onChange={(e) => setRestoreMode(e.target.value as RestoreMode)}
-                        >
-                          <option value="native">{tr.sessions.modeNative}</option>
-                          <option value="handoff">{tr.sessions.modeHandoff}</option>
-                          <option value="cross">{tr.sessions.modeCross}</option>
-                        </select>
-                      </label>
-
-                      {restoreMode === "cross" && (
-                        <label className="field">
-                          <span className="field-label">{tr.sessions.targetAgent}</span>
-                          <select
-                            className="select"
-                            value={crossTarget}
-                            onChange={(e) => setCrossTarget(e.target.value as HarnessType)}
-                          >
-                            {crossImportTargets.map((h) => (
-                              <option key={h} value={h}>
-                                {getHarnessMeta(h).displayName}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      )}
-                    </div>
-
-                    {activeHead?.nativeMirrorRedacted && restoreMode === "native" && (
-                      <div className="notice-box notice-amber">
-                        <IconShieldCheck size={14} />
-                        <span>{tr.sessions.restoreRedactedMirrorHint}</span>
-                      </div>
-                    )}
-
-                    {activeHead &&
-                      activeHead.hasNativeMirror &&
-                      !activeHead.nativeMirrorHydrated &&
-                      !activeHead.nativeMirrorRedacted &&
-                      restoreMode === "native" && (
-                        <div className="notice-box notice-neutral">
-                          <IconCloudDownload size={14} />
-                          <span>{tr.sessions.restoreAutoHydrateHint}</span>
-                        </div>
-                      )}
-
-                    {(activeHead?.harness ?? currentRow.harness) === "antigravity" &&
-                      restoreMode === "native" && (
-                        <div className="notice-box notice-amber">
-                          <IconAlert size={14} />
-                          <span>{tr.sessions.restoreNativeNote}</span>
-                        </div>
-                      )}
-
-                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary chrome"
-                        onClick={() => void handleRestore(currentRow)}
-                        disabled={restoring}
-                      >
-                        {restoring ? tr.sessions.restoring : tr.sessions.restoreBtn}
-                      </button>
-                      {activeHead &&
-                        activeHead.hasNativeMirror &&
-                        !activeHead.nativeMirrorHydrated &&
-                        !activeHead.nativeMirrorRedacted && (
-                          <button
-                            type="button"
-                            className="btn chrome"
-                            disabled={Boolean(hydratingHeadId)}
-                            onClick={() => void handleHydrateHead(activeHead)}
-                          >
-                            <IconCloudDownload size={13} />
-                            <span>
-                              {hydratingHeadId === activeHead.headId
-                                ? tr.sessions.hydratingBtn
-                                : tr.sessions.hydrateNowBtn}
-                            </span>
-                          </button>
-                        )}
-                    </div>
-
-                    {restoreResult?.restore && (
-                      <div className="notice-box notice-green">
-                        <IconCheck size={14} />
-                        <div
-                          style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}
-                        >
-                          <div style={{ fontWeight: 560 }}>{tr.sessions.restoreSuccess}</div>
-                          {restoreResult.restore.instructions && (
-                            <div>{restoreResult.restore.instructions}</div>
-                          )}
-                          {restoreResult.restore.handoffPath && (
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 8,
-                                marginTop: 2,
-                              }}
-                            >
-                              <span className="mono selectable" style={{ fontSize: 11.5 }}>
-                                {restoreResult.restore.handoffPath}
+                                {deltaText}
                               </span>
                               <button
                                 type="button"
-                                className="btn-link"
-                                onClick={() => onCopyText(restoreResult.restore!.handoffPath!)}
+                                className="btn-link chrome sp-commit-history-link"
+                                data-kubai-trigger=""
+                                onClick={() => onJumpToCommit(item.sha)}
                               >
-                                {tr.sessions.copyCmd}
+                                <span>{tr.sessions.openInHistory}</span>
+                                <IconArrowUpRight size={12} />
                               </button>
                             </div>
-                          )}
-                        </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : detailTab === "overview" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                    <div>
+                      <div className="section-bar">
+                        <span className="section-label">{tr.sessions.contextHeading}</span>
                       </div>
-                    )}
+                      <div
+                        className="list selectable"
+                        style={{
+                          padding: "14px 16px",
+                          fontSize: 13,
+                          lineHeight: 1.55,
+                          whiteSpace: "pre-wrap",
+                        }}
+                      >
+                        {detail?.context?.trim() || (
+                          <span style={{ color: "var(--sp-muted)" }}>{tr.sessions.noContext}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="section-bar">
+                        <span className="section-label tabular">
+                          {tr.sessions.recentTurnsHeading} ({detail?.turns.length ?? 0})
+                        </span>
+                      </div>
+                      {!detail || detail.turns.length === 0 ? (
+                        <div style={{ fontSize: 12.5, color: "var(--sp-muted)" }}>
+                          {tr.sessions.noTurns}
+                        </div>
+                      ) : (
+                        <div className="list">
+                          {detail.turns.slice(-20).map((turn) => (
+                            <div
+                              key={turn.id}
+                              className="list-row"
+                              style={{
+                                flexDirection: "column",
+                                alignItems: "stretch",
+                                gap: 5,
+                                padding: "12px 16px",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  fontSize: 12,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontWeight: 600,
+                                    color:
+                                      turn.role === "user"
+                                        ? "var(--sp-fg)"
+                                        : turn.role === "assistant"
+                                          ? "var(--sp-fg-2)"
+                                          : "var(--sp-muted)",
+                                  }}
+                                >
+                                  {turn.role === "user"
+                                    ? "User"
+                                    : turn.role === "assistant"
+                                      ? getHarnessMeta(
+                                          turn.sourceHarness ||
+                                            activeHead?.harness ||
+                                            currentRow.harness,
+                                        ).displayName
+                                      : turn.role}
+                                </span>
+                                <span className="tabular" style={{ color: "var(--sp-muted)" }}>
+                                  #{turn.sequence} · {formatShortClock(turn.createdAt)}
+                                </span>
+                              </div>
+                              <div
+                                className="selectable"
+                                style={{
+                                  fontSize: 13,
+                                  lineHeight: 1.55,
+                                  whiteSpace: "pre-wrap",
+                                  wordBreak: "break-word",
+                                  color: "var(--sp-fg)",
+                                }}
+                              >
+                                {turn.content}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="section-bar">
+                        <span className="section-label tabular">
+                          {tr.sessions.artifactsHeading} ({detail?.artifacts.length ?? 0})
+                        </span>
+                      </div>
+                      {!detail || detail.artifacts.length === 0 ? (
+                        <div style={{ fontSize: 12.5, color: "var(--sp-muted)" }}>
+                          {tr.sessions.noArtifacts}
+                        </div>
+                      ) : (
+                        <div className="list">
+                          {detail.artifacts.map((art) => {
+                            const isDlpRedacted =
+                              Boolean(art.dlpRedacted) ||
+                              art.dlpStatus === "stripped_by_policy" ||
+                              art.dlpStatus === "redacted";
+                            const isNativeMirror =
+                              Boolean(art.isNativeMirror) ||
+                              art.artifactKind === "native_mirror";
+                            return (
+                              <div
+                                key={art.relativeName}
+                                className="list-row"
+                                style={{ minHeight: 40, padding: "8px 16px" }}
+                              >
+                                <span
+                                  className="mono selectable truncate"
+                                  style={{ fontSize: 12.5, color: "var(--sp-fg)" }}
+                                >
+                                  {art.relativeName}
+                                </span>
+                                <div
+                                  className="tabular"
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 10,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {isDlpRedacted && (
+                                    <span className="sp-head-status-amber">
+                                      {tr.sessions.headDlpStripped}
+                                    </span>
+                                  )}
+                                  {isNativeMirror && !isDlpRedacted && (
+                                    <span
+                                      className={
+                                        art.hydrated === false
+                                          ? "sp-commit-delta-muted"
+                                          : "sp-head-status-ready"
+                                      }
+                                      style={{ fontSize: 12 }}
+                                    >
+                                      {art.hydrated === false
+                                        ? tr.sessions.headOnDemand
+                                        : isZh
+                                          ? "本地就绪"
+                                          : tr.sessions.headHydrated}
+                                    </span>
+                                  )}
+                                  {art.isBlobPointer && (
+                                    <span style={{ fontSize: 12, color: "var(--sp-muted)" }}>
+                                      {tr.sessions.blobPointer}
+                                    </span>
+                                  )}
+                                  <span style={{ fontSize: 12, color: "var(--sp-muted)" }}>
+                                    {formatBytes(art.sizeBytes)}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                ) : (
+                  /* Tab 3: Pure-Rust In-Process Restore & Handoff */
+                  <div className="list" style={{ padding: "18px 20px" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--sp-fg)" }}>
+                          {tr.sessions.restoreTitle}
+                        </div>
+                        {activeHeadLabel && (
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              fontSize: 12,
+                              color: "var(--sp-muted)",
+                            }}
+                          >
+                            <IconBranch size={12} />
+                            <span>{tr.sessions.restoreHeadContext(activeHeadLabel)}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="form-grid">
+                        <label className="field">
+                          <span className="field-label">{tr.sessions.targetMode}</span>
+                          <select
+                            className="select"
+                            value={restoreMode}
+                            onChange={(e) => setRestoreMode(e.target.value as RestoreMode)}
+                          >
+                            <option value="native">{tr.sessions.modeNative}</option>
+                            <option value="handoff">{tr.sessions.modeHandoff}</option>
+                            <option value="cross">{tr.sessions.modeCross}</option>
+                          </select>
+                        </label>
+
+                        {restoreMode === "cross" && (
+                          <label className="field">
+                            <span className="field-label">{tr.sessions.targetAgent}</span>
+                            <select
+                              className="select"
+                              value={crossTarget}
+                              onChange={(e) => setCrossTarget(e.target.value as HarnessType)}
+                            >
+                              {crossImportTargets.map((h) => (
+                                <option key={h} value={h}>
+                                  {getHarnessMeta(h).displayName}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        )}
+                      </div>
+
+                      {activeHead?.nativeMirrorRedacted && restoreMode === "native" && (
+                        <div className="notice-box notice-amber">
+                          <IconShieldCheck size={14} />
+                          <span>{tr.sessions.restoreRedactedMirrorHint}</span>
+                        </div>
+                      )}
+
+                      {activeHead &&
+                        activeHead.hasNativeMirror &&
+                        !activeHead.nativeMirrorHydrated &&
+                        !activeHead.nativeMirrorRedacted &&
+                        restoreMode === "native" && (
+                          <div className="notice-box notice-neutral">
+                            <IconCloudDownload size={14} />
+                            <span>{tr.sessions.restoreAutoHydrateHint}</span>
+                          </div>
+                        )}
+
+                      {(activeHead?.harness ?? currentRow.harness) === "antigravity" &&
+                        restoreMode === "native" && (
+                          <div className="notice-box notice-amber">
+                            <IconAlert size={14} />
+                            <span>{tr.sessions.restoreNativeNote}</span>
+                          </div>
+                        )}
+
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                        <button
+                          type="button"
+                          className="btn btn-primary chrome"
+                          onClick={() => void handleRestore(currentRow)}
+                          disabled={restoring}
+                        >
+                          {restoring ? tr.sessions.restoring : tr.sessions.restoreBtn}
+                        </button>
+                        {activeHead &&
+                          activeHead.hasNativeMirror &&
+                          !activeHead.nativeMirrorHydrated &&
+                          !activeHead.nativeMirrorRedacted && (
+                            <button
+                              type="button"
+                              className="btn sp-head-hydrate-btn chrome"
+                              data-kubai-trigger=""
+                              disabled={Boolean(hydratingHeadId)}
+                              onClick={() => void handleHydrateHead(activeHead)}
+                            >
+                              <IconCloudDownload size={13} />
+                              <span>
+                                {hydratingHeadId === activeHead.headId
+                                  ? tr.sessions.hydratingBtn
+                                  : isZh
+                                    ? "拉取镜像"
+                                    : tr.sessions.hydrateNowBtn}
+                              </span>
+                            </button>
+                          )}
+                      </div>
+
+                      {restoreResult?.restore && (
+                        <div className="notice-box notice-green">
+                          <IconCheck size={14} />
+                          <div
+                            style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}
+                          >
+                            <div style={{ fontWeight: 600 }}>{tr.sessions.restoreSuccess}</div>
+                            {restoreResult.restore.instructions && (
+                              <div>{restoreResult.restore.instructions}</div>
+                            )}
+                            {restoreResult.restore.handoffPath && (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  marginTop: 2,
+                                }}
+                              >
+                                <span className="mono selectable" style={{ fontSize: 12 }}>
+                                  {restoreResult.restore.handoffPath}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  onClick={() => onCopyText(restoreResult.restore!.handoffPath!)}
+                                >
+                                  {tr.sessions.copyCmd}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -2021,7 +2282,7 @@ export function SessionsView({
       {/* Explicit Synthesize Heads Modal */}
       {synthOpen && (
         <div
-          className="modal-backdrop"
+          className="modal-backdrop sp-sh-modal-backdrop"
           role="presentation"
           onClick={(e) => {
             if (e.target === e.currentTarget && !synthesizing) {
@@ -2130,7 +2391,7 @@ export function SessionsView({
             </div>
 
             <div className="update-modal-footer">
-              <span className="tabular" style={{ fontSize: 11.5, color: "var(--muted)" }}>
+              <span className="tabular" style={{ fontSize: 12, color: "var(--sp-muted)" }}>
                 {synthHeadIds.length} / {headTreeNodes.length}
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>

@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { IconAlert, IconX } from "./components/Icons.tsx";
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { IconAlert, IconPlus, IconX } from "./components/Icons.tsx";
 import {
   OnboardingModal,
   type OnboardingFinishOptions,
@@ -54,6 +61,7 @@ import type {
   PermissionPane,
   PermissionsStatusReport,
   RemoteQuotaReport,
+  SessionSummary,
   SettingsTab,
   StatusReport,
   ThemePreference,
@@ -77,6 +85,22 @@ import {
 import { SettingsView } from "./views/SettingsView.tsx";
 
 const HARNESS_CACHE_TTL_MS = 30_000;
+const DEFAULT_TOAST_DURATION_MS = 3400;
+const ERROR_TOAST_DURATION_MS = 6800;
+const NAV_SHORTCUT_ORDER: readonly NavView[] = [
+  "overview",
+  "sessions",
+  "agents",
+  "remotes",
+  "settings",
+];
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return target.isContentEditable;
+}
 
 const VALID_NAV_VIEWS: ReadonlySet<NavView> = new Set([
   "overview",
@@ -218,6 +242,14 @@ export function App() {
     }
   }, []);
 
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+  }, []);
+
   const notify = useCallback(
     (text: string, tone: "info" | "success" | "error" = "info") => {
       let displayText = text;
@@ -229,7 +261,12 @@ export function App() {
       }
       setToast({ id: Date.now(), text: displayText, tone });
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => setToast(null), 3400);
+      const durationMs =
+        tone === "error" ? ERROR_TOAST_DURATION_MS : DEFAULT_TOAST_DURATION_MS;
+      toastTimerRef.current = setTimeout(() => {
+        toastTimerRef.current = null;
+        setToast(null);
+      }, durationMs);
     },
     [refreshPermissions],
   );
@@ -728,6 +765,54 @@ export function App() {
     () => filterConnectedAgents(harnesses, sessionCountsByHarness).length,
     [harnesses, sessionCountsByHarness],
   );
+
+  const recentSessions = useMemo<SessionSummary[]>(() => {
+    const list = sessionsData?.sessions ?? [];
+    return [...list]
+      .sort((a, b) => {
+        const ta = Date.parse(a.lastTurnAt || a.meta.updatedAt || a.meta.createdAt || "") || 0;
+        const tb = Date.parse(b.lastTurnAt || b.meta.updatedAt || b.meta.createdAt || "") || 0;
+        return tb - ta;
+      })
+      .slice(0, 6);
+  }, [sessionsData]);
+
+  const handleOpenSearch = useCallback(() => {
+    setNav("sessions");
+    requestAnimationFrame(() => {
+      window.dispatchEvent(new CustomEvent("huma:focus-search"));
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new CustomEvent("huma:focus-search"));
+      });
+    });
+  }, []);
+
+  const handleOpenRecentSession = useCallback((session: SessionSummary | UnifiedSessionRow) => {
+    const key =
+      "key" in session && typeof session.key === "string" && session.key
+        ? session.key
+        : (() => {
+            const meta = "meta" in session ? session.meta : undefined;
+            const sid = session.sessionId ?? meta?.id ?? null;
+            if (sid) return `session:${sid}`;
+            const slug = meta?.slug ?? ("slug" in session ? session.slug : null);
+            return session.projectFingerprint && slug
+              ? `${session.projectFingerprint}/${slug}`
+              : null;
+          })();
+    setSelectedAgent("all");
+    setSelectedDeviceFilter("all");
+    if (key) {
+      setSelectedSessionKey(key);
+    }
+    setNav("sessions");
+    requestAnimationFrame(() => {
+      window.dispatchEvent(new CustomEvent("huma:open-session", { detail: { session } }));
+      requestAnimationFrame(() => {
+        window.dispatchEvent(new CustomEvent("huma:open-session", { detail: { session } }));
+      });
+    });
+  }, []);
 
   // Actions
   const handleCopyText = useCallback(
@@ -1272,6 +1357,21 @@ export function App() {
     }
   };
 
+  const handleSkipOnboarding = async () => {
+    try {
+      await humaApi.completeOnboarding({
+        startDaemon: false,
+        enableAutostart: false,
+        initIfNeeded: !bootstrap?.initialized,
+      });
+      setOnboardingOpen(false);
+      setNav("overview");
+      await loadAll();
+    } catch {
+      setOnboardingOpen(false);
+    }
+  };
+
   const handleReopenOnboarding = async () => {
     try {
       await humaApi.resetOnboarding();
@@ -1361,21 +1461,98 @@ export function App() {
     void humaApi.openExternalUrl(url).catch((err) => notify(formatIpcError(err), "error"));
   };
 
-  const defaultRemoteName =
-    remotes.find((r) => r.isDefault)?.name ?? config?.defaultRemote ?? null;
-
-  const defaultRemoteQuota = useMemo(() => {
-    const target =
+  const activeRemote = useMemo(
+    () =>
       remotes.find((r) => r.isDefault) ??
       (config?.defaultRemote
         ? remotes.find((r) => r.name === config.defaultRemote)
         : undefined) ??
       remotes[0] ??
-      null;
-    if (!target) return null;
-    const report = remoteQuotas[target.name];
+      null,
+    [remotes, config?.defaultRemote],
+  );
+
+  const defaultRemoteName =
+    activeRemote?.name ?? config?.defaultRemote ?? null;
+
+  const defaultRemoteQuota = useMemo(() => {
+    if (!activeRemote) return null;
+    const report = remoteQuotas[activeRemote.name];
     return report && report.supported ? report : null;
-  }, [remotes, config?.defaultRemote, remoteQuotas]);
+  }, [activeRemote, remoteQuotas]);
+
+  // Global keyboard shortcuts: ⌘K / ⌘F search, ⌘1..⌘5 nav views, ⌘R sync, ⌘\ sidebar
+  const syncNowActionRef = useRef<() => void>(() => {});
+  syncNowActionRef.current = () => {
+    if (!syncing && !pulling) {
+      void handleSyncNow();
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      if (onboardingOpen || updateModalOpen || migrationModalOpen) return;
+
+      const key = e.key.toLowerCase();
+      const inEditable = isEditableEventTarget(e.target);
+
+      if (key === "k" || (key === "f" && !inEditable)) {
+        e.preventDefault();
+        handleOpenSearch();
+        return;
+      }
+
+      if (inEditable) return;
+
+      if (key === "\\") {
+        e.preventDefault();
+        setSidebarCollapsed((c) => !c);
+        return;
+      }
+
+      if (key === "r" && !e.shiftKey) {
+        e.preventDefault();
+        syncNowActionRef.current();
+        return;
+      }
+
+      if (key >= "1" && key <= "5" && !e.shiftKey) {
+        const idx = Number(key) - 1;
+        const targetNav = NAV_SHORTCUT_ORDER[idx];
+        if (targetNav) {
+          e.preventDefault();
+          setNav(targetNav);
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onboardingOpen, updateModalOpen, migrationModalOpen, handleOpenSearch]);
+
+  const handleStorageTabKeyDown = useCallback(
+    (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") {
+        return;
+      }
+      e.preventDefault();
+      const nextNav: NavView =
+        e.key === "Home"
+          ? "remotes"
+          : e.key === "End"
+            ? "history"
+            : nav === "remotes"
+              ? "history"
+              : "remotes";
+      setNav(nextNav);
+      const nextId = nextNav === "remotes" ? "storage-tab-remotes" : "storage-tab-history";
+      requestAnimationFrame(() => {
+        document.getElementById(nextId)?.focus();
+      });
+    },
+    [nav],
+  );
 
   const showPermissionBanner = shouldShowPermissionBanner({
     onboardingOpen,
@@ -1396,33 +1573,29 @@ export function App() {
         collapsed={sidebarCollapsed}
         connectedAgentsCount={connectedAgentsCount}
         sessionsCount={unifiedSessions.length}
-        commitsCount={commits.length}
         remotesCount={remotes.length}
         daemon={daemon}
+        activeRemote={activeRemote}
         defaultRemote={defaultRemoteName}
-        appVersion={bootstrap?.appVersion ?? "2.0.0"}
+        defaultRemoteQuota={defaultRemoteQuota}
+        syncing={syncing}
+        pulling={pulling}
         tr={tr}
         onSelectNav={setNav}
         onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
+        onOpenSearch={handleOpenSearch}
+        onSyncNow={() => void handleSyncNow()}
       />
 
       <div className="main-column">
         <TitleBar
           platform={platform}
-          nav={nav}
           sidebarCollapsed={sidebarCollapsed}
-          syncing={
-            syncing ||
-            pulling ||
-            isDaemonPulling(daemon?.state) ||
-            daemon?.state?.phase === "uploading"
-          }
           updateState={updateState}
           tr={tr}
           onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
           onOpenUpdateModal={() => setUpdateModalOpen(true)}
           onSnoozeUpdate={() => void handleSnoozeUpdate()}
-          onSyncNow={() => void handleSyncNow()}
         />
 
         <main className="workspace">
@@ -1456,6 +1629,7 @@ export function App() {
                   <button
                     type="button"
                     className="icon-btn plain chrome"
+                    data-kubai-trigger
                     aria-label={tr.permissions.bannerDismiss}
                     onClick={() => setPermissionBannerDismissed(true)}
                   >
@@ -1477,6 +1651,7 @@ export function App() {
               defaultRemoteQuota={defaultRemoteQuota}
               commits={commits}
               sessions={unifiedSessions}
+              recentSessions={recentSessions}
               sessionCountsByHarness={sessionCountsByHarness}
               totalSessionsCount={unifiedSessions.length}
               syncedSessionsCount={syncedSessionsCount}
@@ -1487,12 +1662,16 @@ export function App() {
               onInitHuma={() => void handleInitHuma()}
               onSnapshotNow={() => void handleSnapshotAll()}
               onSyncNow={() => void handleSyncNow()}
+              onQuickSync={() => void handleSyncNow()}
               onPullNow={() => void handlePull()}
+              onQuickPull={() => void handlePull()}
               onTogglePauseDaemon={() => void handleTogglePauseDaemon()}
               onToggleRunDaemon={() => void handleToggleRunDaemon()}
+              onSelectNav={setNav}
               onNavigateRemotes={() => setNav("remotes")}
               onNavigateHistory={() => setNav("history")}
               onNavigateAgents={() => setNav("agents")}
+              onOpenSession={handleOpenRecentSession}
               onOpenAgentSessions={(harness) => {
                 setSelectedAgent(harness);
                 setSelectedDeviceFilter("all");
@@ -1558,57 +1737,122 @@ export function App() {
             />
           )}
 
-          {nav === "history" && (
-            <HistoryView
-              refs={gitRefs}
-              commits={commits}
-              hasMore={hasMoreCommits}
-              selectedCommitSha={selectedCommitSha}
-              locale={locale}
-              tr={tr}
-              busyOp={gitBusyOp}
-              onSelectCommitSha={setSelectedCommitSha}
-              onSnapshot={handleSnapshotAll}
-              onPull={handlePull}
-              onPush={handlePush}
-              onSync={() => handleSyncNow()}
-              onCreateCheckpoint={handleCreateCheckpoint}
-              onSwitchBranch={handleSwitchBranch}
-              onMergeRef={handleMergeRef}
-              onLoadMore={handleLoadMoreCommits}
-              onOpenSession={(projectFingerprint, sessionSlug) => {
-                setSelectedAgent("all");
-                setSelectedDeviceFilter("all");
-                setSelectedSessionKey(
-                  projectFingerprint ? `${projectFingerprint}/${sessionSlug}` : sessionSlug,
-                );
-                setNav("sessions");
-              }}
-              onCopyText={handleCopyText}
-              onNotify={notify}
-              refreshToken={refreshToken}
-            />
-          )}
+          {(nav === "remotes" || nav === "history") && (
+            <div className={`storage-shell${nav === "history" ? " is-history" : ""}`}>
+              <div className="storage-shell-head">
+                <div className="storage-shell-top">
+                  <div className="storage-shell-title-block">
+                    <h1 className="page-title">{tr.nav.storageAndHistory}</h1>
+                    <p className="page-subtitle">{tr.top.storageSubtitle}</p>
+                  </div>
+                  {nav === "remotes" && (
+                    <button
+                      type="button"
+                      className="btn btn-primary chrome"
+                      data-kubai-trigger=""
+                      onClick={() => window.dispatchEvent(new CustomEvent("huma:open-add-remote"))}
+                    >
+                      <IconPlus size={13} />
+                      <span>{tr.remotes.addBtn}</span>
+                    </button>
+                  )}
+                </div>
 
-          {nav === "remotes" && (
-            <RemotesView
-              remotes={remotes}
-              tools={tools}
-              daemon={daemon}
-              syncingRemoteName={syncingRemoteName}
-              pullingRemoteName={pullingRemoteName}
-              cachedQuotas={remoteQuotas}
-              locale={locale}
-              tr={tr}
-              onRefreshRemotes={refreshRemotes}
-              onSyncRemote={(remoteName) => handleSyncNow(remoteName)}
-              onPullRemote={(remoteName) => handlePull(remoteName)}
-              onQuotaUpdated={(remoteName, report) => {
-                setCachedRemoteQuota(remoteName, report);
-                setRemoteQuotas((prev) => ({ ...prev, [remoteName]: report }));
-              }}
-              onNotify={notify}
-            />
+                <div
+                  className="storage-subtabs chrome"
+                  role="tablist"
+                  aria-label={tr.top.storageTabsAria}
+                  onKeyDown={handleStorageTabKeyDown}
+                >
+                  <button
+                    id="storage-tab-remotes"
+                    type="button"
+                    role="tab"
+                    aria-selected={nav === "remotes"}
+                    aria-controls="storage-panel-remotes"
+                    tabIndex={nav === "remotes" ? 0 : -1}
+                    className={`storage-subtab tabular ${nav === "remotes" ? "active" : ""}`}
+                    onClick={() => setNav("remotes")}
+                  >
+                    {tr.top.storageTabRemotes} ({remotes.length})
+                  </button>
+                  <button
+                    id="storage-tab-history"
+                    type="button"
+                    role="tab"
+                    aria-selected={nav === "history"}
+                    aria-controls="storage-panel-history"
+                    tabIndex={nav === "history" ? 0 : -1}
+                    className={`storage-subtab tabular ${nav === "history" ? "active" : ""}`}
+                    onClick={() => setNav("history")}
+                  >
+                    {tr.top.storageTabHistory} ({commits.length})
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className="storage-shell-body"
+                role="tabpanel"
+                id={nav === "remotes" ? "storage-panel-remotes" : "storage-panel-history"}
+                aria-labelledby={
+                  nav === "remotes" ? "storage-tab-remotes" : "storage-tab-history"
+                }
+              >
+                {nav === "remotes" ? (
+                  <RemotesView
+                    embedded
+                    remotes={remotes}
+                    tools={tools}
+                    daemon={daemon}
+                    syncingRemoteName={syncingRemoteName}
+                    pullingRemoteName={pullingRemoteName}
+                    cachedQuotas={remoteQuotas}
+                    locale={locale}
+                    tr={tr}
+                    onRefreshRemotes={refreshRemotes}
+                    onSyncRemote={(remoteName) => handleSyncNow(remoteName)}
+                    onPullRemote={(remoteName) => handlePull(remoteName)}
+                    onQuotaUpdated={(remoteName, report) => {
+                      setCachedRemoteQuota(remoteName, report);
+                      setRemoteQuotas((prev) => ({ ...prev, [remoteName]: report }));
+                    }}
+                    onNotify={notify}
+                  />
+                ) : (
+                  <HistoryView
+                    embedded
+                    refs={gitRefs}
+                    commits={commits}
+                    hasMore={hasMoreCommits}
+                    selectedCommitSha={selectedCommitSha}
+                    locale={locale}
+                    tr={tr}
+                    busyOp={gitBusyOp}
+                    onSelectCommitSha={setSelectedCommitSha}
+                    onSnapshot={handleSnapshotAll}
+                    onPull={handlePull}
+                    onPush={handlePush}
+                    onSync={() => handleSyncNow()}
+                    onCreateCheckpoint={handleCreateCheckpoint}
+                    onSwitchBranch={handleSwitchBranch}
+                    onMergeRef={handleMergeRef}
+                    onLoadMore={handleLoadMoreCommits}
+                    onOpenSession={(projectFingerprint, sessionSlug) => {
+                      setSelectedAgent("all");
+                      setSelectedDeviceFilter("all");
+                      setSelectedSessionKey(
+                        projectFingerprint ? `${projectFingerprint}/${sessionSlug}` : sessionSlug,
+                      );
+                      setNav("sessions");
+                    }}
+                    onCopyText={handleCopyText}
+                    onNotify={notify}
+                    refreshToken={refreshToken}
+                  />
+                )}
+              </div>
+            </div>
           )}
 
           {nav === "settings" && (
@@ -1662,6 +1906,7 @@ export function App() {
         onScanHarnesses={handleScanHarnessesForOnboarding}
         onToggleHarness={handleToggleHarness}
         onFinish={handleCompleteOnboarding}
+        onSkip={handleSkipOnboarding}
       />
 
       <UpdateModal
@@ -1694,7 +1939,11 @@ export function App() {
         onNotify={notify}
       />
 
-      <Toast toast={toast} />
+      <Toast
+        toast={toast}
+        dismissLabel={tr.common.dismissToast}
+        onDismiss={dismissToast}
+      />
     </div>
   );
 }

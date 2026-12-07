@@ -758,9 +758,8 @@ describe("v2.1.9 RemotesView Inline Edit & Google Drive Edit Save Plan (#59)", (
     expect(popoverCss).toContain(".pop-live-dot.pull");
     expect(popoverCss).toContain("height: min(452px, calc(100vh - 16px));");
 
-    // 5b. app.css also defines --pop-pull in light, explicit dark, AND system dark
-    expect(appCss).toContain("--pop-pull: #2563eb;");
-    expect((appCss.match(/--pop-pull:\s*#38bdf8;/g) ?? []).length).toBe(2);
+    // 5b. app.css binds --pop-pull to semantic --blue across light, explicit dark, AND system dark
+    expect((appCss.match(/--pop-pull:\s*var\(--blue\);/g) ?? []).length).toBe(3);
 
     // 5c. Minimalist 2-section Popover (#64): removes redundant histogram/3-KPIs/right card while Overview keeps ActivityHistogram
     expect(popoverSrc).toContain("pop-sync-card");

@@ -1,22 +1,102 @@
 import type { SVGProps } from "react";
+import type { KubaiIconComponent, KubaiIconProps } from "kubai-icons-react/line";
+import ArrowDown from "kubai-icons-react/line/icons/arrow-down";
+import ArrowUp from "kubai-icons-react/line/icons/arrow-up";
+import ArrowUpRight from "kubai-icons-react/line/icons/arrow-up-right";
+import Camera from "kubai-icons-react/line/icons/camera";
+import Check from "kubai-icons-react/line/icons/check";
+import ChevronDown from "kubai-icons-react/line/icons/chevron-down";
+import ChevronLeft from "kubai-icons-react/line/icons/chevron-left";
+import ChevronRight from "kubai-icons-react/line/icons/chevron-right";
+import ChevronUp from "kubai-icons-react/line/icons/chevron-up";
+import CircleAlert from "kubai-icons-react/line/icons/circle-alert";
+import CloudBackup from "kubai-icons-react/line/icons/cloud-backup";
+import CloudDownload from "kubai-icons-react/line/icons/cloud-download";
+import Copy from "kubai-icons-react/line/icons/copy";
+import Download from "kubai-icons-react/line/icons/download";
+import ExternalLink from "kubai-icons-react/line/icons/external-link";
+import Folder from "kubai-icons-react/line/icons/folder";
+import FolderOutput from "kubai-icons-react/line/icons/folder-output";
+import GitBranch from "kubai-icons-react/line/icons/git-branch";
+import GitMerge from "kubai-icons-react/line/icons/git-merge";
+import Keyboard from "kubai-icons-react/line/icons/keyboard";
+import Layers from "kubai-icons-react/line/icons/layers";
+import LayoutGrid from "kubai-icons-react/line/icons/layout-grid";
+import Lock from "kubai-icons-react/line/icons/lock";
+import MessageSquare from "kubai-icons-react/line/icons/message-square";
+import Monitor from "kubai-icons-react/line/icons/monitor";
+import Moon from "kubai-icons-react/line/icons/moon";
+import MoreHorizontal from "kubai-icons-react/line/icons/more-horizontal";
+import Pause from "kubai-icons-react/line/icons/pause";
+import Pin from "kubai-icons-react/line/icons/pin";
+import Play from "kubai-icons-react/line/icons/play";
+import Plus from "kubai-icons-react/line/icons/plus";
+import Power from "kubai-icons-react/line/icons/power";
+import RotateCw from "kubai-icons-react/line/icons/rotate-cw";
+import Search from "kubai-icons-react/line/icons/search";
+import Settings from "kubai-icons-react/line/icons/settings";
+import Shield from "kubai-icons-react/line/icons/shield";
+import ShieldCheck from "kubai-icons-react/line/icons/shield-check";
+import KubaiSidebar from "kubai-icons-react/line/icons/sidebar";
+import Sliders from "kubai-icons-react/line/icons/sliders";
+import Sun from "kubai-icons-react/line/icons/sun";
+import Tag from "kubai-icons-react/line/icons/tag";
+import Terminal from "kubai-icons-react/line/icons/terminal";
+import Trash from "kubai-icons-react/line/icons/trash";
+import Upload from "kubai-icons-react/line/icons/upload";
+import X from "kubai-icons-react/line/icons/x";
 
-type IconProps = SVGProps<SVGSVGElement> & {
+const DEFAULT_STROKE_WIDTH = 1.85;
+
+export type IconProps = Omit<SVGProps<SVGSVGElement>, "ref" | "color" | "strokeWidth"> & {
+  size?: number;
+  color?: string;
+  strokeWidth?: number | string;
+  trigger?: KubaiIconProps["trigger"];
+  variant?: KubaiIconProps["variant"];
+  hover?: boolean;
+};
+
+type BrandIconProps = SVGProps<SVGSVGElement> & {
   size?: number;
 };
 
-const baseProps = (size: number): SVGProps<SVGSVGElement> => ({
-  width: size,
-  height: size,
-  viewBox: "0 0 24 24",
-  fill: "none",
-  stroke: "currentColor",
-  strokeWidth: 1.5,
-  strokeLinecap: "round",
-  strokeLinejoin: "round",
-  "aria-hidden": true,
-});
+function resolveStrokeWidth(strokeWidth?: number | string): number {
+  if (typeof strokeWidth === "number" && Number.isFinite(strokeWidth) && strokeWidth > 0) {
+    return strokeWidth;
+  }
+  if (typeof strokeWidth === "string") {
+    const parsed = Number(strokeWidth);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_STROKE_WIDTH;
+}
 
-export function HumaBirdMark({ size = 20, ...rest }: IconProps) {
+function renderKubaiLine(
+  Component: KubaiIconComponent,
+  defaultSize: number,
+  {
+    size = defaultSize,
+    strokeWidth,
+    trigger = "parent",
+    style,
+    ...rest
+  }: IconProps,
+) {
+  return (
+    <Component
+      size={size}
+      strokeWidth={resolveStrokeWidth(strokeWidth)}
+      trigger={trigger}
+      style={style ? { flexShrink: 0, ...style } : { flexShrink: 0 }}
+      {...rest}
+    />
+  );
+}
+
+export function HumaBirdMark({ size = 20, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -24,7 +104,7 @@ export function HumaBirdMark({ size = 20, ...rest }: IconProps) {
       viewBox="0 0 64 64"
       fill="none"
       stroke="currentColor"
-      strokeWidth="3.4"
+      strokeWidth="3.6"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -39,376 +119,217 @@ export function HumaBirdMark({ size = 20, ...rest }: IconProps) {
   );
 }
 
-export function IconOverview({ size = 15, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <rect x="3" y="3" width="7" height="9" rx="1.5" />
-      <rect x="14" y="3" width="7" height="5" rx="1.5" />
-      <rect x="14" y="12" width="7" height="9" rx="1.5" />
-      <rect x="3" y="16" width="7" height="5" rx="1.5" />
-    </svg>
-  );
+export function IconOverview(props: IconProps) {
+  return renderKubaiLine(LayoutGrid, 16, props);
 }
 
-export function IconAgents({ size = 15, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polyline points="4 17 10 11 4 5" />
-      <line x1="12" y1="19" x2="20" y2="19" />
-    </svg>
-  );
+export function IconAgents(props: IconProps) {
+  return renderKubaiLine(Terminal, 16, props);
 }
 
-export function IconSessions({ size = 15, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
-      <path d="M8 9h8M8 13h5" />
-    </svg>
-  );
+export function IconSessions(props: IconProps) {
+  return renderKubaiLine(MessageSquare, 16, props);
 }
 
-export function IconHistory({ size = 15, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="6" cy="6" r="3" />
-      <circle cx="18" cy="6" r="3" />
-      <circle cx="6" cy="18" r="3" />
-      <path d="M6 9v6" />
-      <path d="M18 9a9 9 0 0 1-9 9" />
-    </svg>
-  );
+export function IconHistory(props: IconProps) {
+  return renderKubaiLine(GitBranch, 15, props);
 }
 
-export function IconRemotes({ size = 15, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
-    </svg>
-  );
+export function IconRemotes(props: IconProps) {
+  return renderKubaiLine(CloudBackup, 16, props);
 }
 
-export function IconSettings({ size = 15, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
-    </svg>
-  );
+export function IconSettings(props: IconProps) {
+  return renderKubaiLine(Settings, 16, props);
 }
 
-export function IconSync({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-      <path d="M3 3v5h5" />
-      <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-      <path d="M16 16h5v5" />
-    </svg>
-  );
+export function IconSync(props: IconProps) {
+  return renderKubaiLine(RotateCw, 14, props);
 }
 
-export function IconLock({ size = 12, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <rect x="3" y="11" width="18" height="11" rx="2" />
-      <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-    </svg>
-  );
+export function IconLock(props: IconProps) {
+  return renderKubaiLine(Lock, 12, props);
 }
 
-export function IconBranch({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <line x1="6" y1="3" x2="6" y2="15" />
-      <circle cx="18" cy="6" r="3" />
-      <circle cx="6" cy="18" r="3" />
-      <path d="M18 9a9 9 0 0 1-9 9" />
-    </svg>
-  );
+export function IconBranch(props: IconProps) {
+  return renderKubaiLine(GitBranch, 13, props);
 }
 
-export function IconTag({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z" />
-      <line x1="7" y1="7" x2="7.01" y2="7" />
-    </svg>
-  );
+export function IconGitBranch(props: IconProps) {
+  return renderKubaiLine(GitBranch, 14, props);
 }
 
-export function IconArrowDown({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M12 5v14" />
-      <path d="m19 12-7 7-7-7" />
-    </svg>
-  );
+export function IconTag(props: IconProps) {
+  return renderKubaiLine(Tag, 13, props);
 }
 
-export function IconArrowUp({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M12 19V5" />
-      <path d="m5 12 7-7 7 7" />
-    </svg>
-  );
+export function IconArrowDown(props: IconProps) {
+  return renderKubaiLine(ArrowDown, 13, props);
 }
 
-export function IconCamera({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
-      <circle cx="12" cy="13" r="3" />
-    </svg>
-  );
+export function IconArrowUp(props: IconProps) {
+  return renderKubaiLine(ArrowUp, 13, props);
 }
 
-export function IconCheck({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polyline points="20 6 9 17 4 12" />
-    </svg>
-  );
+export function IconDownload(props: IconProps) {
+  return renderKubaiLine(Download, 14, props);
 }
 
-export function IconX({ size = 11, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} strokeWidth={2} {...rest}>
-      <line x1="18" y1="6" x2="6" y2="18" />
-      <line x1="6" y1="6" x2="18" y2="18" />
-    </svg>
-  );
+export function IconUpload(props: IconProps) {
+  return renderKubaiLine(Upload, 14, props);
 }
 
-export function IconPlus({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <line x1="12" y1="5" x2="12" y2="19" />
-      <line x1="5" y1="12" x2="19" y2="12" />
-    </svg>
-  );
+export function IconCamera(props: IconProps) {
+  return renderKubaiLine(Camera, 14, props);
 }
 
-export function IconSearch({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="11" cy="11" r="8" />
-      <line x1="21" y1="21" x2="16.65" y2="16.65" />
-    </svg>
-  );
+export function IconCheck(props: IconProps) {
+  return renderKubaiLine(Check, 13, props);
 }
 
-export function IconCopy({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <rect x="9" y="9" width="13" height="13" rx="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </svg>
-  );
+export function IconX(props: IconProps) {
+  return renderKubaiLine(X, 12, props);
 }
 
-export function IconArrowUpRight({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <line x1="7" y1="17" x2="17" y2="7" />
-      <polyline points="7 7 17 7 17 17" />
-    </svg>
-  );
+export function IconPlus(props: IconProps) {
+  return renderKubaiLine(Plus, 13, props);
 }
 
-export function IconFolder({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-    </svg>
-  );
+export function IconSearch(props: IconProps) {
+  return renderKubaiLine(Search, 14, props);
 }
 
-export function IconAlert({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="12" cy="12" r="10" />
-      <line x1="12" y1="8" x2="12" y2="12" />
-      <line x1="12" y1="16" x2="12.01" y2="16" />
-    </svg>
-  );
+export function IconCopy(props: IconProps) {
+  return renderKubaiLine(Copy, 13, props);
 }
 
-export function IconSun({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="12" cy="12" r="4" />
-      <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-    </svg>
-  );
+export function IconTrash(props: IconProps) {
+  return renderKubaiLine(Trash, 14, props);
 }
 
-export function IconMoon({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-    </svg>
-  );
+export function IconArrowUpRight(props: IconProps) {
+  return renderKubaiLine(ArrowUpRight, 13, props);
 }
 
-export function IconMonitor({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <rect x="2" y="3" width="20" height="14" rx="2" />
-      <line x1="8" y1="21" x2="16" y2="21" />
-      <line x1="12" y1="17" x2="12" y2="21" />
-    </svg>
-  );
+export function IconFolder(props: IconProps) {
+  return renderKubaiLine(Folder, 13, props);
 }
 
-export function IconSidebar({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <line x1="9" y1="3" x2="9" y2="21" />
-    </svg>
-  );
+export function IconFolderExport(props: IconProps) {
+  return renderKubaiLine(FolderOutput, 14, props);
 }
 
-export function IconShield({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-    </svg>
-  );
+export function IconAlert(props: IconProps) {
+  return renderKubaiLine(CircleAlert, 14, props);
 }
 
-export function IconShieldCheck({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-      <polyline points="9 12 11 14 15 10" />
-    </svg>
-  );
+export function IconSun(props: IconProps) {
+  return renderKubaiLine(Sun, 14, props);
 }
 
-export function IconExternalLink({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-      <polyline points="15 3 21 3 21 9" />
-      <line x1="10" y1="14" x2="21" y2="3" />
-    </svg>
-  );
+export function IconMoon(props: IconProps) {
+  return renderKubaiLine(Moon, 14, props);
 }
 
-export function IconSliders({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <line x1="4" y1="21" x2="4" y2="14" />
-      <line x1="4" y1="10" x2="4" y2="3" />
-      <line x1="12" y1="21" x2="12" y2="12" />
-      <line x1="12" y1="8" x2="12" y2="3" />
-      <line x1="20" y1="21" x2="20" y2="16" />
-      <line x1="20" y1="12" x2="20" y2="3" />
-      <line x1="1" y1="14" x2="7" y2="14" />
-      <line x1="9" y1="8" x2="15" y2="8" />
-      <line x1="17" y1="16" x2="23" y2="16" />
-    </svg>
-  );
+export function IconMonitor(props: IconProps) {
+  return renderKubaiLine(Monitor, 14, props);
 }
 
-export function IconChevronDown({ size = 12, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polyline points="6 9 12 15 18 9" />
-    </svg>
-  );
+export function IconSidebar(props: IconProps) {
+  return renderKubaiLine(KubaiSidebar, 15, props);
 }
 
-export function IconChevronUp({ size = 12, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polyline points="18 15 12 9 6 15" />
-    </svg>
-  );
+export function IconShield(props: IconProps) {
+  return renderKubaiLine(Shield, 14, props);
 }
 
-export function IconChevronLeft({ size = 12, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polyline points="15 18 9 12 15 6" />
-    </svg>
-  );
+export function IconShieldCheck(props: IconProps) {
+  return renderKubaiLine(ShieldCheck, 14, props);
 }
 
-export function IconChevronRight({ size = 12, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polyline points="9 6 15 12 9 18" />
-    </svg>
-  );
+export function IconExternalLink(props: IconProps) {
+  return renderKubaiLine(ExternalLink, 13, props);
 }
 
-export function IconPin({ size = 13, filled = false, ...rest }: IconProps & { filled?: boolean }) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path
-        d="M9 3h6l-1 5.5 2.5 2.5v1.5h-9V11L10 8.5 9 3Z"
-        fill={filled ? "currentColor" : "none"}
-      />
-      <line x1="12" y1="12.5" x2="12" y2="21" />
-    </svg>
-  );
+export function IconSliders(props: IconProps) {
+  return renderKubaiLine(Sliders, 13, props);
 }
 
-export function IconLayers({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polygon points="12 2 2 7 12 12 22 7 12 2" />
-      <polyline points="2 12 12 17 22 12" />
-      <polyline points="2 17 12 22 22 17" />
-    </svg>
-  );
+export function IconChevronDown(props: IconProps) {
+  return renderKubaiLine(ChevronDown, 12, props);
 }
 
-export function IconMoreHorizontal({ size = 14, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
-      <circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none" />
-    </svg>
-  );
+export function IconChevronUp(props: IconProps) {
+  return renderKubaiLine(ChevronUp, 12, props);
 }
 
-export function IconPause({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <rect x="6" y="4" width="4" height="16" rx="1" />
-      <rect x="14" y="4" width="4" height="16" rx="1" />
-    </svg>
-  );
+export function IconChevronLeft(props: IconProps) {
+  return renderKubaiLine(ChevronLeft, 12, props);
 }
 
-export function IconPlay({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <polygon points="6 4 20 12 6 20 6 4" />
-    </svg>
-  );
+export function IconChevronRight(props: IconProps) {
+  return renderKubaiLine(ChevronRight, 12, props);
 }
 
-export function IconPower({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
-      <line x1="12" y1="2" x2="12" y2="12" />
-    </svg>
-  );
+export function IconPin({
+  filled = false,
+  variant,
+  ...rest
+}: IconProps & { filled?: boolean }) {
+  return renderKubaiLine(Pin, 13, {
+    variant: variant ?? (filled ? "fill" : "outline"),
+    ...rest,
+  });
+}
+
+export function IconLayers(props: IconProps) {
+  return renderKubaiLine(Layers, 14, props);
+}
+
+export function IconMoreHorizontal(props: IconProps) {
+  return renderKubaiLine(MoreHorizontal, 15, props);
+}
+
+export function IconPause(props: IconProps) {
+  return renderKubaiLine(Pause, 13, props);
+}
+
+export function IconPlay({
+  filled = false,
+  variant,
+  ...rest
+}: IconProps & { filled?: boolean }) {
+  return renderKubaiLine(Play, 13, {
+    variant: variant ?? (filled ? "fill" : "outline"),
+    ...rest,
+  });
+}
+
+export function IconExternalWindow(props: IconProps) {
+  return renderKubaiLine(ExternalLink, 14, props);
+}
+
+export function IconKeyboard(props: IconProps) {
+  return renderKubaiLine(Keyboard, 14, props);
+}
+
+export function IconPower(props: IconProps) {
+  return renderKubaiLine(Power, 13, props);
+}
+
+export function IconCloudDownload(props: IconProps) {
+  return renderKubaiLine(CloudDownload, 13, props);
+}
+
+export function IconSynthesize(props: IconProps) {
+  return renderKubaiLine(GitMerge, 13, props);
 }
 
 /**
  * Official multi-tone Google Drive geometric mark, optically centered inside a
  * square viewBox so it aligns cleanly with 14px–20px UI labels in Light & Dark modes.
  */
-export function IconGoogleDrive({ size = 16, ...rest }: IconProps) {
+export function IconGoogleDrive({ size = 16, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -450,7 +371,7 @@ export function IconGoogleDrive({ size = 16, ...rest }: IconProps) {
 /**
  * Official two-tone Cloudflare cloud brand mark (#F38020 primary cloud + #FAAE40 right lobe).
  */
-export function IconCloudflare({ size = 18, ...rest }: IconProps) {
+export function IconCloudflare({ size = 18, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -476,7 +397,7 @@ export function IconCloudflare({ size = 18, ...rest }: IconProps) {
 /**
  * Authentic multi-tone S3 object-storage bucket mark (#E25A3C body + #F08A5D rim).
  */
-export function IconS3Bucket({ size = 17, ...rest }: IconProps) {
+export function IconS3Bucket({ size = 17, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -511,7 +432,7 @@ export function IconS3Bucket({ size = 17, ...rest }: IconProps) {
 /**
  * Multi-tone WebDAV / NAS network storage enclosure mark (#0284C7 / #38BDF8).
  */
-export function IconWebDavNas({ size = 17, ...rest }: IconProps) {
+export function IconWebDavNas({ size = 17, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -535,7 +456,7 @@ export function IconWebDavNas({ size = 17, ...rest }: IconProps) {
 /**
  * macOS Finder-inspired multi-tone blue local folder mark (#2997EE / #38A3F1 / #64BFFC).
  */
-export function IconLocalFolderColor({ size = 17, ...rest }: IconProps) {
+export function IconLocalFolderColor({ size = 17, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -562,7 +483,7 @@ export function IconLocalFolderColor({ size = 17, ...rest }: IconProps) {
 /**
  * Official rclone dual-tone swirling arrows mark (#38BDF8 cyan + #2563EB royal blue).
  */
-export function IconRclone({ size = 17, ...rest }: IconProps) {
+export function IconRclone({ size = 17, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -608,7 +529,7 @@ export function IconRclone({ size = 17, ...rest }: IconProps) {
 /**
  * Multi-tone Aliyun OSS cloud object storage mark (#FF6A00 / #FF9436).
  */
-export function IconOssCloud({ size = 17, ...rest }: IconProps) {
+export function IconOssCloud({ size = 17, ...rest }: BrandIconProps) {
   return (
     <svg
       width={size}
@@ -625,28 +546,6 @@ export function IconOssCloud({ size = 17, ...rest }: IconProps) {
       />
       <rect x="7.4" y="12.4" width="9.2" height="1.7" rx="0.85" fill="#FFF7ED" fillOpacity="0.92" />
       <rect x="9.2" y="15.0" width="5.6" height="1.5" rx="0.75" fill="#FFEDD5" fillOpacity="0.82" />
-    </svg>
-  );
-}
-
-export function IconCloudDownload({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <path d="M12 13v8" />
-      <path d="m9 18 3 3 3-3" />
-      <path d="M20.39 18.39A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.3" />
-    </svg>
-  );
-}
-
-export function IconSynthesize({ size = 13, ...rest }: IconProps) {
-  return (
-    <svg {...baseProps(size)} {...rest}>
-      <circle cx="6" cy="6" r="2.5" />
-      <circle cx="18" cy="6" r="2.5" />
-      <circle cx="12" cy="18" r="2.5" />
-      <path d="M7.5 8.2 10.7 15.8" />
-      <path d="M16.5 8.2 13.3 15.8" />
     </svg>
   );
 }

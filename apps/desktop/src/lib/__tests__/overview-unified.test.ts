@@ -136,14 +136,14 @@ describe("Unified Desktop Overview <-> Popover parity contracts", () => {
       "utf-8",
     );
 
-    // Light, explicit Dark, and system Dark token blocks for desktop Overview
+    // Light, explicit Dark, and system Dark token blocks for desktop Overview (5-step Spotify emerald ramp)
     expect(appCss).toContain(".overview-surface {");
     expect(appCss).toContain(':root[data-theme="dark"] .overview-surface {');
     expect(appCss).toContain(':root[data-theme="system"] .overview-surface');
-    expect(appCss).toContain("--pop-heat-4: #111214;");
-    expect(appCss).toContain("--pop-heat-4: #ffffff;");
-    expect(appCss).toContain("--pop-bar-4: #111214;");
-    expect(appCss).toContain("--pop-bar-4: #f8fafc;");
+    expect(appCss).toContain("--pop-heat-4: #15803d;");
+    expect(appCss).toContain("--pop-heat-4: #1ED760;");
+    expect(appCss).toContain("--pop-bar-4: #15803d;");
+    expect(appCss).toContain("--pop-bar-4: #1ED760;");
 
     // Higher-specificity Overview overrides win over popover.css import order
     expect(appCss).toContain(".overview-surface .ov-histogram.pop-bar-strip");

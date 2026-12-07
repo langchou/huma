@@ -1,0 +1,1069 @@
+/* ============================================================================
+   OverviewView — Approved Monochrome-First Calm Developer Surface
+   Matches comp-01-overview-dark.png & comp-06-overview-light.png pixel-for-pixel.
+   Scoped strictly to `.overview-surface` so Popover & other views stay untouched.
+   ============================================================================ */
+
+/* Light Mode Tokens */
+.overview-surface {
+  --ov-ambient: var(
+    --ambient,
+    radial-gradient(85% 300px at 18% 0%, rgba(15, 23, 42, 0.03) 0%, rgba(255, 255, 255, 0) 100%)
+  );
+  --ov-icon-bg: var(--island, #ffffff);
+  --ov-card: var(--surface, #f3f5f9);
+  --ov-card-hover: var(--surface-hover, #eaeef5);
+  --ov-card-active: var(--surface-active, #e2e7f1);
+  --ov-divider: var(--divider, rgba(15, 23, 42, 0.07));
+  --ov-divider-strong: var(--divider-strong, rgba(15, 23, 42, 0.11));
+
+  --ov-cta-bg: var(--accent, #111214);
+  --ov-cta-fg: var(--accent-fg, #ffffff);
+  --ov-cta-hover: #272930;
+
+  --ov-live: var(--live, #15803d);
+  --ov-amber: var(--amber, #b45309);
+  --ov-amber-fg: var(--amber-fg, #92400e);
+  --ov-red: var(--red, #b91c1c);
+  --ov-pull: var(--blue, #2563eb);
+
+  /* Shared chart tokens — Light 5-step restrained emerald ramp */
+  --pop-fg: var(--fg, #111214);
+  --pop-fg-2: var(--fg-2, #3b4049);
+  --pop-muted: var(--muted, #5c6270);
+  --pop-faint: var(--faint, #848b99);
+
+  --pop-emerald: #15803d;
+  --pop-bar-0: rgba(15, 23, 42, 0.06);
+  --pop-bar-1: #bbf7d0;
+  --pop-bar-2: #4ade80;
+  --pop-bar-3: #16a34a;
+  --pop-bar-4: #15803d;
+
+  --pop-heat-0: rgba(15, 23, 42, 0.06);
+  --pop-heat-1: #bbf7d0;
+  --pop-heat-2: #4ade80;
+  --pop-heat-3: #16a34a;
+  --pop-heat-4: #15803d;
+
+  --pop-tooltip-bg: rgba(17, 18, 20, 0.95);
+  --pop-tooltip-border: rgba(255, 255, 255, 0.12);
+  --pop-tooltip-fg: #ffffff;
+
+  position: relative;
+  background: var(--ov-ambient);
+}
+
+/* Dark Mode Tokens */
+:root[data-theme="dark"] .overview-surface {
+  --ov-ambient: var(
+    --ambient,
+    radial-gradient(85% 320px at 18% 0%, rgba(255, 255, 255, 0.042) 0%, rgba(18, 18, 18, 0) 100%)
+  );
+  --ov-icon-bg: var(--island, #121212);
+  --ov-card: var(--surface, #181818);
+  --ov-card-hover: var(--surface-hover, #222222);
+  --ov-card-active: var(--surface-active, #272727);
+  --ov-divider: var(--divider, rgba(255, 255, 255, 0.06));
+  --ov-divider-strong: var(--divider-strong, rgba(255, 255, 255, 0.1));
+
+  --ov-cta-bg: var(--accent, #ffffff);
+  --ov-cta-fg: var(--accent-fg, #0b0b0c);
+  --ov-cta-hover: #e6e7ea;
+
+  --ov-live: var(--live, #22c55e);
+  --ov-amber: var(--amber, #eab308);
+  --ov-amber-fg: var(--amber-fg, #facc15);
+  --ov-red: var(--red, #f87171);
+  --ov-pull: var(--blue, #38bdf8);
+
+  /* Shared chart tokens — Dark 5-step restrained emerald ramp */
+  --pop-fg: var(--fg, #f5f5f7);
+  --pop-fg-2: var(--fg-2, #c8cbd0);
+  --pop-muted: var(--muted, #8a8f98);
+  --pop-faint: var(--faint, #676c78);
+
+  --pop-emerald: #22c55e;
+  --pop-bar-0: rgba(255, 255, 255, 0.055);
+  --pop-bar-1: rgba(34, 197, 94, 0.2);
+  --pop-bar-2: rgba(34, 197, 94, 0.4);
+  --pop-bar-3: rgba(34, 197, 94, 0.65);
+  --pop-bar-4: #22c55e;
+
+  --pop-heat-0: rgba(255, 255, 255, 0.055);
+  --pop-heat-1: rgba(34, 197, 94, 0.2);
+  --pop-heat-2: rgba(34, 197, 94, 0.4);
+  --pop-heat-3: rgba(34, 197, 94, 0.65);
+  --pop-heat-4: #22c55e;
+
+  --pop-tooltip-bg: rgba(20, 20, 24, 0.96);
+  --pop-tooltip-border: rgba(255, 255, 255, 0.12);
+  --pop-tooltip-fg: #f5f5f7;
+}
+
+/* System Dark Mode Parity */
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] .overview-surface,
+  :root:not([data-theme="light"]):not([data-theme="dark"]) .overview-surface {
+    --ov-ambient: var(
+      --ambient,
+      radial-gradient(85% 320px at 18% 0%, rgba(255, 255, 255, 0.042) 0%, rgba(18, 18, 18, 0) 100%)
+    );
+    --ov-icon-bg: var(--island, #121212);
+    --ov-card: var(--surface, #181818);
+    --ov-card-hover: var(--surface-hover, #222222);
+    --ov-card-active: var(--surface-active, #272727);
+    --ov-divider: var(--divider, rgba(255, 255, 255, 0.06));
+    --ov-divider-strong: var(--divider-strong, rgba(255, 255, 255, 0.1));
+
+    --ov-cta-bg: var(--accent, #ffffff);
+    --ov-cta-fg: var(--accent-fg, #0b0b0c);
+    --ov-cta-hover: #e6e7ea;
+
+    --ov-live: var(--live, #22c55e);
+    --ov-amber: var(--amber, #eab308);
+    --ov-amber-fg: var(--amber-fg, #facc15);
+    --ov-red: var(--red, #f87171);
+    --ov-pull: var(--blue, #38bdf8);
+
+    --pop-fg: var(--fg, #f5f5f7);
+    --pop-fg-2: var(--fg-2, #c8cbd0);
+    --pop-muted: var(--muted, #8a8f98);
+    --pop-faint: var(--faint, #676c78);
+
+    --pop-emerald: #22c55e;
+    --pop-bar-0: rgba(255, 255, 255, 0.055);
+    --pop-bar-1: rgba(34, 197, 94, 0.2);
+    --pop-bar-2: rgba(34, 197, 94, 0.4);
+    --pop-bar-3: rgba(34, 197, 94, 0.65);
+    --pop-bar-4: #22c55e;
+
+    --pop-heat-0: rgba(255, 255, 255, 0.055);
+    --pop-heat-1: rgba(34, 197, 94, 0.2);
+    --pop-heat-2: rgba(34, 197, 94, 0.4);
+    --pop-heat-3: rgba(34, 197, 94, 0.65);
+    --pop-heat-4: #22c55e;
+
+    --pop-tooltip-bg: rgba(20, 20, 24, 0.96);
+    --pop-tooltip-border: rgba(255, 255, 255, 0.12);
+    --pop-tooltip-fg: #f5f5f7;
+  }
+}
+
+/* ============================================================================
+   Generous Centered Stage Container
+   ============================================================================ */
+
+.overview-surface .page-wrap.ov-page-wrap {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 32px 36px 40px;
+  gap: 36px;
+}
+
+.overview-surface .ov-onboarding-banner {
+  border-radius: 12px;
+  border: none;
+  background: var(--ov-card);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  padding: 16px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.ov-onboarding-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.ov-onboarding-desc {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* ============================================================================
+   Header Row — Confident 30px Display Title + Calm Status + Monochrome CTA
+   ============================================================================ */
+
+.overview-surface .page-header.ov-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 14px 16px;
+}
+
+.ov-header-lead {
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.overview-surface .page-title.ov-display-title {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  color: var(--fg);
+}
+
+.ov-header-subtitle {
+  margin: 10px 0 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.ov-header-subtitle.is-error {
+  color: var(--ov-red);
+}
+
+.ov-remote-sessions-link,
+.ov-subtitle-action {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: inline;
+  transition: color 130ms ease;
+}
+
+.ov-remote-sessions-link:hover,
+.ov-subtitle-action:hover {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ov-subtitle-action {
+  color: var(--fg-2);
+  font-weight: 500;
+}
+
+.ov-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+/* Quiet Borderless Agent Scope Trigger */
+.overview-surface .ov-agent-select .agent-select-trigger {
+  height: 36px;
+  min-width: 0;
+  max-width: 196px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ov-card);
+  box-shadow: none;
+  color: var(--fg-2);
+  font-size: 13px;
+  font-weight: 500;
+  gap: 6px;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.overview-surface .ov-agent-select .agent-select-trigger:hover {
+  background: var(--ov-card-hover);
+  color: var(--fg);
+  border-color: transparent;
+}
+
+.overview-surface .ov-agent-select .agent-select-count,
+.overview-surface .ov-agent-select .agent-select-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+.overview-surface .ov-agent-select .agent-select-chevron {
+  color: var(--muted);
+}
+
+.overview-surface .ov-agent-reset-btn {
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ov-card);
+  box-shadow: none;
+  color: var(--fg-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.overview-surface .ov-agent-reset-btn:hover {
+  background: var(--ov-card-hover);
+  color: var(--fg);
+}
+
+/* Quiet Surface Pill (拉取云端) */
+.ov-secondary-pill {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ov-card);
+  color: var(--fg-2);
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.ov-secondary-pill:hover:not(:disabled) {
+  background: var(--ov-card-hover);
+  color: var(--fg);
+}
+
+.ov-secondary-pill:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.ov-secondary-pill:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* Crisp Monochrome Primary CTA (纯白暗色 / 纯黑浅色 — NOT green!) */
+.overview-surface .ov-sync-primary-btn.btn-primary {
+  height: 36px;
+  padding: 0 20px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ov-cta-bg);
+  color: var(--ov-cta-fg);
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 600;
+  gap: 8px;
+}
+
+.overview-surface .ov-sync-primary-btn.btn-primary:hover:not(:disabled) {
+  background: var(--ov-cta-hover);
+  color: var(--ov-cta-fg);
+  opacity: 1;
+}
+
+/* Calm Inline Pull Progress Strip (visible only during active cloud pull) */
+.overview-surface .ov-pull-strip {
+  border-radius: 10px;
+  border: none;
+  background: var(--ov-card);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: -18px;
+}
+
+.overview-surface .ov-pull-strip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+.overview-surface .ov-pull-strip-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.overview-surface .ov-pull-strip-icon {
+  color: var(--ov-pull);
+  flex-shrink: 0;
+}
+
+.overview-surface .ov-pull-strip-pct {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg);
+  flex-shrink: 0;
+}
+
+.overview-surface .ov-pull-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--ov-divider-strong);
+  overflow: hidden;
+}
+
+.overview-surface .ov-pull-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--fg);
+  transition: width 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.overview-surface .ov-pull-progress-fill.indeterminate {
+  width: 38%;
+  animation: ovPullSlide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes ovPullSlide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+/* ============================================================================
+   Shared Section Rhythm
+   ============================================================================ */
+
+.ov-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.ov-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ov-section-heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  color: var(--fg);
+}
+
+.ov-section-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 130ms ease;
+}
+
+.ov-section-link:hover {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ov-empty-card {
+  border-radius: 12px;
+  border: none;
+  background: var(--ov-card);
+  padding: 24px 22px;
+}
+
+.ov-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.ov-empty-desc {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+  max-width: 60ch;
+}
+
+/* ============================================================================
+   Section 1: Recent Sessions — 2x3 Borderless Cards (ZERO borders, ZERO play btns)
+   ============================================================================ */
+
+.ov-jump-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.ov-jump-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  padding: 14px 16px;
+  border: none;
+  border-radius: 10px;
+  background: var(--ov-card);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.ov-jump-card:hover,
+.ov-jump-card:focus-visible {
+  background: var(--ov-card-hover);
+}
+
+.ov-jump-card:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.ov-jump-tile {
+  width: 32px;
+  height: 32px;
+  margin-top: 2px;
+  padding: 6px;
+  border-radius: 7px;
+  background: var(--ov-icon-bg);
+  color: var(--fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ov-jump-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-jump-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ov-jump-title {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.32;
+  color: var(--fg);
+}
+
+.ov-jump-open {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-2);
+  flex-shrink: 0;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+
+.ov-jump-card:hover .ov-jump-open,
+.ov-jump-card:focus-visible .ov-jump-open {
+  opacity: 1;
+}
+
+.ov-jump-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.ov-meta-agent,
+.ov-meta-sep,
+.ov-meta-turns,
+.ov-meta-dlp {
+  flex-shrink: 0;
+}
+
+.ov-meta-project,
+.ov-meta-device {
+  min-width: 0;
+}
+
+.ov-meta-device.is-remote {
+  color: var(--fg-2);
+}
+
+.ov-meta-dlp {
+  color: var(--ov-amber-fg);
+  font-weight: 500;
+}
+
+/* ============================================================================
+   Section 2: Connected Agents — Compact 5-Column Developer Tiles
+   ============================================================================ */
+
+.ov-agents-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+.ov-agent-tile {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 14px;
+  border: none;
+  border-radius: 10px;
+  background: var(--ov-card);
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.ov-agent-tile:hover,
+.ov-agent-tile:focus-visible {
+  background: var(--ov-card-hover);
+}
+
+.ov-agent-tile.is-scoped {
+  background: var(--ov-card-active);
+}
+
+.ov-agent-tile:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.ov-agent-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ov-agent-tile-icon {
+  width: 32px;
+  height: 32px;
+  padding: 6px;
+  border-radius: 7px;
+  background: var(--ov-icon-bg);
+  color: var(--fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ov-agent-tile-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ov-live);
+  flex-shrink: 0;
+}
+
+.ov-agent-tile-dot.is-restart {
+  background: var(--ov-amber);
+}
+
+.ov-agent-tile-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ov-agent-tile-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+}
+
+.ov-agent-tile-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.ov-agent-tile-sub.is-restart {
+  color: var(--ov-amber-fg);
+}
+
+/* ============================================================================
+   Section 3: Calm Activity & Storage Pulse Card
+   ============================================================================ */
+
+.overview-surface .ov-pulse-modes.pop-heatmap-modes {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--ov-card);
+  box-shadow: none;
+}
+
+.overview-surface .ov-pulse-mode-pill.pop-mode-pill {
+  height: 24px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.overview-surface .ov-pulse-mode-pill.pop-mode-pill:hover {
+  color: var(--fg);
+  background: transparent;
+}
+
+.overview-surface .ov-pulse-mode-pill.pop-mode-pill.active {
+  background: var(--ov-card-active);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--fg);
+  font-weight: 580;
+}
+
+.ov-pulse-card {
+  border-radius: 12px;
+  border: none;
+  background: var(--ov-card);
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 28px;
+  min-width: 0;
+}
+
+.ov-pulse-activity {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Clean 182-day 7x26 Emerald Heatmap inside Pulse Card */
+.ov-pulse-heatmap-wrap {
+  width: 100%;
+  max-width: 416px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.overview-surface .ov-heatmap.pop-heatmap-section {
+  gap: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.overview-surface .ov-heatmap .pop-heatmap-body {
+  gap: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.overview-surface .ov-heatmap .pop-heatmap-grid {
+  gap: 4px;
+  width: 100%;
+}
+
+.overview-surface .ov-heatmap .pop-heatmap-col {
+  gap: 4px;
+}
+
+.overview-surface .ov-heatmap .pop-heatmap-cell {
+  border-radius: 2.5px;
+}
+
+.overview-surface .ov-heatmap .pop-heatmap-cell:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 1px;
+}
+
+.ov-pulse-summary {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+/* Compact 24-Bar Histogram (when user toggles 柱状 / 24d view) */
+.overview-surface .ov-histogram.pop-bar-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: auto 1fr;
+  gap: 10px 12px;
+  align-items: start;
+  padding-top: 0;
+}
+
+.overview-surface .ov-histogram .pop-bar-kpi-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.overview-surface .ov-histogram .pop-bar-kpi-value {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--fg);
+}
+
+.overview-surface .ov-histogram .pop-bar-kpi-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.overview-surface .ov-histogram .pop-bars-stage {
+  position: relative;
+  grid-column: 1 / -1;
+  grid-row: 2;
+  height: 78px;
+  width: 100%;
+}
+
+.overview-surface .ov-histogram .pop-bars-track {
+  height: 74px;
+  gap: 4px;
+}
+
+.overview-surface .ov-histogram .pop-bar-pill {
+  max-width: 11px;
+  border-radius: 3px 3px 1.5px 1.5px;
+  transform: none;
+}
+
+.overview-surface .ov-histogram .pop-bar-col:focus-visible .pop-bar-pill {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+
+.overview-surface .pop-chart-tooltip {
+  font-size: 11.5px;
+}
+
+/* Right Storage Rail inside Pulse Card */
+.ov-pulse-storage {
+  width: 232px;
+  flex-shrink: 0;
+  padding-left: 24px;
+  border-left: 1px solid var(--ov-divider);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ov-storage-head {
+  min-width: 0;
+}
+
+.ov-storage-label {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.ov-storage-provider {
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-storage-provider-icon {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--fg);
+}
+
+.ov-storage-provider-name {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--fg);
+}
+
+.ov-storage-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ov-storage-readout {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.3;
+  min-width: 0;
+}
+
+.ov-storage-used {
+  color: var(--fg-2);
+  font-weight: 500;
+}
+
+.ov-storage-cap {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.ov-storage-track {
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: var(--ov-divider-strong);
+  overflow: hidden;
+}
+
+.ov-storage-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--fg);
+  transition: width 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.ov-storage-fill.tone-warn {
+  background: var(--ov-amber);
+}
+
+.ov-storage-fill.tone-danger {
+  background: var(--ov-red);
+}
+
+.ov-storage-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  width: fit-content;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: color 130ms ease;
+}
+
+.ov-storage-link:hover {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ============================================================================
+   Responsive Breakpoints (1200px -> 880px -> Compact) & Reduced Motion
+   ============================================================================ */
+
+@media (max-width: 960px) {
+  .overview-surface .page-wrap.ov-page-wrap {
+    padding: 26px 24px 36px;
+    gap: 28px;
+  }
+
+  .ov-jump-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ov-agents-grid {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .ov-pulse-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 20px;
+  }
+
+  .ov-pulse-heatmap-wrap {
+    max-width: 100%;
+  }
+
+  .ov-pulse-storage {
+    width: 100%;
+    padding-left: 0;
+    padding-top: 18px;
+    border-left: none;
+    border-top: 1px solid var(--ov-divider);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ov-jump-card,
+  .ov-jump-open,
+  .ov-agent-tile,
+  .ov-secondary-pill,
+  .ov-storage-fill,
+  .overview-surface .ov-pull-progress-fill {
+    transition: none;
+  }
+
+  .overview-surface .ov-pull-progress-fill.indeterminate {
+    animation: none;
+    width: 50%;
+  }
+}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AgentIcon } from "./AgentIcon.tsx";
 import {
   HumaBirdMark,
@@ -42,6 +42,7 @@ interface OnboardingModalProps {
   onScanHarnesses: () => Promise<DetectedHarnessInfo[]>;
   onToggleHarness: (harness: HarnessType, enabled: boolean) => Promise<void>;
   onFinish: (options: OnboardingFinishOptions) => Promise<void>;
+  onSkip?: () => Promise<void> | void;
 }
 
 export function OnboardingModal({
@@ -57,13 +58,14 @@ export function OnboardingModal({
   onScanHarnesses,
   onToggleHarness,
   onFinish,
+  onSkip,
 }: OnboardingModalProps) {
   const [step, setStep] = useState<OnboardingStep>(1);
   const [startDaemon, setStartDaemon] = useState(true);
   const [enableAutostart, setEnableAutostart] = useState(false);
   const [checkingPerm, setCheckingPerm] = useState(false);
   const [scanningAgents, setScanningAgents] = useState(false);
-  const [finishingDest, setFinishingDest] = useState<"overview" | "remotes" | null>(null);
+  const [finishingDest, setFinishingDest] = useState<"overview" | "remotes" | "skip" | null>(null);
   const [pendingOverrides, setPendingOverrides] = useState<Partial<Record<HarnessType, boolean>>>(
     {},
   );
@@ -97,6 +99,38 @@ export function OnboardingModal({
       active = false;
     };
   }, [open, step, onScanHarnesses]);
+
+  const handleSkip = useCallback(async () => {
+    if (finishingDest) return;
+    setFinishingDest("skip");
+    try {
+      if (onSkip) {
+        await onSkip();
+      } else {
+        await onFinish({
+          startDaemon: true,
+          enableAutostart: false,
+          destination: "overview",
+          pendingHarnessOverrides: {},
+        });
+      }
+    } finally {
+      setFinishingDest(null);
+    }
+  }, [finishingDest, onFinish, onSkip]);
+
+  // Esc key always exits Onboarding cleanly (never trap user on Step 1)
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        void handleSkip();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, handleSkip]);
 
   if (!open) return null;
 
@@ -166,7 +200,7 @@ export function OnboardingModal({
       aria-labelledby="huma-onboarding-title"
     >
       <div className="onboarding-modal" onClick={(e) => e.stopPropagation()}>
-        {/* Crisp 3-step indicator without decorative numbering */}
+        {/* Crisp 3-step indicator + always-reachable Skip & Close controls */}
         <div className="onboarding-header chrome">
           <nav className="onboarding-stepper" aria-label="Onboarding steps">
             {stepItems.map((item, idx) => {
@@ -202,6 +236,17 @@ export function OnboardingModal({
               );
             })}
           </nav>
+
+          <button
+            type="button"
+            className="icon-btn plain onboarding-close-btn"
+            disabled={Boolean(finishingDest)}
+            onClick={() => void handleSkip()}
+            title={`${om.skipSetup} (Esc)`}
+            aria-label={om.skipSetupAria}
+          >
+            <IconX size={13} />
+          </button>
         </div>
 
         {/* Scrollable Step Body */}
@@ -247,7 +292,7 @@ export function OnboardingModal({
                 </div>
               </div>
 
-              {/* Privacy Transparency Table (flat hairline grid, zero nested cards) */}
+              {/* Privacy Transparency Table */}
               <div className="privacy-table">
                 <div className="privacy-col">
                   <div className="privacy-col-head">
@@ -369,33 +414,41 @@ export function OnboardingModal({
                 </div>
               )}
 
-              {/* Explicit Opt-In Toggles */}
+              {/* Explicit Opt-In Toggles (Unified Accessible Switches) */}
               <div className="onboard-section-list">
-                <label className="onboard-row" style={{ cursor: "pointer" }}>
+                <div className="onboard-row">
                   <div>
                     <div className="onboard-row-title">{om.optStartDaemon}</div>
                     <div className="onboard-row-sub">{om.optStartDaemonDesc}</div>
                   </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-check"
-                    checked={startDaemon}
-                    onChange={(e) => setStartDaemon(e.target.checked)}
-                  />
-                </label>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={startDaemon}
+                    aria-label={om.optStartDaemon}
+                    className={`mac-switch ${startDaemon ? "on" : ""} chrome`}
+                    onClick={() => setStartDaemon((v) => !v)}
+                  >
+                    <span className="mac-switch-thumb" />
+                  </button>
+                </div>
 
-                <label className="onboard-row" style={{ cursor: "pointer" }}>
+                <div className="onboard-row">
                   <div>
                     <div className="onboard-row-title">{om.optAutostart}</div>
                     <div className="onboard-row-sub">{om.optAutostartDesc}</div>
                   </div>
-                  <input
-                    type="checkbox"
-                    className="toggle-check"
-                    checked={enableAutostart}
-                    onChange={(e) => setEnableAutostart(e.target.checked)}
-                  />
-                </label>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={enableAutostart}
+                    aria-label={om.optAutostart}
+                    className={`mac-switch ${enableAutostart ? "on" : ""} chrome`}
+                    onClick={() => setEnableAutostart((v) => !v)}
+                  >
+                    <span className="mac-switch-thumb" />
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -488,10 +541,10 @@ export function OnboardingModal({
           )}
         </div>
 
-        {/* Footer Actions */}
+        {/* Footer Actions — Unmistakable Skip on Step 1 + Back/Continue/Finish */}
         <div className="onboarding-footer">
-          <div>
-            {step > 1 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {step > 1 ? (
               <button
                 type="button"
                 className="btn btn-ghost chrome"
@@ -499,6 +552,16 @@ export function OnboardingModal({
                 onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
               >
                 {om.back}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-ghost chrome"
+                disabled={Boolean(finishingDest)}
+                onClick={() => void handleSkip()}
+                aria-label={om.skipSetupAria}
+              >
+                {finishingDest === "skip" ? om.finishing : om.skipSetup}
               </button>
             )}
           </div>
@@ -508,6 +571,7 @@ export function OnboardingModal({
               <button
                 type="button"
                 className="btn btn-primary chrome"
+                disabled={Boolean(finishingDest)}
                 onClick={() => setStep(2)}
               >
                 {om.continueBtn}
@@ -519,6 +583,7 @@ export function OnboardingModal({
                 <button
                   type="button"
                   className="btn btn-ghost chrome"
+                  disabled={Boolean(finishingDest)}
                   onClick={() => setStep(3)}
                 >
                   {om.skipAuth}
@@ -526,6 +591,7 @@ export function OnboardingModal({
                 <button
                   type="button"
                   className="btn btn-primary chrome"
+                  disabled={Boolean(finishingDest)}
                   onClick={() => setStep(3)}
                 >
                   {om.continueBtn}

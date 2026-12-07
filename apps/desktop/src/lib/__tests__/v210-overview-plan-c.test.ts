@@ -293,9 +293,12 @@ describe("Activity chart semantic delta caption", () => {
   });
 });
 
-describe("Overview Bento & Popover CSS overflow hardening", () => {
-  test("enforces min-width: 0, overflow: hidden, and pill max-width: 100% safety in CSS", () => {
-    const appCss = readFileSync(resolve(import.meta.dir, "../../styles/app.css"), "utf-8");
+describe("Overview & Popover CSS overflow hardening", () => {
+  test("enforces min-width: 0, overflow: hidden, and truncation safety in CSS", () => {
+    const overviewCss = readFileSync(
+      resolve(import.meta.dir, "../../styles/overview-spotify.css"),
+      "utf-8",
+    );
     const popoverCss = readFileSync(resolve(import.meta.dir, "../../styles/popover.css"), "utf-8");
     const overviewTsx = readFileSync(
       resolve(import.meta.dir, "../../views/OverviewView.tsx"),
@@ -306,34 +309,27 @@ describe("Overview Bento & Popover CSS overflow hardening", () => {
       "utf-8",
     );
 
-    const heroGrid = /\.overview-hero-grid\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(heroGrid).toContain("minmax(0, 1fr) minmax(248px, 288px)");
+    const jumpGrid = /\.ov-jump-grid\s*\{([^}]+)\}/.exec(overviewCss)?.[1] ?? "";
+    expect(jumpGrid).toContain("minmax(0, 1fr)");
 
-    const sidePair = /\.bento-side-pair\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(sidePair).toContain("grid-template-columns: minmax(0, 1fr);");
-    expect(sidePair).toContain("grid-template-rows: repeat(2, minmax(0, 1fr));");
-    expect(sidePair).toContain("min-width: 0;");
-    expect(sidePair).toContain("overflow: hidden;");
+    const jumpCard = /\.ov-jump-card\s*\{([^}]+)\}/.exec(overviewCss)?.[1] ?? "";
+    expect(jumpCard).toContain("min-width: 0;");
 
-    const kpiCard = /\.bento-kpi-card\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(kpiCard).toContain("min-width: 0;");
-    expect(kpiCard).toContain("overflow: hidden;");
+    const agentsGrid = /\.ov-agents-grid\s*\{([^}]+)\}/.exec(overviewCss)?.[1] ?? "";
+    expect(agentsGrid).toContain("minmax(0, 1fr)");
 
-    const kpiFoot = /\.bento-kpi-foot\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(kpiFoot).toContain("min-width: 0;");
-    expect(kpiFoot).toContain("overflow: hidden;");
+    const pulseActivity = /\.ov-pulse-activity\s*\{([^}]+)\}/.exec(overviewCss)?.[1] ?? "";
+    expect(pulseActivity).toContain("min-width: 0;");
 
-    const kpiPill = /\.bento-kpi-foot\s+\.pill\s*\{([^}]+)\}/.exec(appCss)?.[1] ?? "";
-    expect(kpiPill).toContain("max-width: 100%;");
-    expect(kpiPill).toContain("min-width: 0;");
-    expect(kpiPill).toContain("overflow: hidden;");
+    const pulseStorage = /\.ov-pulse-storage\s*\{([^}]+)\}/.exec(overviewCss)?.[1] ?? "";
+    expect(pulseStorage).toContain("min-width: 0;");
 
     const popMiniLabel = /\.pop-mini-head\s+\.pop-card-label\s*\{([^}]+)\}/.exec(popoverCss)?.[1] ?? "";
     expect(popMiniLabel).toContain("min-width: 0;");
     expect(popMiniLabel).toContain("max-width: 100%;");
 
-    // Provider pills inside OverviewView wrap their text in <span className="truncate">
-    expect(overviewTsx).toContain('<span className="truncate">{quotaDisplay.providerBadge.label}</span>');
+    // Provider name inside OverviewView truncates safely without overflowing the storage rail
+    expect(overviewTsx).toContain('<span className="ov-storage-provider-name truncate">{storageProviderName}</span>');
     // EditorialVisuals delegates delta caption to semantic formatActivityDelta
     expect(visualsTsx).toContain("formatActivityDelta(series, tr)");
   });

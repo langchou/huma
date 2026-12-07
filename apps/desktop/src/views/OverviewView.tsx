@@ -1,20 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentIcon } from "../components/AgentIcon.tsx";
 import { AgentSelect } from "../components/AgentSelect.tsx";
-import { QuotaDonutRing } from "../components/EditorialVisuals.tsx";
 import {
   HumaBirdMark,
-  IconArrowUpRight,
   IconBranch,
-  IconCamera,
-  IconChevronDown,
-  IconChevronRight,
-  IconChevronUp,
   IconCloudDownload,
   IconCloudflare,
   IconGoogleDrive,
   IconLocalFolderColor,
-  IconLock,
   IconOssCloud,
   IconRclone,
   IconS3Bucket,
@@ -22,7 +15,6 @@ import {
   IconWebDavNas,
 } from "../components/Icons.tsx";
 import {
-  filterCommitsByHarness,
   formatCompactCount,
   synthesizeFallbackHeatmap,
   type HeatmapMode,
@@ -31,7 +23,6 @@ import {
   filterConnectedAgents,
   filterDetectedAgents,
   shortenHomePath,
-  splitOverviewAgents,
 } from "../lib/agent-icons-data.ts";
 import {
   formatRelativeTime,
@@ -44,7 +35,6 @@ import {
   computePullProgressPercent,
   fetchRemoteQuotaCached,
   formatOverviewPullStripText,
-  formatPopoverPullSummary,
   formatQuotaBytes,
   getQuotaMeterSummary,
   invalidateCachedRemoteQuota,
@@ -55,7 +45,7 @@ import {
   resolvePopoverHeroMetric,
   type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
-import { countDistinctRemoteDevices } from "../lib/session-helpers.ts";
+import { formatRemoteDeviceLabel } from "../lib/session-helpers.ts";
 import type {
   ActivityHeatmapReport,
   AppBootstrap,
@@ -66,16 +56,25 @@ import type {
   HarnessType,
   HumaConfig,
   Locale,
+  NavView,
   RemoteQuotaReport,
+  SessionSummary,
   StatusReport,
 } from "../lib/types.ts";
 import { ActivityHeatmap } from "../popover/ActivityHeatmap.tsx";
 import { ActivityHistogram } from "../popover/ActivityHistogram.tsx";
+import "../styles/overview-spotify.css";
 import type { UnifiedSessionRow } from "./SessionsView.tsx";
 
 const HEATMAP_WINDOW_DAYS = 182;
 
-interface OverviewViewProps {
+type ActivityTabId = HeatmapMode | "bars";
+
+const ACTIVITY_TABS: ReadonlyArray<ActivityTabId> = ["daily", "weekly", "cumulative", "bars"];
+
+export type OverviewRecentSession = SessionSummary | UnifiedSessionRow;
+
+export interface OverviewViewProps<T extends OverviewRecentSession = SessionSummary> {
   bootstrap: AppBootstrap | null;
   status: StatusReport | null;
   config: HumaConfig | null;
@@ -85,6 +84,7 @@ interface OverviewViewProps {
   defaultRemoteQuota: RemoteQuotaReport | null;
   commits: GitLogEntry[];
   sessions?: ReadonlyArray<UnifiedSessionRow>;
+  recentSessions?: ReadonlyArray<T>;
   sessionCountsByHarness: Record<string, number>;
   totalSessionsCount: number;
   syncedSessionsCount?: number;
@@ -101,18 +101,38 @@ interface OverviewViewProps {
   onInitHuma: () => void;
   onSnapshotNow: () => void;
   onSyncNow: () => void;
+  onQuickSync?: () => void;
   onPullNow?: () => void;
+  onQuickPull?: () => void;
   onTogglePauseDaemon: () => void;
   onToggleRunDaemon: () => void;
+  onSelectNav?: (nav: NavView) => void;
   onNavigateRemotes: () => void;
   onNavigateHistory: () => void;
   onNavigateAgents: () => void;
+  onNavigateSessions?: () => void;
   onOpenAgentSessions: (harness: HarnessType) => void;
   onOpenRemoteSessions?: (harness?: HarnessType | "all") => void;
+  onOpenSession?: (session: T) => void;
   onJumpToCommit: (sha: string) => void;
 }
 
-function renderOverviewProviderIcon(icon: OverviewProviderIconKind, size = 11) {
+function isSessionSummaryItem(item: OverviewRecentSession): item is SessionSummary {
+  return "meta" in item && typeof item.meta === "object" && item.meta !== null;
+}
+
+function formatShortProjectLabel(projectName: string, humaHome?: string): string {
+  const shortened = shortenHomePath(projectName, humaHome).trim();
+  if (!shortened) return "";
+  if (shortened.includes("/") || shortened.includes("\\")) {
+    const trimmed = shortened.replace(/[\\/]+$/, "");
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || shortened;
+  }
+  return shortened;
+}
+
+function renderOverviewProviderIcon(icon: OverviewProviderIconKind, size = 16) {
   switch (icon) {
     case "gdrive":
       return <IconGoogleDrive size={size} />;
@@ -133,9 +153,52 @@ function renderOverviewProviderIcon(icon: OverviewProviderIconKind, size = 11) {
   }
 }
 
-export function OverviewView({
+function formatStorageProviderTitle(
+  icon: OverviewProviderIconKind | undefined,
+  remote: ConfiguredRemote | null,
+  isZh: boolean,
+): string {
+  if (!remote) return isZh ? "本地存储" : "Local Storage";
+  switch (icon) {
+    case "r2":
+      return "Cloudflare R2";
+    case "gdrive":
+      return "Google Drive";
+    case "s3":
+      return "Amazon S3";
+    case "oss":
+      return isZh ? "阿里云 OSS" : "Aliyun OSS";
+    case "webdav":
+      return "WebDAV";
+    case "local":
+      return isZh ? "本地目录" : "Local Folder";
+    case "rclone":
+      return "rclone";
+    case "git":
+      return "Git";
+    default:
+      return remote.name;
+  }
+}
+
+interface RecentSessionCardItem<T extends OverviewRecentSession> {
+  id: string;
+  title: string;
+  harness: HarnessType;
+  agentName: string;
+  project: string;
+  device: string;
+  isRemote: boolean;
+  turns: number;
+  dlpCount: number;
+  relTime: string;
+  source: "recent" | "unified";
+  rawRecent?: T;
+  rawUnified?: UnifiedSessionRow;
+}
+
+export function OverviewView<T extends OverviewRecentSession = SessionSummary>({
   bootstrap,
-  status,
   config,
   daemon,
   harnesses,
@@ -143,6 +206,7 @@ export function OverviewView({
   defaultRemoteQuota,
   commits,
   sessions = [],
+  recentSessions,
   sessionCountsByHarness,
   totalSessionsCount,
   syncedSessionsCount,
@@ -151,29 +215,36 @@ export function OverviewView({
   tr,
   busy,
   onInitHuma,
-  onSnapshotNow,
   onSyncNow,
+  onQuickSync,
   onPullNow,
+  onQuickPull,
   onTogglePauseDaemon,
   onToggleRunDaemon,
+  onSelectNav,
   onNavigateRemotes,
-  onNavigateHistory,
   onNavigateAgents,
+  onNavigateSessions,
   onOpenAgentSessions,
   onOpenRemoteSessions,
-  onJumpToCommit,
-}: OverviewViewProps) {
+  onOpenSession,
+}: OverviewViewProps<T>) {
+  const isZh = locale === "zh-CN";
   const [selectedHarness, setSelectedHarness] = useState<HarnessType | "all">("all");
   const [heatmapMode, setHeatmapMode] = useState<HeatmapMode>("daily");
+  const [activityTab, setActivityTab] = useState<ActivityTabId>("daily");
   const [heatmapReport, setHeatmapReport] = useState<ActivityHeatmapReport | null>(null);
-  const [agentsExpanded, setAgentsExpanded] = useState(false);
   const [liveQuotaOverride, setLiveQuotaOverride] = useState<RemoteQuotaReport | null>(null);
 
   const prevLastUploadAtRef = useRef<string | null | undefined>(undefined);
   const heatmapSeqRef = useRef(0);
   const heatmapCacheRef = useRef<Map<string, ActivityHeatmapReport>>(new Map());
   const selectedHarnessRef = useRef<HarnessType | "all">("all");
+  const activityTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   selectedHarnessRef.current = selectedHarness;
+
+  const triggerSync = onQuickSync ?? onSyncNow;
+  const triggerPull = onQuickPull ?? onPullNow;
 
   const isPaused = Boolean(daemon?.state?.paused || daemon?.state?.phase === "paused");
   const isRunning = Boolean(daemon?.running);
@@ -185,15 +256,21 @@ export function OverviewView({
   const uploadProgress = daemon?.state?.uploadProgress ?? null;
   const isPulling = Boolean(busy.pulling) || isDaemonPulling(daemon?.state);
   const isUploading = !isPulling && (busy.syncing || isDaemonUploading(daemon?.state));
-  const idleSeconds = daemon?.state?.idleSeconds ?? config?.idleSeconds ?? 45;
   const pendingCommits = daemon?.state?.pendingUploadCommits ?? 0;
   const pendingUploadSessions = daemon?.state?.pendingUploadSessions ?? 0;
-  const lastUploadText = daemon?.state?.lastUploadAt
-    ? formatRelativeTime(daemon.state.lastUploadAt, locale)
+
+  const latestSyncIso = useMemo(() => {
+    const up = daemon?.state?.lastUploadAt ?? null;
+    const pull = daemon?.state?.lastPullAt ?? null;
+    if (up && pull) {
+      return Date.parse(pull) > Date.parse(up) ? pull : up;
+    }
+    return up || pull || null;
+  }, [daemon?.state?.lastUploadAt, daemon?.state?.lastPullAt]);
+
+  const lastSyncText = latestSyncIso
+    ? formatRelativeTime(latestSyncIso, locale)
     : tr.daemon.never;
-  const lastPullText = daemon?.state?.lastPullAt
-    ? formatRelativeTime(daemon.state.lastPullAt, locale)
-    : tr.daemon.neverPulled;
 
   const defaultRemote =
     remotes.find((r) => r.isDefault) ??
@@ -201,7 +278,7 @@ export function OverviewView({
     remotes[0] ??
     null;
 
-  // Connected / detected agents pool (same priority order as menubar Tray Popover)
+  // Connected / detected agents pool (sorted by session count descending)
   const connectedAgents = useMemo(() => {
     const active = filterConnectedAgents(harnesses, sessionCountsByHarness);
     return [...active].sort(
@@ -217,7 +294,22 @@ export function OverviewView({
     );
   }, [connectedAgents, harnesses, sessionCountsByHarness]);
 
-  // Per-harness SWR heatmap loader (matches TrayPopoverApp 0ms instant switching)
+  // Top 5 sleek developer agent tiles (always include currently scoped harness if outside top 5)
+  const featuredAgents = useMemo(() => {
+    const top = connectedAgents.slice(0, 5);
+    if (
+      selectedHarness !== "all" &&
+      !top.some((a) => a.harness === selectedHarness)
+    ) {
+      const scoped = connectedAgents.find((a) => a.harness === selectedHarness);
+      if (scoped && top.length > 0) {
+        return [...top.slice(0, 4), scoped];
+      }
+    }
+    return top;
+  }, [connectedAgents, selectedHarness]);
+
+  // Per-harness SWR heatmap loader (0ms instant switching)
   const fetchHeatmap = useCallback(async (harness: HarnessType | "all") => {
     const seq = ++heatmapSeqRef.current;
     try {
@@ -331,7 +423,7 @@ export function OverviewView({
     };
   }, [defaultRemote, refreshDefaultQuotaSilently]);
 
-  // Also refresh cached quota cleanly whenever `daemon.state.lastUploadAt` advances
+  // Refresh cached quota cleanly whenever `daemon.state.lastUploadAt` advances
   useEffect(() => {
     const nextUploadAt = daemon?.state?.lastUploadAt ?? null;
     if (prevLastUploadAtRef.current === undefined) {
@@ -364,7 +456,6 @@ export function OverviewView({
     tr,
   );
 
-  // Scoped sessions & honest monotonic hero sync coverage (shared with TrayPopoverApp)
   const scopedSessions = useMemo(
     () =>
       selectedHarness === "all"
@@ -372,6 +463,189 @@ export function OverviewView({
         : sessions.filter((s) => s.harness === selectedHarness),
     [sessions, selectedHarness],
   );
+
+  // Lookup map for canonical display names from detected harnesses (e.g. "agy-cli" -> "Antigravity CLI")
+  const harnessDisplayNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const h of harnesses) {
+      if (h.displayName) map.set(h.harness, h.displayName);
+    }
+    return map;
+  }, [harnesses]);
+
+  const resolveAgentDisplayName = useCallback(
+    (harness: HarnessType) =>
+      harnessDisplayNameMap.get(harness) || getHarnessMeta(harness).displayName,
+    [harnessDisplayNameMap],
+  );
+
+  // Lookup index from unified sessions so `recentSessions` cards show rich cross-device & DLP metadata
+  const unifiedLookup = useMemo(() => {
+    const byId = new Map<string, UnifiedSessionRow>();
+    const bySlug = new Map<string, UnifiedSessionRow>();
+    for (const row of sessions) {
+      if (row.sessionId) byId.set(row.sessionId, row);
+      bySlug.set(`${row.projectFingerprint}/${row.slug}`, row);
+    }
+    return { byId, bySlug };
+  }, [sessions]);
+
+  // Section 1: 2x3 Recent Sessions grid (prefers explicit `recentSessions`, falls back to `sessions`)
+  const recentCardItems = useMemo<RecentSessionCardItem<T>[]>(() => {
+    const localDeviceLabel = (config?.deviceName || config?.deviceId || "").trim();
+    const humaHome = bootstrap?.humaHome;
+
+    if (recentSessions && recentSessions.length > 0) {
+      const matchingRecent = recentSessions.filter((item) => {
+        if (selectedHarness === "all") return true;
+        const harness = isSessionSummaryItem(item) ? item.meta.sourceHarness : item.harness;
+        return harness === selectedHarness;
+      });
+      if (matchingRecent.length > 0) {
+        return matchingRecent.slice(0, 6).map((item, idx) => {
+          if (isSessionSummaryItem(item)) {
+            const harness = item.meta.sourceHarness;
+            const agentName = resolveAgentDisplayName(harness);
+            const matched =
+              (item.sessionId ? unifiedLookup.byId.get(item.sessionId) : undefined) ??
+              unifiedLookup.bySlug.get(`${item.projectFingerprint}/${item.meta.slug}`);
+            const title = (item.meta.title || item.meta.slug || agentName).trim();
+            const project = formatShortProjectLabel(item.projectName, humaHome);
+            const isRemote = Boolean(matched?.isCrossDevice);
+            const remoteLabel = matched ? formatRemoteDeviceLabel(matched) : "";
+            const device = (
+              remoteLabel ||
+              item.originDeviceId ||
+              item.meta.sourceDevice ||
+              localDeviceLabel
+            ).trim();
+            const turns = Math.max(0, matched?.turnsCount ?? item.turnCount ?? 0);
+            const dlpCount = Math.max(
+              0,
+              matched?.dlpRedactionsCount ?? item.dlpRedactionsCount ?? 0,
+            );
+            const ts = item.lastTurnAt || item.meta.updatedAt;
+            return {
+              id: item.sessionId || `${item.projectFingerprint}/${item.meta.slug}-${idx}`,
+              title,
+              harness,
+              agentName,
+              project,
+              device,
+              isRemote,
+              turns,
+              dlpCount,
+              relTime: ts ? formatRelativeTime(ts, locale) : "",
+              source: "recent" as const,
+              rawRecent: item,
+            };
+          }
+          const agentName = resolveAgentDisplayName(item.harness);
+          const title = (item.title || item.slug || agentName).trim();
+          const project = formatShortProjectLabel(item.projectName, humaHome);
+          const remoteLabel = formatRemoteDeviceLabel(item);
+          const device = (
+            remoteLabel ||
+            item.primaryRemoteDevice ||
+            item.originDeviceId ||
+            localDeviceLabel
+          ).trim();
+          return {
+            id: item.key || `${item.projectFingerprint}/${item.slug}-${idx}`,
+            title,
+            harness: item.harness,
+            agentName,
+            project,
+            device,
+            isRemote: item.isCrossDevice,
+            turns: Math.max(0, item.turnsCount || 0),
+            dlpCount: Math.max(0, item.dlpRedactionsCount || 0),
+            relTime: item.updatedAt ? formatRelativeTime(item.updatedAt, locale) : "",
+            source: "recent" as const,
+            rawRecent: item,
+          };
+        });
+      }
+    }
+
+    if (scopedSessions.length === 0) return [];
+    const sorted = [...scopedSessions].sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+    return sorted.slice(0, 6).map((row) => {
+      const agentName = resolveAgentDisplayName(row.harness);
+      const title = (row.title || row.slug || agentName).trim();
+      const project = formatShortProjectLabel(row.projectName, humaHome);
+      const remoteLabel = formatRemoteDeviceLabel(row);
+      const device = (
+        remoteLabel ||
+        row.primaryRemoteDevice ||
+        row.originDeviceId ||
+        localDeviceLabel
+      ).trim();
+      return {
+        id: row.key,
+        title,
+        harness: row.harness,
+        agentName,
+        project,
+        device,
+        isRemote: row.isCrossDevice,
+        turns: Math.max(0, row.turnsCount || 0),
+        dlpCount: Math.max(0, row.dlpRedactionsCount || 0),
+        relTime: row.updatedAt ? formatRelativeTime(row.updatedAt, locale) : "",
+        source: "unified" as const,
+        rawUnified: row,
+      };
+    });
+  }, [
+    recentSessions,
+    scopedSessions,
+    selectedHarness,
+    unifiedLookup,
+    resolveAgentDisplayName,
+    config?.deviceName,
+    config?.deviceId,
+    bootstrap?.humaHome,
+    locale,
+  ]);
+
+  const handleOpenRecentCard = useCallback(
+    (item: RecentSessionCardItem<T>) => {
+      if (item.source === "recent" && item.rawRecent && onOpenSession) {
+        onOpenSession(item.rawRecent);
+        return;
+      }
+      if (item.rawUnified) {
+        onOpenAgentSessions(item.harness);
+        if (typeof window !== "undefined") {
+          const targetSession = item.rawUnified;
+          requestAnimationFrame(() => {
+            window.dispatchEvent(
+              new CustomEvent("huma:open-session", { detail: { session: targetSession } }),
+            );
+          });
+        }
+        return;
+      }
+      onOpenAgentSessions(item.harness);
+    },
+    [onOpenSession, onOpenAgentSessions],
+  );
+
+  const handleViewAllSessions = useCallback(() => {
+    if (selectedHarness !== "all") {
+      onOpenAgentSessions(selectedHarness);
+      return;
+    }
+    if (onNavigateSessions) {
+      onNavigateSessions();
+      return;
+    }
+    if (onSelectNav) {
+      onSelectNav("sessions");
+      return;
+    }
+    (onOpenAgentSessions as (harness: HarnessType | "all") => void)("all");
+  }, [selectedHarness, onOpenAgentSessions, onNavigateSessions, onSelectNav]);
 
   const scopedTotal =
     selectedHarness === "all"
@@ -405,14 +679,7 @@ export function OverviewView({
     selectedHarness === "all"
       ? Math.max(daemon?.state?.remoteSessionsCount ?? 0, scopedRemoteSessionsCount)
       : scopedRemoteSessionsCount;
-  const remoteDevicesCount = useMemo(
-    () =>
-      Math.max(
-        selectedHarness === "all" ? (daemon?.state?.remoteDevicesCount ?? 0) : 0,
-        countDistinctRemoteDevices(scopedSessions),
-      ),
-    [selectedHarness, daemon?.state?.remoteDevicesCount, scopedSessions],
-  );
+
   const pullPct = computePullProgressPercent(pullProgress);
   const pullStripText = formatOverviewPullStripText(pullProgress, tr);
 
@@ -482,100 +749,221 @@ export function OverviewView({
     ],
   );
 
-  const quotaHeadline = (() => {
-    if (!defaultRemote) return tr.popover.quotaLocal;
+  // Storage card display values (matching comp-01 / comp-06)
+  const storageProviderName = formatStorageProviderTitle(
+    quotaDisplay.providerBadge?.icon,
+    defaultRemote,
+    isZh,
+  );
+  const storageUsedText = useMemo(() => {
+    if (!defaultRemote) return isZh ? "仅本机保存" : "Local only";
+    if (effectiveDefaultQuota && activeQuotaSummary) {
+      return formatQuotaBytes(effectiveDefaultQuota.totalUsedBytes);
+    }
+    return defaultRemote.name;
+  }, [defaultRemote, effectiveDefaultQuota, activeQuotaSummary, isZh]);
+
+  const storageCapText = useMemo(() => {
+    if (!defaultRemote) return "";
     if (!activeQuotaSummary) {
-      return isQuotaSupportedRemote(defaultRemote) ? "—" : tr.popover.quotaLocal;
+      return defaultRemote.hasEncryptionPassphrase
+        ? isZh
+          ? "端到端加密"
+          : "E2EE"
+        : isQuotaSupportedRemote(defaultRemote)
+          ? "—"
+          : tr.popover.quotaLocal;
     }
-    if (activeQuotaSummary.displayPercent !== null) {
-      const pct = activeQuotaSummary.displayPercent;
-      return pct >= 10 || pct === 0 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+    if (activeQuotaSummary.capBytes) {
+      const capStr = formatQuotaBytes(activeQuotaSummary.capBytes);
+      if (activeQuotaSummary.displayPercent !== null) {
+        const pct = activeQuotaSummary.displayPercent;
+        const pctStr = pct >= 10 || pct === 0 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+        return `/ ${capStr} (${pctStr})`;
+      }
+      return `/ ${capStr}`;
     }
-    return formatQuotaBytes(effectiveDefaultQuota?.totalUsedBytes ?? 0);
-  })();
-
-  const syncDotTone = !isRunning
-    ? "muted"
-    : isError
-      ? "error"
-      : isPulling
-        ? "pull"
-        : isPaused || syncCoverage.hasCloudPending || isUploading
-          ? "amber"
-          : "green";
-  const syncLiveLabel = !isRunning
-    ? tr.popover.offBadge
-    : isError
-      ? tr.popover.errorBadge
-      : isPaused
-        ? tr.popover.pausedBadge
-        : tr.popover.liveBadge;
-  const syncHeadline = !isRunning
-    ? tr.popover.stateStopped
-    : isPulling
-      ? tr.popover.statePulling
-      : isUploading
-        ? tr.popover.stateSyncing
-        : isPaused
-          ? tr.popover.statePaused
-          : tr.popover.stateAuto;
-
-  const daemonSubLine = cleanDaemonError
-    ? cleanDaemonError
-    : isPulling
-      ? formatPopoverPullSummary(pullProgress, tr)
-      : isUploading && uploadProgress && uploadProgress.totalObjects > 0
-        ? tr.popover.daemonUploading(uploadProgress.completedObjects, uploadProgress.totalObjects)
-        : daemon?.state?.lastPullAt
-          ? tr.overview.pullAndUploadMeta(lastPullText, lastUploadText)
-          : `${lastUploadText} · ${idleSeconds}s`;
-
-  const daemonSubTooltip = cleanDaemonError
-    ? cleanDaemonError
-    : isPulling
-      ? pullStripText
-      : `${tr.daemon.lastPull}: ${lastPullText} · ${tr.daemon.lastUpload}: ${lastUploadText} · ${tr.daemon.idleHint(idleSeconds)}`;
-
-  const { visibleAgents, collapsedAgents } = useMemo(
-    () => splitOverviewAgents(connectedAgents, sessionCountsByHarness, 6),
-    [connectedAgents, sessionCountsByHarness],
-  );
-
-  const displayedAgents = agentsExpanded
-    ? [...visibleAgents, ...collapsedAgents]
-    : visibleAgents;
-
-  const slugToHarness = useMemo(() => {
-    const map = new Map<string, HarnessType>();
-    for (const s of sessions) {
-      map.set(s.slug, s.harness);
-      map.set(s.key, s.harness);
+    if (activeQuotaSummary.providerUnlimited) {
+      return tr.popover.quotaUnlimited;
     }
-    return map;
-  }, [sessions]);
+    return "";
+  }, [defaultRemote, activeQuotaSummary, isZh, tr]);
 
-  const scopedCommits = useMemo(
-    () => filterCommitsByHarness(commits, selectedHarness, slugToHarness),
-    [commits, selectedHarness, slugToHarness],
-  );
+  const storageBarPct = activeQuotaSummary ? Math.min(100, Math.max(0, activeQuotaSummary.barPercent)) : 0;
+  const storageBarTone = activeQuotaSummary?.tone ?? "normal";
 
-  const currentBranch = status?.branch ?? config?.defaultBranch ?? "main";
-  const projectsCount = status?.totalProjects ?? 0;
+  const handleSelectActivityTab = useCallback((tab: ActivityTabId) => {
+    setActivityTab(tab);
+    if (tab !== "bars") {
+      setHeatmapMode(tab);
+    }
+  }, []);
+
+  const handleActivityTabKeyDown = (ev: KeyboardEvent<HTMLButtonElement>, tabIdx: number) => {
+    let nextIdx = tabIdx;
+    switch (ev.key) {
+      case "ArrowLeft":
+        nextIdx = (tabIdx - 1 + ACTIVITY_TABS.length) % ACTIVITY_TABS.length;
+        break;
+      case "ArrowRight":
+        nextIdx = (tabIdx + 1) % ACTIVITY_TABS.length;
+        break;
+      case "Home":
+        nextIdx = 0;
+        break;
+      case "End":
+        nextIdx = ACTIVITY_TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+    ev.preventDefault();
+    handleSelectActivityTab(ACTIVITY_TABS[nextIdx]);
+    activityTabRefs.current[nextIdx]?.focus();
+  };
+
+  const renderHeaderSubtitle = () => {
+    if (cleanDaemonError) {
+      return (
+        <p className="ov-header-subtitle is-error truncate" title={cleanDaemonError}>
+          {isZh ? `同步异常：${cleanDaemonError}` : `Sync error: ${cleanDaemonError}`}
+        </p>
+      );
+    }
+    if (isPulling) {
+      return (
+        <p className="ov-header-subtitle tabular truncate" title={pullStripText}>
+          {pullStripText}
+        </p>
+      );
+    }
+    if (isUploading) {
+      const detail =
+        uploadProgress && uploadProgress.totalObjects > 0
+          ? `${uploadProgress.completedObjects}/${uploadProgress.totalObjects}`
+          : heroMetric.rightMeta;
+      return (
+        <p className="ov-header-subtitle tabular truncate">
+          {isZh ? "正在同步会话至云端" : "Syncing sessions to cloud"}
+          {detail ? ` · ${detail}` : "…"}
+        </p>
+      );
+    }
+
+    const scopePrefix = selectedHarness !== "all" ? `${scopeTitle} · ` : "";
+
+    if (!defaultRemote) {
+      return (
+        <p className="ov-header-subtitle tabular">
+          {scopePrefix}
+          {isZh
+            ? `${scopedTotal} 条本地会话已就绪，尚未挂载云端上游`
+            : `${scopedTotal} local ${scopedTotal === 1 ? "session" : "sessions"} ready — no cloud remote mounted`}
+        </p>
+      );
+    }
+
+    if (!isRunning || isPaused) {
+      return (
+        <p className="ov-header-subtitle tabular">
+          {scopePrefix}
+          {isZh
+            ? `${scopedTotal} 条会话已就绪 · 自动同步${!isRunning ? "已停止" : "已暂停"}`
+            : `${scopedTotal} ${scopedTotal === 1 ? "session" : "sessions"} ready · Auto-sync ${!isRunning ? "stopped" : "paused"}`}
+          {" · "}
+          <button
+            type="button"
+            className="ov-subtitle-action chrome"
+            disabled={busy.daemonOp}
+            onClick={!isRunning ? onToggleRunDaemon : onTogglePauseDaemon}
+          >
+            {!isRunning ? tr.daemon.start : tr.daemon.resume}
+          </button>
+        </p>
+      );
+    }
+
+    if (syncCoverage.hasPendingWork) {
+      const pendingDetail =
+        heroMetric.rightMeta ||
+        tr.popover.pendingCount(
+          syncCoverage.cloudPendingSessions || syncCoverage.localPendingSessions,
+        );
+      return (
+        <p className="ov-header-subtitle tabular">
+          {scopePrefix}
+          {isZh
+            ? `${scopedTotal} 条会话已就绪，${pendingDetail}`
+            : `${scopedTotal} ${scopedTotal === 1 ? "session" : "sessions"} ready · ${pendingDetail}`}
+        </p>
+      );
+    }
+
+    if (isZh) {
+      return (
+        <p className="ov-header-subtitle tabular">
+          {scopePrefix}
+          {scopedTotal} 条
+          {remoteSessionsCount > 0 ? (
+            onOpenRemoteSessions ? (
+              <button
+                type="button"
+                className="ov-remote-sessions-link"
+                title={tr.overview.remoteSessionsLink(remoteSessionsCount)}
+                onClick={() => onOpenRemoteSessions(selectedHarness)}
+              >
+                跨设备
+              </button>
+            ) : (
+              "跨设备"
+            )
+          ) : (
+            ""
+          )}
+          会话已就绪，上次同步 {lastSyncText}
+        </p>
+      );
+    }
+
+    return (
+      <p className="ov-header-subtitle tabular">
+        {scopePrefix}
+        {scopedTotal}{" "}
+        {remoteSessionsCount > 0 ? (
+          onOpenRemoteSessions ? (
+            <>
+              <button
+                type="button"
+                className="ov-remote-sessions-link"
+                title={tr.overview.remoteSessionsLink(remoteSessionsCount)}
+                onClick={() => onOpenRemoteSessions(selectedHarness)}
+              >
+                cross-device
+              </button>{" "}
+            </>
+          ) : (
+            "cross-device "
+          )
+        ) : (
+          ""
+        )}
+        {scopedTotal === 1 ? "session" : "sessions"} ready, last synced {lastSyncText}
+      </p>
+    );
+  };
 
   return (
     <div className="page-scroll overview-surface">
-      <div className="page-wrap">
+      <div className="page-wrap ov-page-wrap">
         {bootstrap && !bootstrap.initialized && (
-          <div className="onboarding-banner">
+          <div className="onboarding-banner ov-onboarding-banner">
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 620, fontSize: 13.5 }}>{tr.onboarding.title}</div>
-              <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
-                {tr.onboarding.desc}
-              </div>
+              <div className="ov-onboarding-title">{tr.onboarding.title}</div>
+              <div className="ov-onboarding-desc">{tr.onboarding.desc}</div>
             </div>
             <button
               type="button"
-              className="btn btn-primary chrome"
+              className="btn btn-primary chrome ov-sync-primary-btn"
               onClick={onInitHuma}
               disabled={busy.initializing}
             >
@@ -584,566 +972,427 @@ export function OverviewView({
           </div>
         )}
 
-        <div className="page-header">
-          <h1 className="page-title">{tr.overview.title}</h1>
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <button
-              type="button"
-              className="btn chrome"
-              onClick={onTogglePauseDaemon}
-              disabled={busy.daemonOp || !isRunning}
-            >
-              <span>{isPaused ? tr.daemon.resume : tr.daemon.pause}</span>
-            </button>
-            <button
-              type="button"
-              className="btn chrome"
-              onClick={onNavigateRemotes}
-            >
-              <span>{defaultRemote ? tr.overview.configureDest : tr.overview.mountFirst}</span>
-            </button>
+        {/* Confident Display Header — Crisp Monochrome CTA */}
+        <header className="page-header ov-header">
+          <div className="ov-header-lead">
+            <h1 className="page-title ov-display-title">{tr.nav.overview}</h1>
+            {renderHeaderSubtitle()}
           </div>
-        </div>
 
-        {/* Unified Searchable Agent Scope Selector (matches Popover & SessionsView) */}
-        {filterAgents.length > 0 && (
-          <div className="ov-agent-bar">
-            <div className="ov-agent-controls">
-              <AgentSelect
-                searchable
-                className="ov-agent-select"
-                value={selectedHarness}
-                agents={filterAgents}
-                countsByAgent={sessionCountsByHarness}
-                totalCount={sessions.length}
-                allLabel={tr.sessions.allAgents}
-                ariaLabel={tr.sessions.filterByAgent}
-                searchPlaceholder={tr.sessions.agentSearchPlaceholder}
-                emptySearchLabel={tr.sessions.agentSearchEmpty}
-                allIcon={
-                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                    <HumaBirdMark size={12} />
-                  </span>
-                }
-                triggerMeta={
-                  selectedHarness === "all"
-                    ? tr.sessions.agentCountBadge(filterAgents.length)
-                    : undefined
-                }
-                maxHeight={266}
-                onChange={handleSelectHarness}
-              />
+          <div className="ov-header-actions">
+            {filterAgents.length > 0 && (
+              <>
+                <AgentSelect
+                  searchable
+                  className="ov-agent-select"
+                  value={selectedHarness}
+                  agents={filterAgents}
+                  countsByAgent={sessionCountsByHarness}
+                  totalCount={sessions.length || totalSessionsCount}
+                  allLabel={tr.sessions.allAgents}
+                  ariaLabel={tr.sessions.filterByAgent}
+                  searchPlaceholder={tr.sessions.agentSearchPlaceholder}
+                  emptySearchLabel={tr.sessions.agentSearchEmpty}
+                  allIcon={
+                    <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
+                      <HumaBirdMark size={12} />
+                    </span>
+                  }
+                  maxHeight={266}
+                  onChange={handleSelectHarness}
+                />
 
-              {selectedHarness !== "all" && (
-                <button
-                  type="button"
-                  className="ov-agent-reset-btn chrome"
-                  title={tr.sessions.allAgents}
-                  onClick={() => handleSelectHarness("all")}
-                >
-                  <span className="huma-inline-mark huma-inline-mark-xs" aria-hidden="true">
-                    <HumaBirdMark size={11} />
-                  </span>
-                  <span>{tr.popover.overviewTab}</span>
-                </button>
-              )}
-            </div>
+                {selectedHarness !== "all" && (
+                  <button
+                    type="button"
+                    className="ov-agent-reset-btn chrome"
+                    title={tr.sessions.allAgents}
+                    onClick={() => handleSelectHarness("all")}
+                  >
+                    <span>{tr.popover.overviewTab}</span>
+                  </button>
+                )}
+              </>
+            )}
 
-            {selectedHarness !== "all" && (
+            {defaultRemote && triggerPull ? (
               <button
                 type="button"
-                className="btn-link ov-scope-sessions-link chrome"
-                onClick={() => onOpenAgentSessions(selectedHarness)}
+                className="ov-secondary-pill chrome"
+                data-kubai-trigger
+                onClick={triggerPull}
+                disabled={Boolean(busy.pulling) || busy.syncing || isPulling}
               >
-                <span>{tr.agents.viewSessions}</span>
-                <IconArrowUpRight size={12} />
+                {(busy.pulling || isPulling) && <IconSync size={13} className="spin" />}
+                <span>
+                  {busy.pulling || isPulling ? tr.daemon.pullingCloudBtn : tr.daemon.pullCloudBtn}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="ov-secondary-pill chrome"
+                onClick={onNavigateRemotes}
+              >
+                <span>{defaultRemote ? tr.overview.configureDest : tr.overview.mountFirst}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              className="btn btn-primary chrome ov-sync-primary-btn"
+              data-kubai-trigger
+              onClick={triggerSync}
+              disabled={busy.syncing || Boolean(busy.pulling)}
+            >
+              <IconSync size={14} className={busy.syncing || isUploading ? "spin" : undefined} />
+              <span>{busy.syncing ? tr.top.syncing : tr.top.syncNow}</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Live Pull Progress Strip (shown only while actively pulling from cloud) */}
+        {isPulling && (
+          <div className="ov-pull-strip" role="status" aria-live="polite">
+            <div className="ov-pull-strip-head">
+              <span className="ov-pull-strip-copy truncate" title={pullStripText}>
+                <IconCloudDownload size={13} className="ov-pull-strip-icon" />
+                <span className="tabular truncate">{pullStripText}</span>
+              </span>
+              {pullPct !== null && (
+                <span className="ov-pull-strip-pct mono tabular">{pullPct}%</span>
+              )}
+            </div>
+            <div className="ov-pull-progress-track" aria-hidden="true">
+              <span
+                className={`ov-pull-progress-fill ${pullPct === null ? "indeterminate" : ""}`}
+                style={pullPct !== null ? { width: `${pullPct}%` } : undefined}
+              />
+            </div>
           </div>
         )}
 
-        {/* Row 1: Unified Hero Sync Coverage + Paired Cloud Quota & Auto-Sync Cards */}
-        <div className="overview-hero-grid">
-          <div className="bento-hero-card ov-hero-card">
-            <div className="ov-hero-head">
-              <div className="ov-scope-ident">
-                <span className="ov-scope-icon" aria-hidden="true">
-                  {selectedHarness === "all" ? (
-                    <HumaBirdMark size={14} />
-                  ) : (
-                    <AgentIcon harness={selectedHarness} variant="bare" size={15} />
-                  )}
-                </span>
-                <span className="ov-scope-title truncate" title={scopeTitle}>
-                  {scopeTitle}
-                </span>
-                <span className="tag-chip mono">{currentBranch}</span>
-              </div>
-
-              <div className="ov-hero-head-meta tabular">
-                <span>
-                  {projectsCount} {tr.overview.statsProjects}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {scopedCommits.length} {tr.overview.statsCommits}
-                </span>
-              </div>
-            </div>
-
-            <div className="ov-metric-block">
-              <div className="ov-metric-meta-row">
-                <span className="ov-metric-label truncate">{heroMetric.label}</span>
-                <span
-                  className="ov-metric-meta tabular truncate"
-                  title={quotaDisplay.subtitleTooltip || heroMetric.rightMeta}
-                >
-                  {heroMetric.rightMeta}
-                </span>
-              </div>
-
-              <div className="ov-metric-value-row">
-                <div className="ov-metric-pct-group">
-                  <span className="ov-metric-pct tabular">{heroMetric.percentText}</span>
-                  <span className="ov-metric-status">{heroMetric.statusText}</span>
-                </div>
-                <span className="ov-metric-baseline tabular truncate">
-                  {heroMetric.baselineNote}
-                </span>
-              </div>
-
-              <div className="ov-progress-track" aria-hidden="true">
-                <span
-                  className={`ov-progress-fill tone-${heroMetric.tone}`}
-                  style={{ width: `${Math.min(100, Math.max(0, heroMetric.barPercent))}%` }}
-                />
-              </div>
-            </div>
-
-            {isPulling ? (
-              <div className="ov-pull-strip" role="status" aria-live="polite">
-                <div className="ov-pull-strip-head">
-                  <span className="ov-pull-strip-copy truncate" title={pullStripText}>
-                    <IconCloudDownload size={13} className="ov-pull-strip-icon" />
-                    <span className="tabular truncate">{pullStripText}</span>
-                  </span>
-                  {pullPct !== null && (
-                    <span className="ov-pull-strip-pct mono tabular">{pullPct}%</span>
-                  )}
-                </div>
-                <div className="ov-pull-progress-track" aria-hidden="true">
-                  <span
-                    className={`ov-pull-progress-fill ${pullPct === null ? "indeterminate" : ""}`}
-                    style={pullPct !== null ? { width: `${pullPct}%` } : undefined}
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="ov-bidi-row">
-                {remoteSessionsCount > 0 ? (
-                  <button
-                    type="button"
-                    className="ov-remote-sessions-link chrome"
-                    title={
-                      remoteDevicesCount > 0
-                        ? tr.overview.remoteSessionsDevicesTip(
-                            remoteSessionsCount,
-                            remoteDevicesCount,
-                          )
-                        : tr.overview.remoteSessionsLink(remoteSessionsCount)
-                    }
-                    onClick={() => onOpenRemoteSessions?.(selectedHarness)}
-                  >
-                    <IconCloudDownload size={12} />
-                    <span className="tabular truncate">
-                      {tr.overview.remoteSessionsLink(remoteSessionsCount)}
-                    </span>
-                    <IconArrowUpRight size={11} />
-                  </button>
-                ) : defaultRemote ? (
-                  <span className="ov-bidi-empty truncate">
-                    <IconCloudDownload size={12} />
-                    <span className="truncate">{tr.overview.noRemoteSessionsYet}</span>
-                  </span>
-                ) : (
-                  <span />
-                )}
-
-                <span
-                  className="ov-bidi-timestamps tabular truncate"
-                  title={`${tr.daemon.lastPull}: ${lastPullText} · ${tr.daemon.lastUpload}: ${lastUploadText}`}
-                >
-                  <span>
-                    {tr.daemon.lastPull} {lastPullText}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {tr.daemon.lastUpload} {lastUploadText}
-                  </span>
-                </span>
-              </div>
-            )}
-
-            <div className="ov-hero-footer">
-              <div className="ov-kpi-strip tabular">
-                <div className="ov-kpi-cell">
-                  <span className="ov-kpi-label truncate">{tr.popover.kpiTurns1d}</span>
-                  <span className="ov-kpi-value">
-                    {formatCompactCount(effectiveHeatmap.todayTurns)}
-                  </span>
-                </div>
-                <div className="ov-kpi-cell">
-                  <span className="ov-kpi-label truncate">{tr.popover.kpiSessions30d}</span>
-                  <span className="ov-kpi-value">
-                    {formatCompactCount(effectiveHeatmap.last30dSessions)}
-                  </span>
-                </div>
-                <div className="ov-kpi-cell">
-                  <span className="ov-kpi-label truncate">{tr.popover.kpiTotalTurns}</span>
-                  <span className="ov-kpi-value">
-                    {formatCompactCount(effectiveHeatmap.totalTurns)}
-                  </span>
-                </div>
-              </div>
-
-              <div className="ov-hero-actions">
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary chrome"
-                  onClick={onSyncNow}
-                  disabled={busy.syncing || Boolean(busy.pulling)}
-                >
-                  <IconSync size={12} className={busy.syncing || isUploading ? "spin" : undefined} />
-                  <span>{busy.syncing ? tr.top.syncing : tr.top.syncNow}</span>
-                </button>
-                {onPullNow && defaultRemote && (
-                  <button
-                    type="button"
-                    className="btn btn-sm chrome"
-                    onClick={onPullNow}
-                    disabled={Boolean(busy.pulling) || busy.syncing || isPulling}
-                  >
-                    {busy.pulling || isPulling ? (
-                      <IconSync size={12} className="spin" />
-                    ) : (
-                      <IconCloudDownload size={12} />
-                    )}
-                    <span>
-                      {busy.pulling || isPulling
-                        ? tr.daemon.pullingCloudBtn
-                        : tr.daemon.pullCloudBtn}
-                    </span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm chrome"
-                  onClick={onSnapshotNow}
-                  disabled={busy.snapshotting}
-                >
-                  <IconCamera size={12} />
-                  <span>{tr.daemon.snapshotNow}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="bento-side-pair">
-            {/* Band 1: Cloud Quota Compact Rail */}
+        {/* Section 1: Recent Sessions (2x3 borderless cards, zero play buttons) */}
+        <section className="ov-section" aria-label={tr.overview.jumpBackIn}>
+          <div className="ov-section-head">
+            <h2 className="ov-section-heading">{tr.overview.jumpBackIn}</h2>
             <button
               type="button"
-              className="bento-kpi-card chrome"
-              onClick={onNavigateRemotes}
-              title={quotaDisplay.providerBadge?.tooltip ?? quotaDisplay.subtitleTooltip}
+              className={`ov-section-link chrome tabular${selectedHarness !== "all" ? " ov-scope-sessions-link" : ""}`}
+              onClick={handleViewAllSessions}
             >
-              <div className="bento-kpi-head">
-                <span className="bento-kpi-label truncate">{tr.popover.quotaTitle}</span>
-                <QuotaDonutRing
-                  percent={activeQuotaSummary?.displayPercent ?? null}
-                  tone={activeQuotaSummary?.tone}
-                  size={22}
-                  strokeWidth={3.2}
-                />
-              </div>
-              <div className="bento-kpi-metric-row">
-                <span className="bento-kpi-value tabular truncate">{quotaHeadline}</span>
-                {quotaDisplay.subtitle && (
-                  <span
-                    className="bento-kpi-sub tabular truncate"
-                    title={quotaDisplay.subtitleTooltip}
-                  >
-                    {quotaDisplay.subtitle}
-                  </span>
-                )}
-              </div>
-              <div className="bento-kpi-foot">
-                <div className="bento-kpi-pills">
-                  {quotaDisplay.providerBadge && (
-                    <span className="pill tabular" title={quotaDisplay.providerBadge.tooltip}>
-                      {renderOverviewProviderIcon(quotaDisplay.providerBadge.icon, 10)}
-                      <span className="truncate">{quotaDisplay.providerBadge.label}</span>
-                    </span>
-                  )}
-                  {defaultRemote?.hasEncryptionPassphrase && (
-                    <span className="pill pill-green" title={tr.overview.e2eeOn}>
-                      <IconLock size={10} />
-                      <span className="truncate">{tr.overview.e2eeOn}</span>
-                    </span>
-                  )}
-                  {!defaultRemote && (
-                    <span className="pill">
-                      <span className="truncate">{tr.overview.mountFirst}</span>
-                    </span>
-                  )}
-                </div>
-              </div>
+              {isZh ? `查看全部 ${scopedTotal} 条 →` : `View all ${scopedTotal} →`}
             </button>
+          </div>
 
-            {/* Band 2: Daemon Auto-Sync Compact Rail */}
-            <div className="bento-kpi-card" style={{ cursor: "default" }}>
-              <div className="bento-kpi-head">
-                <span className="bento-kpi-label truncate">{tr.popover.syncTitle}</span>
-                <span className="bento-live-pill">
-                  <span
-                    className={`status-dot ${
-                      syncDotTone === "error"
-                        ? "amber"
-                        : syncDotTone === "pull"
-                          ? "pull"
-                          : syncDotTone
-                    } ${isPulling || isUploading ? "pulse" : ""}`}
-                    style={syncDotTone === "error" ? { background: "var(--red)" } : undefined}
-                  />
-                  <span>{syncLiveLabel}</span>
-                </span>
+          {recentCardItems.length === 0 ? (
+            <div className="ov-empty-card">
+              <div className="ov-empty-title">
+                {isZh ? "暂无最近会话" : "No recent sessions yet"}
               </div>
-              <div className="bento-kpi-metric-row is-split">
-                <span className="bento-kpi-value is-status truncate">{syncHeadline}</span>
+              <div className="ov-empty-desc">
+                {isZh
+                  ? "开启本地 Agent 对话或点击右上角「立即同步」后，最近会话会出现在这里。"
+                  : "Start a local agent session or click Sync Now to see recent sessions here."}
+              </div>
+            </div>
+          ) : (
+            <div className="ov-jump-grid">
+              {recentCardItems.map((item) => (
                 <button
+                  key={item.id}
                   type="button"
-                  className="btn btn-sm chrome bento-kpi-action"
-                  onClick={onToggleRunDaemon}
-                  disabled={busy.daemonOp}
+                  className="ov-jump-card"
+                  title={item.title}
+                  onClick={() => handleOpenRecentCard(item)}
                 >
-                  {isRunning ? tr.daemon.stop : tr.daemon.start}
+                  <span className="ov-jump-tile" aria-hidden="true">
+                    <AgentIcon harness={item.harness} variant="bare" size={20} />
+                  </span>
+                  <span className="ov-jump-copy">
+                    <span className="ov-jump-top">
+                      <span className="ov-jump-title truncate">{item.title}</span>
+                      <span className="ov-jump-open" aria-hidden="true">
+                        {isZh ? "打开 ↗" : "Open ↗"}
+                      </span>
+                    </span>
+                    <span className="ov-jump-meta tabular">
+                      <span className="ov-meta-agent">{item.agentName}</span>
+                      {item.project && (
+                        <>
+                          <span className="ov-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="ov-meta-project truncate">{item.project}</span>
+                        </>
+                      )}
+                      {item.device && (
+                        <>
+                          <span className="ov-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span
+                            className={`ov-meta-device truncate${item.isRemote ? " is-remote" : ""}`}
+                          >
+                            {item.device}
+                          </span>
+                        </>
+                      )}
+                      {item.turns > 0 ? (
+                        <>
+                          <span className="ov-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="ov-meta-turns">
+                            {isZh ? `${item.turns} 轮` : `${item.turns} turns`}
+                          </span>
+                        </>
+                      ) : item.relTime ? (
+                        <>
+                          <span className="ov-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="ov-meta-turns">{item.relTime}</span>
+                        </>
+                      ) : null}
+                      {item.dlpCount > 0 && (
+                        <span className="ov-meta-dlp">· DLP {item.dlpCount}</span>
+                      )}
+                    </span>
+                  </span>
                 </button>
-              </div>
-              <div className="bento-kpi-foot">
-                <div
-                  className="bento-kpi-sub tabular truncate"
-                  title={daemonSubTooltip}
-                  style={cleanDaemonError ? { color: "var(--red)" } : undefined}
-                >
-                  {daemonSubLine}
-                </div>
-              </div>
+              ))}
             </div>
+          )}
+        </section>
+
+        {/* Section 2: Connected Agents (Compact 5-column developer tiles) */}
+        <section
+          className="ov-section"
+          aria-label={isZh ? "已接入 Agent" : "Connected Agents"}
+        >
+          <div className="ov-section-head">
+            <h2 className="ov-section-heading">
+              {isZh ? "已接入 Agent" : "Connected Agents"}
+            </h2>
+            <button
+              type="button"
+              className="ov-section-link chrome tabular"
+              onClick={onNavigateAgents}
+            >
+              {connectedAgents.length > 0
+                ? isZh
+                  ? `管理全部 ${connectedAgents.length} 个 →`
+                  : `Manage all ${connectedAgents.length} →`
+                : `${tr.agents.chooseAgentsBtn} →`}
+            </button>
           </div>
-        </div>
 
-        {/* Row 2: Unified Activity Insights — 30d/24h Histogram + 182-Day 7x26 Heatmap */}
-        <div className="bento-chart-card ov-activity-card">
-          <div className="ov-activity-grid">
-            <div className="ov-activity-pane-bars">
-              <ActivityHistogram
-                className="ov-histogram"
-                days={effectiveHeatmap.days}
-                last30dTurns={effectiveHeatmap.last30dTurns}
-                todayTurns={effectiveHeatmap.todayTurns}
-                tr={tr}
-                barCount={24}
-                barMaxHeight={96}
-                minBarHeight={8}
-                zeroBarHeight={4}
-              />
-            </div>
-
-            <div className="ov-activity-pane-heatmap">
-              <ActivityHeatmap
-                className="ov-heatmap"
-                days={effectiveHeatmap.days}
-                mode={heatmapMode}
-                onModeChange={setHeatmapMode}
-                locale={locale}
-                tr={tr}
-              />
-            </div>
-          </div>
-        </div>
-
-        {/* Row 3: Two-Column Connected Agents & Recent Snapshots Bento Lists */}
-        <div className="overview-grid">
-          <section>
-            <div className="section-bar">
-              <h2 className="section-label tabular">
-                {tr.agents.overviewConnectedHeading} ({connectedAgents.length})
-              </h2>
-              <button type="button" className="btn-link chrome" onClick={onNavigateAgents}>
-                <span>{tr.agents.manageLink}</span>
-                <IconChevronRight size={12} />
+          {connectedAgents.length === 0 ? (
+            <div className="ov-empty-card">
+              <div className="ov-empty-title">{tr.agents.overviewEmptyConnectedTitle}</div>
+              <div className="ov-empty-desc">{tr.agents.overviewEmptyConnectedDesc}</div>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary chrome ov-sync-primary-btn"
+                style={{ marginTop: 12 }}
+                onClick={onNavigateAgents}
+              >
+                {tr.agents.chooseAgentsBtn}
               </button>
             </div>
-            <div className="list">
-              {connectedAgents.length === 0 ? (
-                <div className="empty-state">
-                  <div className="empty-state-title">{tr.agents.overviewEmptyConnectedTitle}</div>
-                  <div className="empty-state-desc">{tr.agents.overviewEmptyConnectedDesc}</div>
+          ) : (
+            <div className="ov-agents-grid">
+              {featuredAgents.map((agent) => {
+                const vis = getHarnessMeta(agent.harness);
+                const count = sessionCountsByHarness[agent.harness] ?? 0;
+                const needsRestart = Boolean(agent.pendingAntigravityRestart);
+                const isScoped = selectedHarness === agent.harness;
+                const pathTip = agent.dataDir
+                  ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
+                  : undefined;
+                const statusTitle = needsRestart
+                  ? isZh
+                    ? "需重启生效"
+                    : "Restart required"
+                  : isZh
+                    ? "已接入"
+                    : "Connected";
+                return (
                   <button
+                    key={agent.harness}
                     type="button"
-                    className="btn btn-sm btn-primary chrome"
-                    style={{ marginTop: 8 }}
+                    className={`ov-agent-tile${isScoped ? " is-scoped" : ""}`}
+                    title={pathTip}
                     onClick={onNavigateAgents}
                   >
-                    {tr.agents.chooseAgentsBtn}
-                  </button>
-                </div>
-              ) : (
-                <>
-                  {displayedAgents.map((agent) => {
-                    const vis = getHarnessMeta(agent.harness);
-                    const count = sessionCountsByHarness[agent.harness] ?? 0;
-                    const isScoped = selectedHarness === agent.harness;
-                    const pathTip = agent.dataDir
-                      ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
-                      : undefined;
-                    return (
-                      <button
-                        key={agent.harness}
-                        type="button"
-                        className={`list-row list-row-btn agent-row-compact${isScoped ? " is-scoped" : ""}`}
-                        title={pathTip}
-                        onClick={() => onOpenAgentSessions(agent.harness)}
+                    <span className="ov-agent-tile-head">
+                      <span className="ov-agent-tile-icon" aria-hidden="true">
+                        <AgentIcon harness={agent.harness} variant="bare" size={20} />
+                      </span>
+                      <span
+                        className={`ov-agent-tile-dot${needsRestart ? " is-restart" : ""}`}
+                        title={statusTitle}
+                        aria-label={statusTitle}
+                      />
+                    </span>
+
+                    <span className="ov-agent-tile-copy">
+                      <span className="ov-agent-tile-name truncate">
+                        {agent.displayName || vis.displayName}
+                      </span>
+                      <span
+                        className={`ov-agent-tile-sub truncate tabular${needsRestart ? " is-restart" : ""}`}
                       >
-                        <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0 }}>
-                          <AgentIcon harness={agent.harness} variant="badge" size={20} />
-                          <span
-                            className="truncate"
-                            style={{ fontSize: 13, fontWeight: 560, color: "var(--fg)" }}
-                          >
-                            {agent.displayName || vis.displayName}
-                          </span>
-                        </div>
-
-                        <div
-                          className="tabular"
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 8,
-                            flexShrink: 0,
-                          }}
-                        >
-                          <span
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 540,
-                              color: count > 0 ? "var(--fg-2)" : "var(--muted)",
-                            }}
-                          >
-                            {count}{" "}
-                            {locale === "en" && count === 1 ? "session" : tr.overview.sessionsUnit}
-                          </span>
-                          <span style={{ color: "var(--muted)", display: "inline-flex" }}>
-                            <IconArrowUpRight size={13} />
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-
-                  {collapsedAgents.length > 0 && (
-                    <button
-                      type="button"
-                      className="list-row list-row-btn disclosure-row overview-agents-toggle chrome"
-                      aria-expanded={agentsExpanded}
-                      onClick={() => setAgentsExpanded((prev) => !prev)}
-                    >
-                      <span className="tabular truncate">
-                        {agentsExpanded
-                          ? tr.agents.overviewCollapseLessUsed
-                          : tr.agents.overviewShowLessUsed(collapsedAgents.length)}
+                        {isZh
+                          ? `${count} 会话${needsRestart ? " · 需重启" : ""}`
+                          : `${count} ${count === 1 ? "session" : "sessions"}${needsRestart ? " · restart" : ""}`}
                       </span>
-                      <span className="overview-agents-toggle-icon" aria-hidden="true">
-                        {agentsExpanded ? <IconChevronUp size={12} /> : <IconChevronDown size={12} />}
-                      </span>
-                    </button>
-                  )}
-                </>
-              )}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
-          </section>
+          )}
+        </section>
 
-          <section>
-            <div className="section-bar">
-              <div style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                <h2 className="section-label truncate">{tr.overview.recentHeading}</h2>
-                {selectedHarness !== "all" && (
-                  <span className="tag-chip truncate" style={{ fontSize: 11, padding: "1px 7px" }}>
-                    {scopeTitle}
-                  </span>
-                )}
-              </div>
-              <button type="button" className="btn-link chrome" onClick={onNavigateHistory}>
-                {tr.overview.viewAllHistory}
-              </button>
+        {/* Section 3: Calm Activity & Storage Pulse */}
+        <section
+          className="ov-section"
+          aria-label={isZh ? "活跃与存储" : "Activity & Storage"}
+        >
+          <div className="ov-section-head">
+            <h2 className="ov-section-heading">
+              {isZh ? "活跃与存储" : "Activity & Storage"}
+            </h2>
+            <div
+              className="pop-heatmap-modes ov-pulse-modes"
+              role="tablist"
+              aria-label={isZh ? "活跃维度切换" : "Activity view switcher"}
+            >
+              {ACTIVITY_TABS.map((tabId, idx) => {
+                const active = activityTab === tabId;
+                const label =
+                  tabId === "daily"
+                    ? tr.popover.heatmapDaily
+                    : tabId === "weekly"
+                      ? tr.popover.heatmapWeekly
+                      : tabId === "cumulative"
+                        ? tr.popover.heatmapCumulative
+                        : isZh
+                          ? "柱状"
+                          : "24d";
+                return (
+                  <button
+                    key={tabId}
+                    ref={(el) => {
+                      activityTabRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    tabIndex={active ? 0 : -1}
+                    className={`pop-mode-pill ov-pulse-mode-pill ${active ? "active" : ""}`}
+                    onClick={() => handleSelectActivityTab(tabId)}
+                    onKeyDown={(ev) => handleActivityTabKeyDown(ev, idx)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
-            <div className="list">
-              {scopedCommits.length === 0 ? (
-                <div className="empty-state">
-                  <div className="empty-state-desc">
-                    {selectedHarness === "all" ? tr.overview.noCommits : tr.history.noCommits}
+          </div>
+
+          <div className="ov-pulse-card">
+            <div className="ov-pulse-activity">
+              {activityTab === "bars" ? (
+                <ActivityHistogram
+                  className="ov-histogram"
+                  days={effectiveHeatmap.days}
+                  last30dTurns={effectiveHeatmap.last30dTurns}
+                  todayTurns={effectiveHeatmap.todayTurns}
+                  tr={tr}
+                  barCount={24}
+                  barMaxHeight={72}
+                  minBarHeight={7}
+                  zeroBarHeight={4}
+                />
+              ) : (
+                <div className="ov-pulse-heatmap-wrap">
+                  <ActivityHeatmap
+                    className="ov-heatmap"
+                    days={effectiveHeatmap.days}
+                    mode={heatmapMode}
+                    onModeChange={(m) => handleSelectActivityTab(m)}
+                    locale={locale}
+                    tr={tr}
+                    hideHeader
+                    hideMonths
+                  />
+                  <div className="ov-pulse-summary tabular">
+                    <span>
+                      {isZh
+                        ? `近 6 个月 · 累计 ${formatCompactCount(effectiveHeatmap.totalTurns)} 轮对话`
+                        : `Last 6 months · ${formatCompactCount(effectiveHeatmap.totalTurns)} total turns`}
+                    </span>
+                    <span>
+                      {isZh
+                        ? `今日 ${formatCompactCount(effectiveHeatmap.todayTurns)} 轮`
+                        : `Today ${formatCompactCount(effectiveHeatmap.todayTurns)} turns`}
+                    </span>
                   </div>
                 </div>
-              ) : (
-                scopedCommits.slice(0, 6).map((c) => {
-                  const isMerge = c.parents.length > 1;
-                  const device = c.trailers["Huma-Device"] || c.authorName;
-                  return (
-                    <button
-                      key={c.sha}
-                      type="button"
-                      className="list-row list-row-btn"
-                      style={{ alignItems: "flex-start" }}
-                      onClick={() => onJumpToCommit(c.sha)}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            alignItems: "center",
-                            gap: 6,
-                          }}
-                        >
-                          <span className="tag-chip mono tabular">{c.shortSha}</span>
-                          {isMerge && <span className="pill pill-accent">Merge</span>}
-                          <span style={{ fontSize: 11.5, color: "var(--muted)" }}>{device}</span>
-                        </div>
-                        <div
-                          className="truncate"
-                          style={{ fontSize: 13, fontWeight: 500, marginTop: 4 }}
-                        >
-                          {c.subject}
-                        </div>
-                      </div>
-                      <span
-                        className="tabular"
-                        style={{
-                          fontSize: 11.5,
-                          color: "var(--muted)",
-                          flexShrink: 0,
-                          paddingTop: 2,
-                        }}
-                      >
-                        {formatRelativeTime(c.authoredAt, locale)}
-                      </span>
-                    </button>
-                  );
-                })
               )}
             </div>
-          </section>
-        </div>
+
+            <div className="ov-pulse-storage">
+              <div className="ov-storage-head">
+                <div className="ov-storage-label">
+                  {isZh ? "默认云端存储" : "Default Cloud Storage"}
+                </div>
+                <div className="ov-storage-provider" title={quotaDisplay.subtitleTooltip}>
+                  <span className="ov-storage-provider-icon" aria-hidden="true">
+                    {quotaDisplay.providerBadge ? (
+                      renderOverviewProviderIcon(quotaDisplay.providerBadge.icon, 16)
+                    ) : (
+                      <HumaBirdMark size={15} />
+                    )}
+                  </span>
+                  <span className="ov-storage-provider-name truncate">{storageProviderName}</span>
+                </div>
+              </div>
+
+              <div className="ov-storage-meter">
+                <div className="ov-storage-readout tabular">
+                  <span className="ov-storage-used truncate">{storageUsedText}</span>
+                  {storageCapText && (
+                    <span className="ov-storage-cap truncate">{storageCapText}</span>
+                  )}
+                </div>
+                <div className="ov-storage-track" aria-hidden="true">
+                  <span
+                    className={`ov-storage-fill tone-${storageBarTone}`}
+                    style={{ width: `${storageBarPct}%` }}
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="ov-storage-link chrome"
+                onClick={onNavigateRemotes}
+              >
+                {defaultRemote
+                  ? isZh
+                    ? "管理上游与加密 →"
+                    : "Manage storage & E2EE →"
+                  : isZh
+                    ? "挂载云端上游 →"
+                    : "Mount cloud remote →"}
+              </button>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   );

@@ -225,8 +225,8 @@ describe("Concave-flared top docking SVG geometry & CSS", () => {
     expect(popoverCss).toContain("--pop-shell-top: rgba(14, 16, 24, 0.44);");
     expect(popoverCss).toContain("--pop-shell-top: rgba(250, 251, 255, 0.42);");
     expect(popoverCss).not.toContain("filter: var(--pop-drop-shadow);");
-    expect(popoverCss).toContain("--pop-emerald: #10e956;");
-    expect(popoverCss).toContain("--pop-emerald: #16a34a;");
+    expect(popoverCss).toContain("--pop-emerald: #22c55e;");
+    expect(popoverCss).toContain("--pop-emerald: #15803d;");
 
     expect(shellTsx).toContain("const DEFAULT_DOCKED_WIDTH = 368;");
     expect(shellTsx).toContain("const DEFAULT_DOCKED_HEIGHT = 452;");
