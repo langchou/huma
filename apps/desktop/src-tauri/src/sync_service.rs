@@ -23,7 +23,7 @@ use crate::remotes::{is_remote_sync_in_flight, remote_sync_lock_key, RemoteSyncG
 use crate::types::{
     AutoMirrorProgressEvent, AutoMirrorRunReport, DaemonControlResponse, DaemonLogsResponse,
     DaemonStateFile, DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse,
-    PullProgressReport, SyncPulledEvent, UploadProgressReport,
+    HarnessDetectionItem, PullProgressReport, SyncPulledEvent, UploadProgressReport,
 };
 use futures_util::FutureExt;
 use huma_core::model::SnapshotKind;
@@ -2569,15 +2569,7 @@ impl SyncService {
     ) -> Option<RecommendedWatcher> {
         let detections = self.engine.detect_harnesses().await;
         let user_home = user_home_dir();
-        let watch_dirs: Vec<PathBuf> = detections
-            .harnesses
-            .into_iter()
-            .filter(|h| h.detected && h.enabled)
-            .filter_map(|h| h.data_dir.map(PathBuf::from))
-            .filter(|p| p.is_dir())
-            // CRITICAL TCC GUARD: never watch ~/Desktop, ~/Documents, ~/Downloads, ~/Library/Mobile Documents or symlinks to them!
-            .filter(|p| !is_protected_or_symlink_to_protected(p, &user_home))
-            .collect();
+        let watch_dirs = resolve_tcc_safe_watch_dirs(&detections.harnesses, &user_home);
 
         if watch_dirs.is_empty() {
             return None;
@@ -3290,6 +3282,73 @@ pub fn check_macos_daemon_launch_agent() -> (bool, bool, Option<bool>) {
     {
         (false, false, None)
     }
+}
+
+/// Resolves unique, macOS TCC-safe watch directories from detected enabled harnesses.
+///
+/// - Checks [`is_protected_or_symlink_to_protected`] BEFORE any `is_dir()`/`is_file()` syscall.
+/// - Skips macOS `.app` bundles (e.g. `/Applications/T3 Code.app`) so app bundles are never
+///   watched recursively.
+/// - Resolves SQLite database `data_dir` entries (e.g. `~/.t3/userdata/statev2.sqlite`) to their
+///   parent directory so live WAL writes trigger incremental sync, while refusing to watch
+///   `user_home` itself or a filesystem root.
+pub(crate) fn resolve_tcc_safe_watch_dirs(
+    harnesses: &[HarnessDetectionItem],
+    user_home: &Path,
+) -> Vec<PathBuf> {
+    let canonical_home = fs::canonicalize(user_home).ok();
+    let mut watch_dirs: Vec<PathBuf> = Vec::new();
+    for h in harnesses {
+        if !h.detected || !h.enabled {
+            continue;
+        }
+        let Some(raw) = h.data_dir.as_deref() else {
+            continue;
+        };
+        let path = PathBuf::from(raw);
+        if is_protected_or_symlink_to_protected(&path, user_home) {
+            continue;
+        }
+        let candidate_dir = if path.is_dir() {
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                None
+            } else {
+                Some(path)
+            }
+        } else if path.is_file()
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("sqlite")
+                    || ext.eq_ignore_ascii_case("sqlite3")
+                    || ext.eq_ignore_ascii_case("db")
+            })
+        {
+            path.parent().and_then(|parent| {
+                if parent.parent().is_none()
+                    || parent == user_home
+                    || is_protected_or_symlink_to_protected(parent, user_home)
+                    || canonical_home
+                        .as_deref()
+                        .is_some_and(|ch| fs::canonicalize(parent).ok().as_deref() == Some(ch))
+                    || !parent.is_dir()
+                {
+                    None
+                } else {
+                    Some(parent.to_path_buf())
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(dir) = candidate_dir {
+            if !watch_dirs.contains(&dir) {
+                watch_dirs.push(dir);
+            }
+        }
+    }
+    watch_dirs
 }
 
 #[cfg(test)]

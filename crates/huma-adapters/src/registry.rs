@@ -23,8 +23,8 @@ impl AdapterRegistry {
         registry
     }
 
-    /// Creates a registry pre-populated with ALL 33 session-backed pure-Rust adapters
-    /// (10 Tier 1 + 23 Tier 2 — every variant in `HarnessId::ALL` except `HarnessId::Manual`).
+    /// Creates a registry pre-populated with ALL 34 session-backed pure-Rust adapters
+    /// (10 Tier 1 + 24 Tier 2 — every variant in `HarnessId::ALL` except `HarnessId::Manual`).
     pub fn with_all_defaults(env: AdapterEnv) -> Self {
         let mut registry = Self::new();
         crate::tier1::register_tier1(&mut registry, env.clone());

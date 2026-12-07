@@ -1,5 +1,5 @@
-//! Golden regression, security, multi-head coexistence, full 33-agent registry,
-//! and macOS TCC zero-syscall protection test suite for ALL 23 Tier 2 Pure-Rust Adapters:
+//! Golden regression, security, multi-head coexistence, full 34-agent registry,
+//! and macOS TCC zero-syscall protection test suite for ALL 24 Tier 2 Pure-Rust Adapters:
 //!
 //! 1. `zcode` (SQLite + v2 tasks-index + flat fallback + side-chat filter + native restore)
 //! 2. `workbuddy` (SQLite + JSONL + soft-delete filter + user_id preservation + native restore)
@@ -14,13 +14,14 @@
 //! 11. `devin` (SQLite + `log.jsonl` merge)
 //! 12. `minimax-code` (multi-part `messages*.jsonl` + `session.json`)
 //! 13. `dim`, `liveagent`, `alma`, `openmausbot`, `catpaw` (Secondary apps + corrupt SQLite safety)
+//! 14. `t3code` (T3 Code v2 + legacy v1 SQLite WAL, lineage/subagent/handoff filtering, worktree/branch, TokenUsage & handoff)
 
 use huma_adapters::tier2::{
     encode_workbuddy_project_path, encode_zcode_project_id, normalize_zcode_session_id,
     read_workbuddy_sessions_db, tier2_adapters, ClaudeFamilyAdapter, ClineAdapter, DevinAdapter,
     DroidAdapter, DshAdapter, GrokAdapter, HermesAdapter, LiveAgentAdapter, MiniMaxCodeAdapter,
-    PiFamilyAdapter, SecondarySqliteAdapter, WorkBuddyAdapter, WorkBuddyFamilyAdapter,
-    ZcodeAdapter,
+    PiFamilyAdapter, SecondarySqliteAdapter, T3CodeAdapter, WorkBuddyAdapter,
+    WorkBuddyFamilyAdapter, ZcodeAdapter,
 };
 use huma_adapters::{
     AdapterEnv, AdapterError, AdapterRegistry, ExportOptions, ExportedSession, HarnessAdapter,
@@ -248,7 +249,7 @@ fn percent_encode_uri_component(s: &str) -> String {
     out
 }
 
-const ALL_23_TIER2: [HarnessId; 23] = [
+const ALL_24_TIER2: [HarnessId; 24] = [
     HarnessId::Zcode,
     HarnessId::Workbuddy,
     HarnessId::WorkbuddyAi,
@@ -272,41 +273,42 @@ const ALL_23_TIER2: [HarnessId; 23] = [
     HarnessId::Alma,
     HarnessId::Openmausbot,
     HarnessId::Catpaw,
+    HarnessId::T3code,
 ];
 
 // ===========================================================================
-// 1. Full 33-Agent Registry Parity & Zero False Positives on Clean Home
+// 1. Full 34-Agent Registry Parity & Zero False Positives on Clean Home
 // ===========================================================================
 
 #[tokio::test]
-async fn registry_with_all_defaults_registers_exact_33_unique_harnesses_with_zero_false_positives() {
+async fn registry_with_all_defaults_registers_exact_34_unique_harnesses_with_zero_false_positives() {
     let empty_home = TempDir::new().unwrap();
     let env = AdapterEnv::with_home(empty_home.path()).with_macos(true);
 
-    // 1. tier2_adapters returns exactly 23 unique Tier 2 harnesses disjoint from Tier 1
+    // 1. tier2_adapters returns exactly 24 unique Tier 2 harnesses disjoint from Tier 1
     let t2_vec = tier2_adapters(env.clone());
-    assert_eq!(t2_vec.len(), 23);
+    assert_eq!(t2_vec.len(), 24);
     let t2_ids: BTreeSet<HarnessId> = t2_vec.iter().map(|a| a.id()).collect();
-    assert_eq!(t2_ids.len(), 23, "duplicate HarnessId in tier2_adapters");
-    let expected_t2: BTreeSet<HarnessId> = ALL_23_TIER2.into_iter().collect();
+    assert_eq!(t2_ids.len(), 24, "duplicate HarnessId in tier2_adapters");
+    let expected_t2: BTreeSet<HarnessId> = ALL_24_TIER2.into_iter().collect();
     assert_eq!(t2_ids, expected_t2);
 
-    // 2. AdapterRegistry::with_all_defaults registers ALL 33 harnesses (HarnessId::ALL minus Manual)
+    // 2. AdapterRegistry::with_all_defaults registers ALL 34 harnesses (HarnessId::ALL minus Manual)
     let registry = AdapterRegistry::with_all_defaults(env.clone());
-    assert_eq!(registry.len(), 33);
+    assert_eq!(registry.len(), 34);
 
-    let expected_33: BTreeSet<HarnessId> = HarnessId::ALL
+    let expected_34: BTreeSet<HarnessId> = HarnessId::ALL
         .into_iter()
         .filter(|h| *h != HarnessId::Manual)
         .collect();
-    let actual_33: BTreeSet<HarnessId> = registry.ids().into_iter().collect();
-    assert_eq!(expected_33.len(), 33);
-    assert_eq!(actual_33, expected_33);
+    let actual_34: BTreeSet<HarnessId> = registry.ids().into_iter().collect();
+    assert_eq!(expected_34.len(), 34);
+    assert_eq!(actual_34, expected_34);
     assert!(!registry.contains(HarnessId::Manual));
 
-    // 3. Hermetic clean home: EVERY SINGLE ONE of the 33 adapters MUST report detected == false
+    // 3. Hermetic clean home: EVERY SINGLE ONE of the 34 adapters MUST report detected == false
     let detections = registry.detect_all(&env).await;
-    assert_eq!(detections.len(), 33);
+    assert_eq!(detections.len(), 34);
     for det in &detections {
         assert!(
             !det.detected,
@@ -2320,6 +2322,8 @@ async fn secondary_apps_all_five_schemas_negative_guard_and_corrupt_sqlite_safet
         "Library/Application Support/alma/chat_threads.db",
         ".openmausbot/messages.db",
         ".sankuai/CatPawAI/sqliteDB/globalCache.sqlite",
+        ".t3/userdata/statev2.sqlite",
+        ".t3/userdata/state.sqlite",
     ];
     for rel in corrupt_files {
         let p = corrupt_home.path().join(rel);
@@ -2336,6 +2340,7 @@ async fn secondary_apps_all_five_schemas_negative_guard_and_corrupt_sqlite_safet
         HarnessId::Alma,
         HarnessId::Openmausbot,
         HarnessId::Catpaw,
+        HarnessId::T3code,
     ] {
         let list = corrupt_reg
             .get(hid)
@@ -2375,6 +2380,7 @@ async fn hermetic_binary_and_macos_app_bundle_detection_across_tier2() {
         "devin",
         "mcode",
         "dima",
+        "t3",
     ] {
         make_fake_executable(bin_dir.path(), bin);
     }
@@ -2391,6 +2397,7 @@ async fn hermetic_binary_and_macos_app_bundle_detection_across_tier2() {
         "Qoder.app",
         "Qoder CN.app",
         "Cindy.app",
+        "T3 Code (Beta).app",
     ] {
         fs::create_dir_all(apps_dir.path().join(app)).unwrap();
     }
@@ -2413,6 +2420,7 @@ async fn hermetic_binary_and_macos_app_bundle_detection_across_tier2() {
         HarnessId::Devin,
         HarnessId::MinimaxCode,
         HarnessId::Dim,
+        HarnessId::T3code,
     ] {
         assert!(
             reg_bins
@@ -2455,6 +2463,7 @@ async fn hermetic_binary_and_macos_app_bundle_detection_across_tier2() {
         HarnessId::Qoder,
         HarnessId::QoderCn,
         HarnessId::Cindy,
+        HarnessId::T3code,
     ] {
         assert!(
             reg_apps
@@ -2470,12 +2479,12 @@ async fn hermetic_binary_and_macos_app_bundle_detection_across_tier2() {
 }
 
 // ===========================================================================
-// 10. macOS TCC Zero-Syscall Protection Across ALL 23 Tier 2 Adapters
+// 10. macOS TCC Zero-Syscall Protection Across ALL 24 Tier 2 Adapters
 //     (~/Documents, ~/Desktop, ~/Downloads, ~/Library/Mobile Documents)
 // ===========================================================================
 
 #[tokio::test]
-async fn macos_tcc_zero_syscall_protection_enforced_across_all_23_tier2_adapters() {
+async fn macos_tcc_zero_syscall_protection_enforced_across_all_24_tier2_adapters() {
     let fake_home = TempDir::new().unwrap();
     let home = fake_home.path();
     let base_env = AdapterEnv::with_home(home).with_macos(true);
@@ -2521,6 +2530,7 @@ async fn macos_tcc_zero_syscall_protection_enforced_across_all_23_tier2_adapters
                 Box::new(SecondarySqliteAdapter::openmausbot().with_dir(tcc_dir))
             }
             HarnessId::Catpaw => Box::new(SecondarySqliteAdapter::catpaw().with_dir(tcc_dir)),
+            HarnessId::T3code => Box::new(T3CodeAdapter::with_dir(tcc_dir)),
             other => panic!("unexpected non-Tier2 harness {other}"),
         }
     };
@@ -2536,7 +2546,7 @@ async fn macos_tcc_zero_syscall_protection_enforced_across_all_23_tier2_adapters
         HarnessId::Stepcode,
     ]);
 
-    for (idx, &hid) in ALL_23_TIER2.iter().enumerate() {
+    for (idx, &hid) in ALL_24_TIER2.iter().enumerate() {
         let tcc_parent = &tcc_roots[idx % tcc_roots.len()];
         let tcc_target = tcc_parent.join(format!("tcc-probe-{}", hid.as_str()));
         let adapter = make_tcc_adapter(hid, tcc_target.clone());
@@ -2650,10 +2660,12 @@ async fn macos_tcc_zero_syscall_protection_enforced_across_all_23_tier2_adapters
         .with_env("LIVEAGENT_HOME", tcc_docs.to_string_lossy().into_owned())
         .with_env("ALMA_DATA_DIR", tcc_docs.to_string_lossy().into_owned())
         .with_env("OMB_DATA_DIR", tcc_docs.to_string_lossy().into_owned())
-        .with_env("CATPAW_DATA_DIR", tcc_docs.to_string_lossy().into_owned());
+        .with_env("CATPAW_DATA_DIR", tcc_docs.to_string_lossy().into_owned())
+        .with_env("T3CODE_HOME", tcc_docs.to_string_lossy().into_owned())
+        .with_env("T3CODE_STATE_DIR", tcc_docs.to_string_lossy().into_owned());
 
     let reg = AdapterRegistry::with_all_defaults(tcc_env.clone());
-    for &hid in &ALL_23_TIER2 {
+    for &hid in &ALL_24_TIER2 {
         let adapter = reg.get(hid).unwrap();
         assert!(!adapter.detect(&tcc_env).await.unwrap().detected);
         let err = adapter
@@ -2672,4 +2684,822 @@ async fn macos_tcc_zero_syscall_protection_enforced_across_all_23_tier2_adapters
         );
     }
     assert!(!tcc_docs.exists());
+}
+
+// ===========================================================================
+// 11. T3 Code (#14): Orchestrator V2 + Legacy V1 SQLite WAL, Lineage/Subagent/
+//     Handoff Filtering, Worktree/Branch Mapping, TokenUsage, Merge & Handoff
+// ===========================================================================
+
+#[tokio::test]
+async fn t3code_v2_v1_wal_lineage_worktree_usage_merge_and_handoff() {
+    let home = TempDir::new().unwrap();
+    let repo_root = TempDir::new().unwrap();
+    let worktree_dir = TempDir::new().unwrap();
+    let repo_root_str = repo_root.path().to_string_lossy().into_owned();
+    let worktree_str = worktree_dir.path().to_string_lossy().into_owned();
+
+    let userdata = home.path().join(".t3/userdata");
+    fs::create_dir_all(&userdata).unwrap();
+    let v2_db_path = userdata.join("statev2.sqlite");
+    let v1_db_path = userdata.join("state.sqlite");
+
+    // Keep an active WAL writer open while T3CodeAdapter reads strictly read-only!
+    let v2_writer = Connection::open(&v2_db_path).unwrap();
+    v2_writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_root TEXT,
+                deleted_at TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                default_provider TEXT,
+                active_provider_thread_id TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                archived_at TEXT,
+                deleted_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                run_id TEXT,
+                node_id TEXT,
+                role TEXT,
+                streaming INTEGER,
+                created_at TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_turn_items (
+                turn_item_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                run_id TEXT,
+                node_id TEXT,
+                provider_turn_id TEXT,
+                ordinal INTEGER,
+                type TEXT,
+                status TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                ordinal INTEGER,
+                provider TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_sessions (
+                provider_session_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                provider TEXT,
+                driver TEXT,
+                model TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+             );
+             CREATE TABLE orchestration_v2_projection_provider_turns (
+                provider_turn_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                status TEXT,
+                payload_json TEXT
+             );",
+        )
+        .unwrap();
+
+    // Project row
+    v2_writer
+        .execute(
+            "INSERT INTO projection_projects VALUES ('proj-huma', 'huma', ?1, NULL)",
+            [&repo_root_str],
+        )
+        .unwrap();
+
+    // 1. Main v2 thread with worktreePath, branch, runs, provider_turns TokenUsage, reasoning, tools, checkpoint, deduped + supplemental messages
+    let main_payload = json!({
+        "createdBy": "user",
+        "worktreePath": worktree_str,
+        "branch": "t3/feat-sync",
+        "modelSelection": { "instanceId": "antigravity", "model": "gemini-4-neon" },
+        "lineage": { "parentThreadId": null, "relationshipToParent": null }
+    })
+    .to_string();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             VALUES ('t3-main', 'proj-huma', 'Add T3 Code Support', 'antigravity', 'pt-1',
+                     '2026-12-07T06:00:00.000Z', '2026-12-07T06:10:00.000Z', NULL, NULL, ?1)",
+            [&main_payload],
+        )
+        .unwrap();
+
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES ('run-1', 't3-main', 1, 'antigravity', ?1)",
+            [json!({
+                "modelSelection": { "instanceId": "antigravity", "model": "gemini-4-neon" }
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_provider_sessions
+             VALUES ('ps-1', 't3-main', 'antigravity', 'antigravity', NULL, '2026-12-07T06:10:00.000Z', ?1)",
+            [json!({ "cwd": worktree_str, "model": "gemini-4-neon" }).to_string()],
+        )
+        .unwrap();
+
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns
+             VALUES ('pturn-1', 't3-main', 'completed', ?1)",
+            [json!({
+                "model": "gemini-4-neon",
+                "turnTokenUsage": {
+                    "inputTokens": 12000,
+                    "outputTokens": 1500,
+                    "cachedInputTokens": 8000,
+                    "usageStatus": "complete"
+                }
+            })
+            .to_string()],
+        )
+        .unwrap();
+
+    // Messages table has BOTH messages already mirrored in turn_items (must NOT duplicate) AND one queued user message not in turn_items (must supplement)
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             VALUES ('m-u1', 't3-main', 'run-1', 'n-1', 'user', 0, '2026-12-07T06:00:01.000Z', '2026-12-07T06:00:01.000Z', ?1)",
+            [json!({ "text": "Inspect statev2.sqlite schema" }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             VALUES ('m-a1', 't3-main', 'run-1', 'n-2', 'assistant', 0, '2026-12-07T06:05:00.000Z', '2026-12-07T06:05:00.000Z', ?1)",
+            [json!({ "text": "Added T3 Code adapter cleanly." }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             VALUES ('m-u2-extra', 't3-main', 'run-2', 'n-3', 'user', 0, '2026-12-07T06:09:00.000Z', '2026-12-07T06:09:00.000Z', ?1)",
+            [json!({ "text": "Follow-up queued message" }).to_string()],
+        )
+        .unwrap();
+
+    // Turn items: user_message, internal workspace-preparation (skipped), reasoning, command_execution, dynamic_tool, file_change, file_search, web_search, system_notice, assistant_message, checkpoint (skipped)
+    let turn_items = [
+        (
+            "turn-item:message:m-u1",
+            None::<&str>,
+            1000001i64,
+            "user_message",
+            "completed",
+            json!({
+                "messageId": "m-u1",
+                "text": "Inspect statev2.sqlite schema",
+                "startedAt": "2026-12-07T06:00:01.000Z"
+            }),
+        ),
+        (
+            "turn-item:provider:antigravity:native-item:workspace-preparation:run-1",
+            None,
+            1000002,
+            "command_execution",
+            "completed",
+            json!({
+                "nativeItemRef": null,
+                "input": "Preparing workspace",
+                "output": "Workspace preparation completed.",
+                "exitCode": 0,
+                "startedAt": "2026-12-07T06:00:02.000Z"
+            }),
+        ),
+        (
+            "ti-notice",
+            None,
+            1000003,
+            "system_notice",
+            "completed",
+            json!({
+                "title": "Branch note",
+                "message": "Using t3/feat-sync",
+                "startedAt": "2026-12-07T06:00:03.000Z"
+            }),
+        ),
+        (
+            "ti-reason",
+            Some("pturn-1"),
+            1000004,
+            "reasoning",
+            "completed",
+            json!({
+                "text": "Checking projection tables and WAL sidecars.",
+                "startedAt": "2026-12-07T06:00:10.000Z"
+            }),
+        ),
+        (
+            "ti-cmd",
+            Some("pturn-1"),
+            1000005,
+            "command_execution",
+            "completed",
+            json!({
+                "nativeItemRef": { "driver": "antigravity", "nativeId": "call_cmd_1" },
+                "input": "cargo test -p huma-adapters",
+                "output": "test result: ok",
+                "exitCode": 0,
+                "startedAt": "2026-12-07T06:01:00.000Z"
+            }),
+        ),
+        (
+            "ti-tool",
+            Some("pturn-1"),
+            1000006,
+            "dynamic_tool",
+            "completed",
+            json!({
+                "nativeItemRef": { "driver": "antigravity", "nativeId": "call_read_1" },
+                "toolName": "Read",
+                "input": { "path": "crates/huma-core/src/ids.rs" },
+                "startedAt": "2026-12-07T06:02:00.000Z"
+            }),
+        ),
+        (
+            "ti-filechange",
+            Some("pturn-1"),
+            1000007,
+            "file_change",
+            "completed",
+            json!({
+                "nativeItemRef": { "driver": "antigravity", "nativeId": "call_edit_1" },
+                "fileName": "/repo/crates/huma-core/src/ids.rs",
+                "startedAt": "2026-12-07T06:03:00.000Z"
+            }),
+        ),
+        (
+            "ti-search",
+            Some("pturn-1"),
+            1000008,
+            "file_search",
+            "completed",
+            json!({
+                "pattern": "HarnessId",
+                "path": "crates",
+                "startedAt": "2026-12-07T06:03:30.000Z"
+            }),
+        ),
+        (
+            "ti-web",
+            Some("pturn-1"),
+            1000009,
+            "web_search",
+            "completed",
+            json!({
+                "query": "pingdotgg t3code",
+                "startedAt": "2026-12-07T06:04:00.000Z"
+            }),
+        ),
+        (
+            "turn-item:message:m-a1",
+            Some("pturn-1"),
+            1000010,
+            "assistant_message",
+            "completed",
+            json!({
+                "messageId": "m-a1",
+                "text": "Added T3 Code adapter cleanly.",
+                "startedAt": "2026-12-07T06:05:00.000Z"
+            }),
+        ),
+        (
+            "ti-cp",
+            None,
+            1000011,
+            "checkpoint",
+            "completed",
+            json!({
+                "checkpointId": "cp-1",
+                "files": [],
+                "startedAt": "2026-12-07T06:05:01.000Z"
+            }),
+        ),
+    ];
+    for (id, ptid, ord, typ, st, payload) in turn_items {
+        v2_writer
+            .execute(
+                "INSERT INTO orchestration_v2_projection_turn_items
+                 VALUES (?1, 't3-main', 'run-1', 'n-1', ?2, ?3, ?4, ?5, '2026-12-07T06:05:00.000Z', ?6)",
+                rusqlite::params![id, ptid, ord, typ, st, payload.to_string()],
+            )
+            .unwrap();
+    }
+
+    // 2. Interrupted run thread (no assistant_message; only reasoning + tool_call + run_interrupt_result) + no worktreePath (falls back to project workspace_root)
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             VALUES ('t3-interrupted', 'proj-huma', 'Interrupted Run', 'codex', NULL,
+                     '2026-12-07T05:00:00.000Z', '2026-12-07T05:05:00.000Z', NULL, NULL, ?1)",
+            [json!({
+                "createdBy": "user",
+                "branch": "main",
+                "worktreePath": null,
+                "modelSelection": { "instanceId": "codex", "model": "gpt-5.2" }
+            })
+            .to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns VALUES ('pturn-int', 't3-interrupted', 'interrupted', ?1)",
+            [json!({ "turnTokenUsage": { "inputTokens": 500, "outputTokens": 120 } }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             VALUES ('int-u1', 't3-interrupted', 'run-int', 'n1', NULL, 1, 'user_message', 'completed', '2026-12-07T05:00:01.000Z', ?1)",
+            [json!({ "messageId": "m-int-u1", "text": "Run long migration", "startedAt": "2026-12-07T05:00:01.000Z" }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             VALUES ('int-r1', 't3-interrupted', 'run-int', 'n1', 'pturn-int', 2, 'reasoning', 'completed', '2026-12-07T05:01:00.000Z', ?1)",
+            [json!({ "text": "Planning migration steps", "startedAt": "2026-12-07T05:01:00.000Z" }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             VALUES ('int-t1', 't3-interrupted', 'run-int', 'n1', 'pturn-int', 3, 'dynamic_tool', 'completed', '2026-12-07T05:02:00.000Z', ?1)",
+            [json!({ "toolName": "Bash", "input": { "cmd": "ls" }, "startedAt": "2026-12-07T05:02:00.000Z" }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             VALUES ('int-stop', 't3-interrupted', 'run-int', 'n1', NULL, 4, 'run_interrupt_result', 'interrupted', '2026-12-07T05:03:00.000Z', ?1)",
+            [json!({ "message": "Stopped by user", "startedAt": "2026-12-07T05:03:00.000Z" }).to_string()],
+        )
+        .unwrap();
+
+    // 3. Deleted thread (column deleted_at) — MUST be skipped
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             VALUES ('t3-deleted', 'proj-huma', 'Deleted Thread', 'codex', NULL,
+                     '2026-12-07T04:00:00.000Z', '2026-12-07T04:01:00.000Z', NULL, '2026-12-07T04:02:00.000Z', ?1)",
+            [json!({ "createdBy": "user" }).to_string()],
+        )
+        .unwrap();
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             VALUES ('m-del', 't3-deleted', 'r-del', 'n-del', 'user', 0, '2026-12-07T04:00:05.000Z', '2026-12-07T04:00:05.000Z', ?1)",
+            [json!({ "text": "Should not appear" }).to_string()],
+        )
+        .unwrap();
+
+    // 4. Empty system placeholder thread — MUST be skipped
+    v2_writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             VALUES ('t3-sys-empty', 'proj-huma', 'New thread', 'codex', NULL,
+                     '2026-12-07T03:00:00.000Z', '2026-12-07T03:00:00.000Z', NULL, NULL, ?1)",
+            [json!({ "createdBy": "system" }).to_string()],
+        )
+        .unwrap();
+
+    // 5. All 5 exclusion types controlled by `ListFilter::include_subagents`
+    let excluded_cases = [
+        (
+            "t3-subagent",
+            "Subagent Thread",
+            json!({
+                "createdBy": "agent",
+                "lineage": { "parentThreadId": "t3-main", "relationshipToParent": "subagent" }
+            }),
+        ),
+        (
+            "t3-sidechat",
+            "Side Chat Thread",
+            json!({
+                "createdBy": "user",
+                "lineage": { "parentThreadId": "t3-main", "sideChat": true }
+            }),
+        ),
+        (
+            "t3-workflow",
+            "Workflow Step Thread",
+            json!({
+                "createdBy": "system",
+                "lineage": { "parentThreadId": "t3-main", "workflowStep": 1 }
+            }),
+        ),
+        (
+            "t3-delegated",
+            "Delegated Thread",
+            json!({
+                "createdBy": "agent",
+                "delegatedFrom": { "threadId": "t3-main" }
+            }),
+        ),
+        (
+            "t3-departed",
+            "Departed Handoff Thread",
+            json!({
+                "createdBy": "user",
+                "handoff": { "state": "departed", "parentThreadId": "t3-main" }
+            }),
+        ),
+    ];
+    for (tid, title, payload) in excluded_cases {
+        v2_writer
+            .execute(
+                "INSERT INTO orchestration_v2_projection_threads
+                 VALUES (?1, 'proj-huma', ?2, 'codex', NULL,
+                         '2026-12-07T02:00:00.000Z', '2026-12-07T02:05:00.000Z', NULL, NULL, ?3)",
+                rusqlite::params![tid, title, payload.to_string()],
+            )
+            .unwrap();
+        v2_writer
+            .execute(
+                "INSERT INTO orchestration_v2_projection_messages
+                 VALUES (?1, ?2, 'r-x', 'n-x', 'user', 0, '2026-12-07T02:00:05.000Z', '2026-12-07T02:00:05.000Z', ?3)",
+                rusqlite::params![format!("m-{tid}"), tid, json!({ "text": title }).to_string()],
+            )
+            .unwrap();
+    }
+
+    // 6. Legacy v1 DB (`state.sqlite`) with:
+    //    - an overlapping `t3-main` (1 message — MUST lose to v2 `t3-main`)
+    //    - a v1-only thread `t3-legacy-v1` (MUST appear in merged list & export)
+    {
+        let v1_conn = Connection::open(&v1_db_path).unwrap();
+        v1_conn
+            .execute_batch(
+                "CREATE TABLE projection_projects (
+                    project_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_root TEXT,
+                    deleted_at TEXT
+                 );
+                 CREATE TABLE projection_threads (
+                    thread_id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    title TEXT,
+                    branch TEXT,
+                    worktree_path TEXT,
+                    model_selection_json TEXT,
+                    created_at TEXT,
+                    updated_at TEXT,
+                    archived_at TEXT,
+                    deleted_at TEXT
+                 );
+                 CREATE TABLE projection_thread_messages (
+                    message_id TEXT PRIMARY KEY,
+                    thread_id TEXT,
+                    role TEXT,
+                    text TEXT,
+                    created_at TEXT,
+                    attachments_json TEXT
+                 );
+                 CREATE TABLE projection_thread_sessions (
+                    thread_id TEXT PRIMARY KEY,
+                    provider_name TEXT
+                 );",
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_projects VALUES ('proj-huma', 'huma', ?1, NULL)",
+                [&repo_root_str],
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_threads
+                 VALUES ('t3-main', 'proj-huma', 'Stale V1 Copy', 'old-branch', NULL, NULL,
+                         '2026-12-01T00:00:00.000Z', '2026-12-01T00:01:00.000Z', NULL, NULL)",
+                [],
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_thread_messages
+                 VALUES ('v1-stale-m1', 't3-main', 'user', 'Old v1 text', '2026-12-01T00:00:05.000Z', '[]')",
+                [],
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_threads
+                 VALUES ('t3-legacy-v1', 'proj-huma', 'Legacy V1 Session', 'v1-branch', NULL, ?1,
+                         '2026-11-10T10:00:00.000Z', '2026-11-10T10:05:00.000Z', NULL, NULL)",
+                [json!({ "provider": "anthropic", "model": "claude-sonnet-4" }).to_string()],
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_thread_sessions VALUES ('t3-legacy-v1', 'anthropic')",
+                [],
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_thread_messages
+                 VALUES ('v1-m1', 't3-legacy-v1', 'user', 'Explain v1 layout', '2026-11-10T10:00:10.000Z', '[]')",
+                [],
+            )
+            .unwrap();
+        v1_conn
+            .execute(
+                "INSERT INTO projection_thread_messages
+                 VALUES ('v1-m2', 't3-legacy-v1', 'assistant', 'Uses projection_threads.', '2026-11-10T10:01:00.000Z', '[]')",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Confirm WAL sidecar exists and stays unmutated by our read-only reads
+    let wal_path = userdata.join("statev2.sqlite-wal");
+    assert!(wal_path.is_file(), "expected live WAL sidecar to exist");
+    let wal_bytes_before = fs::read(&wal_path).unwrap();
+
+    let env = AdapterEnv::with_home(home.path()).with_macos(true);
+    let adapter = T3CodeAdapter::with_env(env.clone());
+
+    // Detection prefers statev2.sqlite
+    let det = adapter.detect(&env).await.unwrap();
+    assert!(det.detected);
+    assert_eq!(det.data_dir.as_deref(), Some(v2_db_path.as_path()));
+
+    // Default list excludes deleted, empty system stub, and all 5 subagent/sidechat/workflow/delegated/departed threads
+    let listed = adapter
+        .list_sessions(&ListFilter {
+            env: Some(env.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let listed_ids: Vec<&str> = listed.iter().map(|s| s.conversation_id.as_str()).collect();
+    assert_eq!(listed_ids, vec!["t3-main", "t3-interrupted", "t3-legacy-v1"]);
+
+    // Verify worktreePath preferred over workspace_root, and BOTH present in workspace_paths
+    let main_sum = &listed[0];
+    assert_eq!(main_sum.project_path.as_deref(), Some(worktree_str.as_str()));
+    assert_eq!(
+        main_sum.workspace_paths,
+        vec![worktree_str.clone(), repo_root_str.clone()]
+    );
+    // Project filter matches BOTH main repo workspace_root and worktreePath!
+    let by_repo = adapter
+        .list_sessions(&ListFilter {
+            env: Some(env.clone()),
+            project_path: Some(repo_root_str.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_repo.len(), 3);
+    let by_wt = adapter
+        .list_sessions(&ListFilter {
+            env: Some(env.clone()),
+            project_path: Some(worktree_str.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_wt.len(), 1);
+    assert_eq!(by_wt[0].conversation_id, "t3-main");
+
+    // Thread without worktreePath falls back to projection_projects.workspace_root
+    let int_sum = &listed[1];
+    assert_eq!(int_sum.project_path.as_deref(), Some(repo_root_str.as_str()));
+    assert_eq!(int_sum.workspace_paths, vec![repo_root_str.clone()]);
+
+    // include_subagents = true exposes all 5 excluded threads with parent_conversation_id populated
+    let with_sub = adapter
+        .list_sessions(&ListFilter {
+            env: Some(env.clone()),
+            include_subagents: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(with_sub.len(), 8);
+    for sub_id in [
+        "t3-subagent",
+        "t3-sidechat",
+        "t3-workflow",
+        "t3-delegated",
+        "t3-departed",
+    ] {
+        let entry = with_sub
+            .iter()
+            .find(|s| s.conversation_id == sub_id)
+            .unwrap_or_else(|| panic!("expected {sub_id} when include_subagents=true"));
+        assert_eq!(
+            entry.parent_conversation_id.as_deref(),
+            Some("t3-main"),
+            "parent_conversation_id missing for {sub_id}"
+        );
+    }
+
+    // Export main v2 thread: rich turns, zero dupes, reasoning, 5 tool calls (workspace-prep & checkpoint skipped), TokenUsage, branch, worktree
+    let exp_main = adapter
+        .export_session(
+            "t3-main",
+            &ExportOptions {
+                env: Some(env.clone()),
+                include_tool_results: true,
+                include_system_messages: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_main.harness, HarnessId::T3code);
+    assert_eq!(exp_main.title, "Add T3 Code Support");
+    assert_eq!(exp_main.project_path.as_deref(), Some(worktree_str.as_str()));
+    assert_eq!(
+        exp_main.workspace_paths,
+        vec![worktree_str.clone(), repo_root_str.clone()]
+    );
+    assert_eq!(exp_main.code_branch.as_deref(), Some("t3/feat-sync"));
+    // Exactly 3 turns: user (m-u1), assistant (m-a1 with thinking + 5 tools + usage), supplemental user (m-u2-extra).
+    // NO duplicate m-u1/m-a1, NO system_notice (include_system_messages=false), NO checkpoint!
+    assert_eq!(exp_main.turns.len(), 3);
+    assert_eq!(exp_main.turns[0].role, TurnRole::User);
+    assert_eq!(exp_main.turns[0].content, "Inspect statev2.sqlite schema");
+    assert_eq!(exp_main.turns[1].role, TurnRole::Assistant);
+    assert_eq!(exp_main.turns[1].content, "Added T3 Code adapter cleanly.");
+    assert_eq!(
+        exp_main.turns[1].thinking.as_deref(),
+        Some("Checking projection tables and WAL sidecars.")
+    );
+    assert_eq!(
+        exp_main.turns[1].model.as_deref(),
+        Some("antigravity/gemini-4-neon")
+    );
+    assert_eq!(exp_main.turns[1].tool_calls.len(), 5);
+    assert_eq!(exp_main.turns[1].tool_calls[0].name, "command_execution");
+    assert_eq!(
+        exp_main.turns[1].tool_calls[0].output,
+        Some(json!("test result: ok"))
+    );
+    assert_eq!(exp_main.turns[1].tool_calls[1].name, "Read");
+    assert_eq!(exp_main.turns[1].tool_calls[2].name, "file_change");
+    assert_eq!(
+        exp_main.turns[1].tool_calls[2].arguments,
+        Some(json!({ "fileName": "/repo/crates/huma-core/src/ids.rs" }))
+    );
+    assert_eq!(exp_main.turns[1].tool_calls[3].name, "file_search");
+    assert_eq!(exp_main.turns[1].tool_calls[4].name, "web_search");
+    let usage = exp_main.turns[1].usage.as_ref().expect("TokenUsage extracted");
+    assert_eq!(usage.input_tokens, Some(12000));
+    assert_eq!(usage.output_tokens, Some(1500));
+    assert_eq!(usage.cache_read_tokens, Some(8000));
+    assert_eq!(usage.total_tokens, Some(13500));
+    assert_eq!(exp_main.turns[2].role, TurnRole::User);
+    assert_eq!(exp_main.turns[2].content, "Follow-up queued message");
+
+    // include_system_messages = true includes system_notice
+    let exp_with_sys = adapter
+        .export_session(
+            "t3-main",
+            &ExportOptions {
+                env: Some(env.clone()),
+                include_system_messages: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_with_sys.turns.len(), 4);
+    assert_eq!(exp_with_sys.turns[1].role, TurnRole::System);
+    assert!(exp_with_sys.turns[1].content.contains("Branch note"));
+
+    // Export interrupted run: flushed tool-only assistant turn carries TurnStatus::Cancelled & TokenUsage
+    let exp_int = adapter
+        .export_session(
+            "t3-interrupted",
+            &ExportOptions {
+                env: Some(env.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_int.turns.len(), 2);
+    assert_eq!(exp_int.turns[1].role, TurnRole::Assistant);
+    assert_eq!(exp_int.turns[1].turn_type, TurnType::ToolCall);
+    assert_eq!(exp_int.turns[1].status, TurnStatus::Cancelled);
+    assert_eq!(exp_int.turns[1].content, "[Tool calls: Bash]");
+    assert_eq!(
+        exp_int.turns[1].thinking.as_deref(),
+        Some("Planning migration steps")
+    );
+    assert_eq!(
+        exp_int.turns[1].usage.as_ref().and_then(|u| u.total_tokens),
+        Some(620)
+    );
+
+    // Export legacy v1 thread
+    let exp_v1 = adapter
+        .export_session(
+            "t3-legacy-v1",
+            &ExportOptions {
+                env: Some(env.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exp_v1.title, "Legacy V1 Session");
+    assert_eq!(exp_v1.code_branch.as_deref(), Some("v1-branch"));
+    assert_eq!(exp_v1.turns.len(), 2);
+    assert_eq!(
+        exp_v1.turns[1].model.as_deref(),
+        Some("anthropic/claude-sonnet-4")
+    );
+
+    // Verify WAL sidecar was NOT mutated by read-only reads
+    assert_eq!(
+        fs::read(&wal_path).unwrap(),
+        wal_bytes_before,
+        "read-only WAL access must never mutate live -wal file"
+    );
+    drop(v2_writer);
+
+    // Verify T3CODE_STATE_DIR pointing directly at userdata works
+    let env_state_dir = AdapterEnv::with_home(TempDir::new().unwrap().path())
+        .with_macos(true)
+        .with_env("T3CODE_STATE_DIR", userdata.to_string_lossy().into_owned());
+    let state_adapter = T3CodeAdapter::with_env(env_state_dir.clone());
+    assert!(state_adapter.detect(&env_state_dir).await.unwrap().detected);
+    assert_eq!(
+        state_adapter
+            .list_sessions(&ListFilter {
+                env: Some(env_state_dir),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Verify ~/.t3/bin/t3 detection signal on clean home without DBs
+    let bin_home = TempDir::new().unwrap();
+    make_fake_executable(&bin_home.path().join(".t3/bin"), "t3");
+    let bin_env = AdapterEnv::with_home(bin_home.path()).with_macos(true);
+    let bin_det = T3CodeAdapter::with_env(bin_env.clone())
+        .detect(&bin_env)
+        .await
+        .unwrap();
+    assert!(bin_det.detected);
+    assert_eq!(
+        bin_det.data_dir.as_deref(),
+        Some(bin_home.path().join(".t3/bin/t3").as_path())
+    );
+
+    // Verify RestoreMode::Handoff
+    let snap = exported_to_hydrated_snapshot(&exp_main, "main", "mac-t3");
+    let ho_out = TempDir::new().unwrap();
+    let ho = adapter
+        .restore_head(
+            &snap,
+            &RestoreOptions {
+                env: Some(env),
+                target_project_path: Some(repo_root.path().to_path_buf()),
+                target_conversation_id: Some("t3-fork-99".to_string()),
+                out_dir: Some(ho_out.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ho.harness, HarnessId::T3code);
+    assert_eq!(ho.mode, RestoreMode::Handoff);
+    assert_eq!(ho.conversation_id.as_deref(), Some("t3-fork-99"));
+    assert!(ho.handoff_path.as_ref().unwrap().is_file());
+    let handoff_md = fs::read_to_string(ho.handoff_path.unwrap()).unwrap();
+    assert!(handoff_md.contains("Add T3 Code Support"));
+    assert!(handoff_md.contains("Added T3 Code adapter cleanly."));
 }

@@ -10,7 +10,7 @@
 
 **跨设备、跨工具同步、镜像与检索你的 AI 编程会话。**
 
-原生桌面应用（支持 macOS、Windows、Linux），自动采集 **33 款 AI 编程工具** 的对话记录，同步到你自己的云存储，并镜像回本地工具中无缝续聊。
+原生桌面应用（支持 macOS、Windows、Linux），自动采集 **34 款 AI 编程工具** 的对话记录，同步到你自己的云存储，并镜像回本地工具中无缝续聊。
 
 [![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
@@ -29,7 +29,7 @@
 
 - **快速增量与批量同步** — 基于 FastCDC 内容分块去重、Zstd 压缩与 `.hpak` 批量打包传输，节省流量与空间。文本对话在后台增量同步；大体积原生二进制镜像（`.db` / `.pb`）默认在查看或还原时按需拉取（也可按远端切换为全量热备）。
 - **按 Agent 自动原生镜像** — 为每个工具独立开启 **自动镜像（Auto-Mirror）**，其他设备同步过来的会话会自动写回本地工具，直接原生恢复继续聊。支持 16 款文本型工具的跨 Agent 镜像，以及 Antigravity 同源原生二进制镜像，内置写入前备份、回环防护与本地编辑防覆盖保护。
-- **支持 33 款 AI 编程工具** — 覆盖 Antigravity、Claude Code、Codex、Cursor、Pi、OpenCode、Gemini CLI、Kimi、Cline 等主流工具，同时支持导出便携 `HANDOFF.md` 跨工具接力上下文。
+- **支持 34 款 AI 编程工具** — 覆盖 Antigravity、Claude Code、Codex、Cursor、Pi、OpenCode、Gemini CLI、Kimi、Cline、T3 Code 等主流工具，同时支持导出便携 `HANDOFF.md` 跨工具接力上下文。
 - **本地秒级全文检索** — 内置 SQLite FTS5 索引，跨项目、跨设备、跨工具即时检索中英文会话内容并高亮匹配片段。
 - **多设备历史、分叉树与安全合并** — 在多台电脑间并行工作或中途切换 Agent 也不会互相覆盖。通过可视化分叉树查看各设备/工具的分支脉络，支持无损 3-way 合并，或显式将多条分支汇总（Synthesize）为新分支。
 - **端到端加密与本地敏感信息过滤** — 可选 `HUMAENC2` 客户端加密（Zstd + AES-256-GCM），数据离开设备前完成加密。上传前自动扫描并本地脱敏 API Key、Token、私钥、数据库连接串等敏感信息。
@@ -79,7 +79,7 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/uninstall.s
 
 ## 支持的 AI 工具
 
-Huma 支持采集 **33 款 AI 编程工具** 的会话记录（采用只读 SQLite 快照与 JSONL 解析），所有会话均可统一浏览、全文检索或导出为 `HANDOFF.md`；支持原生镜像的工具还可将远端会话直接还原到本地存储。
+Huma 支持采集 **34 款 AI 编程工具** 的会话记录（采用只读 SQLite 快照与 JSONL 解析），所有会话均可统一浏览、全文检索或导出为 `HANDOFF.md`；支持原生镜像的工具还可将远端会话直接还原到本地存储。
 
 | 工具家族 | 工具标识 | 原生自动镜像 / 还原能力 |
 | :--- | :--- | :--- |
@@ -90,7 +90,7 @@ Huma 支持采集 **33 款 AI 编程工具** 的会话记录（采用只读 SQLi
 | **Kimi 与 ZCode** | `kimi`、`zcode` | 跨 Agent 原生镜像 |
 | **Pi 家族** | `pi`、`pi-desktop`、`omp`、`stepcode`、`raft`、`cindy` | 跨 Agent 原生镜像（`pi`、`pi-desktop`、`omp`、`stepcode`）；`HANDOFF.md`（`raft`、`cindy`） |
 | **WorkBuddy 与 CodeBuddy** | `workbuddy`、`workbuddy-ai`、`codebuddy` | 跨 Agent 原生镜像 |
-| **更多工具** | `cline`、`droid`、`grok`、`dsh`、`hermes`、`devin`、`minimax-code`、`dim`、`liveagent`、`alma`、`openmausbot`、`catpaw` | 采集、检索与便携 `HANDOFF.md` 接力 |
+| **更多工具** | `t3code`、`cline`、`droid`、`grok`、`dsh`、`hermes`、`devin`、`minimax-code`、`dim`、`liveagent`、`alma`、`openmausbot`、`catpaw` | 采集、检索与便携 `HANDOFF.md` 接力 |
 
 ---
 
@@ -129,7 +129,7 @@ Huma 直接同步至你自己的存储空间，采用按设备分区的追加日
 **目录结构**：
 - `crates/huma-core` — 领域模型、SQLite + FTS5 索引、FastCDC 分块存储、DLP 扫描器与 `HUMAENC2` 加密
 - `crates/huma-storage` — 对象存储客户端（S3/R2/OSS、WebDAV、Google Drive、本地 FS、`rclone`）与同步引擎
-- `crates/huma-adapters` — 33 款 AI 编程工具适配器
+- `crates/huma-adapters` — 34 款 AI 编程工具适配器
 - `apps/desktop` — Tauri v2 后端（`src-tauri/`）与 React 19 前端（`src/`）
 
 ```bash

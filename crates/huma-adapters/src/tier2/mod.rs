@@ -1,5 +1,5 @@
 //! Tier 2 pure-Rust harness adapters (`PHASE1_SPEC.md` §7.3 & `ARCHITECTURE_V2.md` ADR-11):
-//! All 23 remaining session-backed AI coding harnesses completing 100% 33-agent parity with v1:
+//! All 24 remaining session-backed AI coding harnesses completing full 34-agent coverage:
 //!
 //! 1. `zcode` (`ZcodeAdapter`)
 //! 2. `workbuddy` (`WorkBuddyAdapter`)
@@ -14,6 +14,7 @@
 //! 11. `devin` (`DevinAdapter`)
 //! 12. `minimax-code` (`MiniMaxCodeAdapter`)
 //! 13. `dim`, `liveagent`, `alma`, `openmausbot`, `catpaw` (`SecondarySqliteAdapter`, `LiveAgentAdapter`)
+//! 14. `t3code` (`T3CodeAdapter`)
 
 pub mod claude_family;
 pub mod cline;
@@ -25,6 +26,7 @@ pub mod hermes;
 pub mod minimax_code;
 pub mod pi_family;
 pub mod secondary_apps;
+pub mod t3code;
 pub mod workbuddy;
 pub mod workbuddy_family;
 pub mod zcode;
@@ -39,6 +41,7 @@ pub use hermes::HermesAdapter;
 pub use minimax_code::MiniMaxCodeAdapter;
 pub use pi_family::{PiFamilyAdapter, PiFamilyKind};
 pub use secondary_apps::{LiveAgentAdapter, SecondarySqliteAdapter, SecondarySqliteKind};
+pub use t3code::{T3CodeAdapter, T3codeAdapter};
 pub use workbuddy::{
     encode_workbuddy_project_path, parse_workbuddy_session_file, read_workbuddy_sessions_db,
     WorkBuddyAdapter, WorkBuddySessionDbRow,
@@ -50,7 +53,7 @@ use crate::registry::AdapterRegistry;
 use crate::types::{AdapterEnv, HarnessAdapter};
 use std::sync::Arc;
 
-/// Returns all 23 Tier 2 pure-Rust harness adapters (`PHASE1_SPEC.md` §7.3).
+/// Returns all 24 Tier 2 pure-Rust harness adapters (`PHASE1_SPEC.md` §7.3).
 pub fn tier2_adapters(env: AdapterEnv) -> Vec<Arc<dyn HarnessAdapter>> {
     vec![
         Arc::new(ZcodeAdapter::with_env(env.clone())),
@@ -75,11 +78,12 @@ pub fn tier2_adapters(env: AdapterEnv) -> Vec<Arc<dyn HarnessAdapter>> {
         Arc::new(LiveAgentAdapter::with_env(env.clone())),
         Arc::new(SecondarySqliteAdapter::alma().with_env(env.clone())),
         Arc::new(SecondarySqliteAdapter::openmausbot().with_env(env.clone())),
-        Arc::new(SecondarySqliteAdapter::catpaw().with_env(env)),
+        Arc::new(SecondarySqliteAdapter::catpaw().with_env(env.clone())),
+        Arc::new(T3CodeAdapter::with_env(env)),
     ]
 }
 
-/// Registers all 23 Tier 2 harness adapters into `registry`.
+/// Registers all 24 Tier 2 harness adapters into `registry`.
 pub fn register_tier2(registry: &mut AdapterRegistry, env: AdapterEnv) {
     for adapter in tier2_adapters(env) {
         registry.register(adapter);

@@ -268,7 +268,12 @@ describe("Auto-Mirror mode resolution & scope copy differentiation", () => {
     expect(resolveAutoMirrorMode({ harness: "antigravity" })).toBe("same-harness");
     expect(resolveAutoMirrorMode({ harness: "claude-desktop" })).toBe("off");
     expect(resolveAutoMirrorMode({ harness: "cline", autoMirrorMode: "same-harness" })).toBe("off");
+    expect(resolveAutoMirrorMode({ harness: "t3code" })).toBe("off");
+    expect(resolveAutoMirrorMode({ harness: "t3code", autoMirrorMode: "same-harness" })).toBe("off");
     expect(resolveAutoMirrorSupportsNative({ harness: "claude-desktop" })).toBe(false);
+    expect(resolveAutoMirrorSupportsNative({ harness: "t3code" })).toBe(false);
+    expect(resolveAutoMirrorSupportsCrossAgent({ harness: "t3code" })).toBe(false);
+    expect(shouldShowMirrorToggle({ harness: "t3code" })).toBe(false);
     expect(resolveAutoMirrorSupportsNative({ harness: "antigravity" })).toBe(true);
     expect(resolveAutoMirrorSupportsCrossAgent({ harness: "antigravity" })).toBe(false);
     expect(resolveAutoMirrorSupportsCrossAgent({ harness: "claude-code" })).toBe(true);

@@ -3,13 +3,13 @@ use crate::commands::{
     status_response_from_value, validate_external_http_url,
 };
 use crate::config::{
-    apply_harness_overrides, clear_remote_credentials, compatible_same_harnesses,
-    detect_harnesses_in_home, detect_harnesses_with_context, get_harness_auto_mirror_mode,
-    has_remote_credentials, has_remote_encryption, list_auto_mirror_enabled_harnesses,
-    list_auto_mirror_harness_modes, load_config, load_credentials, load_desktop_prefs,
-    persist_onboarding_completed, persist_onboarding_reset, read_resource_profile,
-    requires_native_binary_mirror, resolve_harness_auto_mirror_mode, save_credentials,
-    save_desktop_prefs, set_harness_auto_mirror, set_harness_auto_mirror_mode,
+    apply_harness_overrides, clamp_auto_mirror_mode, clear_remote_credentials,
+    compatible_same_harnesses, detect_harnesses_in_home, detect_harnesses_with_context,
+    get_harness_auto_mirror_mode, has_remote_credentials, has_remote_encryption,
+    list_auto_mirror_enabled_harnesses, list_auto_mirror_harness_modes, load_config,
+    load_credentials, load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
+    read_resource_profile, requires_native_binary_mirror, resolve_harness_auto_mirror_mode,
+    save_credentials, save_desktop_prefs, set_harness_auto_mirror, set_harness_auto_mirror_mode,
     set_harness_enabled, set_language, supports_cross_agent_mirror, supports_native_auto_mirror,
     update_config, validate_resource_profile, write_json_atomic, CredentialsFile,
     HarnessProbeContext, StoredRemoteCredential, HARNESS_DETECTORS, VALID_HARNESSES,
@@ -34,7 +34,7 @@ use crate::remotes::{
 };
 use crate::sync_service::{
     parse_macos_hid_idle_seconds, parse_windows_tasklist_csv_contains_pid,
-    stop_legacy_v1_daemon_if_present, SyncService,
+    resolve_tcc_safe_watch_dirs, stop_legacy_v1_daemon_if_present, SyncService,
 };
 use crate::tray::{
     compute_popover_position, extract_usable_tray_rect_physical, format_tray_update_label,
@@ -43,11 +43,11 @@ use crate::tray::{
     POPOVER_LOGICAL_WIDTH, POPOVER_WINDOW_LABEL,
 };
 use crate::types::{
-    AutoMirrorMode, AutoMirrorProgressEvent, ConfigPatch, DesktopPrefs, NavigateEvent,
-    PermissionGrantState, PermissionPane, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy,
-    RemoteRotateResult, UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse,
-    UpdatePhase, UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
-    GOOGLE_DRIVE_SAFE_CAP_BYTES,
+    AutoMirrorMode, AutoMirrorProgressEvent, ConfigPatch, DesktopPrefs, HarnessDetectionItem,
+    NavigateEvent, PermissionGrantState, PermissionPane, RemoteQuotaPolicy, RemoteQuotaReport,
+    RemoteRotatePolicy, RemoteRotateResult, UninstallExecuteResponse, UninstallOptions,
+    UninstallPreviewResponse, UpdatePhase, UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES,
+    GOOGLE_DRIVE_FREE_STORAGE_BYTES, GOOGLE_DRIVE_SAFE_CAP_BYTES,
 };
 use crate::uninstall::{
     build_unix_uninstall_helper_argv, build_windows_uninstall_helper_args, dir_size_bytes_safe,
@@ -1410,7 +1410,7 @@ fn safe_directory_audit_classifies_statuses_and_skips_protected_macos_folders() 
     );
     assert!(
         agent_entries.iter().find(|e| e.id == "codex").is_none(),
-        "non-existent agent directories should be omitted to keep 33-agent audit clean"
+        "non-existent agent directories should be omitted to keep 34-agent audit clean"
     );
 
     #[cfg(unix)]
@@ -1883,7 +1883,7 @@ fn onboarding_harness_overrides_and_tray_sync_gating() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Child Process CWD, Proxy Propagation, ANSI Stripping & 33-Agent Magpie Parity
+// 10. Child Process CWD, Proxy Propagation, ANSI Stripping & 34-Agent Parity
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1899,7 +1899,7 @@ fn strip_ansi_escapes_removes_csi_osc_and_sanitizes_ipc_errors() {
     assert_eq!(strip_ansi_escapes(mixed), "警告：网络不可达");
 
     // Plain ASCII / UTF-8 passes through unchanged
-    let plain = "All 33 agents synced cleanly (0 errors).";
+    let plain = "All 34 agents synced cleanly (0 errors).";
     assert_eq!(strip_ansi_escapes(plain), plain);
 
     // IpcError constructors automatically sanitize both message and detail
@@ -2084,8 +2084,8 @@ fn gemini_cli_non_false_positive_detection_and_accurate_triggers() {
 }
 
 #[test]
-fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
-    let expected_33: &[&str] = &[
+fn huma_34_agent_catalog_coverage_and_anti_false_positive_rules() {
+    let expected_34: &[&str] = &[
         "antigravity",
         "agy-cli",
         "claude-code",
@@ -2119,10 +2119,11 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
         "alma",
         "openmausbot",
         "catpaw",
+        "t3code",
     ];
 
-    assert_eq!(HARNESS_DETECTORS.len(), 33);
-    assert_eq!(VALID_HARNESSES.len(), 34);
+    assert_eq!(HARNESS_DETECTORS.len(), 34);
+    assert_eq!(VALID_HARNESSES.len(), 35);
     assert!(VALID_HARNESSES.contains(&"manual"));
 
     // Verify exact 1:1 coverage with zero duplicates
@@ -2135,10 +2136,10 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
             spec.id
         );
     }
-    for slug in expected_33 {
+    for slug in expected_34 {
         assert!(
             seen.contains(slug),
-            "expected Magpie session-backed agent `{slug}` missing from HARNESS_DETECTORS"
+            "expected session-backed agent `{slug}` missing from HARNESS_DETECTORS"
         );
     }
 
@@ -2169,7 +2170,7 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
     }
 
     let clean_check = detect_harnesses_in_home(&paths, &fake_home);
-    assert_eq!(clean_check.harnesses.len(), 33);
+    assert_eq!(clean_check.harnesses.len(), 34);
     for id in [
         "cursor",
         "qoder",
@@ -2179,6 +2180,7 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
         "stepcode",
         "workbuddy",
         "workbuddy-ai",
+        "t3code",
     ] {
         let item = clean_check.harnesses.iter().find(|h| h.harness == id).unwrap();
         assert!(
@@ -2199,6 +2201,8 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
     fs::create_dir_all(fake_home.join(".sankuai/CatPawAI")).unwrap();
     fs::create_dir_all(fake_home.join("Library/Application Support/Claude")).unwrap();
     fs::create_dir_all(fake_home.join("Library/Application Support/alma")).unwrap();
+    fs::create_dir_all(fake_home.join(".t3/userdata")).unwrap();
+    fs::write(fake_home.join(".t3/userdata/statev2.sqlite"), b"").unwrap();
 
     let detected = detect_harnesses_in_home(&paths, &fake_home);
     let is_detected = |id: &str| {
@@ -2224,14 +2228,17 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
     assert!(is_detected("catpaw"));
     assert!(is_detected("claude-desktop"));
     assert!(is_detected("alma"));
+    assert!(is_detected("t3code"));
 
-    // Verify set_harness_enabled works for new Magpie agents
+    // Verify set_harness_enabled works for registered agents including t3code
     let toggled = set_harness_enabled(&paths, "opencode", false).expect("toggle opencode");
     assert_eq!(toggled["harnesses"]["opencode"]["enabled"], false);
     let toggled_catpaw = set_harness_enabled(&paths, "catpaw", true).expect("toggle catpaw");
     assert_eq!(toggled_catpaw["harnesses"]["catpaw"]["enabled"], true);
+    let toggled_t3code = set_harness_enabled(&paths, "t3code", false).expect("toggle t3code");
+    assert_eq!(toggled_t3code["harnesses"]["t3code"]["enabled"], false);
 
-    // Verify permissions audit includes huma + existing Magpie agents cleanly (omitting non-existent ones)
+    // Verify permissions audit includes huma + existing agents cleanly (omitting non-existent ones)
     let audit = audit_agent_directories_in_home(&paths, &fake_home, &fake_home);
     let audit_ids: Vec<&str> = audit.iter().map(|e| e.id.as_str()).collect();
     assert!(audit_ids.contains(&"huma"));
@@ -2244,6 +2251,7 @@ fn magpie_33_agent_catalog_coverage_and_anti_false_positive_rules() {
     assert!(audit_ids.contains(&"catpaw"));
     assert!(audit_ids.contains(&"claude-desktop"));
     assert!(audit_ids.contains(&"alma"));
+    assert!(audit_ids.contains(&"t3code"));
     assert!(!audit_ids.contains(&"kimi"));
     assert!(!audit_ids.contains(&"workbuddy"));
     assert!(!audit_ids.contains(&"claude-code")); // sign-in-only .credentials.json skipped!
@@ -9345,7 +9353,15 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
         );
         assert!(supports_native_auto_mirror(cross));
     }
-    for handoff_only in ["claude-desktop", "cline", "devin", "droid", "hermes", "manual"] {
+    for handoff_only in [
+        "claude-desktop",
+        "cline",
+        "devin",
+        "droid",
+        "hermes",
+        "t3code",
+        "manual",
+    ] {
         assert!(
             !supports_cross_agent_mirror(handoff_only),
             "{handoff_only} must NOT advertise cross-agent native mirroring"
@@ -13738,5 +13754,439 @@ async fn auto_mirror_live_progress_and_pending_antigravity_restart_lifecycle() {
     assert!(
         !engine.is_antigravity_proto_reconcile_pending(),
         "idle reconcile with intact proto must NOT falsely re-arm pendingAntigravityRestart"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T3 Code (`t3code`) Desktop Backend Detection, Config, Watcher & Engine Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn t3code_detection_config_permissions_and_watcher_resolution() {
+    // 1. Canonical spec & capability alignment
+    assert!(VALID_HARNESSES.contains(&"t3code"));
+    assert_eq!(compatible_same_harnesses("t3code"), &["t3code"]);
+    assert!(!supports_cross_agent_mirror("t3code"));
+    assert!(!supports_native_auto_mirror("t3code"));
+    assert!(!requires_native_binary_mirror("t3code"));
+    assert_eq!(
+        clamp_auto_mirror_mode("t3code", AutoMirrorMode::CrossAgent),
+        AutoMirrorMode::Off
+    );
+    assert_eq!(
+        clamp_auto_mirror_mode("t3code", AutoMirrorMode::SameHarness),
+        AutoMirrorMode::Off
+    );
+
+    let spec = HARNESS_DETECTORS
+        .iter()
+        .find(|s| s.id == "t3code")
+        .expect("t3code detector spec");
+    assert_eq!(spec.display_name, "T3 Code");
+    assert!(spec.binaries.contains(&"t3"));
+    assert!(spec.binaries.contains(&"t3code"));
+    assert!(spec.macos_apps.contains(&"T3 Code.app"));
+    assert!(spec.macos_apps.contains(&"T3 Code (Beta).app"));
+    assert!(spec.env_paths.iter().any(|e| e.var == "T3CODE_HOME"));
+    assert!(spec.env_paths.iter().any(|e| e.var == "T3CODE_STATE_DIR"));
+    assert_eq!(spec.audit_rel_dirs, &[".t3/userdata", ".t3"]);
+
+    // 2. Config persistence & clamping for handoff-only t3code
+    let (tmp, paths) = setup_temp_huma_home();
+    write_sample_config(&paths);
+    let enabled_res = set_harness_enabled(&paths, "t3code", false).expect("disable t3code");
+    assert_eq!(enabled_res["harnesses"]["t3code"]["enabled"], false);
+    let reenabled_res = set_harness_enabled(&paths, "t3code", true).expect("enable t3code");
+    assert_eq!(reenabled_res["harnesses"]["t3code"]["enabled"], true);
+
+    let clamped_mode =
+        set_harness_auto_mirror_mode(&paths, "t3code", AutoMirrorMode::CrossAgent)
+            .expect("clamp t3code mode");
+    assert_eq!(clamped_mode["harnesses"]["t3code"]["autoMirrorMode"], "off");
+    assert_eq!(clamped_mode["harnesses"]["t3code"]["autoMirror"], false);
+    let clamped_bool = set_harness_auto_mirror(&paths, "t3code", true).expect("clamp t3code bool");
+    assert_eq!(clamped_bool["harnesses"]["t3code"]["autoMirrorMode"], "off");
+    assert_eq!(clamped_bool["harnesses"]["t3code"]["autoMirror"], false);
+    assert_eq!(
+        get_harness_auto_mirror_mode(&paths, "t3code"),
+        AutoMirrorMode::Off
+    );
+    assert!(
+        !list_auto_mirror_enabled_harnesses(&paths)
+            .iter()
+            .any(|h| h == "t3code")
+    );
+
+    // 3. Isolated detection across every signal: clean home, statev2.sqlite, state.sqlite,
+    //    userdata dir, .t3/bin/t3, `t3` binary on PATH, `t3code` binary on PATH, and .app bundles
+    let probe_t3 = |home: &std::path::Path| {
+        detect_harnesses_in_home(&paths, home)
+            .harnesses
+            .into_iter()
+            .find(|h| h.harness == "t3code")
+            .expect("t3code item")
+    };
+
+    let clean_home = tmp.path().join("clean-home");
+    fs::create_dir_all(&clean_home).unwrap();
+    let clean_item = probe_t3(&clean_home);
+    assert!(!clean_item.detected);
+    assert_eq!(clean_item.display_name, "T3 Code");
+    assert!(!clean_item.supports_cross_agent_mirror);
+    assert!(!clean_item.supports_native_auto_mirror);
+    assert_eq!(clean_item.auto_mirror_mode, AutoMirrorMode::Off);
+
+    // statev2.sqlite takes priority
+    let home_v2 = tmp.path().join("home-v2");
+    fs::create_dir_all(home_v2.join(".t3/userdata")).unwrap();
+    fs::write(home_v2.join(".t3/userdata/statev2.sqlite"), b"").unwrap();
+    let v2_item = probe_t3(&home_v2);
+    assert!(v2_item.detected);
+    assert!(v2_item
+        .data_dir
+        .as_deref()
+        .unwrap_or("")
+        .ends_with("statev2.sqlite"));
+
+    // Legacy state.sqlite
+    let home_v1 = tmp.path().join("home-v1");
+    fs::create_dir_all(home_v1.join(".t3/userdata")).unwrap();
+    fs::write(home_v1.join(".t3/userdata/state.sqlite"), b"").unwrap();
+    let v1_item = probe_t3(&home_v1);
+    assert!(v1_item.detected);
+    assert!(v1_item
+        .data_dir
+        .as_deref()
+        .unwrap_or("")
+        .ends_with("state.sqlite"));
+
+    // .t3/bin/t3 fallback + permissions audit falls back from .t3/userdata to .t3
+    let home_bin_rel = tmp.path().join("home-bin-rel");
+    fs::create_dir_all(home_bin_rel.join(".t3/bin")).unwrap();
+    fs::write(home_bin_rel.join(".t3/bin/t3"), b"#!/bin/sh\n").unwrap();
+    assert!(probe_t3(&home_bin_rel).detected);
+    let fallback_audit = audit_agent_directories_in_home(&paths, &home_bin_rel, &home_bin_rel);
+    let t3_fallback_entry = fallback_audit
+        .iter()
+        .find(|e| e.id == "t3code")
+        .expect("t3code audit fallback to .t3");
+    assert!(t3_fallback_entry.path.ends_with(".t3"));
+    assert_eq!(t3_fallback_entry.status, "readable");
+
+    // `t3` executable binary on PATH (`~/.local/bin/t3`)
+    let home_t3_path = tmp.path().join("home-t3-path");
+    let t3_bin = home_t3_path.join(".local/bin/t3");
+    fs::create_dir_all(t3_bin.parent().unwrap()).unwrap();
+    fs::write(&t3_bin, b"#!/bin/sh\necho t3\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&t3_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(probe_t3(&home_t3_path).detected);
+
+    // `T3 Code (Beta).app` bundle detection
+    let home_beta_app = tmp.path().join("home-beta-app");
+    fs::create_dir_all(home_beta_app.join("Applications/T3 Code (Beta).app")).unwrap();
+    assert!(probe_t3(&home_beta_app).detected);
+
+    // 4. Watcher directory resolution: SQLite file -> parent userdata dir, .app skipped, TCC blocked
+    let docs_sqlite = home_v2.join("Documents/t3/statev2.sqlite");
+    fs::create_dir_all(docs_sqlite.parent().unwrap()).unwrap();
+    fs::write(&docs_sqlite, b"").unwrap();
+    let app_bundle = home_v2.join("Applications/T3 Code.app");
+    fs::create_dir_all(&app_bundle).unwrap();
+    let root_sqlite = home_v2.join("statev2.sqlite");
+    fs::write(&root_sqlite, b"").unwrap();
+
+    let make_item = |harness: &str, data_dir: &std::path::Path| HarnessDetectionItem {
+        harness: harness.to_string(),
+        display_name: harness.to_string(),
+        detected: true,
+        enabled: true,
+        data_dir: Some(data_dir.to_string_lossy().into_owned()),
+        auto_mirror: false,
+        auto_mirror_mode: AutoMirrorMode::Off,
+        supports_cross_agent_mirror: false,
+        supports_native_auto_mirror: false,
+        pending_antigravity_restart: false,
+        mirrored_sessions_count: 0,
+    };
+
+    let watch_dirs = resolve_tcc_safe_watch_dirs(
+        &[
+            make_item("t3code", &home_v2.join(".t3/userdata/statev2.sqlite")),
+            make_item("t3code-dup", &home_v2.join(".t3/userdata")),
+            make_item("t3code-app", &app_bundle),
+            make_item("t3code-tcc", &docs_sqlite),
+            make_item("t3code-home", &root_sqlite),
+        ],
+        &home_v2,
+    );
+    assert_eq!(
+        watch_dirs,
+        vec![home_v2.join(".t3/userdata")],
+        "SQLite file resolves to parent userdata dir, deduplicates, skips .app, blocks TCC, and refuses to watch home_dir"
+    );
+}
+
+#[tokio::test]
+async fn t3code_engine_detect_ingest_checkout_handoff_and_shared_sqlite_cleanup_guard() {
+    use huma_core::db::AutoMirrorRecord;
+    use huma_core::ids::HarnessId;
+
+    let (tmp, paths) = setup_temp_huma_home();
+    let fake_home = tmp.path().join("home");
+    let project_dir = tmp.path().join("repo-t3");
+    let userdata_dir = fake_home.join(".t3/userdata");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(&userdata_dir).unwrap();
+
+    let statev2_path = userdata_dir.join("statev2.sqlite");
+    let statev1_path = userdata_dir.join("state.sqlite");
+
+    // Seed a realistic minimal T3 Code v2 SQLite projection DB
+    {
+        let conn = rusqlite::Connection::open(&statev2_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE projection_projects (
+                project_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_root TEXT,
+                deleted_at TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_threads (
+                thread_id TEXT PRIMARY KEY,
+                project_id TEXT,
+                title TEXT,
+                default_provider TEXT,
+                active_provider_thread_id TEXT,
+                created_at TEXT,
+                updated_at TEXT,
+                archived_at TEXT,
+                deleted_at TEXT,
+                payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_messages (
+                message_id TEXT PRIMARY KEY,
+                thread_id TEXT,
+                run_id TEXT,
+                node_id TEXT,
+                role TEXT,
+                streaming INTEGER,
+                created_at TEXT,
+                updated_at TEXT,
+                payload_json TEXT
+            );",
+        )
+        .unwrap();
+
+        let project_root = project_dir.to_string_lossy().into_owned();
+        conn.execute(
+            "INSERT INTO projection_projects (project_id, title, workspace_root, deleted_at)
+             VALUES (?1, ?2, ?3, NULL)",
+            rusqlite::params!["proj-t3-1", "Huma T3 Repo", &project_root],
+        )
+        .unwrap();
+
+        let thread_payload = json!({
+            "branch": "feat/t3code",
+            "modelSelection": { "provider": "codex", "model": "gpt-5.4" },
+            "createdBy": "user"
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             (thread_id, project_id, title, default_provider, active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, NULL, NULL, ?7)",
+            rusqlite::params![
+                "thread-t3-001",
+                "proj-t3-1",
+                "Wire T3 Code backend sync",
+                "codex",
+                "2026-12-07T06:00:00.000Z",
+                "2026-12-07T06:05:00.000Z",
+                &thread_payload,
+            ],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+            rusqlite::params![
+                "msg-1",
+                "thread-t3-001",
+                "run-1",
+                "node-1",
+                "user",
+                "2026-12-07T06:00:05.000Z",
+                "2026-12-07T06:00:05.000Z",
+                json!({ "text": "Help integrate T3 Code into Huma Desktop." }).to_string(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)",
+            rusqlite::params![
+                "msg-2",
+                "thread-t3-001",
+                "run-1",
+                "node-2",
+                "assistant",
+                "2026-12-07T06:01:00.000Z",
+                "2026-12-07T06:01:00.000Z",
+                json!({ "text": "Added read-only WAL-safe T3 Code detection and handoff restore." }).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Also place a legacy state.sqlite marker to ensure cleanup NEVER deletes either shared DB
+    fs::write(&statev1_path, b"legacy-t3-sqlite-sentinel").unwrap();
+    let v2_bytes_before = fs::read(&statev2_path).unwrap();
+
+    let env = AdapterEnv::with_home(&fake_home).with_macos(true);
+    let engine = V2Engine::with_adapter_env(paths.clone(), env);
+    engine
+        .init_huma(None, Some("dev-t3code-test"), Some("T3 Test Mac"))
+        .await
+        .expect("init_huma");
+
+    // 1. Engine harness detection returns all 34 session-backed agents and flags t3code as handoff-only
+    let detected = engine.detect_harnesses().await;
+    assert_eq!(detected.harnesses.len(), 34);
+    let t3_det = detected
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "t3code")
+        .expect("t3code detection item");
+    assert!(t3_det.detected);
+    assert_eq!(t3_det.display_name, "T3 Code");
+    assert!(!t3_det.supports_cross_agent_mirror);
+    assert!(!t3_det.supports_native_auto_mirror);
+    assert_eq!(t3_det.auto_mirror_mode, AutoMirrorMode::Off);
+
+    // 2. Ingest T3 Code session into V2 SQLite vault
+    let ingest = engine
+        .ingest_sessions(IngestSessionsParams {
+            harness: Some("t3code".to_string()),
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest t3code");
+    assert_eq!(ingest.created, 1, "expected 1 ingested t3code session");
+    assert!(ingest.total_turns_added >= 2);
+
+    // 3. List, detail, and heatmap queries recognize HarnessId::T3code
+    let listed = engine
+        .list_sessions(None, Some("t3code"), false, false)
+        .await
+        .expect("list t3code sessions");
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(listed.sessions[0]["meta"]["sourceHarness"], "t3code");
+    let sid = listed.sessions[0]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+    let project_fp = listed.sessions[0]["projectFingerprint"]
+        .as_str()
+        .expect("projectFingerprint")
+        .to_string();
+    let session_slug = listed.sessions[0]["meta"]["slug"]
+        .as_str()
+        .expect("slug")
+        .to_string();
+    let detail = engine
+        .get_session_detail(&project_fp, &session_slug, Some(&sid), None, None)
+        .expect("get t3code detail");
+    assert_eq!(detail.meta["sourceHarness"], "t3code");
+    assert!(detail.turns.len() >= 2);
+
+    let heatmap = engine
+        .get_activity_heatmap(Some("t3code"), Some(30))
+        .expect("t3code heatmap");
+    assert_eq!(heatmap.harness.as_deref(), Some("t3code"));
+    assert_eq!(heatmap.total_sessions, 1);
+    assert!(heatmap.total_turns >= 2);
+
+    // 4. Checkout targeting `t3code` produces portable Handoff output and NEVER mutates statev2.sqlite
+    let handoff_out = tmp.path().join("t3-handoff-out");
+    let checkout = engine
+        .checkout_session(
+            &sid,
+            None,
+            None,
+            Some(&sid),
+            None,
+            None,
+            Some("t3code"),
+            None,
+            false,
+            false,
+            Some(&handoff_out.to_string_lossy()),
+        )
+        .await
+        .expect("checkout t3code handoff");
+    assert_eq!(checkout["restore"]["harness"], "t3code");
+    assert_eq!(checkout["restore"]["mode"], "handoff");
+    let handoff_path = checkout["restore"]["handoffPath"]
+        .as_str()
+        .expect("handoffPath");
+    assert!(std::path::Path::new(handoff_path).is_file());
+    assert_eq!(
+        fs::read(&statev2_path).unwrap(),
+        v2_bytes_before,
+        "handoff restore must never modify statev2.sqlite"
+    );
+
+    // 5. Shared SQLite DB cleanup guard: even if an auto_mirror_records row exists for `t3code`,
+    //    `clear_harness_auto_mirrors("t3code")` MUST keep the record and NEVER delete statev2.sqlite
+    //    or state.sqlite.
+    {
+        use std::str::FromStr;
+        let (db, _, _) = engine.open_store().expect("open_store");
+        let parsed_sid = huma_core::ids::SessionId::from_str(&sid).unwrap();
+        let heads = db.list_heads(parsed_sid).unwrap();
+        let head = &heads[0];
+        assert_eq!(head.harness, HarnessId::T3code);
+        db.upsert_auto_mirror_record(&AutoMirrorRecord {
+            target_harness: "t3code".to_string(),
+            source_head_id: head.head_id.as_str().to_string(),
+            source_session_id: sid.clone(),
+            source_snapshot_hash: head
+                .head_snapshot_hash
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            target_conversation_id: "thread-t3-001".to_string(),
+            target_file_mtime_ms: None,
+            target_turn_count: 2,
+            mirrored_at: "2026-12-07T06:06:00.000Z".to_string(),
+        })
+        .unwrap();
+    }
+
+    let clear_rep = engine
+        .clear_harness_auto_mirrors("t3code")
+        .await
+        .expect("clear t3code mirrors");
+    assert_eq!(clear_rep.harness, "t3code");
+    assert_eq!(clear_rep.removed_count, 0);
+    assert_eq!(clear_rep.kept_modified_count, 1);
+    assert_eq!(clear_rep.freed_bytes, 0);
+    assert!(
+        statev2_path.is_file(),
+        "clear_harness_auto_mirrors must NEVER delete shared statev2.sqlite"
+    );
+    assert_eq!(fs::read(&statev2_path).unwrap(), v2_bytes_before);
+    assert_eq!(
+        fs::read(&statev1_path).unwrap(),
+        b"legacy-t3-sqlite-sentinel",
+        "clear_harness_auto_mirrors must NEVER delete shared state.sqlite"
     );
 }

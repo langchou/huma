@@ -733,7 +733,7 @@ impl V2Engine {
         })
     }
 
-    /// Detects all 33+ harnesses directly via `AdapterRegistry::with_all_defaults`, merging user
+    /// Detects all 34 session-backed harnesses directly via `AdapterRegistry::with_all_defaults`, merging user
     /// `enabled` & `autoMirror` overrides from `config.json` plus mirrored session counts from SQLite.
     pub async fn detect_harnesses(&self) -> DetectHarnessesResponse {
         let env = self.adapter_env();
@@ -2708,7 +2708,7 @@ impl V2Engine {
     ///   `rec.target_turn_count`, any probe error/panic, and all native non-mirrored user files.
     /// - Strictly isolates `agy-cli` deletions inside `<cli_dir>/` (never `~/.gemini/antigravity/`).
     /// - Never deletes shared multi-session SQLite DBs (`cursor`, `opencode`, `zcode`, `workbuddy`,
-    ///   `pi-desktop`).
+    ///   `pi-desktop`, `t3code`).
     pub async fn clear_harness_auto_mirrors(
         &self,
         harness: &str,
@@ -3031,7 +3031,7 @@ impl V2Engine {
                 }
             } else {
                 // Shared multi-session SQLite DB harnesses (`cursor`, `opencode`, `zcode`,
-                // `workbuddy`, `pi-desktop`) or handoff-only harnesses: never delete shared DBs.
+                // `workbuddy`, `pi-desktop`, `t3code`) or handoff-only harnesses: never delete shared DBs.
                 None
             };
 

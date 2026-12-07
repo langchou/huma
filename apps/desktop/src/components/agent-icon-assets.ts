@@ -1,7 +1,7 @@
 /**
  * Static Vite asset registry for authentic official AI coding agent brand icons.
  * Sourced from MIT-licensed `yetone/magpie` (`internal/gui/assets/icons/`) and
- * bundled offline inside `apps/desktop/src/assets/agent-icons/`.
+ * `pingdotgg/t3code`, bundled offline inside `apps/desktop/src/assets/agent-icons/`.
  *
  * Kept strictly inside `components/` (never imported by `lib/`) so clean-runner
  * `bun test apps/desktop/src/lib/__tests__` runs without Vite/node_modules.
@@ -34,6 +34,7 @@ import piDesktopPng from "../assets/agent-icons/pi-desktop.png";
 import piSvg from "../assets/agent-icons/pi.svg";
 import qoderSvg from "../assets/agent-icons/qoder.svg";
 import stepfunSvg from "../assets/agent-icons/stepfun-color.svg";
+import t3codePng from "../assets/agent-icons/t3code.png";
 import workbuddyColorSvg from "../assets/agent-icons/workbuddy-color.svg";
 import zcodePng from "../assets/agent-icons/zcode.png";
 
@@ -88,4 +89,6 @@ export const BUNDLED_AGENT_ICONS: Readonly<Record<string, BundledAgentIconAsset>
   alma: { src: almaPng, kind: "raster" },
   openmausbot: { src: openmausbotColorSvg, kind: "color" },
   catpaw: { src: catpawPng, kind: "raster" },
+  t3code: { src: t3codePng, kind: "raster" },
+  "t3-code": { src: t3codePng, kind: "raster" },
 };

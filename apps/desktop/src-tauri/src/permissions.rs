@@ -340,7 +340,7 @@ pub fn audit_directories_safe(
     entries
 }
 
-/// Safe per-Agent directory readability audit across Huma Home and ALL 33 Magpie session-backed
+/// Safe per-Agent directory readability audit across Huma Home and ALL 34 session-backed
 /// agents directly inside `base_home`.
 ///
 /// Compliance invariants:
@@ -367,7 +367,7 @@ pub fn audit_agent_directories_in_home(
         });
     }
 
-    // 2. Audit all 33 Magpie session-backed agents — only reporting existing/detected or denied dirs
+    // 2. Audit all 34 session-backed agents — only reporting existing/detected or denied dirs
     for spec in HARNESS_DETECTORS {
         if spec.custom == CustomDetectKind::GeminiCli {
             let tmp_dir = base_home.join(".gemini").join("tmp");

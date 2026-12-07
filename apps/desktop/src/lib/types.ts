@@ -32,6 +32,7 @@ export type HarnessType =
   | "alma"
   | "openmausbot"
   | "catpaw"
+  | "t3code"
   | "manual";
 
 export type Locale = "en" | "zh-CN";

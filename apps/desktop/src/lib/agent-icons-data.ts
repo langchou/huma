@@ -122,6 +122,7 @@ export const ALL_HARNESS_TYPES: readonly HarnessType[] = [
   "alma",
   "openmausbot",
   "catpaw",
+  "t3code",
   "manual",
 ] as const;
 
@@ -142,7 +143,7 @@ function makeSpec(
 }
 
 /**
- * Harmonized brand & symbolic SVG registry for all 34 Huma/Magpie agents.
+ * Harmonized brand & symbolic SVG registry for all 35 Huma agents.
  * Every mark is authored on a 24x24 grid with consistent optical weight so it
  * stays legible at 14px inline (bare) and 15px inside a 26x26 tinted emblem box.
  */
@@ -463,7 +464,18 @@ export const AGENT_VISUAL_REGISTRY: Record<HarnessType, AgentVisualSpec> = {
     },
   ]),
 
-  // 34. Manual — crisp stylus / note glyph
+  // 34. T3 Code — bold geometric T3 monogram
+  t3code: makeSpec("t3code", "T3 Code", "slate", [
+    { tag: "line", x1: 3.2, y1: 6.4, x2: 11, y2: 6.4, strokeWidth: 2 },
+    { tag: "line", x1: 7.1, y1: 6.4, x2: 7.1, y2: 18, strokeWidth: 2 },
+    {
+      tag: "path",
+      d: "M13.2 6.4h7.2l-3.8 4.4h1.1a3.4 3.4 0 1 1-4.8 4.9",
+      strokeWidth: 2,
+    },
+  ]),
+
+  // 35. Manual — crisp stylus / note glyph
   manual: makeSpec("manual", "Manual", "slate", [
     { tag: "path", d: "M14.6 4.8l4.6 4.6-9.8 9.8H4.8v-4.6l9.8-9.8Z", strokeWidth: 1.8 },
     { tag: "line", x1: 12.6, y1: 6.8, x2: 17.2, y2: 11.4, strokeWidth: 1.6 },
@@ -693,6 +705,7 @@ export function resolveAuditEntryHarness(
   if (norm in AGENT_VISUAL_REGISTRY) return norm as HarnessType;
   if (norm === "claude") return "claude-code";
   if (norm === "agy") return "agy-cli";
+  if (norm === "t3" || norm === "t3-code") return "t3code";
   if (norm === "gemini") {
     return label.toLowerCase().includes("antigravity") ? "antigravity" : "gemini-cli";
   }

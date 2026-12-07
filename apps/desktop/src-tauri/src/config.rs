@@ -50,6 +50,7 @@ pub const VALID_HARNESSES: &[&str] = &[
     "alma",
     "openmausbot",
     "catpaw",
+    "t3code",
     "manual",
 ];
 
@@ -361,7 +362,7 @@ pub fn set_harness_enabled(paths: &HumaPaths, harness: &str, enabled: bool) -> I
 /// - `antigravity` & `agy-cli` require native `.db`/`.pb` mirror artifacts (`false`).
 /// - Handoff-only adapters (`claude-desktop`, `raft`, `cindy`, `cline`, `devin`, `droid`,
 ///   `dsh`, `grok`, `hermes`, `minimax-code`, `dim`, `alma`, `openmausbot`, `catpaw`,
-///   `liveagent`, `manual`) do not write native stores (`false`).
+///   `liveagent`, `t3code`, `manual`) do not write native stores (`false`).
 pub fn supports_cross_agent_mirror(harness: &str) -> bool {
     matches!(
         harness,
@@ -439,6 +440,7 @@ pub fn compatible_same_harnesses(harness: &str) -> &'static [&'static str] {
         "alma" => &["alma"],
         "openmausbot" => &["openmausbot"],
         "catpaw" => &["catpaw"],
+        "t3code" => &["t3code"],
         "manual" => &["manual"],
         _ => &[],
     }
@@ -1071,7 +1073,7 @@ pub fn clear_remote_credentials(paths: &HumaPaths, remote_name: &str) -> IpcResu
 }
 
 // ---------------------------------------------------------------------------
-// Harness Detection — ALL 33 Magpie Session-Backed Agents
+// Harness Detection — ALL 34 Session-Backed Agents
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -1694,6 +1696,62 @@ pub const HARNESS_DETECTORS: &[HarnessDetectorSpec] = &[
         macos_apps: &[],
         env_paths: &[],
         audit_rel_dirs: &[".sankuai/CatPawAI"],
+        custom: CustomDetectKind::None,
+    },
+    HarnessDetectorSpec {
+        id: "t3code",
+        display_name: "T3 Code",
+        candidate_rel_paths: &[
+            ".t3/userdata/statev2.sqlite",
+            ".t3/userdata/state.sqlite",
+            ".t3/userdata",
+            ".t3/bin/t3",
+        ],
+        ignore_only_files: &[],
+        binaries: &["t3", "t3code"],
+        macos_apps: &[
+            "T3 Code.app",
+            "T3 Code (Beta).app",
+            "T3 Code (Alpha).app",
+            "T3 Code (Dev).app",
+        ],
+        env_paths: &[
+            EnvPathSpec {
+                var: "T3CODE_STATE_DIR",
+                suffixes: &[
+                    "statev2.sqlite",
+                    "state.sqlite",
+                    "userdata/statev2.sqlite",
+                    "userdata/state.sqlite",
+                    "",
+                ],
+            },
+            EnvPathSpec {
+                var: "T3CODE_HOME",
+                suffixes: &[
+                    "userdata/statev2.sqlite",
+                    "userdata/state.sqlite",
+                    "statev2.sqlite",
+                    "state.sqlite",
+                    "userdata",
+                    "bin/t3",
+                    "",
+                ],
+            },
+            EnvPathSpec {
+                var: "T3CODE_BASE_DIR",
+                suffixes: &[
+                    "userdata/statev2.sqlite",
+                    "userdata/state.sqlite",
+                    "statev2.sqlite",
+                    "state.sqlite",
+                    "userdata",
+                    "bin/t3",
+                    "",
+                ],
+            },
+        ],
+        audit_rel_dirs: &[".t3/userdata", ".t3"],
         custom: CustomDetectKind::None,
     },
 ];

@@ -10,7 +10,7 @@
 
 **Sync, mirror, and search your AI coding sessions across machines and agents.**
 
-A native desktop app for macOS, Windows, and Linux that captures conversations across **33 AI coding agents**, syncs them to your own cloud storage, and mirrors them back into your tools so you can pick up right where you left off.
+A native desktop app for macOS, Windows, and Linux that captures conversations across **34 AI coding agents**, syncs them to your own cloud storage, and mirrors them back into your tools so you can pick up right where you left off.
 
 [![CI](https://github.com/langchou/huma/actions/workflows/ci.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/ci.yml)
 [![Release](https://github.com/langchou/huma/actions/workflows/release.yml/badge.svg)](https://github.com/langchou/huma/actions/workflows/release.yml)
@@ -29,7 +29,7 @@ A native desktop app for macOS, Windows, and Linux that captures conversations a
 
 - **Fast incremental & batched sync** — Deduplicates content with FastCDC chunking, compresses with Zstd, and transfers batched `.hpak` packfiles. Text conversations sync incrementally in the background, while large native binary workspaces (`.db` / `.pb`) load on demand when you inspect or restore them (or eagerly if configured per remote).
 - **Automatic native session mirroring** — Toggle **Auto-Mirror** per agent so synced conversations appear directly inside your local tools, ready to resume natively. Supports cross-agent mirroring across 16 text-based agents plus same-family native binary mirroring for Antigravity, with pre-write backups, echo-loop protection, and safeguards against overwriting local edits.
-- **33 AI coding agents** — Works with Antigravity, Claude Code, Codex, Cursor, Pi, OpenCode, Gemini CLI, Kimi, Cline, and more — plus portable `HANDOFF.md` export for moving context into any agent.
+- **34 AI coding agents** — Works with Antigravity, Claude Code, Codex, Cursor, Pi, OpenCode, Gemini CLI, Kimi, Cline, T3 Code, and more — plus portable `HANDOFF.md` export for moving context into any agent.
 - **Instant local full-text search** — Local SQLite FTS5 indexing searches across all synced projects, devices, and agents (including English and CJK text) with highlighted snippets.
 - **Multi-device history, fork trees & safe merging** — Keep working on two laptops or switch agents mid-task without losing context. Inspect per-device and per-agent branches in a visual fork tree, run lossless 3-way merges, or synthesize multiple heads into a new branch.
 - **End-to-end encryption & local secret filtering** — Optional client-side `HUMAENC2` encryption (Zstd + AES-256-GCM) encrypts data before upload. Pre-upload DLP scans and redacts API keys, tokens, private keys, and connection strings locally.
@@ -79,7 +79,7 @@ curl -fsSL https://github.com/langchou/huma/releases/latest/download/uninstall.s
 
 ## Supported Agents
 
-Huma reads sessions from **33 AI coding agents** (read-only SQLite snapshots and JSONL parsers) and lets you inspect, search, or export any conversation as `HANDOFF.md`. Agents with native mirroring can also restore synced sessions directly into their local storage.
+Huma reads sessions from **34 AI coding agents** (read-only SQLite snapshots and JSONL parsers) and lets you inspect, search, or export any conversation as `HANDOFF.md`. Agents with native mirroring can also restore synced sessions directly into their local storage.
 
 | Family | Agents | Native Auto-Mirror / Restore |
 | :--- | :--- | :--- |
@@ -90,7 +90,7 @@ Huma reads sessions from **33 AI coding agents** (read-only SQLite snapshots and
 | **Kimi & ZCode** | `kimi`, `zcode` | Cross-agent native mirror |
 | **Pi** | `pi`, `pi-desktop`, `omp`, `stepcode`, `raft`, `cindy` | Cross-agent native mirror (`pi`, `pi-desktop`, `omp`, `stepcode`); `HANDOFF.md` (`raft`, `cindy`) |
 | **WorkBuddy & CodeBuddy** | `workbuddy`, `workbuddy-ai`, `codebuddy` | Cross-agent native mirror |
-| **More Agents** | `cline`, `droid`, `grok`, `dsh`, `hermes`, `devin`, `minimax-code`, `dim`, `liveagent`, `alma`, `openmausbot`, `catpaw` | Capture, search & portable `HANDOFF.md` handoff |
+| **More Agents** | `t3code`, `cline`, `droid`, `grok`, `dsh`, `hermes`, `devin`, `minimax-code`, `dim`, `liveagent`, `alma`, `openmausbot`, `catpaw` | Capture, search & portable `HANDOFF.md` handoff |
 
 ---
 
@@ -129,7 +129,7 @@ Each remote supports configurable hydration (`on-demand` by default, or `eager` 
 **Workspace layout**:
 - `crates/huma-core` — Domain model, SQLite + FTS5 index, FastCDC chunk store, DLP scanner, and `HUMAENC2` encryption
 - `crates/huma-storage` — Object store clients (S3/R2/OSS, WebDAV, Google Drive, local FS, `rclone`) and sync engine
-- `crates/huma-adapters` — Adapters for all 33 AI coding agents
+- `crates/huma-adapters` — Adapters for all 34 AI coding agents
 - `apps/desktop` — Tauri v2 backend (`src-tauri/`) and React 19 UI (`src/`)
 
 ```bash

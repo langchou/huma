@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   AGENT_COLOR_GROUPS,
@@ -17,7 +17,7 @@ import { getHarnessMeta, HARNESS_META } from "../i18n.ts";
 import { formatIpcError, stripAnsi } from "../ipc.ts";
 import type { DetectedHarnessInfo, HarnessType } from "../types.ts";
 
-const EXPECTED_34_AGENTS: readonly HarnessType[] = [
+const EXPECTED_35_AGENTS: readonly HarnessType[] = [
   // Existing 11
   "antigravity",
   "agy-cli",
@@ -30,7 +30,7 @@ const EXPECTED_34_AGENTS: readonly HarnessType[] = [
   "pi-desktop",
   "workbuddy",
   "manual",
-  // New 23 from Magpie
+  // 23 from Magpie
   "claude-desktop",
   "qoder",
   "qoder-cn",
@@ -54,6 +54,8 @@ const EXPECTED_34_AGENTS: readonly HarnessType[] = [
   "alma",
   "openmausbot",
   "catpaw",
+  // T3 Code
+  "t3code",
 ];
 
 function relativeLuminance(hex: string): number {
@@ -83,13 +85,13 @@ function parseTokensFromBlock(block: string): Record<string, string> {
   return map;
 }
 
-describe("34-agent visual registry & harmonized tokens", () => {
-  test("covers all 34 shared HarnessType slugs with distinct SVG marks and metadata", () => {
-    expect(ALL_HARNESS_TYPES.length).toBe(34);
-    expect(new Set(ALL_HARNESS_TYPES)).toEqual(new Set(EXPECTED_34_AGENTS));
+describe("35-agent visual registry & harmonized tokens", () => {
+  test("covers all 35 shared HarnessType slugs with distinct SVG marks and metadata", () => {
+    expect(ALL_HARNESS_TYPES.length).toBe(35);
+    expect(new Set(ALL_HARNESS_TYPES)).toEqual(new Set(EXPECTED_35_AGENTS));
 
     const geometrySignatures = new Set<string>();
-    for (const slug of EXPECTED_34_AGENTS) {
+    for (const slug of EXPECTED_35_AGENTS) {
       const spec = AGENT_VISUAL_REGISTRY[slug];
       expect(spec).toBeDefined();
       expect(spec.id).toBe(slug);
@@ -114,11 +116,24 @@ describe("34-agent visual registry & harmonized tokens", () => {
       geometrySignatures.add(signature);
     }
 
-    expect(geometrySignatures.size).toBe(34);
+    expect(geometrySignatures.size).toBe(35);
 
     // Unknown slug falls back cleanly without throwing
     expect(getAgentVisual("future-agent").displayName).toBe("future-agent");
     expect(getHarnessMeta("future-agent").displayName).toBe("future-agent");
+  });
+
+  test("bundles official raster icon asset for T3 Code and registers t3code/t3-code aliases", () => {
+    const t3IconPath = resolve(import.meta.dir, "../../assets/agent-icons/t3code.png");
+    expect(existsSync(t3IconPath)).toBe(true);
+
+    const assetsTs = readFileSync(
+      resolve(import.meta.dir, "../../components/agent-icon-assets.ts"),
+      "utf8",
+    );
+    expect(assetsTs).toContain('import t3codePng from "../assets/agent-icons/t3code.png";');
+    expect(assetsTs).toContain('t3code: { src: t3codePng, kind: "raster" }');
+    expect(assetsTs).toContain('"t3-code": { src: t3codePng, kind: "raster" }');
   });
 
   test("defines Light, explicit Dark, and system Dark --agent tokens in tokens.css with >=4.5:1 WCAG contrast", () => {
@@ -306,7 +321,7 @@ describe("detected-only agent filtering, catalog splitting, and path shortening"
     expect(disconnected.map((a) => a.harness)).toEqual(["codex", "pi"]);
   });
 
-  test("splitCatalogAgents separates detected agents from remaining 33-agent supported catalog", () => {
+  test("splitCatalogAgents separates detected agents from remaining 34-agent supported catalog", () => {
     const { detected, otherSupported } = splitCatalogAgents(sampleHarnesses, {
       antigravity: 4,
     });
@@ -317,7 +332,8 @@ describe("detected-only agent filtering, catalog splitting, and path shortening"
     expect(otherSupported.some((a) => a.harness === "manual")).toBe(false);
     expect(otherSupported.some((a) => a.harness === "opencode")).toBe(true);
     expect(otherSupported.some((a) => a.harness === "catpaw")).toBe(true);
-    expect(detected.length + otherSupported.length).toBe(33);
+    expect(otherSupported.some((a) => a.harness === "t3code")).toBe(true);
+    expect(detected.length + otherSupported.length).toBe(34);
   });
 
   test("shortenHomePath collapses macOS, Linux, Windows, and humaHome-derived home prefixes to ~", () => {
@@ -334,7 +350,7 @@ describe("detected-only agent filtering, catalog splitting, and path shortening"
     expect(shortenHomePath(null)).toBe("");
   });
 
-  test("resolveAuditEntryHarness resolves Huma, legacy audit IDs, and all 34 agent slugs", () => {
+  test("resolveAuditEntryHarness resolves Huma, legacy audit IDs, and all 35 agent slugs", () => {
     expect(resolveAuditEntryHarness("huma")).toBe("huma");
     expect(resolveAuditEntryHarness("huma-home")).toBe("huma");
     expect(resolveAuditEntryHarness("claude")).toBe("claude-code");
@@ -343,6 +359,9 @@ describe("detected-only agent filtering, catalog splitting, and path shortening"
     expect(resolveAuditEntryHarness("agy")).toBe("agy-cli");
     expect(resolveAuditEntryHarness("opencode")).toBe("opencode");
     expect(resolveAuditEntryHarness("openmausbot")).toBe("openmausbot");
+    expect(resolveAuditEntryHarness("t3code")).toBe("t3code");
+    expect(resolveAuditEntryHarness("t3")).toBe("t3code");
+    expect(resolveAuditEntryHarness("t3-code")).toBe("t3code");
     expect(resolveAuditEntryHarness("unknown-dir")).toBeNull();
   });
 });

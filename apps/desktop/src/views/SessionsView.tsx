@@ -116,6 +116,7 @@ const POPULAR_CROSS_IMPORT_TARGETS: HarnessType[] = [
   "qoder",
   "codebuddy",
   "workbuddy",
+  "t3code",
 ];
 
 function formatSessionProjectLabel(projectName: string): string {

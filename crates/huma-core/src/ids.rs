@@ -457,7 +457,7 @@ impl<'de> Deserialize<'de> for ContentHash {
 }
 
 // ---------------------------------------------------------------------------
-// HarnessId (33 agents + manual = 34 variants, 100% parity with v1)
+// HarnessId (34 agents + manual = 35 variants)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -496,12 +496,13 @@ pub enum HarnessId {
     Alma,
     Openmausbot,
     Catpaw,
+    T3code,
     Manual,
 }
 
 impl HarnessId {
-    /// Complete ordered roster of all 34 canonical Huma harness identifiers (33 agents + `manual`).
-    pub const ALL: [HarnessId; 34] = [
+    /// Complete ordered roster of all 35 canonical Huma harness identifiers (34 agents + `manual`).
+    pub const ALL: [HarnessId; 35] = [
         Self::Antigravity,
         Self::AgyCli,
         Self::ClaudeCode,
@@ -535,6 +536,7 @@ impl HarnessId {
         Self::Alma,
         Self::Openmausbot,
         Self::Catpaw,
+        Self::T3code,
         Self::Manual,
     ];
 
@@ -587,6 +589,7 @@ impl HarnessId {
             Self::Alma => "alma",
             Self::Openmausbot => "openmausbot",
             Self::Catpaw => "catpaw",
+            Self::T3code => "t3code",
             Self::Manual => "manual",
         }
     }
@@ -626,6 +629,7 @@ impl HarnessId {
             Self::Alma => "Alma",
             Self::Openmausbot => "OpenMausBot",
             Self::Catpaw => "CatPaw",
+            Self::T3code => "T3 Code",
             Self::Manual => "Manual",
         }
     }
@@ -697,6 +701,7 @@ impl FromStr for HarnessId {
             "alma" => Ok(Self::Alma),
             "openmausbot" => Ok(Self::Openmausbot),
             "catpaw" => Ok(Self::Catpaw),
+            "t3code" => Ok(Self::T3code),
             "manual" => Ok(Self::Manual),
             other => Err(CoreError::InvalidHarness(other.to_string())),
         }
@@ -866,8 +871,8 @@ mod tests {
     }
 
     #[test]
-    fn all_34_harness_ids_round_trip_serde_and_from_str() {
-        assert_eq!(HarnessId::ALL.len(), 34);
+    fn all_35_harness_ids_round_trip_serde_and_from_str() {
+        assert_eq!(HarnessId::ALL.len(), 35);
         assert_eq!(HarnessId::TIER1.len(), 10);
 
         let mut seen = std::collections::BTreeSet::new();

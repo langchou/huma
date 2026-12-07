@@ -8,7 +8,7 @@ import {
 import { ALL_HARNESS_TYPES } from "../agent-icons-data.ts";
 import { getHarnessMeta, getTranslations } from "../i18n.ts";
 
-describe("filterAgentSelectOptions — searchable dropdown scaling across 34+ agents", () => {
+describe("filterAgentSelectOptions — searchable dropdown scaling across 35+ agents", () => {
   const allOptions: AgentSelectOption[] = [
     {
       value: "all",
@@ -27,9 +27,9 @@ describe("filterAgentSelectOptions — searchable dropdown scaling across 34+ ag
     }),
   ];
 
-  test("returns all 35 options (All + 34 harnesses) when query is empty or whitespace", () => {
-    expect(filterAgentSelectOptions(allOptions, "").length).toBe(35);
-    expect(filterAgentSelectOptions(allOptions, "   ").length).toBe(35);
+  test("returns all 36 options (All + 35 harnesses) when query is empty or whitespace", () => {
+    expect(filterAgentSelectOptions(allOptions, "").length).toBe(36);
+    expect(filterAgentSelectOptions(allOptions, "   ").length).toBe(36);
   });
 
   test("matches by display name and canonical harness slug case-insensitively", () => {
@@ -41,6 +41,12 @@ describe("filterAgentSelectOptions — searchable dropdown scaling across 34+ ag
 
     const multiWord = filterAgentSelectOptions(allOptions, "kimi code");
     expect(multiWord.map((o) => o.value)).toEqual(["kimi"]);
+
+    const t3NameMatch = filterAgentSelectOptions(allOptions, "T3 Code");
+    expect(t3NameMatch.map((o) => o.value)).toEqual(["t3code"]);
+
+    const t3SlugMatch = filterAgentSelectOptions(allOptions, "t3code");
+    expect(t3SlugMatch.map((o) => o.value)).toEqual(["t3code"]);
 
     const allScopeMatch = filterAgentSelectOptions(allOptions, "总览");
     expect(allScopeMatch.map((o) => o.value)).toEqual(["all"]);
