@@ -18,6 +18,8 @@ import type {
   ActivityHeatmapDay,
   ActivityHeatmapReport,
   AppBootstrap,
+  AutoMirrorMode,
+  AutoMirrorProgressEvent,
   AutoMirrorRunReport,
   AutostartStatus,
   BidirectionalSyncResult,
@@ -178,7 +180,10 @@ type EventName =
   | "harnesses:changed"
   | "sessions:updated"
   | "quota:invalidated"
-  | "sync:pulled";
+  | "sync:pulled"
+  | "auto-mirror:progress"
+  | "auto-mirror:updated"
+  | "auto-mirror:reconciled";
 
 export interface OpenMainWindowOptions {
   tab?: string;
@@ -201,6 +206,9 @@ type EventPayloadMap = {
   "sessions:updated": unknown;
   "quota:invalidated": QuotaInvalidatedEvent | null | undefined;
   "sync:pulled": SyncPulledEvent;
+  "auto-mirror:progress": AutoMirrorProgressEvent;
+  "auto-mirror:updated": unknown;
+  "auto-mirror:reconciled": unknown;
 };
 
 let demoStoreInstance: DemoStore | null = null;
@@ -458,28 +466,100 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       return clone(s.config) as T;
     }
 
-    case "set_harness_auto_mirror": {
+    case "set_harness_auto_mirror_mode": {
       const harness = args.harness as HarnessType;
-      const autoMirror = Boolean(args.autoMirror);
+      const rawMode = String(args.mode ?? "same-harness") as AutoMirrorMode;
       const found = s.harnesses.find((h) => h.harness === harness);
+      const requiresNativeBinary = harness === "antigravity" || harness === "agy-cli";
+      const supportsCrossAgent =
+        typeof found?.supportsCrossAgentMirror === "boolean"
+          ? found.supportsCrossAgentMirror
+          : false;
+      const supportsNative =
+        typeof found?.supportsNativeAutoMirror === "boolean"
+          ? found.supportsNativeAutoMirror
+          : supportsCrossAgent || requiresNativeBinary;
+
+      let resolvedMode: AutoMirrorMode = "off";
+      if (supportsNative) {
+        if (rawMode === "off") {
+          resolvedMode = "off";
+        } else if (rawMode === "cross-agent") {
+          resolvedMode = supportsCrossAgent ? "cross-agent" : "same-harness";
+        } else {
+          resolvedMode = "same-harness";
+        }
+      }
+      const autoMirror = resolvedMode !== "off";
+
       if (found) {
+        found.autoMirrorMode = resolvedMode;
         found.autoMirror = autoMirror;
       }
       if (s.config.harnesses[harness]) {
+        s.config.harnesses[harness]!.autoMirrorMode = resolvedMode;
         s.config.harnesses[harness]!.autoMirror = autoMirror;
       } else if (found) {
         s.config.harnesses[harness] = {
           detected: found.detected,
           enabled: found.enabled,
           autoMirror,
+          autoMirrorMode: resolvedMode,
           dataDir: found.dataDir,
         };
       }
       if (s.status.detectedHarnesses[harness]) {
+        s.status.detectedHarnesses[harness].autoMirrorMode = resolvedMode;
         s.status.detectedHarnesses[harness].autoMirror = autoMirror;
       }
       s.config.updatedAt = new Date().toISOString();
       emitDemoEvent("harnesses:changed", null);
+      emitDemoEvent("auto-mirror:updated", { harness, mode: resolvedMode });
+      return clone(s.config) as T;
+    }
+
+    case "set_harness_auto_mirror": {
+      const harness = args.harness as HarnessType;
+      const autoMirror = Boolean(args.autoMirror);
+      const found = s.harnesses.find((h) => h.harness === harness);
+      const requiresNativeBinary = harness === "antigravity" || harness === "agy-cli";
+      const supportsCrossAgent =
+        typeof found?.supportsCrossAgentMirror === "boolean"
+          ? found.supportsCrossAgentMirror
+          : false;
+      const supportsNative =
+        typeof found?.supportsNativeAutoMirror === "boolean"
+          ? found.supportsNativeAutoMirror
+          : supportsCrossAgent || requiresNativeBinary;
+      const resolvedMode: AutoMirrorMode = !autoMirror || !supportsNative
+        ? "off"
+        : supportsCrossAgent
+          ? "cross-agent"
+          : "same-harness";
+      const effectiveAutoMirror = resolvedMode !== "off";
+      if (found) {
+        found.autoMirror = effectiveAutoMirror;
+        found.autoMirrorMode = resolvedMode;
+      }
+      if (s.config.harnesses[harness]) {
+        s.config.harnesses[harness]!.autoMirror = effectiveAutoMirror;
+        s.config.harnesses[harness]!.autoMirrorMode = resolvedMode;
+      } else if (found) {
+        s.config.harnesses[harness] = {
+          detected: found.detected,
+          enabled: found.enabled,
+          autoMirror: effectiveAutoMirror,
+          autoMirrorMode: resolvedMode,
+          dataDir: found.dataDir,
+        };
+      }
+      if (s.status.detectedHarnesses[harness]) {
+        s.status.detectedHarnesses[harness].autoMirror = effectiveAutoMirror;
+        s.status.detectedHarnesses[harness].autoMirrorMode = resolvedMode;
+      }
+      s.config.updatedAt = new Date().toISOString();
+      emitDemoEvent("harnesses:changed", null);
+      emitDemoEvent("auto-mirror:updated", { harness, mode: resolvedMode });
       return clone(s.config) as T;
     }
 
@@ -490,48 +570,74 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           : null;
       const targets = requestedHarness
         ? s.harnesses.filter((h) => h.harness === requestedHarness && h.enabled)
-        : s.harnesses.filter((h) => h.enabled && Boolean(h.autoMirror));
+        : s.harnesses.filter((h) => h.enabled && (h.autoMirrorMode ?? (h.autoMirror ? "same-harness" : "off")) !== "off");
 
       let mirroredCount = 0;
       let skippedCount = 0;
+      let pendingAntigravityRestart = false;
       const byHarness: Record<string, number> = {};
 
       for (const target of targets) {
-        if (!target.autoMirror) {
-          continue;
-        }
-        const currentMirrored = target.mirroredSessionsCount ?? 0;
         const requiresNativeBinaryMirror =
           target.harness === "antigravity" || target.harness === "agy-cli";
         const supportsCrossAgent =
           typeof target.supportsCrossAgentMirror === "boolean"
             ? target.supportsCrossAgentMirror
             : !requiresNativeBinaryMirror;
+        const supportsNative =
+          typeof target.supportsNativeAutoMirror === "boolean"
+            ? target.supportsNativeAutoMirror
+            : supportsCrossAgent || requiresNativeBinaryMirror;
 
-        // Handoff-only harnesses (neither cross-agent synthesis nor native binary mirror)
-        // safely skip without writing stray handoffs, matching Rust supports_native_auto_mirror.
-        if (!supportsCrossAgent && !requiresNativeBinaryMirror) {
-          const sameHarnessCount = s.sessionsData.sessions.filter(
-            (sess) => sess.meta.sourceHarness === target.harness,
-          ).length;
-          skippedCount += sameHarnessCount;
+        const mode: AutoMirrorMode = !supportsNative
+          ? "off"
+          : target.autoMirrorMode ??
+            (target.autoMirror ? (supportsCrossAgent ? "cross-agent" : "same-harness") : "off");
+
+        if (mode === "off") {
+          if (!supportsNative) {
+            const sameHarnessCount = s.sessionsData.sessions.filter(
+              (sess) => sess.meta.sourceHarness === target.harness,
+            ).length;
+            skippedCount += sameHarnessCount;
+          }
           continue;
         }
 
-        const eligibleTotal = supportsCrossAgent
-          ? Math.max(
-              2,
-              s.sessionsData.sessions.filter(
-                (sess) => sess.meta.sourceHarness !== target.harness,
-              ).length,
-            )
-          : 2;
+        const currentMirrored = target.mirroredSessionsCount ?? 0;
+        const eligibleTotal =
+          mode === "cross-agent" && supportsCrossAgent
+            ? Math.max(
+                4,
+                s.sessionsData.sessions.filter(
+                  (sess) => sess.meta.sourceHarness !== target.harness,
+                ).length + 2,
+              )
+            : 2;
 
         const newlyMirrored = Math.max(0, eligibleTotal - currentMirrored);
         if (newlyMirrored > 0) {
+          emitDemoEvent("auto-mirror:progress", {
+            harness: target.harness,
+            completed: 0,
+            total: newlyMirrored,
+            mirrored: 0,
+            active: true,
+          });
           target.mirroredSessionsCount = currentMirrored + newlyMirrored;
           mirroredCount += newlyMirrored;
           byHarness[target.harness] = newlyMirrored;
+          if (target.harness === "antigravity") {
+            target.pendingAntigravityRestart = true;
+            pendingAntigravityRestart = true;
+          }
+          emitDemoEvent("auto-mirror:progress", {
+            harness: target.harness,
+            completed: newlyMirrored,
+            total: newlyMirrored,
+            mirrored: newlyMirrored,
+            active: false,
+          });
         } else if (currentMirrored > 0) {
           skippedCount += currentMirrored;
         }
@@ -543,6 +649,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
           `${nowIso.slice(0, 19)}Z [auto-mirror] mirrored=${mirroredCount} skipped=${skippedCount} failed=0`,
         );
         emitDemoEvent("harnesses:changed", null);
+        emitDemoEvent("auto-mirror:updated", { mirroredCount, pendingAntigravityRestart });
         emitDemoEvent("sessions:updated", null);
       }
 
@@ -551,6 +658,7 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
         skippedCount,
         failedCount: 0,
         byHarness,
+        pendingAntigravityRestart,
       } satisfies AutoMirrorRunReport) as T;
     }
 
@@ -563,6 +671,9 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
 
       if (found && removedCount > 0) {
         found.mirroredSessionsCount = 0;
+        if (harness === "antigravity") {
+          found.pendingAntigravityRestart = false;
+        }
         const nowIso = new Date().toISOString();
         s.daemonLogs.push(
           `${nowIso.slice(0, 19)}Z [auto-mirror] cleared harness=${harness} removed=${removedCount} keptModified=0 freedBytes=${freedBytes}`,
@@ -2828,6 +2939,8 @@ export const humaApi = {
     invokeCommand<HumaConfig>("set_harness_enabled", { harness, enabled }),
   setHarnessAutoMirror: (harness: HarnessType, autoMirror: boolean) =>
     invokeCommand<HumaConfig>("set_harness_auto_mirror", { harness, autoMirror }),
+  setHarnessAutoMirrorMode: (harness: HarnessType, mode: AutoMirrorMode) =>
+    invokeCommand<HumaConfig>("set_harness_auto_mirror_mode", { harness, mode }),
   runAutoMirrorNow: (harness?: HarnessType) =>
     invokeCommand<AutoMirrorRunReport>(
       "run_auto_mirror_now",

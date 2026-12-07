@@ -1078,7 +1078,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
       });
 
       // Scenario 3: AgentsView (1200x820 Dark)
-      await runCheck("AgentsView — Auto-Mirror & Cross-Agent Scope", async () => {
+      await runCheck("AgentsView — Default Device Sync, Opt-in Cross-Agent Mirror & Progress", async () => {
         viewSwitchMs.agents = await switchSidebarNav(
           mainPage,
           "Agent",
@@ -1089,171 +1089,240 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Switch to AgentsView took ${viewSwitchMs.agents}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
         );
 
-        // Toggle Auto-Mirror ON for Antigravity
-        await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 自动镜像"]').click()`);
-        await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="立即镜像会话到 Antigravity"]'))`,
-          { label: "Antigravity 立即镜像 button visible" },
-        );
-        await mainPage.waitFrames(2);
-
-        const agyCheck = await mainPage.eval<{
-          ipcInvoked: boolean;
-          scopeText: string;
-          toastText: string;
+        // 1. Verify default same-harness mode on Antigravity & Claude Code without manual toggling,
+        //    and verify handoff-only Claude Desktop renders NO toggle pill or subrow.
+        const defaultsCheck = await mainPage.eval<{
+          bannerText: string;
+          agyMode: string;
+          agyToggleLabel: string;
+          agyChecked: string;
+          agyBadge: string;
+          agyHasSyncBtn: boolean;
+          claudeMode: string;
+          claudeToggleLabel: string;
+          claudeChecked: string;
+          claudeBadge: string;
+          claudeScope: string;
+          claudeHasSyncBtn: boolean;
+          claudeHasPauseBtn: boolean;
+          handoffHasToggle: boolean;
+          handoffHasBadge: boolean;
+          handoffHasSubrow: boolean;
         }>(`(() => {
-          const calls = window.__HUMA_E2E__.ipcCalls;
-          const ipcInvoked = calls.some((c) => c.cmd === "set_harness_auto_mirror" && c.args?.harness === "antigravity" && c.args?.autoMirror === true);
-          const btn = document.querySelector('button[aria-label="立即镜像会话到 Antigravity"]');
-          const row = btn ? btn.closest(".agent-connect-row") : null;
+          const agyRow = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
+          const claudeRow = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
+          const handoffRow = document.querySelector('.agent-connect-row[data-harness="claude-desktop"]');
+          const agyToggle = agyRow?.querySelector(".agent-mirror-toggle");
+          const claudeToggle = claudeRow?.querySelector(".agent-mirror-toggle");
           return {
-            ipcInvoked,
-            scopeText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
-            toastText: (document.querySelector(".toast")?.textContent || "").trim(),
+            bannerText: (document.querySelector(".agents-mirror-banner")?.textContent || "").trim(),
+            agyMode: agyRow?.getAttribute("data-auto-mirror-mode") || "",
+            agyToggleLabel: (agyToggle?.querySelector(".agent-mirror-toggle-label")?.textContent || "").trim(),
+            agyChecked: agyToggle?.getAttribute("aria-checked") || "",
+            agyBadge: (agyRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
+            agyHasSyncBtn: Boolean(agyRow?.querySelector('button[aria-label="立即同步会话到 Antigravity"]')),
+            claudeMode: claudeRow?.getAttribute("data-auto-mirror-mode") || "",
+            claudeToggleLabel: (claudeToggle?.querySelector(".agent-mirror-toggle-label")?.textContent || "").trim(),
+            claudeChecked: claudeToggle?.getAttribute("aria-checked") || "",
+            claudeBadge: (claudeRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
+            claudeScope: (claudeRow?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
+            claudeHasSyncBtn: Boolean(claudeRow?.querySelector('button[aria-label="立即同步会话到 Claude Code"]')),
+            claudeHasPauseBtn: Boolean(claudeRow?.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]')),
+            handoffHasToggle: Boolean(handoffRow?.querySelector(".agent-mirror-toggle")),
+            handoffHasBadge: Boolean(handoffRow?.querySelector(".agent-mirror-badge")),
+            handoffHasSubrow: Boolean(handoffRow?.querySelector(".agent-mirror-subrow")),
           };
         })()`);
 
-        assert(agyCheck.ipcInvoked, "set_harness_auto_mirror IPC not invoked for antigravity");
         assert(
-          agyCheck.scopeText.includes("重启") && agyCheck.toastText.includes("重启"),
-          `Antigravity restart hint missing: scope="${agyCheck.scopeText}", toast="${agyCheck.toastText}"`,
+          defaultsCheck.bannerText.includes("默认") && defaultsCheck.bannerText.includes("跨 Agent 镜像"),
+          `Agents banner copy missing default/opt-in guidance: "${defaultsCheck.bannerText}"`,
+        );
+        assert(
+          defaultsCheck.agyMode === "same-harness" &&
+            defaultsCheck.agyToggleLabel === "同工具同步" &&
+            defaultsCheck.agyChecked === "true" &&
+            defaultsCheck.agyBadge === "同工具同步" &&
+            defaultsCheck.agyHasSyncBtn,
+          `Antigravity default same-harness state invalid: ${JSON.stringify(defaultsCheck)}`,
+        );
+        assert(
+          defaultsCheck.claudeMode === "same-harness" &&
+            defaultsCheck.claudeToggleLabel === "跨 Agent 镜像" &&
+            defaultsCheck.claudeChecked === "false" &&
+            defaultsCheck.claudeBadge === "同工具同步" &&
+            defaultsCheck.claudeScope.includes("仅自动同步其他设备的同工具会话") &&
+            defaultsCheck.claudeHasSyncBtn &&
+            defaultsCheck.claudeHasPauseBtn,
+          `Claude Code default same-harness state invalid: ${JSON.stringify(defaultsCheck)}`,
+        );
+        assert(
+          !defaultsCheck.handoffHasToggle &&
+            !defaultsCheck.handoffHasBadge &&
+            !defaultsCheck.handoffHasSubrow,
+          `Handoff-only Claude Desktop must not render toggle/badge/subrow: ${JSON.stringify(defaultsCheck)}`,
         );
 
-        // Toggle Auto-Mirror ON for Claude Code -> verify cross-agent scope
-        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 自动镜像"]').click()`);
+        // 2. Live progress badge rendering via auto-mirror:progress event on Antigravity
+        await mainPage.eval(
+          `window.__HUMA_E2E__.emitEvent("auto-mirror:progress", { harness: "antigravity", completed: 3, total: 25, mirrored: 3, active: true })`,
+        );
+        await mainPage.waitFor(
+          `(() => {
+            const badge = document.querySelector('.agent-connect-row[data-harness="antigravity"] .agent-mirror-badge.syncing');
+            return Boolean(badge && (badge.textContent || "").trim() === "同步中 3/25");
+          })()`,
+          { label: "Antigravity live progress badge 同步中 3/25" },
+        );
+        assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/live-progress");
+
+        await mainPage.eval(
+          `window.__HUMA_E2E__.emitEvent("auto-mirror:progress", { harness: "antigravity", completed: 25, total: 25, mirrored: 25, active: false })`,
+        );
+        await mainPage.waitFor(
+          `!document.querySelector('.agent-connect-row[data-harness="antigravity"] .agent-mirror-badge.syncing')`,
+          { label: "Antigravity live progress badge cleared on active:false" },
+        );
+
+        // 3. Antigravity 立即同步 -> badge 已同步 4 + pendingAntigravityRestart inline notice -> cleared on auto-mirror:reconciled
+        await mainPage.eval(`document.querySelector('button[aria-label="立即同步会话到 Antigravity"]').click()`);
+        await mainPage.waitFor(
+          `(() => {
+            const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
+            const badge = row?.querySelector(".agent-mirror-badge.mirrored");
+            const restart = row?.querySelector(".agent-mirror-scope.restart-pending");
+            return Boolean(badge && (badge.textContent || "").trim() === "已同步 4" && restart);
+          })()`,
+          { label: "Antigravity synced badge & pending restart notice" },
+        );
+        await mainPage.waitFrames(2);
+
+        const agyRestartCheck = await mainPage.eval<{
+          runCalled: boolean;
+          restartText: string;
+          toastText: string;
+        }>(`(() => {
+          const calls = window.__HUMA_E2E__.ipcCalls;
+          const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
+          return {
+            runCalled: calls.some((c) => c.cmd === "run_auto_mirror_now" && c.args?.harness === "antigravity"),
+            restartText: (row?.querySelector(".agent-mirror-scope-text.restart")?.textContent || "").trim(),
+            toastText: (document.querySelector(".toast")?.textContent || "").trim(),
+          };
+        })()`);
+        assert(agyRestartCheck.runCalled, "run_auto_mirror_now IPC not invoked for antigravity");
+        assert(
+          agyRestartCheck.restartText.includes("重启 Antigravity") &&
+            agyRestartCheck.toastText.includes("重启"),
+          `Antigravity pending restart hint missing: ${JSON.stringify(agyRestartCheck)}`,
+        );
+
+        // Simulate LS exit clearing pendingAntigravityRestart via auto-mirror:reconciled
+        await mainPage.eval(`window.__HUMA_E2E__.setPendingAntigravityRestart(false)`);
+        await mainPage.waitFor(
+          `!document.querySelector('.agent-connect-row[data-harness="antigravity"] .agent-mirror-scope.restart-pending')`,
+          { label: "Antigravity pending restart hint cleared via auto-mirror:reconciled" },
+        );
+
+        // Toggle Antigravity 同工具同步 OFF -> retained 已保留 4 -> back ON -> 已同步 4
+        await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 同工具同步"]').click()`);
+        await mainPage.waitFor(
+          `(() => {
+            const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
+            const badge = row?.querySelector(".agent-mirror-badge.mirrored.retained");
+            return Boolean(badge && (badge.textContent || "").trim() === "已保留 4" && !row?.querySelector('button[aria-label="立即同步会话到 Antigravity"]'));
+          })()`,
+          { label: "Antigravity 同工具同步 toggled OFF with retained badge" },
+        );
+        await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 同工具同步"]').click()`);
+        await mainPage.waitFor(
+          `(() => {
+            const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
+            const badge = row?.querySelector(".agent-mirror-badge.mirrored.same-harness");
+            return Boolean(badge && (badge.textContent || "").trim() === "已同步 4" && row?.querySelector('button[aria-label="立即同步会话到 Antigravity"]'));
+          })()`,
+          { label: "Antigravity 同工具同步 toggled back ON" },
+        );
+
+        const agyModeCalls = await mainPage.eval<{ offCalled: boolean; onCalled: boolean }>(`(() => {
+          const calls = window.__HUMA_E2E__.ipcCalls;
+          return {
+            offCalled: calls.some((c) => c.cmd === "set_harness_auto_mirror_mode" && c.args?.harness === "antigravity" && c.args?.mode === "off"),
+            onCalled: calls.some((c) => c.cmd === "set_harness_auto_mirror_mode" && c.args?.harness === "antigravity" && c.args?.mode === "same-harness"),
+          };
+        })()`);
+        assert(
+          agyModeCalls.offCalled && agyModeCalls.onCalled,
+          `Antigravity set_harness_auto_mirror_mode IPC missing: ${JSON.stringify(agyModeCalls)}`,
+        );
+
+        // 4. Opt-in 跨 Agent 镜像 on Claude Code -> 立即镜像 -> 已镜像 6 -> toggle back to same-harness
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]').click()`);
         await mainPage.waitFor(
           `Boolean(document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]'))`,
-          { label: "Claude Code 立即镜像 button visible" },
+          { label: "Claude Code 立即镜像 button visible after opting into cross-agent" },
         );
-        const claudeScope = await mainPage.eval<{
+        const claudeCrossCheck = await mainPage.eval<{
           ipcInvoked: boolean;
+          checked: string;
           scopeText: string;
           hasCrossDot: boolean;
         }>(`(() => {
           const calls = window.__HUMA_E2E__.ipcCalls;
-          const ipcInvoked = calls.some((c) => c.cmd === "set_harness_auto_mirror" && c.args?.harness === "claude-code" && c.args?.autoMirror === true);
-          const btn = document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]');
-          const row = btn ? btn.closest(".agent-connect-row") : null;
+          const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
           return {
-            ipcInvoked,
+            ipcInvoked: calls.some((c) => c.cmd === "set_harness_auto_mirror_mode" && c.args?.harness === "claude-code" && c.args?.mode === "cross-agent"),
+            checked: row?.querySelector(".agent-mirror-toggle")?.getAttribute("aria-checked") || "",
             scopeText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
             hasCrossDot: Boolean(row?.querySelector(".agent-mirror-scope-dot.cross-agent")),
           };
         })()`);
-        assert(claudeScope.ipcInvoked, "set_harness_auto_mirror IPC not invoked for claude-code");
         assert(
-          claudeScope.hasCrossDot && claudeScope.scopeText.includes("跨 Agent"),
-          `Claude Code cross-agent scope missing: ${JSON.stringify(claudeScope)}`,
+          claudeCrossCheck.ipcInvoked &&
+            claudeCrossCheck.checked === "true" &&
+            claudeCrossCheck.hasCrossDot &&
+            claudeCrossCheck.scopeText.includes("跨 Agent"),
+          `Claude Code cross-agent opt-in failed: ${JSON.stringify(claudeCrossCheck)}`,
         );
 
-        // Click 立即镜像 on Antigravity -> assert run_auto_mirror_now invoked & badge -> 已镜像 N
-        await mainPage.eval(`document.querySelector('button[aria-label="立即镜像会话到 Antigravity"]').click()`);
-        await mainPage.waitFor(
-          `(() => {
-            const btn = document.querySelector('button[aria-label="立即镜像会话到 Antigravity"]');
-            const badge = btn?.closest(".agent-connect-row")?.querySelector(".agent-mirror-badge.mirrored");
-            return Boolean(badge && /已镜像\\s+[1-9]\\d*/.test(badge.textContent || ""));
-          })()`,
-          { label: "Antigravity badge transitions to 已镜像 N" },
-        );
-
-        // Click 立即镜像 on Claude Code too
         await mainPage.eval(`document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]').click()`);
         await mainPage.waitFor(
           `(() => {
-            const btn = document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]');
-            const badge = btn?.closest(".agent-connect-row")?.querySelector(".agent-mirror-badge.mirrored");
-            return Boolean(badge && /已镜像\\s+[1-9]\\d*/.test(badge.textContent || ""));
+            const badge = document.querySelector('.agent-connect-row[data-harness="claude-code"] .agent-mirror-badge.mirrored.cross-agent');
+            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 6");
           })()`,
-          { label: "Claude Code badge transitions to 已镜像 N" },
+          { label: "Claude Code badge transitions to 已镜像 6" },
         );
 
-        const mirrorVerify = await mainPage.eval<{
-          agyCalled: boolean;
-          claudeCalled: boolean;
-          agyBadge: string;
-          claudeBadge: string;
-        }>(`(() => {
-          const calls = window.__HUMA_E2E__.ipcCalls;
-          const agyRow = document.querySelector('button[aria-label="立即镜像会话到 Antigravity"]')?.closest(".agent-connect-row");
-          const claudeRow = document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]')?.closest(".agent-connect-row");
-          return {
-            agyCalled: calls.some((c) => c.cmd === "run_auto_mirror_now" && c.args?.harness === "antigravity"),
-            claudeCalled: calls.some((c) => c.cmd === "run_auto_mirror_now" && c.args?.harness === "claude-code"),
-            agyBadge: (agyRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
-            claudeBadge: (claudeRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
-          };
-        })()`);
-        assert(mirrorVerify.agyCalled && mirrorVerify.claudeCalled, "run_auto_mirror_now IPC not invoked");
-        assert(mirrorVerify.claudeBadge === "已镜像 6", `Expected Claude Code badge "已镜像 6", got "${mirrorVerify.claudeBadge}"`);
-
-        // Verify subtle 清理镜像 button is visible while autoMirror is ON & mirroredSessionsCount > 0
-        const onClearBtnCheck = await mainPage.eval<{ agy: boolean; claude: boolean }>(`({
-          agy: Boolean(document.querySelector('button[aria-label="清理 Antigravity 的未修改镜像"]')),
-          claude: Boolean(document.querySelector('button[aria-label="清理 Claude Code 的未修改镜像"]')),
-        })`);
-        assert(
-          onClearBtnCheck.agy && onClearBtnCheck.claude,
-          `清理镜像 buttons missing after mirror: ${JSON.stringify(onClearBtnCheck)}`,
-        );
-
-        // Open inline confirm on Antigravity, then cancel after checking exclusivity & layout
-        await mainPage.eval(`document.querySelector('button[aria-label="清理 Antigravity 的未修改镜像"]').click()`);
-        await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="确认清理 Antigravity 的未修改镜像"]'))`,
-          { label: "Antigravity inline 确认清理 button visible" },
-        );
-        await mainPage.eval(`document.querySelector('button[aria-label="取消清理 Antigravity 的镜像"]').click()`);
-        await mainPage.waitFor(
-          `!document.querySelector('button[aria-label="确认清理 Antigravity 的未修改镜像"]')`,
-          { label: "Antigravity inline confirm cancelled" },
-        );
-
-        // Toggle Auto-Mirror OFF on Claude Code -> 已镜像 6 badge & 清理镜像 must stay visible
-        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 自动镜像"]').click()`);
-        await mainPage.waitFor(
-          `!document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]')`,
-          { label: "Claude Code 立即镜像 hidden when autoMirror OFF" },
-        );
-        await mainPage.waitFrames(2);
-
-        const claudeOffState = await mainPage.eval<{
-          toggleOffCalled: boolean;
-          badgeText: string;
-          badgeRetained: boolean;
-          hasClearBtn: boolean;
-          hintText: string;
-        }>(`(() => {
-          const calls = window.__HUMA_E2E__.ipcCalls;
-          const toggle = document.querySelector('button[aria-label="Claude Code 自动镜像"]');
-          const row = toggle ? toggle.closest(".agent-connect-row") : null;
-          const badge = row ? row.querySelector(".agent-mirror-badge") : null;
-          return {
-            toggleOffCalled: calls.some((c) => c.cmd === "set_harness_auto_mirror" && c.args?.harness === "claude-code" && c.args?.autoMirror === false),
-            badgeText: (badge?.textContent || "").trim(),
-            badgeRetained: Boolean(badge && badge.classList.contains("mirrored") && badge.classList.contains("retained")),
-            hasClearBtn: Boolean(document.querySelector('button[aria-label="清理 Claude Code 的未修改镜像"]')),
-            hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
-          };
-        })()`);
-        assert(claudeOffState.toggleOffCalled, "set_harness_auto_mirror(false) IPC not invoked for claude-code");
-        assert(
-          claudeOffState.badgeText === "已镜像 6" && claudeOffState.badgeRetained,
-          `Claude Code retained badge expected "已镜像 6" with .retained, got ${JSON.stringify(claudeOffState)}`,
-        );
-        assert(claudeOffState.hasClearBtn, "Claude Code 清理镜像 button missing when autoMirror is OFF");
-        assert(
-          claudeOffState.hintText.includes("已关闭自动镜像") && claudeOffState.hintText.includes("6"),
-          `Claude Code OFF retained hint unexpected: "${claudeOffState.hintText}"`,
-        );
-
-        // Audit dark layout with both ON (Antigravity) and OFF-retained (Claude Code) subrows @1200x820 & @880x820
+        // Audit dark layout @1200x820 & @880x820 while Claude Code has 3 subrow buttons (立即镜像 + 暂停落盘 + 清理镜像)
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/1200x820");
         await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
-        const subrowOverlap880 = await mainPage.eval<string[]>(`(() => {
+        const overlapCheck880 = await mainPage.eval<string[]>(`(() => {
           const issues = [];
-          for (const sub of document.querySelectorAll(".agent-mirror-subrow")) {
+          for (const row of document.querySelectorAll(".agent-connect-row.connected")) {
+            const top = row.querySelector(".agent-connect-row-top");
+            if (top) {
+              const main = top.querySelector(".agent-connect-main");
+              const actions = top.querySelector(".agent-connect-actions");
+              if (main && actions) {
+                const mr = main.getBoundingClientRect();
+                const ar = actions.getBoundingClientRect();
+                if (mr.right > ar.left + 1) {
+                  issues.push("top-overlap:" + row.getAttribute("data-harness"));
+                }
+              }
+              const badge = top.querySelector(".agent-mirror-badge");
+              if (badge && actions) {
+                const br = badge.getBoundingClientRect();
+                const ar = actions.getBoundingClientRect();
+                if (br.right > ar.left + 1) {
+                  issues.push("badge-overlap-actions:" + row.getAttribute("data-harness"));
+                }
+              }
+            }
+            const sub = row.querySelector(".agent-mirror-subrow");
+            if (!sub) continue;
             const sr = sub.getBoundingClientRect();
             const btns = [...sub.querySelectorAll("button")];
             for (const b of btns) {
@@ -1273,71 +1342,107 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           return issues;
         })()`);
         assert(
-          subrowOverlap880.length === 0,
-          `AgentsView subrow button clip/overlap @880px: ${subrowOverlap880.join(", ")}`,
+          overlapCheck880.length === 0,
+          `AgentsView row/subrow clip or overlap @880px: ${overlapCheck880.join(", ")}`,
         );
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/880x820");
         await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
 
-        // Two-step inline confirm: click 清理镜像 on Antigravity then click 清理镜像 on Claude Code -> strictly one confirm open
-        await mainPage.eval(`document.querySelector('button[aria-label="清理 Antigravity 的未修改镜像"]').click()`);
+        // Toggle 跨 Agent 镜像 back OFF on Claude Code -> returns to same-harness (已同步 6)
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]').click()`);
         await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="确认清理 Antigravity 的未修改镜像"]'))`,
-          { label: "Antigravity confirm open before switching to Claude Code" },
+          `(() => {
+            const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
+            const badge = row?.querySelector(".agent-mirror-badge.mirrored.same-harness");
+            return Boolean(badge && (badge.textContent || "").trim() === "已同步 6" && row?.querySelector('button[aria-label="立即同步会话到 Claude Code"]'));
+          })()`,
+          { label: "Claude Code toggled back from cross-agent to same-harness" },
         );
-        await mainPage.eval(`document.querySelector('button[aria-label="清理 Claude Code 的未修改镜像"]').click()`);
+
+        // 5. Click 暂停落盘 on Claude Code -> mode=off, retained 已保留 6 + 开启同工具同步 + 清理副本
+        await mainPage.eval(`document.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]').click()`);
         await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="确认清理 Claude Code 的未修改镜像"]'))`,
-          { label: "Claude Code inline 确认清理 button visible" },
+          `(() => {
+            const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
+            const badge = row?.querySelector(".agent-mirror-badge.mirrored.retained");
+            return Boolean(badge && (badge.textContent || "").trim() === "已保留 6" && row?.querySelector('button[aria-label="开启 Claude Code 同工具同步"]'));
+          })()`,
+          { label: "Claude Code paused to off with retained badge & resume button" },
+        );
+
+        const claudeOffState = await mainPage.eval<{
+          pauseCalled: boolean;
+          hasClearBtn: boolean;
+          hintText: string;
+        }>(`(() => {
+          const calls = window.__HUMA_E2E__.ipcCalls;
+          const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
+          return {
+            pauseCalled: calls.some((c) => c.cmd === "set_harness_auto_mirror_mode" && c.args?.harness === "claude-code" && c.args?.mode === "off"),
+            hasClearBtn: Boolean(row?.querySelector('button[aria-label="清理 Claude Code 的未修改副本"]')),
+            hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
+          };
+        })()`);
+        assert(claudeOffState.pauseCalled, "set_harness_auto_mirror_mode(off) IPC not invoked for claude-code");
+        assert(claudeOffState.hasClearBtn, "Claude Code 清理副本 button missing when paused");
+        assert(
+          claudeOffState.hintText.includes("已暂停本地落盘") && claudeOffState.hintText.includes("6"),
+          `Claude Code paused retained hint unexpected: "${claudeOffState.hintText}"`,
+        );
+
+        // 6. Two-step inline confirm exclusivity & clean flow
+        await mainPage.eval(`document.querySelector('button[aria-label="清理 Antigravity 的未修改副本"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="确认清理 Antigravity 的未修改副本"]'))`,
+          { label: "Antigravity inline confirm open" },
+        );
+        await mainPage.eval(`document.querySelector('button[aria-label="清理 Claude Code 的未修改副本"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="确认清理 Claude Code 的未修改副本"]'))`,
+          { label: "Claude Code inline confirm switched exclusively" },
         );
         const confirmState = await mainPage.eval<{
           confirmCount: number;
           hasCancel: boolean;
           hintText: string;
         }>(`(() => {
-          const btn = document.querySelector('button[aria-label="确认清理 Claude Code 的未修改镜像"]');
+          const btn = document.querySelector('button[aria-label="确认清理 Claude Code 的未修改副本"]');
           const row = btn ? btn.closest(".agent-connect-row") : null;
           return {
             confirmCount: document.querySelectorAll(".agent-mirror-confirm-btn").length,
-            hasCancel: Boolean(document.querySelector('button[aria-label="取消清理 Claude Code 的镜像"]')),
+            hasCancel: Boolean(document.querySelector('button[aria-label="取消清理 Claude Code 的副本"]')),
             hintText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
           };
         })()`);
         assert(
-          confirmState.confirmCount === 1 && confirmState.hasCancel,
-          `Expected strictly 1 inline confirm row with cancel, got ${JSON.stringify(confirmState)}`,
-        );
-        assert(
-          confirmState.hintText.includes("未修改"),
-          `Confirm reassurance hint missing: "${confirmState.hintText}"`,
+          confirmState.confirmCount === 1 && confirmState.hasCancel && confirmState.hintText.includes("未修改"),
+          `Inline confirm invariant failed: ${JSON.stringify(confirmState)}`,
         );
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/confirm");
 
-        // Confirm cleaning Claude Code mirrors -> IPC invoked, badge & subrow cleared, toast displays freed size
-        await mainPage.eval(`document.querySelector('button[aria-label="确认清理 Claude Code 的未修改镜像"]').click()`);
+        // Confirm cleaning Claude Code copies -> badge cleared, toast shows freed MB, 开启同工具同步 remains
+        await mainPage.eval(`document.querySelector('button[aria-label="确认清理 Claude Code 的未修改副本"]').click()`);
         await mainPage.waitFor(
           `(() => {
-            const toggle = document.querySelector('button[aria-label="Claude Code 自动镜像"]');
-            const row = toggle ? toggle.closest(".agent-connect-row") : null;
-            return Boolean(row && !row.querySelector(".agent-mirror-badge") && !row.querySelector(".agent-mirror-subrow"));
+            const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
+            return Boolean(row && !row.querySelector(".agent-mirror-badge") && row.querySelector('button[aria-label="开启 Claude Code 同工具同步"]'));
           })()`,
-          { label: "Claude Code badge & subrow cleared after clean" },
+          { label: "Claude Code badge cleared after clean while resume button remains" },
         );
         await mainPage.waitFrames(2);
 
         const clearVerify = await mainPage.eval<{
           clearCalled: boolean;
           toastText: string;
-          agyStillMirrored: boolean;
+          agyStillSynced: boolean;
         }>(`(() => {
           const calls = window.__HUMA_E2E__.ipcCalls;
-          const agyToggle = document.querySelector('button[aria-label="Antigravity 自动镜像"]');
-          const agyBadge = agyToggle?.closest(".agent-connect-row")?.querySelector(".agent-mirror-badge")?.textContent || "";
+          const agyBadge = document.querySelector('.agent-connect-row[data-harness="antigravity"] .agent-mirror-badge')?.textContent || "";
           return {
             clearCalled: calls.some((c) => c.cmd === "clear_harness_auto_mirrors" && c.args?.harness === "claude-code"),
             toastText: (document.querySelector(".toast")?.textContent || "").trim(),
-            agyStillMirrored: /已镜像\\s+4/.test(agyBadge),
+            agyStillSynced: /已同步\\s+4/.test(agyBadge),
           };
         })()`);
         assert(clearVerify.clearCalled, "clear_harness_auto_mirrors IPC not invoked for claude-code");
@@ -1346,10 +1451,22 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
             clearVerify.toastText.includes("MB"),
           `Unexpected clear toast text: "${clearVerify.toastText}"`,
         );
-        assert(clearVerify.agyStillMirrored, "Antigravity mirrored badge should remain untouched");
+        assert(clearVerify.agyStillSynced, "Antigravity synced badge should remain untouched");
+
+        // Resume Claude Code back to same-harness and re-arm Antigravity pending restart for the Light sweep
+        await mainPage.eval(`document.querySelector('button[aria-label="开启 Claude Code 同工具同步"]').click()`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('button[aria-label="立即同步会话到 Claude Code"]'))`,
+          { label: "Claude Code resumed to same-harness" },
+        );
+        await mainPage.eval(`window.__HUMA_E2E__.setPendingAntigravityRestart(true)`);
+        await mainPage.waitFor(
+          `Boolean(document.querySelector('.agent-connect-row[data-harness="antigravity"] .agent-mirror-scope.restart-pending'))`,
+          { label: "Antigravity restart notice armed for Light theme sweep" },
+        );
 
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark");
-        return `switch=${viewSwitchMs.agents}ms, Antigravity=${mirrorVerify.agyBadge}, Claude=${mirrorVerify.claudeBadge}->cleared (${clearVerify.toastText})`;
+        return `switch=${viewSwitchMs.agents}ms, defaults=same-harness, liveProgress=3/25, Antigravity=已同步 4+restart, Claude=cross-agent->已镜像 6->paused->cleaned->resumed`;
       });
 
       // Scenario 4a: SessionsView Functional (850 rows, filters, FTS5, Detail Tabs, Duplicate Slugs)

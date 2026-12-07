@@ -158,10 +158,13 @@ export interface UninstallExecuteResponse {
   scheduledForExit: string[];
 }
 
+export type AutoMirrorMode = "off" | "same-harness" | "cross-agent";
+
 export interface HarnessConfigEntry {
   detected: boolean;
   enabled: boolean;
   autoMirror?: boolean;
+  autoMirrorMode?: AutoMirrorMode;
   dataDir: string | null;
   detectedAt?: string;
 }
@@ -359,8 +362,19 @@ export interface DetectedHarnessInfo {
   enabled: boolean;
   dataDir: string | null;
   autoMirror?: boolean;
+  autoMirrorMode?: AutoMirrorMode;
   supportsCrossAgentMirror?: boolean;
+  supportsNativeAutoMirror?: boolean;
+  pendingAntigravityRestart?: boolean;
   mirroredSessionsCount?: number;
+}
+
+export interface AutoMirrorProgressEvent {
+  harness: HarnessType;
+  completed: number;
+  total: number;
+  mirrored: number;
+  active: boolean;
 }
 
 export interface AutoMirrorRunReport {
@@ -368,6 +382,7 @@ export interface AutoMirrorRunReport {
   skippedCount: number;
   failedCount: number;
   byHarness: Record<string, number>;
+  pendingAntigravityRestart?: boolean;
 }
 
 export interface ClearAutoMirrorReport {

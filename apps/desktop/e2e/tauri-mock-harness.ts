@@ -99,21 +99,21 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
   ];
 
   const harnesses = [
-    { harness: "antigravity", displayName: "Antigravity", detected: true, enabled: true, dataDir: "~/.gemini/antigravity", autoMirror: false, supportsCrossAgentMirror: false, mirroredSessionsCount: 0 },
-    { harness: "claude-code", displayName: "Claude Code", detected: true, enabled: true, dataDir: "~/.claude/projects", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "codex", displayName: "Codex", detected: true, enabled: true, dataDir: "~/.codex/sessions", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "pi", displayName: "Pi", detected: true, enabled: true, dataDir: "~/.pi/agent/sessions", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "agy-cli", displayName: "Antigravity CLI", detected: true, enabled: true, dataDir: "~/.gemini/antigravity-cli", autoMirror: false, supportsCrossAgentMirror: false, mirroredSessionsCount: 0 },
-    { harness: "kimi", displayName: "Kimi Code", detected: true, enabled: true, dataDir: "~/.kimi-code/sessions", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "opencode", displayName: "OpenCode", detected: true, enabled: true, dataDir: "~/.local/share/opencode", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "zcode", displayName: "ZCode", detected: true, enabled: true, dataDir: "~/.zcode/cli/db", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "claude-desktop", displayName: "Claude Desktop", detected: true, enabled: true, dataDir: "~/Library/Application Support/Claude", autoMirror: false, supportsCrossAgentMirror: false, mirroredSessionsCount: 0 },
-    { harness: "workbuddy", displayName: "WorkBuddy", detected: true, enabled: true, dataDir: "~/.workbuddy/projects", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "cursor", displayName: "Cursor", detected: true, enabled: false, dataDir: "~/.cursor/chats", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "gemini-cli", displayName: "Gemini CLI", detected: true, enabled: false, dataDir: "~/.gemini/tmp", autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "cline", displayName: "Cline", detected: false, enabled: false, dataDir: null, autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "droid", displayName: "Factory Droid", detected: false, enabled: false, dataDir: null, autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
-    { harness: "qoder", displayName: "Qoder", detected: false, enabled: false, dataDir: null, autoMirror: false, supportsCrossAgentMirror: true, mirroredSessionsCount: 0 },
+    { harness: "antigravity", displayName: "Antigravity", detected: true, enabled: true, dataDir: "~/.gemini/antigravity", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: false, supportsNativeAutoMirror: true, pendingAntigravityRestart: false, mirroredSessionsCount: 0 },
+    { harness: "claude-code", displayName: "Claude Code", detected: true, enabled: true, dataDir: "~/.claude/projects", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "codex", displayName: "Codex", detected: true, enabled: true, dataDir: "~/.codex/sessions", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "pi", displayName: "Pi", detected: true, enabled: true, dataDir: "~/.pi/agent/sessions", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "agy-cli", displayName: "Antigravity CLI", detected: true, enabled: true, dataDir: "~/.gemini/antigravity-cli", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: false, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "kimi", displayName: "Kimi Code", detected: true, enabled: true, dataDir: "~/.kimi-code/sessions", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "opencode", displayName: "OpenCode", detected: true, enabled: true, dataDir: "~/.local/share/opencode", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "zcode", displayName: "ZCode", detected: true, enabled: true, dataDir: "~/.zcode/cli/db", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "claude-desktop", displayName: "Claude Desktop", detected: true, enabled: true, dataDir: "~/Library/Application Support/Claude", autoMirror: false, autoMirrorMode: "off", supportsCrossAgentMirror: false, supportsNativeAutoMirror: false, mirroredSessionsCount: 0 },
+    { harness: "workbuddy", displayName: "WorkBuddy", detected: true, enabled: true, dataDir: "~/.workbuddy/projects", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "cursor", displayName: "Cursor", detected: true, enabled: false, dataDir: "~/.cursor/chats", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "gemini-cli", displayName: "Gemini CLI", detected: true, enabled: false, dataDir: "~/.gemini/tmp", autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
+    { harness: "cline", displayName: "Cline", detected: false, enabled: false, dataDir: null, autoMirror: false, autoMirrorMode: "off", supportsCrossAgentMirror: false, supportsNativeAutoMirror: false, mirroredSessionsCount: 0 },
+    { harness: "droid", displayName: "Factory Droid", detected: false, enabled: false, dataDir: null, autoMirror: false, autoMirrorMode: "off", supportsCrossAgentMirror: false, supportsNativeAutoMirror: false, mirroredSessionsCount: 0 },
+    { harness: "qoder", displayName: "Qoder", detected: false, enabled: false, dataDir: null, autoMirror: true, autoMirrorMode: "same-harness", supportsCrossAgentMirror: true, supportsNativeAutoMirror: true, mirroredSessionsCount: 0 },
   ];
 
   const projects = [
@@ -1018,7 +1018,7 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
       resourceProfile: "balanced",
       update: { autoCheck: true, checkIntervalHours: 6, autoDownload: true, mirror: null, proxy: null },
       harnesses: Object.fromEntries(
-        harnesses.map((h) => [h.harness, { detected: h.detected, enabled: h.enabled, autoMirror: h.autoMirror, dataDir: h.dataDir }]),
+        harnesses.map((h) => [h.harness, { detected: h.detected, enabled: h.enabled, autoMirror: h.autoMirror, autoMirrorMode: h.autoMirrorMode, dataDir: h.dataDir }]),
       ),
       remotes: Object.fromEntries(
         remotes.map((r) => [r.name, { url: r.url, kind: r.kind, endpoint: r.endpoint, region: r.region, accountId: r.accountId, hydrationMode: r.hydrationMode, encTier: r.encTier, quota: r.quota, updatedAt: r.updatedAt }]),
@@ -1037,7 +1037,7 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
       totalSessions: sessions.length,
       pendingFilesCount: 0,
       detectedHarnesses: Object.fromEntries(
-        harnesses.map((h) => [h.harness, { detected: h.detected, enabled: h.enabled, autoMirror: h.autoMirror, dataDir: h.dataDir }]),
+        harnesses.map((h) => [h.harness, { detected: h.detected, enabled: h.enabled, autoMirror: h.autoMirror, autoMirrorMode: h.autoMirrorMode, dataDir: h.dataDir }]),
       ),
       liveSessionsCount: liveSessions.length,
     },
@@ -1242,33 +1242,81 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
         emitTauriEvent("harnesses:changed", null);
         return structuredClone(store.config);
       }
-      case "set_harness_auto_mirror": {
+      case "set_harness_auto_mirror_mode": {
         const h = store.harnesses.find((item) => item.harness === args.harness);
-        if (h) h.autoMirror = Boolean(args.autoMirror);
+        const rawMode = String(args.mode ?? "same-harness");
+        let resolvedMode = "off";
+        if (h && h.supportsNativeAutoMirror) {
+          if (rawMode === "off") resolvedMode = "off";
+          else if (rawMode === "cross-agent") resolvedMode = h.supportsCrossAgentMirror ? "cross-agent" : "same-harness";
+          else resolvedMode = "same-harness";
+        }
+        const autoMirror = resolvedMode !== "off";
+        if (h) {
+          h.autoMirrorMode = resolvedMode;
+          h.autoMirror = autoMirror;
+        }
         if (store.config.harnesses[args.harness]) {
-          store.config.harnesses[args.harness].autoMirror = Boolean(args.autoMirror);
+          store.config.harnesses[args.harness].autoMirrorMode = resolvedMode;
+          store.config.harnesses[args.harness].autoMirror = autoMirror;
+        }
+        if (store.status.detectedHarnesses[args.harness]) {
+          store.status.detectedHarnesses[args.harness].autoMirrorMode = resolvedMode;
+          store.status.detectedHarnesses[args.harness].autoMirror = autoMirror;
         }
         store.config.updatedAt = new Date().toISOString();
         emitTauriEvent("harnesses:changed", null);
+        emitTauriEvent("auto-mirror:updated", { harness: args.harness, mode: resolvedMode });
+        return structuredClone(store.config);
+      }
+      case "set_harness_auto_mirror": {
+        const h = store.harnesses.find((item) => item.harness === args.harness);
+        const autoMirrorReq = Boolean(args.autoMirror);
+        const resolvedMode = !h || !h.supportsNativeAutoMirror || !autoMirrorReq
+          ? "off"
+          : h.supportsCrossAgentMirror
+            ? "cross-agent"
+            : "same-harness";
+        const autoMirror = resolvedMode !== "off";
+        if (h) {
+          h.autoMirror = autoMirror;
+          h.autoMirrorMode = resolvedMode;
+        }
+        if (store.config.harnesses[args.harness]) {
+          store.config.harnesses[args.harness].autoMirror = autoMirror;
+          store.config.harnesses[args.harness].autoMirrorMode = resolvedMode;
+        }
+        if (store.status.detectedHarnesses[args.harness]) {
+          store.status.detectedHarnesses[args.harness].autoMirror = autoMirror;
+          store.status.detectedHarnesses[args.harness].autoMirrorMode = resolvedMode;
+        }
+        store.config.updatedAt = new Date().toISOString();
+        emitTauriEvent("harnesses:changed", null);
+        emitTauriEvent("auto-mirror:updated", { harness: args.harness, mode: resolvedMode });
         return structuredClone(store.config);
       }
       case "run_auto_mirror_now": {
         const requested = typeof args.harness === "string" && args.harness.trim() ? args.harness.trim() : null;
         const targets = requested
           ? store.harnesses.filter((h) => h.harness === requested && h.enabled)
-          : store.harnesses.filter((h) => h.enabled && Boolean(h.autoMirror));
+          : store.harnesses.filter((h) => h.enabled && h.autoMirrorMode !== "off");
         let mirroredCount = 0;
         let skippedCount = 0;
+        let pendingAntigravityRestart = false;
         const byHarness = {};
         for (const t of targets) {
-          if (!t.autoMirror) continue;
+          if (!t.supportsNativeAutoMirror || t.autoMirrorMode === "off") continue;
           const prev = t.mirroredSessionsCount || 0;
-          const targetTotal = t.supportsCrossAgentMirror ? 6 : 4;
+          const targetTotal = t.autoMirrorMode === "cross-agent" && t.supportsCrossAgentMirror ? 6 : t.supportsCrossAgentMirror ? 3 : 4;
           const delta = Math.max(0, targetTotal - prev);
           if (delta > 0) {
             t.mirroredSessionsCount = prev + delta;
             mirroredCount += delta;
             byHarness[t.harness] = delta;
+            if (t.harness === "antigravity") {
+              t.pendingAntigravityRestart = true;
+              pendingAntigravityRestart = true;
+            }
           } else {
             skippedCount += prev;
           }
@@ -1276,9 +1324,10 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
         if (mirroredCount > 0) {
           store.daemonLogs.push(new Date().toISOString().slice(0, 19) + "Z [auto-mirror] mirrored=" + mirroredCount + " skipped=" + skippedCount + " failed=0");
           emitTauriEvent("harnesses:changed", null);
+          emitTauriEvent("auto-mirror:updated", { mirroredCount, pendingAntigravityRestart });
           emitTauriEvent("sessions:updated", null);
         }
-        return { mirroredCount, skippedCount, failedCount: 0, byHarness };
+        return { mirroredCount, skippedCount, failedCount: 0, byHarness, pendingAntigravityRestart };
       }
       case "clear_harness_auto_mirrors": {
         const h = store.harnesses.find((item) => item.harness === args.harness);
@@ -1286,6 +1335,9 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
         const freedBytes = removedCount > 0 ? removedCount * 1_648_200 : 0;
         if (h && removedCount > 0) {
           h.mirroredSessionsCount = 0;
+          if (args.harness === "antigravity") {
+            h.pendingAntigravityRestart = false;
+          }
           store.daemonLogs.push(
             new Date().toISOString().slice(0, 19) +
               "Z [auto-mirror] cleared harness=" +
@@ -1618,6 +1670,11 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
     setUpdateState: (next) => {
       store.updateState = structuredClone(next);
       emitTauriEvent("update:state-changed", store.updateState);
+    },
+    setPendingAntigravityRestart: (pending) => {
+      const agy = store.harnesses.find((h) => h.harness === "antigravity");
+      if (agy) agy.pendingAntigravityRestart = Boolean(pending);
+      emitTauriEvent("auto-mirror:reconciled", { pendingAntigravityRestart: Boolean(pending) });
     },
     getHarnessState: (slug) => store.harnesses.find((h) => h.harness === slug) || null,
     getLastSessionsUpdatedAt: () => lastSessionsUpdatedAt,

@@ -32,6 +32,8 @@ import type { SessionDeviceFilter } from "./lib/session-helpers.ts";
 import { persistThemePreference, readInitialTheme } from "./lib/tauri.ts";
 import type {
   AppBootstrap,
+  AutoMirrorMode,
+  AutoMirrorProgressEvent,
   AutoMirrorRunReport,
   AutostartStatus,
   ClearAutoMirrorReport,
@@ -59,7 +61,11 @@ import type {
   V1MigrationReport,
   V1MigrationStatus,
 } from "./lib/types.ts";
-import { AgentsView, formatClearAutoMirrorToast } from "./views/AgentsView.tsx";
+import {
+  AgentsView,
+  formatClearAutoMirrorToast,
+  resolveAutoMirrorMode,
+} from "./views/AgentsView.tsx";
 import { HistoryView } from "./views/HistoryView.tsx";
 import { OverviewView } from "./views/OverviewView.tsx";
 import { RemotesView } from "./views/RemotesView.tsx";
@@ -136,6 +142,9 @@ export function App() {
   const [config, setConfig] = useState<HumaConfig | null>(null);
   const [status, setStatus] = useState<StatusReport | null>(null);
   const [harnesses, setHarnesses] = useState<DetectedHarnessInfo[]>([]);
+  const [mirrorProgressByHarness, setMirrorProgressByHarness] = useState<
+    Partial<Record<HarnessType, AutoMirrorProgressEvent>>
+  >({});
   const [daemon, setDaemon] = useState<DaemonStatusReport | null>(null);
   const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
   const [sessionsData, setSessionsData] = useState<ListSessionsResult | null>(null);
@@ -637,6 +646,32 @@ export function App() {
           harnessesCacheRef.current = null;
           void fetchHarnesses({ force: true }).catch(() => {});
         }),
+        subscribeEvent("auto-mirror:progress", (payload) => {
+          if (!active || !payload?.harness) return;
+          setMirrorProgressByHarness((prev) => {
+            if (!payload.active) {
+              if (!(payload.harness in prev)) return prev;
+              const next = { ...prev };
+              delete next[payload.harness];
+              return next;
+            }
+            return { ...prev, [payload.harness]: payload };
+          });
+          if (!payload.active) {
+            harnessesCacheRef.current = null;
+            void fetchHarnesses({ force: true }).catch(() => {});
+          }
+        }),
+        subscribeEvent("auto-mirror:updated", () => {
+          if (!active) return;
+          harnessesCacheRef.current = null;
+          void fetchHarnesses({ force: true }).catch(() => {});
+        }),
+        subscribeEvent("auto-mirror:reconciled", () => {
+          if (!active) return;
+          harnessesCacheRef.current = null;
+          void fetchHarnesses({ force: true }).catch(() => {});
+        }),
         subscribeEvent("sync:pulled", () => {
           if (!active) return;
           schedulePulledRefresh();
@@ -1064,24 +1099,35 @@ export function App() {
     }
   };
 
-  const handleToggleAutoMirror = async (harness: HarnessType, autoMirror: boolean) => {
+  const handleSetAutoMirrorMode = async (harness: HarnessType, mode: AutoMirrorMode) => {
+    const target = harnesses.find((h) => h.harness === harness);
+    const prevMode = target ? resolveAutoMirrorMode(target) : "same-harness";
     try {
-      const next = await humaApi.setHarnessAutoMirror(harness, autoMirror);
+      const next = await humaApi.setHarnessAutoMirrorMode(harness, mode);
       harnessesCacheRef.current = null;
       setConfig(next);
       setHarnesses((prev) =>
-        prev.map((h) => (h.harness === harness ? { ...h, autoMirror } : h)),
+        prev.map((h) =>
+          h.harness === harness
+            ? { ...h, autoMirrorMode: mode, autoMirror: mode !== "off" }
+            : h,
+        ),
       );
       void fetchHarnesses({ force: true }).catch(() => {});
-      const target = harnesses.find((h) => h.harness === harness);
       const displayName = target?.displayName || getHarnessMeta(harness).displayName;
-      if (autoMirror) {
-        notify(
-          harness === "antigravity"
-            ? tr.toasts.autoMirrorEnabledRestartHint(displayName)
-            : tr.toasts.autoMirrorEnabled(displayName),
-          "success",
-        );
+      if (mode === "cross-agent") {
+        notify(tr.toasts.autoMirrorEnabled(displayName), "success");
+      } else if (mode === "same-harness") {
+        if (prevMode === "cross-agent") {
+          notify(tr.toasts.autoMirrorCrossAgentDisabled(displayName), "info");
+        } else {
+          notify(
+            harness === "antigravity"
+              ? tr.toasts.autoMirrorEnabledRestartHint(displayName)
+              : tr.toasts.autoMirrorSameHarnessEnabled(displayName),
+            "success",
+          );
+        }
       } else {
         notify(tr.toasts.autoMirrorDisabled(displayName), "info");
       }
@@ -1104,6 +1150,7 @@ export function App() {
       const displayName = harness
         ? target?.displayName || getHarnessMeta(harness).displayName
         : undefined;
+      const isCrossAgent = target ? resolveAutoMirrorMode(target) === "cross-agent" : false;
       if (report.mirroredCount > 0) {
         if (report.failedCount > 0 && displayName) {
           notify(
@@ -1115,7 +1162,16 @@ export function App() {
             "info",
           );
         } else if (displayName) {
-          notify(tr.toasts.autoMirrorRunMirrored(report.mirroredCount, displayName), "success");
+          if (isCrossAgent) {
+            notify(tr.toasts.autoMirrorRunMirrored(report.mirroredCount, displayName), "success");
+          } else if (harness === "antigravity" && report.pendingAntigravityRestart) {
+            notify(
+              tr.toasts.autoMirrorRunSyncedRestartHint(report.mirroredCount, displayName),
+              "success",
+            );
+          } else {
+            notify(tr.toasts.autoMirrorRunSynced(report.mirroredCount, displayName), "success");
+          }
         } else {
           notify(tr.toasts.autoMirrorRunMirroredAll(report.mirroredCount), "success");
         }
@@ -1459,9 +1515,10 @@ export function App() {
               bootstrap={bootstrap}
               harnesses={harnesses}
               sessionCountsByHarness={sessionCountsByHarness}
+              mirrorProgressByHarness={mirrorProgressByHarness}
               tr={tr}
               onToggleHarness={handleToggleHarness}
-              onToggleAutoMirror={handleToggleAutoMirror}
+              onSetAutoMirrorMode={handleSetAutoMirrorMode}
               onRunAutoMirrorNow={handleRunAutoMirrorNow}
               onClearAutoMirrors={handleClearAutoMirrors}
               onRescanHarnesses={handleRescanHarnesses}

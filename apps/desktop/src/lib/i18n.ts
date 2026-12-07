@@ -440,28 +440,48 @@ export const TRANSLATIONS = {
       noInstalledDesc: "安装并运行支持的 AI 编程工具后，点击右上角「重新扫描」即可自动发现。",
       emptyConnectedHint: "当前暂无已接入的 Agent，开启下方任意开关即可接入同步。",
       autoMirrorLabel: "自动镜像",
+      crossAgentMirrorLabel: "跨 Agent 镜像",
+      sameHarnessSyncLabel: "同工具同步",
       autoMirrorBanner:
-        "按 Agent 开启「自动镜像」后，拉取到的会话将自动以原生格式写入对应工具的本地目录。",
-      autoMirrorActiveBadge: "自动镜像中",
+        "支持原生同步的已接入 Agent 默认自动同步其他设备的同工具会话；支持文本导入的工具可按需开启「跨 Agent 镜像」。",
+      autoMirrorActiveBadge: "跨 Agent 镜像",
+      autoMirrorSameHarnessBadge: "同工具同步",
       autoMirrorMirroredBadge: (count: number) => `已镜像 ${count}`,
+      autoMirrorSyncedBadge: (count: number) => `已同步 ${count}`,
+      autoMirrorRetainedBadge: (count: number) => `已保留 ${count}`,
+      autoMirrorProgressBadge: (completed: number, total: number) => `同步中 ${completed}/${total}`,
       autoMirrorNow: "立即镜像",
       autoMirrorRunning: "镜像中…",
-      autoMirrorScopeCrossAgent: "自动镜像其他设备与跨 Agent 会话",
-      autoMirrorScopeSameFamily: "自动落盘其他设备的同源会话（重启生效）",
+      sameHarnessSyncNow: "立即同步",
+      sameHarnessSyncRunning: "同步中…",
+      pauseLocalSync: "暂停落盘",
+      enableSameHarnessSync: "开启同工具同步",
+      pauseLocalSyncTooltip: "暂停将其他设备会话写入本地目录，仅保留本机会话自动备份",
+      autoMirrorScopeCrossAgent: "自动同步同工具 + 跨 Agent 镜像",
+      autoMirrorScopeSameHarness: "仅自动同步其他设备的同工具会话",
+      autoMirrorScopeSameFamily: "仅自动同步其他设备的同工具会话（新会话需重启生效）",
+      antigravityRestartPendingHint: "新会话已同步，重启 Antigravity 后生效",
       autoMirrorToggleAria: (name: string) => `${name} 自动镜像`,
+      crossAgentMirrorToggleAria: (name: string) => `${name} 跨 Agent 镜像`,
+      sameHarnessSyncToggleAria: (name: string) => `${name} 同工具同步`,
       autoMirrorNowAria: (name: string) => `立即镜像会话到 ${name}`,
+      sameHarnessSyncNowAria: (name: string) => `立即同步会话到 ${name}`,
+      pauseLocalSyncAria: (name: string) => `暂停 ${name} 本地落盘`,
+      enableSameHarnessSyncAria: (name: string) => `开启 ${name} 同工具同步`,
+      autoMirrorPausedHint: "已暂停本地落盘 · 仅自动备份本机会话",
       autoMirrorOffRetainedHint: (count: number) =>
-        `已关闭自动镜像 · 保留 ${count} 个已镜像会话（不会重复上传），可安全清理未修改副本`,
+        `已暂停本地落盘 · 保留 ${count} 个已同步副本（不会重复上传），可安全清理`,
       clearMirrors: "清理镜像",
+      clearCopies: "清理副本",
       clearMirrorsConfirm: "确认清理",
       clearMirrorsCancel: "取消",
       clearMirrorsRunning: "清理中…",
       clearMirrorsTooltip:
-        "仅删除未修改的镜像副本；你回复过的会话和所有原生会话都会完整保留。",
-      clearMirrorsConfirmHint: "仅删除未修改的镜像副本，已回复及原生会话会完整保留",
-      clearMirrorsAria: (name: string) => `清理 ${name} 的未修改镜像`,
-      clearMirrorsConfirmAria: (name: string) => `确认清理 ${name} 的未修改镜像`,
-      clearMirrorsCancelAria: (name: string) => `取消清理 ${name} 的镜像`,
+        "仅删除未修改的同步副本；你回复过的会话和所有原生会话都会完整保留。",
+      clearMirrorsConfirmHint: "仅删除未修改的同步副本，已回复及原生会话会完整保留",
+      clearMirrorsAria: (name: string) => `清理 ${name} 的未修改副本`,
+      clearMirrorsConfirmAria: (name: string) => `确认清理 ${name} 的未修改副本`,
+      clearMirrorsCancelAria: (name: string) => `取消清理 ${name} 的副本`,
     },
     sessions: {
       title: "会话浏览器",
@@ -1114,18 +1134,25 @@ export const TRANSLATIONS = {
       skipped: (v: string) => `已跳过版本 v${v}`,
       stagedOnQuit: "已保留更新包，退出 Huma 时将自动完成安装",
       initialized: "Huma 仓库初始化完成",
-      autoMirrorEnabled: (name: string) => `已为 ${name} 开启自动镜像，正在后台同步会话`,
+      autoMirrorEnabled: (name: string) => `已为 ${name} 开启跨 Agent 镜像，正在后台同步会话`,
+      autoMirrorSameHarnessEnabled: (name: string) =>
+        `已为 ${name} 开启同工具同步，正在后台同步会话`,
       autoMirrorEnabledRestartHint: (name: string) =>
-        `已为 ${name} 开启自动镜像，同步完成后重启 ${name} 即可查看会话`,
-      autoMirrorDisabled: (name: string) => `已关闭 ${name} 自动镜像`,
+        `已为 ${name} 开启同工具同步，新会话同步完成后重启 ${name} 即可查看`,
+      autoMirrorCrossAgentDisabled: (name: string) =>
+        `已关闭 ${name} 跨 Agent 镜像，保持同工具同步`,
+      autoMirrorDisabled: (name: string) => `已暂停 ${name} 本地落盘（仍自动备份本机会话）`,
       autoMirrorRunMirrored: (count: number, name: string) => `已镜像 ${count} 个会话到 ${name}`,
-      autoMirrorRunMirroredAll: (count: number) => `已完成自动镜像，共镜像 ${count} 个会话`,
+      autoMirrorRunSynced: (count: number, name: string) => `已同步 ${count} 个会话到 ${name}`,
+      autoMirrorRunSyncedRestartHint: (count: number, name: string) =>
+        `已同步 ${count} 个会话到 ${name}，重启 ${name} 后生效`,
+      autoMirrorRunMirroredAll: (count: number) => `已完成同步，共写入 ${count} 个会话`,
       autoMirrorRunUpToDate: (name?: string) =>
-        name ? `${name} 已是最新，无需镜像` : "已是最新，无需镜像",
+        name ? `${name} 已是最新，无需同步` : "已是最新，无需同步",
       autoMirrorRunPartialFail: (mirrored: number, failed: number, name: string) =>
-        `已镜像 ${mirrored} 个会话到 ${name}（${failed} 个跳过/失败，详见同步日志）`,
+        `已同步 ${mirrored} 个会话到 ${name}（${failed} 个跳过/失败，详见同步日志）`,
       autoMirrorRunFailed: (failed: number, name: string) =>
-        `${name} 镜像完成但有 ${failed} 个会话失败，详见同步日志`,
+        `${name} 同步完成但有 ${failed} 个会话失败，详见同步日志`,
       clearMirrorsAntigravityRunning: (name: string) =>
         `请先完全退出 ${name}（Cmd+Q），再清理其镜像会话`,
       clearMirrorsRemovedWithKept: (
@@ -1563,31 +1590,52 @@ export const TRANSLATIONS = {
         "Install a supported AI coding tool and click Re-scan above to detect it.",
       emptyConnectedHint: "No agents connected yet — toggle any installed agent ON below to start syncing.",
       autoMirrorLabel: "Auto-Mirror",
+      crossAgentMirrorLabel: "Cross-Agent Mirror",
+      sameHarnessSyncLabel: "Device Sync",
       autoMirrorBanner:
-        "Enable Auto-Mirror per agent to automatically restore pulled sessions natively into that tool's local directory.",
-      autoMirrorActiveBadge: "Auto-Mirroring",
+        "Connected agents with native support auto-sync same-tool sessions across devices by default; enable Cross-Agent Mirror per supported tool to import sessions from other agents.",
+      autoMirrorActiveBadge: "Cross-Agent",
+      autoMirrorSameHarnessBadge: "Device Sync",
       autoMirrorMirroredBadge: (count: number) => `Mirrored ${count}`,
+      autoMirrorSyncedBadge: (count: number) => `Synced ${count}`,
+      autoMirrorRetainedBadge: (count: number) => `Kept ${count}`,
+      autoMirrorProgressBadge: (completed: number, total: number) => `Syncing ${completed}/${total}`,
       autoMirrorNow: "Mirror Now",
       autoMirrorRunning: "Mirroring…",
-      autoMirrorScopeCrossAgent: "Auto-mirrors remote & cross-agent sessions",
+      sameHarnessSyncNow: "Sync Now",
+      sameHarnessSyncRunning: "Syncing…",
+      pauseLocalSync: "Pause Sync",
+      enableSameHarnessSync: "Enable Device Sync",
+      pauseLocalSyncTooltip:
+        "Pause writing remote sessions locally while keeping local backup active",
+      autoMirrorScopeCrossAgent: "Auto-syncs same-tool + cross-agent sessions",
+      autoMirrorScopeSameHarness: "Auto-syncs same-tool sessions from other devices",
       autoMirrorScopeSameFamily:
-        "Auto-restores remote sessions from other devices (restart app to view)",
+        "Auto-syncs same-tool sessions from other devices (restart to view new)",
+      antigravityRestartPendingHint: "Restart Antigravity to view synced sessions",
       autoMirrorToggleAria: (name: string) => `Auto-mirror for ${name}`,
+      crossAgentMirrorToggleAria: (name: string) => `Cross-agent mirror for ${name}`,
+      sameHarnessSyncToggleAria: (name: string) => `Device sync for ${name}`,
       autoMirrorNowAria: (name: string) => `Mirror sessions now to ${name}`,
+      sameHarnessSyncNowAria: (name: string) => `Sync sessions now to ${name}`,
+      pauseLocalSyncAria: (name: string) => `Pause local sync for ${name}`,
+      enableSameHarnessSyncAria: (name: string) => `Enable device sync for ${name}`,
+      autoMirrorPausedHint: "Local sync paused · Backing up this device only",
       autoMirrorOffRetainedHint: (count: number) =>
-        `Auto-mirror off · ${count} mirrored ${count === 1 ? "session" : "sessions"} kept (won't re-upload) — safe to clean unmodified copies`,
+        `Local sync paused · ${count} synced ${count === 1 ? "copy" : "copies"} kept (won't re-upload) — safe to clean`,
       clearMirrors: "Clean Mirrors",
+      clearCopies: "Clean Copies",
       clearMirrorsConfirm: "Confirm Clean",
       clearMirrorsCancel: "Cancel",
       clearMirrorsRunning: "Cleaning…",
       clearMirrorsTooltip:
-        "Only unmodified mirrored copies are removed; any session you replied to and all native sessions are preserved.",
+        "Only unmodified synced copies are removed; any session you replied to and all native sessions are preserved.",
       clearMirrorsConfirmHint:
-        "Removes unmodified mirrored copies only; replied & native sessions are preserved",
-      clearMirrorsAria: (name: string) => `Clean unmodified mirrors for ${name}`,
+        "Removes unmodified synced copies only; replied & native sessions are preserved",
+      clearMirrorsAria: (name: string) => `Clean unmodified copies for ${name}`,
       clearMirrorsConfirmAria: (name: string) =>
-        `Confirm cleaning unmodified mirrors for ${name}`,
-      clearMirrorsCancelAria: (name: string) => `Cancel cleaning mirrors for ${name}`,
+        `Confirm cleaning unmodified copies for ${name}`,
+      clearMirrorsCancelAria: (name: string) => `Cancel cleaning copies for ${name}`,
     },
     sessions: {
       title: "Sessions",
@@ -2257,22 +2305,31 @@ export const TRANSLATIONS = {
       stagedOnQuit: "Staged update will install quietly on quit",
       initialized: "Huma repository initialized",
       autoMirrorEnabled: (name: string) =>
-        `Auto-mirror enabled for ${name} — syncing sessions in background`,
+        `Cross-agent mirror enabled for ${name} — syncing sessions in background`,
+      autoMirrorSameHarnessEnabled: (name: string) =>
+        `Device sync enabled for ${name} — syncing same-tool sessions in background`,
       autoMirrorEnabledRestartHint: (name: string) =>
-        `Auto-mirror enabled for ${name} — restart ${name} after sync to view restored sessions`,
-      autoMirrorDisabled: (name: string) => `Auto-mirror disabled for ${name}`,
+        `Device sync enabled for ${name} — restart ${name} after sync to view new sessions`,
+      autoMirrorCrossAgentDisabled: (name: string) =>
+        `Cross-agent mirror disabled for ${name} — keeping same-tool sync`,
+      autoMirrorDisabled: (name: string) =>
+        `Paused local sync for ${name} (local backup still active)`,
       autoMirrorRunMirrored: (count: number, name: string) =>
         `Mirrored ${count} ${count === 1 ? "session" : "sessions"} to ${name}`,
+      autoMirrorRunSynced: (count: number, name: string) =>
+        `Synced ${count} ${count === 1 ? "session" : "sessions"} to ${name}`,
+      autoMirrorRunSyncedRestartHint: (count: number, name: string) =>
+        `Synced ${count} ${count === 1 ? "session" : "sessions"} to ${name} — restart ${name} to view`,
       autoMirrorRunMirroredAll: (count: number) =>
-        `Auto-mirror complete — mirrored ${count} ${count === 1 ? "session" : "sessions"}`,
+        `Sync complete — restored ${count} ${count === 1 ? "session" : "sessions"}`,
       autoMirrorRunUpToDate: (name?: string) =>
         name
-          ? `${name} is already up to date — nothing to mirror`
-          : "Already up to date — nothing to mirror",
+          ? `${name} is already up to date — nothing to sync`
+          : "Already up to date — nothing to sync",
       autoMirrorRunPartialFail: (mirrored: number, failed: number, name: string) =>
-        `Mirrored ${mirrored} ${mirrored === 1 ? "session" : "sessions"} to ${name} (${failed} failed — see sync log)`,
+        `Synced ${mirrored} ${mirrored === 1 ? "session" : "sessions"} to ${name} (${failed} failed — see sync log)`,
       autoMirrorRunFailed: (failed: number, name: string) =>
-        `${name} mirror finished with ${failed} ${failed === 1 ? "failure" : "failures"} — see sync log`,
+        `${name} sync finished with ${failed} ${failed === 1 ? "failure" : "failures"} — see sync log`,
       clearMirrorsAntigravityRunning: (name: string) =>
         `Quit ${name} (Cmd+Q) completely before cleaning its mirrored sessions`,
       clearMirrorsRemovedWithKept: (
