@@ -4,14 +4,15 @@ use crate::commands::{
 };
 use crate::config::{
     apply_harness_overrides, clear_remote_credentials, compatible_same_harnesses,
-    detect_harnesses_in_home, detect_harnesses_with_context, has_remote_credentials,
-    has_remote_encryption, list_auto_mirror_enabled_harnesses, load_config, load_credentials,
-    load_desktop_prefs, persist_onboarding_completed, persist_onboarding_reset,
-    read_resource_profile, requires_native_binary_mirror, save_credentials, save_desktop_prefs,
-    set_harness_auto_mirror, set_harness_enabled, set_language, supports_cross_agent_mirror,
-    supports_native_auto_mirror, update_config, validate_resource_profile, write_json_atomic,
-    CredentialsFile, HarnessProbeContext, StoredRemoteCredential, HARNESS_DETECTORS,
-    VALID_HARNESSES,
+    detect_harnesses_in_home, detect_harnesses_with_context, get_harness_auto_mirror_mode,
+    has_remote_credentials, has_remote_encryption, list_auto_mirror_enabled_harnesses,
+    list_auto_mirror_harness_modes, load_config, load_credentials, load_desktop_prefs,
+    persist_onboarding_completed, persist_onboarding_reset, read_resource_profile,
+    requires_native_binary_mirror, resolve_harness_auto_mirror_mode, save_credentials,
+    save_desktop_prefs, set_harness_auto_mirror, set_harness_auto_mirror_mode,
+    set_harness_enabled, set_language, supports_cross_agent_mirror, supports_native_auto_mirror,
+    update_config, validate_resource_profile, write_json_atomic, CredentialsFile,
+    HarnessProbeContext, StoredRemoteCredential, HARNESS_DETECTORS, VALID_HARNESSES,
 };
 use crate::engine::{IngestSessionsParams, V2Engine, DEFAULT_AUTO_MIRROR_PER_CYCLE};
 use crate::error::{strip_ansi_escapes, IpcError};
@@ -42,10 +43,10 @@ use crate::tray::{
     POPOVER_LOGICAL_WIDTH, POPOVER_WINDOW_LABEL,
 };
 use crate::types::{
-    ConfigPatch, DesktopPrefs, NavigateEvent, PermissionGrantState, PermissionPane,
-    RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy, RemoteRotateResult,
-    UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse, UpdatePhase,
-    UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
+    AutoMirrorMode, AutoMirrorProgressEvent, ConfigPatch, DesktopPrefs, NavigateEvent,
+    PermissionGrantState, PermissionPane, RemoteQuotaPolicy, RemoteQuotaReport, RemoteRotatePolicy,
+    RemoteRotateResult, UninstallExecuteResponse, UninstallOptions, UninstallPreviewResponse,
+    UpdatePhase, UpsertRemoteInput, CLOUDFLARE_R2_SAFE_CAP_BYTES, GOOGLE_DRIVE_FREE_STORAGE_BYTES,
     GOOGLE_DRIVE_SAFE_CAP_BYTES,
 };
 use crate::uninstall::{
@@ -9275,15 +9276,18 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
     fs::create_dir_all(fake_home.join(".gemini").join("antigravity").join("conversations"))
         .unwrap();
 
-    // Defaults to false before any toggle
+    // Defaults to `same-harness` for native-capable harnesses and `off` for handoff-only harnesses
     let before = detect_harnesses_in_home(&paths, &fake_home);
     let cc_before = before
         .harnesses
         .iter()
         .find(|h| h.harness == "claude-code")
         .expect("claude-code entry");
-    assert!(!cc_before.auto_mirror);
+    assert!(cc_before.auto_mirror);
+    assert_eq!(cc_before.auto_mirror_mode, AutoMirrorMode::SameHarness);
     assert!(cc_before.supports_cross_agent_mirror);
+    assert!(cc_before.supports_native_auto_mirror);
+    assert!(!cc_before.pending_antigravity_restart);
     assert_eq!(cc_before.mirrored_sessions_count, 0);
 
     let ag_before = before
@@ -9291,9 +9295,25 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
         .iter()
         .find(|h| h.harness == "antigravity")
         .expect("antigravity entry");
-    assert!(!ag_before.auto_mirror);
+    assert!(ag_before.auto_mirror);
+    assert_eq!(ag_before.auto_mirror_mode, AutoMirrorMode::SameHarness);
     assert!(!ag_before.supports_cross_agent_mirror);
-    assert!(list_auto_mirror_enabled_harnesses(&paths).is_empty());
+    assert!(ag_before.supports_native_auto_mirror);
+
+    let cline_before = before
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "cline")
+        .expect("cline entry");
+    assert!(!cline_before.auto_mirror);
+    assert_eq!(cline_before.auto_mirror_mode, AutoMirrorMode::Off);
+    assert!(!cline_before.supports_native_auto_mirror);
+
+    let initial_enabled = list_auto_mirror_enabled_harnesses(&paths);
+    assert!(initial_enabled.iter().any(|h| h == "claude-code"));
+    assert!(initial_enabled.iter().any(|h| h == "antigravity"));
+    assert!(!initial_enabled.iter().any(|h| h == "cline"));
+    assert!(!initial_enabled.iter().any(|h| h == "claude-desktop"));
 
     // Capability matrix sanity checks
     assert!(supports_native_auto_mirror("antigravity"));
@@ -9333,9 +9353,14 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
         assert!(!supports_native_auto_mirror(handoff_only));
     }
 
-    // Enable autoMirror on claude-code & antigravity, preserving unknown config keys
+    // Legacy boolean wrapper enables CrossAgent on claude-code & SameHarness on antigravity,
+    // persisting both `autoMirrorMode` and `autoMirror` while preserving unknown config keys
     let updated = set_harness_auto_mirror(&paths, "claude-code", true).expect("enable cc mirror");
     assert_eq!(updated["harnesses"]["claude-code"]["autoMirror"], Value::Bool(true));
+    assert_eq!(
+        updated["harnesses"]["claude-code"]["autoMirrorMode"],
+        json!("cross-agent")
+    );
     assert_eq!(
         updated["unknownTopLevelObject"]["nestedKey"],
         json!(42),
@@ -9349,23 +9374,34 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
         Value::Bool(true)
     );
     assert_eq!(
+        updated_ag["harnesses"]["antigravity"]["autoMirrorMode"],
+        json!("same-harness")
+    );
+    assert_eq!(
         updated_ag["harnesses"]["antigravity"]["dataDir"],
         json!("/tmp/ag"),
         "existing harness metadata keys must be preserved"
     );
     assert_eq!(
-        list_auto_mirror_enabled_harnesses(&paths),
-        vec!["antigravity".to_string(), "claude-code".to_string()]
+        get_harness_auto_mirror_mode(&paths, "claude-code"),
+        AutoMirrorMode::CrossAgent
+    );
+    assert_eq!(
+        get_harness_auto_mirror_mode(&paths, "antigravity"),
+        AutoMirrorMode::SameHarness
     );
 
     // Disabling a harness excludes it from active auto-mirror targets even if autoMirror == true
     set_harness_enabled(&paths, "antigravity", false).expect("disable antigravity");
+    assert!(!list_auto_mirror_enabled_harnesses(&paths)
+        .iter()
+        .any(|h| h == "antigravity"));
     assert_eq!(
-        list_auto_mirror_enabled_harnesses(&paths),
-        vec!["claude-code".to_string()]
+        get_harness_auto_mirror_mode(&paths, "antigravity"),
+        AutoMirrorMode::Off
     );
 
-    // Reloaded detection reflects persisted autoMirror flag
+    // Reloaded detection reflects persisted autoMirrorMode + autoMirror flags
     let after = detect_harnesses_in_home(&paths, &fake_home);
     let cc_after = after
         .harnesses
@@ -9373,11 +9409,15 @@ fn set_harness_auto_mirror_persists_defaults_preserves_unknown_keys_and_rejects_
         .find(|h| h.harness == "claude-code")
         .unwrap();
     assert!(cc_after.auto_mirror);
+    assert_eq!(cc_after.auto_mirror_mode, AutoMirrorMode::CrossAgent);
 
-    // Toggling back off persists cleanly
+    // Toggling back off persists cleanly (`autoMirrorMode: "off"`, `autoMirror: false`)
     let off = set_harness_auto_mirror(&paths, "claude-code", false).expect("disable cc mirror");
     assert_eq!(off["harnesses"]["claude-code"]["autoMirror"], Value::Bool(false));
-    assert!(list_auto_mirror_enabled_harnesses(&paths).is_empty());
+    assert_eq!(off["harnesses"]["claude-code"]["autoMirrorMode"], json!("off"));
+    assert!(!list_auto_mirror_enabled_harnesses(&paths)
+        .iter()
+        .any(|h| h == "claude-code"));
 
     // Invalid harness slug is rejected
     let err = set_harness_auto_mirror(&paths, "nonexistent-agent", true)
@@ -9423,7 +9463,10 @@ async fn auto_mirror_disabled_writes_nothing_to_disk() {
         .expect("ingest codex");
     assert_eq!(batch.created, 1);
 
-    // autoMirror is false by default -> both global and per-harness passes must mirror nothing
+    // Default `same-harness` must NOT cross-agent mirror Codex into Claude Code, AND explicit
+    // `off` must write nothing even if remote same-harness sessions exist.
+    set_harness_auto_mirror_mode(&paths, "claude-code", AutoMirrorMode::Off).unwrap();
+    set_harness_auto_mirror_mode(&paths, "codex", AutoMirrorMode::Off).unwrap();
     let report_all = engine
         .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
         .await
@@ -9440,7 +9483,7 @@ async fn auto_mirror_disabled_writes_nothing_to_disk() {
     assert_eq!(report_cc.mirrored_count, 0);
     assert!(
         find_files_with_ext(&home.join(".claude").join("projects"), "jsonl").is_empty(),
-        "no Claude Code JSONL files may be written when autoMirror is false"
+        "no Claude Code JSONL files may be written when autoMirrorMode is off"
     );
 }
 
@@ -10398,14 +10441,12 @@ async fn auto_mirror_rc1_per_harness_lock_non_blocking_fast_text_first_and_incre
         visited_cb.lock().unwrap().push(slug.to_string());
     })));
 
-    let progress_events = Arc::new(std::sync::Mutex::new(Vec::<(String, usize)>::new()));
+    let progress_events =
+        Arc::new(std::sync::Mutex::new(Vec::<AutoMirrorProgressEvent>::new()));
     let progress_cb_ref = Arc::clone(&progress_events);
     let progress_cb: crate::engine::AutoMirrorProgressCallback =
-        Arc::new(move |slug: &str, count: usize| {
-            progress_cb_ref
-                .lock()
-                .unwrap()
-                .push((slug.to_string(), count));
+        Arc::new(move |ev: AutoMirrorProgressEvent| {
+            progress_cb_ref.lock().unwrap().push(ev);
         });
 
     let rep = engine
@@ -10439,11 +10480,57 @@ async fn auto_mirror_rc1_per_harness_lock_non_blocking_fast_text_first_and_incre
     assert_eq!(
         events,
         vec![
-            ("claude-code".to_string(), 1),
-            ("antigravity".to_string(), 1),
-            ("antigravity".to_string(), 2),
+            AutoMirrorProgressEvent {
+                harness: "claude-code".to_string(),
+                completed: 0,
+                total: 1,
+                mirrored: 0,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "claude-code".to_string(),
+                completed: 1,
+                total: 1,
+                mirrored: 1,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "claude-code".to_string(),
+                completed: 1,
+                total: 1,
+                mirrored: 1,
+                active: false,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 0,
+                total: 2,
+                mirrored: 0,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 1,
+                total: 2,
+                mirrored: 1,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 2,
+                total: 2,
+                mirrored: 2,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 2,
+                total: 2,
+                mirrored: 2,
+                active: false,
+            },
         ],
-        "on_progress must fire incrementally 1 -> 2 for binary-mirror antigravity"
+        "on_progress must emit start (active=true), per-candidate updates, and finish (active=false)"
     );
 
     let log_text = fs::read_to_string(&paths.v2_sync_log_path).expect("read sync.log");
@@ -13066,5 +13153,590 @@ async fn v233_clear_antigravity_cleans_brain_prevents_echo_reingest_blocks_symli
     assert!(
         native_gemini.is_file(),
         "native gemini-cli session under GEMINI_CLI_HOME must remain intact"
+    );
+}
+
+#[tokio::test]
+async fn auto_mirror_mode_resolution_defaults_clamping_and_legacy_compat() {
+    // 1. Enum serde kebab-case contract
+    assert_eq!(serde_json::to_value(AutoMirrorMode::Off).unwrap(), json!("off"));
+    assert_eq!(
+        serde_json::to_value(AutoMirrorMode::SameHarness).unwrap(),
+        json!("same-harness")
+    );
+    assert_eq!(
+        serde_json::to_value(AutoMirrorMode::CrossAgent).unwrap(),
+        json!("cross-agent")
+    );
+    assert_eq!(
+        serde_json::from_value::<AutoMirrorMode>(json!("same-harness")).unwrap(),
+        AutoMirrorMode::SameHarness
+    );
+    assert!(AutoMirrorMode::parse_str("invalid-mode").is_none());
+
+    // 2. Pure resolution rules (unconfigured, legacy bool, explicit autoMirrorMode, clamping)
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("claude-code", None),
+        AutoMirrorMode::SameHarness
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("antigravity", None),
+        AutoMirrorMode::SameHarness
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("agy-cli", None),
+        AutoMirrorMode::SameHarness
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("cline", None),
+        AutoMirrorMode::Off
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("claude-desktop", Some(&json!({ "autoMirror": true }))),
+        AutoMirrorMode::Off
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode(
+            "claude-desktop",
+            Some(&json!({ "autoMirrorMode": "cross-agent" }))
+        ),
+        AutoMirrorMode::Off
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("claude-code", Some(&json!({ "autoMirror": true }))),
+        AutoMirrorMode::CrossAgent
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("claude-code", Some(&json!({ "autoMirror": false }))),
+        AutoMirrorMode::Off
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("antigravity", Some(&json!({ "autoMirror": true }))),
+        AutoMirrorMode::SameHarness
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode("antigravity", Some(&json!({ "autoMirror": false }))),
+        AutoMirrorMode::Off
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode(
+            "antigravity",
+            Some(&json!({ "autoMirrorMode": "cross-agent" }))
+        ),
+        AutoMirrorMode::SameHarness,
+        "cross-agent on non-cross-agent harness must clamp to same-harness"
+    );
+    assert_eq!(
+        resolve_harness_auto_mirror_mode(
+            "claude-code",
+            Some(&json!({ "autoMirrorMode": "same-harness", "autoMirror": true }))
+        ),
+        AutoMirrorMode::SameHarness,
+        "explicit autoMirrorMode takes precedence over legacy autoMirror bool"
+    );
+
+    // 3. Persistence, clamping, engine cross-agent gate & Antigravity watcher guard
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+    // Deliberately do NOT create `.gemini/antigravity` to verify watcher stays inactive without AG!
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-mode-matrix"), Some("Mode Matrix Mac"))
+        .await
+        .expect("init_huma");
+
+    // Default state: SameHarness active for native harnesses, CrossAgent OFF, AG watcher OFF
+    assert!(engine.has_auto_mirror_enabled_harnesses());
+    assert!(
+        !engine.has_cross_agent_auto_mirror_enabled(),
+        "default same-harness mode must NOT report cross-agent mirroring enabled"
+    );
+    assert!(
+        !engine.has_antigravity_auto_mirror_or_records(),
+        "LS watcher must stay inactive when Antigravity is neither installed nor has mirrored records"
+    );
+
+    // Persisting `cross-agent` on `antigravity` clamps safely to `same-harness`
+    let clamped_ag =
+        set_harness_auto_mirror_mode(&paths, "antigravity", AutoMirrorMode::CrossAgent)
+            .expect("set ag mode");
+    assert_eq!(
+        clamped_ag["harnesses"]["antigravity"]["autoMirrorMode"],
+        json!("same-harness")
+    );
+    assert_eq!(
+        clamped_ag["harnesses"]["antigravity"]["autoMirror"],
+        Value::Bool(true)
+    );
+    assert!(!engine.has_cross_agent_auto_mirror_enabled());
+
+    // Persisting `same-harness` on handoff-only `claude-desktop` clamps to `off`
+    let clamped_cd =
+        set_harness_auto_mirror_mode(&paths, "claude-desktop", AutoMirrorMode::SameHarness)
+            .expect("set claude-desktop mode");
+    assert_eq!(
+        clamped_cd["harnesses"]["claude-desktop"]["autoMirrorMode"],
+        json!("off")
+    );
+    assert_eq!(
+        clamped_cd["harnesses"]["claude-desktop"]["autoMirror"],
+        Value::Bool(false)
+    );
+
+    // Explicit opt-in `cross-agent` on `claude-code` activates `has_cross_agent_auto_mirror_enabled`
+    let opt_in = set_harness_auto_mirror_mode(&paths, "claude-code", AutoMirrorMode::CrossAgent)
+        .expect("opt-in cross-agent");
+    assert_eq!(
+        opt_in["harnesses"]["claude-code"]["autoMirrorMode"],
+        json!("cross-agent")
+    );
+    assert_eq!(
+        opt_in["harnesses"]["claude-code"]["autoMirror"],
+        Value::Bool(true)
+    );
+    assert!(engine.has_cross_agent_auto_mirror_enabled());
+    assert!(list_auto_mirror_harness_modes(&paths)
+        .iter()
+        .any(|(s, m)| s == "claude-code" && *m == AutoMirrorMode::CrossAgent));
+
+    // Switching back to `same-harness` disables `has_cross_agent_auto_mirror_enabled`
+    set_harness_auto_mirror_mode(&paths, "claude-code", AutoMirrorMode::SameHarness)
+        .expect("back to same-harness");
+    assert!(!engine.has_cross_agent_auto_mirror_enabled());
+
+    // Creating `.gemini/antigravity` activates Antigravity LS watcher when in default same-harness
+    fs::create_dir_all(home.join(".gemini").join("antigravity")).unwrap();
+    assert!(engine.has_antigravity_auto_mirror_or_records());
+    set_harness_auto_mirror_mode(&paths, "antigravity", AutoMirrorMode::Off).unwrap();
+    assert!(!engine.has_antigravity_auto_mirror_or_records());
+}
+
+#[tokio::test]
+async fn auto_mirror_default_same_harness_syncs_remote_device_without_cross_agent_pollution() {
+    use huma_core::ingest::{ingest_exported_session, IngestRequest, IngestTurn};
+    use huma_core::model::{SnapshotKind, TurnRole, TurnStatus, TurnType};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let project_dir = home.join("code").join("same-harness-default-app");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+    fs::create_dir_all(home.join(".codex").join("sessions")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = V2Engine::with_adapter_env(paths.clone(), AdapterEnv::with_home(&home));
+    engine
+        .init_huma(None, Some("dev-local-default"), Some("Local Default Mac"))
+        .await
+        .expect("init_huma");
+
+    // 1. Verify fresh `detect_harnesses` defaults both detected native harnesses to `same-harness`
+    let detected = engine.detect_harnesses().await;
+    for slug in ["claude-code", "codex"] {
+        let item = detected
+            .harnesses
+            .iter()
+            .find(|h| h.harness == slug)
+            .expect(slug);
+        assert!(item.detected);
+        assert!(item.auto_mirror);
+        assert_eq!(item.auto_mirror_mode, AutoMirrorMode::SameHarness);
+        assert!(item.supports_native_auto_mirror);
+        assert!(item.supports_cross_agent_mirror);
+        assert!(!item.pending_antigravity_restart);
+    }
+    assert!(!engine.has_cross_agent_auto_mirror_enabled());
+
+    // 2. Seed 1 local Codex session + 1 remote Codex session + 1 remote Claude Code session
+    write_sample_codex_rollout(
+        &home,
+        &project_dir,
+        "c1111111-1111-4111-8111-111111111101",
+        &[
+            ("user", "Local Codex session on this Mac", "2026-12-06T09:00:01.000Z"),
+            ("assistant", "Handled locally in Codex.", "2026-12-06T09:00:05.000Z"),
+        ],
+    );
+    engine
+        .ingest_sessions(IngestSessionsParams {
+            all: true,
+            ..Default::default()
+        })
+        .await
+        .expect("ingest local codex");
+
+    let remote_codex_cid = "c2222222-2222-4222-8222-222222222202";
+    let remote_cc_cid = "c3333333-3333-4333-8333-333333333303";
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        for (harness, cid, prompt) in [
+            (
+                huma_core::ids::HarnessId::Codex,
+                remote_codex_cid,
+                "Remote Codex session from office Mac",
+            ),
+            (
+                huma_core::ids::HarnessId::ClaudeCode,
+                remote_cc_cid,
+                "Remote Claude Code session from office Mac",
+            ),
+        ] {
+            ingest_exported_session(
+                &IngestRequest {
+                    device_id: "dev-office-mac".to_string(),
+                    harness,
+                    conversation_id: Some(cid.to_string()),
+                    title: prompt.to_string(),
+                    created_at: "2026-12-06T09:05:00Z".to_string(),
+                    updated_at: "2026-12-06T09:05:10Z".to_string(),
+                    turns: vec![
+                        IngestTurn {
+                            step_index: Some(0),
+                            role: TurnRole::User,
+                            turn_type: TurnType::Message,
+                            content: prompt.to_string(),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            model: None,
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            code_provenance: None,
+                            created_at: "2026-12-06T09:05:01Z".to_string(),
+                            metadata: None,
+                        },
+                        IngestTurn {
+                            step_index: Some(1),
+                            role: TurnRole::Assistant,
+                            turn_type: TurnType::Message,
+                            content: format!("Reply for {prompt}"),
+                            thinking: None,
+                            tool_calls: Vec::new(),
+                            model: None,
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            code_provenance: None,
+                            created_at: "2026-12-06T09:05:05Z".to_string(),
+                            metadata: None,
+                        },
+                    ],
+                    artifacts: Vec::new(),
+                    snapshot_kind: SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+            db.with_raw_connection(|conn| {
+                conn.execute(
+                    "DELETE FROM local_head_bindings WHERE source_conversation_id = ?1",
+                    rusqlite::params![cid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    // 3. WITHOUT toggling any setting, default `same-harness` syncs ONLY remote same-harness sessions
+    //    and writes ZERO cross-agent sessions!
+    let rep_default = engine
+        .run_auto_mirror_pass(None, DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("default same-harness pass");
+    assert_eq!(rep_default.failed_count, 0);
+    assert_eq!(rep_default.by_harness.get("claude-code").copied(), Some(1));
+    assert_eq!(rep_default.by_harness.get("codex").copied(), Some(1));
+    assert_eq!(rep_default.mirrored_count, 2);
+
+    let cc_files = find_files_with_ext(&home.join(".claude").join("projects"), "jsonl");
+    assert_eq!(
+        cc_files.len(),
+        1,
+        "claude-code in default same-harness mode must ONLY contain its own remote Claude Code session"
+    );
+    let cc_content = fs::read_to_string(&cc_files[0]).unwrap();
+    assert!(cc_content.contains("Remote Claude Code session from office Mac"));
+    assert!(!cc_content.contains("Codex"));
+
+    // 4. Opting `claude-code` into `cross-agent` NOW mirrors both Codex sessions (local + remote)!
+    set_harness_auto_mirror_mode(&paths, "claude-code", AutoMirrorMode::CrossAgent)
+        .expect("enable cross-agent on claude-code");
+    assert!(engine.has_cross_agent_auto_mirror_enabled());
+    let rep_cross = engine
+        .run_auto_mirror_pass(Some("claude-code"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("cross-agent pass");
+    assert_eq!(rep_cross.failed_count, 0);
+    assert_eq!(rep_cross.mirrored_count, 2);
+    assert_eq!(rep_cross.by_harness.get("claude-code").copied(), Some(2));
+    assert_eq!(
+        find_files_with_ext(&home.join(".claude").join("projects"), "jsonl").len(),
+        3
+    );
+
+    // 5. Explicit `off` on `codex` stops even remote same-harness Codex syncing
+    set_harness_auto_mirror_mode(&paths, "codex", AutoMirrorMode::Off).unwrap();
+    let remote_codex_cid2 = "c4444444-4444-4444-8444-444444444404";
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        ingest_exported_session(
+            &IngestRequest {
+                device_id: "dev-office-mac".to_string(),
+                harness: huma_core::ids::HarnessId::Codex,
+                conversation_id: Some(remote_codex_cid2.to_string()),
+                title: "Remote Codex After Off".to_string(),
+                created_at: "2026-12-06T09:10:00Z".to_string(),
+                updated_at: "2026-12-06T09:10:10Z".to_string(),
+                turns: vec![IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Must not write when codex mode is off".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-06T09:10:01Z".to_string(),
+                    metadata: None,
+                }],
+                artifacts: Vec::new(),
+                snapshot_kind: SnapshotKind::HeadLatest,
+                ..Default::default()
+            },
+            &db,
+            cas.as_ref(),
+            &clock,
+            &dlp,
+            &policy,
+        )
+        .unwrap();
+        db.with_raw_connection(|conn| {
+            conn.execute(
+                "DELETE FROM local_head_bindings WHERE source_conversation_id = ?1",
+                rusqlite::params![remote_codex_cid2],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let rep_off = engine
+        .run_auto_mirror_pass(Some("codex"), DEFAULT_AUTO_MIRROR_PER_CYCLE)
+        .await
+        .expect("off pass");
+    assert_eq!(rep_off.mirrored_count, 0);
+}
+
+#[tokio::test]
+async fn auto_mirror_live_progress_and_pending_antigravity_restart_lifecycle() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ag_dir = home.join(".gemini").join("antigravity");
+    fs::create_dir_all(ag_dir.join("conversations")).unwrap();
+
+    let paths = HumaPaths::from_home(home.join(".huma"));
+    let engine = Arc::new(V2Engine::with_adapter_env(
+        paths.clone(),
+        AdapterEnv::with_home(&home),
+    ));
+    engine
+        .init_huma(None, Some("dev-ag-restart-local"), Some("AG Restart Local"))
+        .await
+        .expect("init_huma");
+
+    // Seed 2 remote Antigravity binary sessions (NO explicit `set_harness_auto_mirror` needed — default `same-harness`!)
+    {
+        let (db, cas, clock) = engine.open_store().unwrap();
+        let dlp = huma_core::dlp::DefaultDlpScanner::new();
+        let policy = huma_core::traits::DlpPolicy::personal_e2ee_default();
+        for idx in 1..=2usize {
+            let cid = format!("d1111111-1111-4111-8111-11111111110{idx}");
+            huma_core::ingest::ingest_exported_session(
+                &huma_core::ingest::IngestRequest {
+                    device_id: "remote-ag-restart-mac".to_string(),
+                    harness: huma_core::ids::HarnessId::Antigravity,
+                    conversation_id: Some(cid.clone()),
+                    title: format!("Remote AG Restart Session #{idx}"),
+                    created_at: format!("2026-12-06T10:0{idx}:00Z"),
+                    updated_at: format!("2026-12-06T10:0{idx}:10Z"),
+                    turns: Vec::new(),
+                    artifacts: vec![huma_core::ingest::IngestArtifact {
+                        relative_path: ".huma-native/antigravity/conversation.pb".to_string(),
+                        artifact_kind: huma_core::model::ArtifactKind::NativeMirror,
+                        bytes: format!("restart-pb-{idx}").into_bytes(),
+                        mime_type: Some("application/octet-stream".to_string()),
+                    }],
+                    snapshot_kind: huma_core::model::SnapshotKind::HeadLatest,
+                    ..Default::default()
+                },
+                &db,
+                cas.as_ref(),
+                &clock,
+                &dlp,
+                &policy,
+            )
+            .unwrap();
+            db.with_raw_connection(|conn| {
+                conn.execute(
+                    "DELETE FROM local_head_bindings WHERE harness = 'antigravity' AND source_conversation_id = ?1",
+                    rusqlite::params![cid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+
+    // 1. Simulate Antigravity `language_server` running while mirroring 2 remote sessions
+    let ls_running = Arc::new(AtomicBool::new(true));
+    let ls_hook_flag = Arc::clone(&ls_running);
+    engine.set_antigravity_ls_running_hook(Some(Arc::new(move || {
+        ls_hook_flag.load(Ordering::SeqCst)
+    })));
+
+    let captured_progress =
+        Arc::new(std::sync::Mutex::new(Vec::<AutoMirrorProgressEvent>::new()));
+    let captured_cb = Arc::clone(&captured_progress);
+    let rep = engine
+        .run_auto_mirror_pass_with_progress(
+            Some("antigravity"),
+            DEFAULT_AUTO_MIRROR_PER_CYCLE,
+            Some(Arc::new(move |ev: AutoMirrorProgressEvent| {
+                captured_cb.lock().unwrap().push(ev);
+            })),
+        )
+        .await
+        .expect("default same-harness antigravity pass");
+
+    assert_eq!(rep.mirrored_count, 2);
+    assert!(
+        rep.pending_antigravity_restart,
+        "AutoMirrorRunReport must report pending_antigravity_restart=true when mirrored while LS runs"
+    );
+    assert!(engine.is_antigravity_proto_reconcile_pending());
+
+    // Exact live progress sequence: active start -> 1/2 -> 2/2 -> active=false finish
+    assert_eq!(
+        captured_progress.lock().unwrap().clone(),
+        vec![
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 0,
+                total: 2,
+                mirrored: 0,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 1,
+                total: 2,
+                mirrored: 1,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 2,
+                total: 2,
+                mirrored: 2,
+                active: true,
+            },
+            AutoMirrorProgressEvent {
+                harness: "antigravity".to_string(),
+                completed: 2,
+                total: 2,
+                mirrored: 2,
+                active: false,
+            },
+        ]
+    );
+
+    // `detect_harnesses` surfaces `pendingAntigravityRestart: true` ONLY on `antigravity`
+    let det_pending = engine.detect_harnesses().await;
+    let ag_pending = det_pending
+        .harnesses
+        .iter()
+        .find(|h| h.harness == "antigravity")
+        .unwrap();
+    assert!(ag_pending.pending_antigravity_restart);
+    assert_eq!(ag_pending.auto_mirror_mode, AutoMirrorMode::SameHarness);
+    assert!(ag_pending.supports_native_auto_mirror);
+    assert!(!ag_pending.supports_cross_agent_mirror);
+    assert!(det_pending
+        .harnesses
+        .iter()
+        .filter(|h| h.harness != "antigravity")
+        .all(|h| !h.pending_antigravity_restart));
+
+    // 2. Start SyncService with reconciled callback; when LS exits, pending clears & callback fires
+    let reconciled_hits = Arc::new(AtomicUsize::new(0));
+    let reconciled_cb = Arc::clone(&reconciled_hits);
+    let svc = Arc::new(
+        SyncService::new(paths.clone(), Arc::clone(&engine))
+            .with_ag_ls_watch_interval(Duration::from_millis(25)),
+    );
+    svc.set_auto_mirror_reconciled_callback(Arc::new(move || {
+        reconciled_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    svc.start(Some(3600.0), Some(3600.0), None, Some(false))
+        .await
+        .expect("start sync service");
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert!(
+        engine.is_antigravity_proto_reconcile_pending(),
+        "pending flag stays armed while LS is still running"
+    );
+
+    // User quits Antigravity -> LS exits
+    ls_running.store(false, Ordering::SeqCst);
+    for _ in 0..80 {
+        if !engine.is_antigravity_proto_reconcile_pending()
+            && reconciled_hits.load(Ordering::SeqCst) > 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    svc.stop(false).await.expect("stop sync service");
+
+    assert!(
+        !engine.is_antigravity_proto_reconcile_pending(),
+        "LS exit must clear pending_antigravity_restart"
+    );
+    assert!(
+        reconciled_hits.load(Ordering::SeqCst) >= 1,
+        "LS exit reconciliation must fire reconciled callback for frontend refresh"
+    );
+    let det_cleared = engine.detect_harnesses().await;
+    assert!(
+        !det_cleared
+            .harnesses
+            .iter()
+            .find(|h| h.harness == "antigravity")
+            .unwrap()
+            .pending_antigravity_restart
+    );
+
+    // 3. No false-positive restart prompt on idle reconcile ticks when LS restarts with intact proto
+    ls_running.store(true, Ordering::SeqCst);
+    let idle_rec = engine
+        .reconcile_antigravity_mirrors(true)
+        .expect("idle reconcile while LS running");
+    assert!(idle_rec.language_server_running);
+    assert!(
+        !engine.is_antigravity_proto_reconcile_pending(),
+        "idle reconcile with intact proto must NOT falsely re-arm pendingAntigravityRestart"
     );
 }

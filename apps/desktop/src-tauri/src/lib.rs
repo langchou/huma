@@ -271,10 +271,32 @@ pub fn run() {
 
             let app_for_mirror_events = app.handle().clone();
             sync_service.set_auto_mirror_callback(Arc::new(move |report| {
-                if report.mirrored_count > 0 {
+                if report.mirrored_count > 0 || report.pending_antigravity_restart {
+                    let _ = app_for_mirror_events.emit("auto-mirror:updated", ());
                     let _ = app_for_mirror_events.emit("harnesses:changed", ());
+                }
+                if report.mirrored_count > 0 {
                     let _ = app_for_mirror_events.emit("sessions:updated", ());
                 }
+            }));
+
+            let app_for_mirror_progress = app.handle().clone();
+            sync_service.set_auto_mirror_progress_callback(Arc::new(move |event| {
+                let _ = app_for_mirror_progress.emit("auto-mirror:progress", &event);
+                if !event.active {
+                    let _ = app_for_mirror_progress.emit("auto-mirror:updated", ());
+                    let _ = app_for_mirror_progress.emit("harnesses:changed", ());
+                    if event.mirrored > 0 {
+                        let _ = app_for_mirror_progress.emit("sessions:updated", ());
+                    }
+                }
+            }));
+
+            let app_for_mirror_reconciled = app.handle().clone();
+            sync_service.set_auto_mirror_reconciled_callback(Arc::new(move || {
+                let _ = app_for_mirror_reconciled.emit("auto-mirror:reconciled", ());
+                let _ = app_for_mirror_reconciled.emit("auto-mirror:updated", ());
+                let _ = app_for_mirror_reconciled.emit("harnesses:changed", ());
             }));
 
             let updater = Arc::new(
@@ -429,6 +451,7 @@ pub fn run() {
             commands::detect_harnesses,
             commands::set_harness_enabled,
             commands::set_harness_auto_mirror,
+            commands::set_harness_auto_mirror_mode,
             commands::run_auto_mirror_now,
             commands::clear_harness_auto_mirrors,
             commands::setup_antigravity_skill,

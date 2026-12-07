@@ -4,15 +4,16 @@
 //! crates directly inside the single Huma Desktop process.
 
 use crate::config::{
-    compatible_same_harnesses, list_auto_mirror_enabled_harnesses, load_config, now_iso_string,
-    read_json_object, requires_native_binary_mirror, supports_cross_agent_mirror,
-    supports_native_auto_mirror, update_config, write_json_atomic, VALID_HARNESSES,
+    compatible_same_harnesses, get_harness_auto_mirror_mode, list_auto_mirror_harness_modes,
+    load_config, now_iso_string, read_json_object, requires_native_binary_mirror,
+    resolve_harness_auto_mirror_mode, supports_cross_agent_mirror, supports_native_auto_mirror,
+    update_config, write_json_atomic, VALID_HARNESSES,
 };
 use crate::error::{IpcError, IpcResult};
 use crate::paths::{expand_tilde, HumaPaths};
 use crate::types::{
-    ActivityHeatmapDay, ActivityHeatmapReport, AutoMirrorRunReport, CheckpointRef,
-    ClearAutoMirrorReport, CommitFileStat,
+    ActivityHeatmapDay, ActivityHeatmapReport, AutoMirrorMode, AutoMirrorProgressEvent,
+    AutoMirrorRunReport, CheckpointRef, ClearAutoMirrorReport, CommitFileStat,
     ConfigPatch, DeleteBranchResponse, DetectHarnessesResponse, DlpAuditEventItem,
     ExportGitLayoutResult, GitCommitDetailResponse, GitLogEntry, GitLogResponse, GitRefsResponse,
     HarnessDetectionItem, HydrateHeadResult, InitHumaResponse, ListSessionsResponse,
@@ -100,8 +101,9 @@ pub struct IngestBatchSummary {
 }
 
 /// Live incremental progress callback invoked during [`V2Engine::run_auto_mirror_pass_with_progress`]
-/// with `(target_harness_slug, harness_mirrored_count_so_far)`.
-pub type AutoMirrorProgressCallback = Arc<dyn Fn(&str, usize) + Send + Sync>;
+/// with structured [`AutoMirrorProgressEvent`] updates (`active: true` at start and after each
+/// candidate, followed by a guaranteed `active: false` on pass completion).
+pub type AutoMirrorProgressCallback = Arc<dyn Fn(AutoMirrorProgressEvent) + Send + Sync>;
 
 #[cfg(test)]
 pub type IngestSessionTestHook = Arc<dyn Fn(HarnessId, &str) -> Result<(), String> + Send + Sync>;
@@ -322,13 +324,42 @@ impl V2Engine {
             .is_some_and(|ids| !ids.is_empty())
     }
 
-    /// Returns `true` if `antigravity` has `autoMirror: true` in config OR any mirrored
-    /// `antigravity` records in SQLite.
+    /// Returns `true` if Antigravity is detected on disk or recorded as detected in `config.json`.
+    pub(crate) fn is_antigravity_present_locally(&self) -> bool {
+        let config_detected = self
+            .paths
+            .config_path
+            .is_file()
+            .then(|| read_json_object(&self.paths.config_path).ok())
+            .flatten()
+            .and_then(|root| {
+                root.get("harnesses")
+                    .and_then(|h| h.get("antigravity"))
+                    .and_then(|e| e.get("detected"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        if config_detected {
+            return true;
+        }
+        let env = self.adapter_env();
+        env.home_dir.join(".gemini").join("antigravity").exists()
+            || env
+                .home_dir
+                .join(".gemini")
+                .join("antigravity-insiders")
+                .exists()
+    }
+
+    /// Returns `true` if `antigravity` has mirrored records in SQLite, pending proto
+    /// reconciliation, OR active auto-mirroring while Antigravity is actually present locally.
     pub fn has_antigravity_auto_mirror_or_records(&self) -> bool {
-        list_auto_mirror_enabled_harnesses(&self.paths)
-            .iter()
-            .any(|h| h == "antigravity")
-            || self.has_antigravity_mirrored_records()
+        if self.has_antigravity_mirrored_records() || self.is_antigravity_proto_reconcile_pending()
+        {
+            return true;
+        }
+        get_harness_auto_mirror_mode(&self.paths, "antigravity").is_enabled()
+            && self.is_antigravity_present_locally()
     }
 
     /// Returns `true` when an Antigravity Desktop `language_server` process is currently running.
@@ -724,6 +755,8 @@ impl V2Engine {
             .and_then(|(db, _, _)| db.count_auto_mirrored_by_harness().ok())
             .unwrap_or_default();
 
+        let pending_ag_restart = self.is_antigravity_proto_reconcile_pending();
+
         let items = detections
             .into_iter()
             .map(|det| {
@@ -733,11 +766,11 @@ impl V2Engine {
                     .and_then(|v| v.get("enabled"))
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let auto_mirror = entry
-                    .and_then(|v| v.get("autoMirror"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let auto_mirror_mode = resolve_harness_auto_mirror_mode(&id, entry);
+                let auto_mirror = auto_mirror_mode.is_enabled();
                 let supports_cross_agent = supports_cross_agent_mirror(&id);
+                let supports_native = supports_native_auto_mirror(&id);
+                let pending_antigravity_restart = id == "antigravity" && pending_ag_restart;
                 let mirrored_sessions_count = mirrored_counts.get(&id).copied().unwrap_or(0);
                 HarnessDetectionItem {
                     harness: id,
@@ -746,7 +779,10 @@ impl V2Engine {
                     enabled,
                     data_dir: det.data_dir.map(|p| p.to_string_lossy().into_owned()),
                     auto_mirror,
+                    auto_mirror_mode,
                     supports_cross_agent_mirror: supports_cross_agent,
+                    supports_native_auto_mirror: supports_native,
+                    pending_antigravity_restart,
                     mirrored_sessions_count,
                 }
             })
@@ -755,17 +791,20 @@ impl V2Engine {
         DetectHarnessesResponse { harnesses: items }
     }
 
-    /// Returns `true` when at least one enabled harness has `autoMirror == true`.
+    /// Returns `true` when at least one enabled harness has `autoMirrorMode != Off`.
     pub fn has_auto_mirror_enabled_harnesses(&self) -> bool {
-        !list_auto_mirror_enabled_harnesses(&self.paths).is_empty()
+        !list_auto_mirror_harness_modes(&self.paths).is_empty()
     }
 
-    /// Returns `true` when at least one enabled harness with `supports_cross_agent_mirror` has
-    /// `autoMirror == true` (meaning newly ingested local sessions may need cross-agent mirroring).
+    /// Returns `true` when at least one enabled harness explicitly opted into
+    /// [`AutoMirrorMode::CrossAgent`] (meaning newly ingested local sessions may need
+    /// cross-agent mirroring).
     pub fn has_cross_agent_auto_mirror_enabled(&self) -> bool {
-        list_auto_mirror_enabled_harnesses(&self.paths)
+        list_auto_mirror_harness_modes(&self.paths)
             .iter()
-            .any(|h| supports_cross_agent_mirror(h))
+            .any(|(slug, mode)| {
+                *mode == AutoMirrorMode::CrossAgent && supports_cross_agent_mirror(slug)
+            })
     }
 
     /// Returns the set of harnesses NOT explicitly disabled (`enabled: false`) in `config.json`.
@@ -2571,11 +2610,11 @@ impl V2Engine {
         #[cfg(not(test))]
         let ls_override: Option<bool> = None;
 
-        let report = if let Some(ref env) = self.env_override {
+        let (base_dir, report) = if let Some(ref env) = self.env_override {
             let base_dir = env.home_dir.join(".gemini").join("antigravity");
             let cli_dir = resolve_antigravity_cli_dir(env);
             let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
-            huma_adapters::reconcile_antigravity_mirrored_summaries_full_with_options(
+            let report = huma_adapters::reconcile_antigravity_mirrored_summaries_full_with_options(
                 env,
                 &base_dir,
                 &cli_dir,
@@ -2583,13 +2622,14 @@ impl V2Engine {
                 &reconcile_input,
                 ls_override,
             )
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            (base_dir, report)
         } else if ls_override.is_some() {
             let env = AdapterEnv::current();
             let base_dir = env.home_dir.join(".gemini").join("antigravity");
             let cli_dir = resolve_antigravity_cli_dir(&env);
             let projects_dir = env.home_dir.join(".gemini").join("config").join("projects");
-            huma_adapters::reconcile_antigravity_mirrored_summaries_full_with_options(
+            let report = huma_adapters::reconcile_antigravity_mirrored_summaries_full_with_options(
                 &env,
                 &base_dir,
                 &cli_dir,
@@ -2597,16 +2637,35 @@ impl V2Engine {
                 &reconcile_input,
                 ls_override,
             )
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+            (base_dir, report)
         } else {
-            huma_adapters::reconcile_antigravity_mirrored_summaries_full(&reconcile_input)
-                .map_err(|e| e.to_string())?
+            let env = AdapterEnv::current();
+            let base_dir = env.home_dir.join(".gemini").join("antigravity");
+            let report = huma_adapters::reconcile_antigravity_mirrored_summaries_full(&reconcile_input)
+                .map_err(|e| e.to_string())?;
+            (base_dir, report)
         };
 
         if report.language_server_running {
             if skip_if_ls_running {
-                self.antigravity_proto_reconcile_pending
-                    .store(true, AtomicOrdering::SeqCst);
+                // Only arm `pending` when an actual repair occurred OR a non-stub mirrored ID is
+                // missing from `agyhub_summaries_proto.pb` (never false-positive on idle sync ticks
+                // where all previously mirrored sessions are already present in the proto file).
+                let empty_stub_set: HashSet<&str> =
+                    empty_stub_ids.iter().map(String::as_str).collect();
+                let active_ids: Vec<&str> = conversation_ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| !empty_stub_set.contains(*id))
+                    .collect();
+                let proto_needs_sync = report.project_ids_repaired > 0
+                    || report.cli_clobbers_healed > 0
+                    || antigravity_proto_missing_any_ids(&base_dir, &active_ids);
+                if proto_needs_sync {
+                    self.antigravity_proto_reconcile_pending
+                        .store(true, AtomicOrdering::SeqCst);
+                }
             }
         } else {
             self.antigravity_proto_reconcile_pending
@@ -3033,6 +3092,14 @@ impl V2Engine {
             }
         }
 
+        if slug == "antigravity"
+            && report.removed_count > 0
+            && !self.has_antigravity_mirrored_records()
+        {
+            self.antigravity_proto_reconcile_pending
+                .store(false, AtomicOrdering::SeqCst);
+        }
+
         crate::sync_service::append_sync_log(
             &self.paths.v2_sync_log_path,
             &format!(
@@ -3090,7 +3157,8 @@ impl V2Engine {
     }
 
     /// Same as [`V2Engine::run_auto_mirror_pass`] with an optional live incremental progress
-    /// callback invoked as sessions are mirrored (`on_progress(target_harness, harness_count)`).
+    /// callback invoked with structured [`AutoMirrorProgressEvent`] updates (`active: true` at
+    /// pass start & after each candidate, followed by guaranteed `active: false` on finish).
     pub async fn run_auto_mirror_pass_with_progress(
         &self,
         target_harness_filter: Option<&str>,
@@ -3104,32 +3172,41 @@ impl V2Engine {
         let explicit_target = target_harness_filter
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let enabled_auto_mirrors = list_auto_mirror_enabled_harnesses(&self.paths);
-        let mut target_harnesses: Vec<String> = match explicit_target {
+        let enabled_auto_mirrors: HashMap<String, AutoMirrorMode> =
+            list_auto_mirror_harness_modes(&self.paths)
+                .into_iter()
+                .collect();
+        let mut target_harnesses: Vec<(String, AutoMirrorMode)> = match explicit_target {
             Some(raw) => {
                 if !VALID_HARNESSES.contains(&raw) {
                     return Err(IpcError::invalid_input(format!(
                         "Unsupported harness \"{raw}\""
                     )));
                 }
-                if enabled_auto_mirrors.iter().any(|h| h == raw) {
-                    vec![raw.to_string()]
+                if let Some(&mode) = enabled_auto_mirrors.get(raw) {
+                    vec![(raw.to_string(), mode)]
                 } else {
-                    return Ok(AutoMirrorRunReport::default());
+                    return Ok(AutoMirrorRunReport {
+                        pending_antigravity_restart: self.is_antigravity_proto_reconcile_pending(),
+                        ..Default::default()
+                    });
                 }
             }
-            None => enabled_auto_mirrors,
+            None => enabled_auto_mirrors.into_iter().collect(),
         };
 
         if target_harnesses.is_empty() {
-            return Ok(AutoMirrorRunReport::default());
+            return Ok(AutoMirrorRunReport {
+                pending_antigravity_restart: self.is_antigravity_proto_reconcile_pending(),
+                ..Default::default()
+            });
         }
 
         // Order fast text-native harnesses FIRST, then Desktop `"antigravity"` strictly BEFORE
         // `"agy-cli"` (never alphabetical `agy-cli` first!) so slow remote `.hpak` hydration never
         // delays instant text mirrors and `"agy-cli"` never races ahead of Desktop `"antigravity"`.
         if target_harnesses.len() > 1 {
-            target_harnesses.sort_by(|a, b| {
+            target_harnesses.sort_by(|(a, _), (b, _)| {
                 auto_mirror_harness_priority(a)
                     .cmp(&auto_mirror_harness_priority(b))
                     .then_with(|| a.cmp(b))
@@ -3150,7 +3227,7 @@ impl V2Engine {
 
         let mut report = AutoMirrorRunReport::default();
 
-        for target_slug in target_harnesses {
+        for (target_slug, target_mode) in target_harnesses {
             let Ok(target_hid) = HarnessId::from_str(&target_slug) else {
                 continue;
             };
@@ -3159,7 +3236,7 @@ impl V2Engine {
             };
 
             // Only auto-mirror into harnesses that are actually detected on this machine (in
-            // addition to being enabled & having autoMirror == true in config.json).
+            // addition to being enabled & having effective mode != Off in config.json).
             let is_detected = match std::panic::AssertUnwindSafe(adapter.detect(&env))
                 .catch_unwind()
                 .await
@@ -3192,7 +3269,8 @@ impl V2Engine {
             }
 
             let same_family = compatible_same_harnesses(&target_slug);
-            let include_cross = supports_cross_agent_mirror(&target_slug);
+            let include_cross = target_mode == AutoMirrorMode::CrossAgent
+                && supports_cross_agent_mirror(&target_slug);
             let require_native_mirror = requires_native_binary_mirror(&target_slug);
 
             // Harnesses that only implement Handoff (no native store restore) must NEVER write
@@ -3239,8 +3317,30 @@ impl V2Engine {
             };
 
             let total_candidates = candidates.len();
+            let mut completed_candidates: usize = 0;
             let mut harness_mirrored: usize = 0;
-            let mut last_emitted_for_harness: usize = 0;
+            let mut progress_guard = if total_candidates > 0 {
+                if let Some(ref cb) = on_progress {
+                    cb(AutoMirrorProgressEvent {
+                        harness: target_slug.clone(),
+                        completed: 0,
+                        total: total_candidates,
+                        mirrored: 0,
+                        active: true,
+                    });
+                }
+                Some(AutoMirrorProgressGuard {
+                    cb: on_progress.clone(),
+                    harness: target_slug.clone(),
+                    completed: 0,
+                    total: total_candidates,
+                    mirrored: 0,
+                    finished: false,
+                })
+            } else {
+                None
+            };
+
             let mut seen_source_conv_ids: HashSet<String> = HashSet::new();
             let antigravity_mirrored_ids: HashSet<String> = if target_slug == "agy-cli" {
                 db.list_auto_mirror_target_conversation_ids("antigravity")
@@ -3256,6 +3356,7 @@ impl V2Engine {
                 None;
 
             for cand in candidates {
+                let mut skip_before_mirror = false;
                 if let (Ok(sid), Ok(hid)) = (
                     SessionId::from_str(&cand.session_id),
                     HeadId::parse(&cand.head_id),
@@ -3274,11 +3375,12 @@ impl V2Engine {
                                         cand.session_id, cand.head_id
                                     ),
                                 );
-                                continue;
+                                skip_before_mirror = true;
                             }
                         }
 
-                        if target_slug == "agy-cli"
+                        if !skip_before_mirror
+                            && target_slug == "agy-cli"
                             && should_skip_agy_cli_desktop_overlap(
                                 &db,
                                 &env,
@@ -3297,100 +3399,103 @@ impl V2Engine {
                                     cand.session_id, cand.head_id
                                 ),
                             );
-                            continue;
+                            skip_before_mirror = true;
                         }
                     }
                 }
 
-                let outcome = std::panic::AssertUnwindSafe(self.mirror_single_candidate(
-                    &db,
-                    &cas,
-                    &env,
-                    adapter.as_ref(),
-                    &target_slug,
-                    target_hid,
-                    same_family,
-                    &device_paths,
-                    has_remote,
-                    &mut shared_mode_a_engine,
-                    &cand,
-                ))
-                .catch_unwind()
-                .await;
+                if !skip_before_mirror {
+                    let outcome = std::panic::AssertUnwindSafe(self.mirror_single_candidate(
+                        &db,
+                        &cas,
+                        &env,
+                        adapter.as_ref(),
+                        &target_slug,
+                        target_hid,
+                        same_family,
+                        &device_paths,
+                        has_remote,
+                        &mut shared_mode_a_engine,
+                        &cand,
+                    ))
+                    .catch_unwind()
+                    .await;
 
-                match outcome {
-                    Ok(AutoMirrorCandidateOutcome::Mirrored { target_conv_id }) => {
-                        report.mirrored_count += 1;
-                        harness_mirrored += 1;
-                        *report.by_harness.entry(target_slug.clone()).or_insert(0) += 1;
-                        crate::sync_service::append_sync_log(
-                            &self.paths.v2_sync_log_path,
-                            &format!(
-                                "[auto-mirror] mirrored harness={target_slug} session={} head={} conv={target_conv_id} ({harness_mirrored}/{total_candidates})",
-                                cand.session_id, cand.head_id
-                            ),
-                        );
-                        if let Some(ref cb) = on_progress {
-                            let should_emit = require_native_mirror
-                                || harness_mirrored == 1
-                                || harness_mirrored % 5 == 0;
-                            if should_emit {
-                                last_emitted_for_harness = harness_mirrored;
-                                cb(&target_slug, harness_mirrored);
-                            }
+                    match outcome {
+                        Ok(AutoMirrorCandidateOutcome::Mirrored { target_conv_id }) => {
+                            report.mirrored_count += 1;
+                            harness_mirrored += 1;
+                            *report.by_harness.entry(target_slug.clone()).or_insert(0) += 1;
+                            crate::sync_service::append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                &format!(
+                                    "[auto-mirror] mirrored harness={target_slug} session={} head={} conv={target_conv_id} ({harness_mirrored}/{total_candidates})",
+                                    cand.session_id, cand.head_id
+                                ),
+                            );
                         }
-                    }
-                    Ok(AutoMirrorCandidateOutcome::Skipped) => {
-                        report.skipped_count += 1;
-                    }
-                    Ok(AutoMirrorCandidateOutcome::Failed(reason)) => {
-                        report.failed_count += 1;
-                        crate::sync_service::append_sync_log(
-                            &self.paths.v2_sync_log_path,
-                            &format!(
-                                "[auto-mirror] warning: harness={target_slug} session={} head={} failed: {reason}",
-                                cand.session_id, cand.head_id
-                            ),
-                        );
-                    }
-                    Err(panic_payload) => {
-                        shared_mode_a_engine = None;
-                        report.failed_count += 1;
-                        let panic_msg =
-                            crate::sync_service::format_panic_payload(panic_payload.as_ref());
-                        crate::sync_service::append_sync_log(
-                            &self.paths.v2_sync_log_path,
-                            &format!(
-                                "[auto-mirror] warning: harness={target_slug} session={} head={} panicked: {panic_msg}",
-                                cand.session_id, cand.head_id
-                            ),
-                        );
-                        // Defensive DB health recovery after panic
-                        let db_healthy =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let _ = db.with_raw_connection(|_| Ok(()));
-                                let _ = db.count_sessions(None);
-                            }))
-                            .is_ok();
-                        if !db_healthy {
-                            *self.db_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                            if let Ok((fresh_db, _, _)) = self.open_store() {
-                                db = fresh_db;
+                        Ok(AutoMirrorCandidateOutcome::Skipped) => {
+                            report.skipped_count += 1;
+                        }
+                        Ok(AutoMirrorCandidateOutcome::Failed(reason)) => {
+                            report.failed_count += 1;
+                            crate::sync_service::append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                &format!(
+                                    "[auto-mirror] warning: harness={target_slug} session={} head={} failed: {reason}",
+                                    cand.session_id, cand.head_id
+                                ),
+                            );
+                        }
+                        Err(panic_payload) => {
+                            shared_mode_a_engine = None;
+                            report.failed_count += 1;
+                            let panic_msg =
+                                crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                            crate::sync_service::append_sync_log(
+                                &self.paths.v2_sync_log_path,
+                                &format!(
+                                    "[auto-mirror] warning: harness={target_slug} session={} head={} panicked: {panic_msg}",
+                                    cand.session_id, cand.head_id
+                                ),
+                            );
+                            // Defensive DB health recovery after panic
+                            let db_healthy =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let _ = db.with_raw_connection(|_| Ok(()));
+                                    let _ = db.count_sessions(None);
+                                }))
+                                .is_ok();
+                            if !db_healthy {
+                                *self.db_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                if let Ok((fresh_db, _, _)) = self.open_store() {
+                                    db = fresh_db;
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if let Some(ref cb) = on_progress {
-                if harness_mirrored > last_emitted_for_harness {
-                    cb(&target_slug, harness_mirrored);
+                completed_candidates += 1;
+                if let Some(ref mut guard) = progress_guard {
+                    guard.completed = completed_candidates;
+                    guard.mirrored = harness_mirrored;
+                }
+                if let Some(ref cb) = on_progress {
+                    cb(AutoMirrorProgressEvent {
+                        harness: target_slug.clone(),
+                        completed: completed_candidates,
+                        total: total_candidates,
+                        mirrored: harness_mirrored,
+                        active: true,
+                    });
                 }
             }
 
             // Reconcile Antigravity `conversation_summaries.db` project_ids & `agyhub_summaries_proto.pb`
             // right after an Antigravity pass (skipping proto rewrite if `language_server` is running
-            // and flagging pending reconciliation for the LS-exit watcher).
+            // and flagging pending reconciliation for the LS-exit watcher), BEFORE emitting the final
+            // `active: false` progress event so frontend refresh immediately sees `pendingAntigravityRestart`.
             if target_slug == "antigravity" {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.reconcile_antigravity_mirrors(true)
@@ -3420,8 +3525,13 @@ impl V2Engine {
                     }
                 }
             }
+
+            if let Some(guard) = progress_guard.take() {
+                guard.finish();
+            }
         }
 
+        report.pending_antigravity_restart = self.is_antigravity_proto_reconcile_pending();
         Ok(report)
     }
 
@@ -5896,6 +6006,65 @@ fn auto_mirror_harness_priority(slug: &str) -> u8 {
     } else {
         3
     }
+}
+
+/// RAII guard guaranteeing a final `AutoMirrorProgressEvent { active: false, .. }` is emitted
+/// for every harness pass that emitted a start event, even on early return or panic.
+struct AutoMirrorProgressGuard {
+    cb: Option<AutoMirrorProgressCallback>,
+    harness: String,
+    completed: usize,
+    total: usize,
+    mirrored: usize,
+    finished: bool,
+}
+
+impl AutoMirrorProgressGuard {
+    fn emit_finish(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            if let Some(ref cb) = self.cb {
+                cb(AutoMirrorProgressEvent {
+                    harness: self.harness.clone(),
+                    completed: self.completed,
+                    total: self.total,
+                    mirrored: self.mirrored,
+                    active: false,
+                });
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.emit_finish();
+    }
+}
+
+impl Drop for AutoMirrorProgressGuard {
+    fn drop(&mut self) {
+        self.emit_finish();
+    }
+}
+
+/// Returns `true` if `agyhub_summaries_proto.pb` is missing, unreadable, or lacks any of the
+/// supplied non-stub mirrored conversation IDs.
+fn antigravity_proto_missing_any_ids(base_dir: &Path, conversation_ids: &[&str]) -> bool {
+    if conversation_ids.is_empty() {
+        return false;
+    }
+    let proto_path = base_dir.join(huma_adapters::DESKTOP_SUMMARIES_PROTO_FILENAME);
+    let Ok(bytes) = fs::read(&proto_path) else {
+        return true;
+    };
+    let Ok(existing_ids) =
+        huma_adapters::tier1::antigravity::proto_wire::list_summaries_state_conversation_ids(&bytes)
+    else {
+        return true;
+    };
+    let existing_set: HashSet<&str> = existing_ids.iter().map(String::as_str).collect();
+    conversation_ids
+        .iter()
+        .any(|id| !existing_set.contains(*id))
 }
 
 fn resolve_antigravity_cli_dir(env: &AdapterEnv) -> PathBuf {

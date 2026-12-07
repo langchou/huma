@@ -4,7 +4,8 @@ use crate::paths::{
     HUMA_SCHEMA_VERSION,
 };
 use crate::types::{
-    ConfigPatch, DesktopPrefs, DetectHarnessesResponse, HarnessDetectionItem, SetLanguageResponse,
+    AutoMirrorMode, ConfigPatch, DesktopPrefs, DetectHarnessesResponse, HarnessDetectionItem,
+    SetLanguageResponse,
 };
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -443,12 +444,74 @@ pub fn compatible_same_harnesses(harness: &str) -> &'static [&'static str] {
     }
 }
 
-/// Persists `harnesses.<slug>.autoMirror` into `config.json` atomically while preserving
-/// all unknown top-level and per-harness keys.
-pub fn set_harness_auto_mirror(
+/// Clamps a requested [`AutoMirrorMode`] to what `harness` natively supports:
+/// - Handoff-only harnesses (`!supports_native_auto_mirror`) always clamp to [`AutoMirrorMode::Off`].
+/// - Binary same-family harnesses (`antigravity`, `agy-cli`) clamp [`AutoMirrorMode::CrossAgent`]
+///   down to [`AutoMirrorMode::SameHarness`].
+/// - Text-native harnesses (`supports_cross_agent_mirror`) allow all three modes.
+pub fn clamp_auto_mirror_mode(harness: &str, mode: AutoMirrorMode) -> AutoMirrorMode {
+    if !supports_native_auto_mirror(harness) {
+        return AutoMirrorMode::Off;
+    }
+    match mode {
+        AutoMirrorMode::Off => AutoMirrorMode::Off,
+        AutoMirrorMode::SameHarness => AutoMirrorMode::SameHarness,
+        AutoMirrorMode::CrossAgent => {
+            if supports_cross_agent_mirror(harness) {
+                AutoMirrorMode::CrossAgent
+            } else {
+                AutoMirrorMode::SameHarness
+            }
+        }
+    }
+}
+
+/// Backward-compatible resolution of a harness's [`AutoMirrorMode`] from its optional
+/// `config.json` `harnesses.<slug>` entry:
+/// 1. If `!supports_native_auto_mirror(slug)` -> always [`AutoMirrorMode::Off`].
+/// 2. Else if `autoMirrorMode` is set (`"off" | "same-harness" | "cross-agent"`) -> parse & clamp.
+/// 3. Else if legacy boolean `autoMirror` is set:
+///    - `true` -> `CrossAgent` if `supports_cross_agent_mirror(slug)` else `SameHarness`
+///    - `false` -> `Off` (preserves explicit user opt-out)
+/// 4. Else (neither key present, or harness not yet in `config.json`) -> default
+///    [`AutoMirrorMode::SameHarness`].
+pub fn resolve_harness_auto_mirror_mode(slug: &str, entry: Option<&Value>) -> AutoMirrorMode {
+    if !supports_native_auto_mirror(slug) {
+        return AutoMirrorMode::Off;
+    }
+    if let Some(parsed) = entry
+        .and_then(|v| v.get("autoMirrorMode"))
+        .and_then(Value::as_str)
+        .and_then(AutoMirrorMode::parse_str)
+    {
+        return clamp_auto_mirror_mode(slug, parsed);
+    }
+    if let Some(legacy_bool) = entry
+        .and_then(|v| v.get("autoMirror"))
+        .and_then(Value::as_bool)
+    {
+        return if legacy_bool {
+            if supports_cross_agent_mirror(slug) {
+                AutoMirrorMode::CrossAgent
+            } else {
+                AutoMirrorMode::SameHarness
+            }
+        } else {
+            AutoMirrorMode::Off
+        };
+    }
+    AutoMirrorMode::SameHarness
+}
+
+/// Persists `harnesses.<slug>.autoMirrorMode` AND keeps legacy `harnesses.<slug>.autoMirror`
+/// (`mode != Off`) in sync atomically while preserving all unknown top-level and per-harness keys.
+///
+/// Requests for `"cross-agent"` on non-cross-agent harnesses safely clamp to `"same-harness"`
+/// (and any non-`Off` mode on handoff-only harnesses clamps to `"off"`).
+pub fn set_harness_auto_mirror_mode(
     paths: &HumaPaths,
     harness: &str,
-    auto_mirror: bool,
+    mode: AutoMirrorMode,
 ) -> IpcResult<Value> {
     if !VALID_HARNESSES.contains(&harness) {
         return Err(IpcError::invalid_input(format!(
@@ -458,6 +521,8 @@ pub fn set_harness_auto_mirror(
     if !paths.config_path.is_file() {
         return Err(IpcError::not_initialized(&paths.home.to_string_lossy()));
     }
+
+    let effective_mode = clamp_auto_mirror_mode(harness, mode);
 
     let mut root = read_json_object(&paths.config_path)?;
     let mut harnesses = root
@@ -478,7 +543,14 @@ pub fn set_harness_auto_mirror(
             m
         });
 
-    entry.insert("autoMirror".to_string(), Value::Bool(auto_mirror));
+    entry.insert(
+        "autoMirrorMode".to_string(),
+        Value::String(effective_mode.as_str().to_string()),
+    );
+    entry.insert(
+        "autoMirror".to_string(),
+        Value::Bool(effective_mode.is_enabled()),
+    );
     harnesses.insert(harness.to_string(), Value::Object(entry));
     root.insert("harnesses".to_string(), Value::Object(harnesses));
     root.insert("updatedAt".to_string(), Value::String(now_iso_string()));
@@ -491,36 +563,92 @@ pub fn set_harness_auto_mirror(
     Ok(Value::Object(root))
 }
 
-/// Returns the sorted list of harness slugs that have both `enabled != false` AND
-/// `autoMirror == true` in `config.json`.
-pub fn list_auto_mirror_enabled_harnesses(paths: &HumaPaths) -> Vec<String> {
-    let config_harnesses: Map<String, Value> = paths
-        .config_path
-        .is_file()
-        .then(|| read_json_object(&paths.config_path).ok())
-        .flatten()
+/// Backward-compatible boolean wrapper around [`set_harness_auto_mirror_mode`]:
+/// - `true` -> `CrossAgent` (if cross-agent supported) else `SameHarness` (clamped to `Off` for
+///   handoff-only harnesses).
+/// - `false` -> `Off`.
+pub fn set_harness_auto_mirror(
+    paths: &HumaPaths,
+    harness: &str,
+    auto_mirror: bool,
+) -> IpcResult<Value> {
+    let mode = if auto_mirror {
+        if supports_cross_agent_mirror(harness) {
+            AutoMirrorMode::CrossAgent
+        } else {
+            AutoMirrorMode::SameHarness
+        }
+    } else {
+        AutoMirrorMode::Off
+    };
+    set_harness_auto_mirror_mode(paths, harness, mode)
+}
+
+/// Reads the effective [`AutoMirrorMode`] for a single harness from `config.json`.
+/// Returns [`AutoMirrorMode::Off`] when Huma is uninitialized or `enabled == false`.
+pub fn get_harness_auto_mirror_mode(paths: &HumaPaths, slug: &str) -> AutoMirrorMode {
+    if !paths.config_path.is_file() || !supports_native_auto_mirror(slug) {
+        return AutoMirrorMode::Off;
+    }
+    let config_harnesses: Map<String, Value> = read_json_object(&paths.config_path)
+        .ok()
+        .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    let entry = config_harnesses.get(slug);
+    let enabled = entry
+        .and_then(|v| v.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !enabled {
+        return AutoMirrorMode::Off;
+    }
+    resolve_harness_auto_mirror_mode(slug, entry)
+}
+
+/// Returns the sorted list of `(harness_slug, effective_mode)` pairs for every native-capable
+/// harness with `enabled != false` and resolved [`AutoMirrorMode`] != `Off`.
+///
+/// Harnesses not yet present in `config.json.harnesses` default to `enabled = true` and
+/// [`AutoMirrorMode::SameHarness`] (matching `detect_harnesses`); actual disk mirroring in
+/// `V2Engine` additionally verifies `adapter.detect(&env)` before touching any local directory.
+pub fn list_auto_mirror_harness_modes(paths: &HumaPaths) -> Vec<(String, AutoMirrorMode)> {
+    if !paths.config_path.is_file() {
+        return Vec::new();
+    }
+    let config_harnesses: Map<String, Value> = read_json_object(&paths.config_path)
+        .ok()
         .and_then(|root| root.get("harnesses").and_then(Value::as_object).cloned())
         .unwrap_or_default();
 
     let mut out = Vec::new();
-    for (slug, entry) in config_harnesses {
-        if !VALID_HARNESSES.contains(&slug.as_str()) {
+    for &slug in VALID_HARNESSES {
+        if !supports_native_auto_mirror(slug) {
             continue;
         }
+        let entry = config_harnesses.get(slug);
         let enabled = entry
-            .get("enabled")
+            .and_then(|v| v.get("enabled"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let auto_mirror = entry
-            .get("autoMirror")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if enabled && auto_mirror {
-            out.push(slug);
+        if !enabled {
+            continue;
+        }
+        let mode = resolve_harness_auto_mirror_mode(slug, entry);
+        if mode.is_enabled() {
+            out.push((slug.to_string(), mode));
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+/// Returns the sorted list of harness slugs that have `enabled != false` AND effective
+/// [`AutoMirrorMode`] != `Off`.
+pub fn list_auto_mirror_enabled_harnesses(paths: &HumaPaths) -> Vec<String> {
+    list_auto_mirror_harness_modes(paths)
+        .into_iter()
+        .map(|(slug, _)| slug)
+        .collect()
 }
 
 /// Atomically applies multiple harness `enabled` overrides into `config.json`.
@@ -1747,16 +1875,13 @@ pub fn detect_harnesses_with_context(
     let mut items = Vec::with_capacity(HARNESS_DETECTORS.len());
     for spec in HARNESS_DETECTORS {
         let detected_dir = detect_single_harness(spec, ctx);
-        let enabled = config_harnesses
-            .get(spec.id)
+        let entry = config_harnesses.get(spec.id);
+        let enabled = entry
             .and_then(|v| v.get("enabled"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let auto_mirror = config_harnesses
-            .get(spec.id)
-            .and_then(|v| v.get("autoMirror"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let auto_mirror_mode = resolve_harness_auto_mirror_mode(spec.id, entry);
+        let auto_mirror = auto_mirror_mode.is_enabled();
 
         items.push(HarnessDetectionItem {
             harness: spec.id.to_string(),
@@ -1765,7 +1890,10 @@ pub fn detect_harnesses_with_context(
             enabled,
             data_dir: detected_dir.map(|p| p.to_string_lossy().into_owned()),
             auto_mirror,
+            auto_mirror_mode,
             supports_cross_agent_mirror: supports_cross_agent_mirror(spec.id),
+            supports_native_auto_mirror: supports_native_auto_mirror(spec.id),
+            pending_antigravity_restart: false,
             mirrored_sessions_count: 0,
         });
     }

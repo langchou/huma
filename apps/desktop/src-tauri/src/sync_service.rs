@@ -9,8 +9,8 @@
 //! - Graceful shutdown & legacy external v1 daemon PID cleanup
 
 use crate::config::{
-    list_auto_mirror_enabled_harnesses, load_desktop_prefs, now_iso_string, read_json_object,
-    read_resource_profile, save_desktop_prefs,
+    get_harness_auto_mirror_mode, load_desktop_prefs, now_iso_string, read_json_object,
+    read_resource_profile, requires_native_binary_mirror, save_desktop_prefs,
 };
 use crate::engine::{
     AutoMirrorProgressCallback, IngestBatchSummary, IngestSessionsParams, V2Engine,
@@ -21,9 +21,9 @@ use crate::paths::{user_home_dir, HumaPaths};
 use crate::permissions::is_protected_or_symlink_to_protected;
 use crate::remotes::{is_remote_sync_in_flight, remote_sync_lock_key, RemoteSyncGuard};
 use crate::types::{
-    AutoMirrorRunReport, DaemonControlResponse, DaemonLogsResponse, DaemonStateFile,
-    DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse, PullProgressReport,
-    SyncPulledEvent, UploadProgressReport,
+    AutoMirrorProgressEvent, AutoMirrorRunReport, DaemonControlResponse, DaemonLogsResponse,
+    DaemonStateFile, DaemonStatusReport, DaemonStopResponse, DaemonSyncNowResponse,
+    PullProgressReport, SyncPulledEvent, UploadProgressReport,
 };
 use futures_util::FutureExt;
 use huma_core::model::SnapshotKind;
@@ -236,6 +236,8 @@ pub struct PullCompletionStats {
 pub type StateChangeCallback = Arc<dyn Fn(DaemonStatusReport) + Send + Sync>;
 pub type SyncPulledCallback = Arc<dyn Fn(SyncPulledEvent) + Send + Sync>;
 pub type AutoMirrorCallback = Arc<dyn Fn(AutoMirrorRunReport) + Send + Sync>;
+pub type AutoMirrorProgressEventCallback = Arc<dyn Fn(AutoMirrorProgressEvent) + Send + Sync>;
+pub type AutoMirrorReconciledCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct SyncServiceOptions {
@@ -455,6 +457,8 @@ pub struct SyncService {
     on_state_change: Mutex<Option<StateChangeCallback>>,
     on_sync_pulled: Mutex<Option<SyncPulledCallback>>,
     on_auto_mirror: Mutex<Option<AutoMirrorCallback>>,
+    on_auto_mirror_progress: Mutex<Option<AutoMirrorProgressEventCallback>>,
+    on_auto_mirror_reconciled: Mutex<Option<AutoMirrorReconciledCallback>>,
     progress_gen: Arc<AtomicU64>,
     last_auto_maint: Mutex<HashMap<String, Instant>>,
     startup_catchup_delay: Duration,
@@ -480,6 +484,8 @@ impl SyncService {
             on_state_change: Mutex::new(None),
             on_sync_pulled: Mutex::new(None),
             on_auto_mirror: Mutex::new(None),
+            on_auto_mirror_progress: Mutex::new(None),
+            on_auto_mirror_reconciled: Mutex::new(None),
             progress_gen: Arc::new(AtomicU64::new(0)),
             last_auto_maint: Mutex::new(HashMap::new()),
             startup_catchup_delay: STARTUP_CATCHUP_DELAY,
@@ -749,6 +755,23 @@ impl SyncService {
         }
     }
 
+    /// Registers a live auto-mirror progress listener (used by `lib.rs` to emit
+    /// `auto-mirror:progress` events with `{ harness, completed, total, mirrored, active }`).
+    pub fn set_auto_mirror_progress_callback(&self, cb: AutoMirrorProgressEventCallback) {
+        if let Ok(mut guard) = self.on_auto_mirror_progress.lock() {
+            *guard = Some(cb);
+        }
+    }
+
+    /// Registers an Antigravity reconciliation listener (used by `lib.rs` to emit
+    /// `auto-mirror:reconciled` + `auto-mirror:updated` + `harnesses:changed` when LS exit
+    /// completes reconciliation and clears `pendingAntigravityRestart`).
+    pub fn set_auto_mirror_reconciled_callback(&self, cb: AutoMirrorReconciledCallback) {
+        if let Ok(mut guard) = self.on_auto_mirror_reconciled.lock() {
+            *guard = Some(cb);
+        }
+    }
+
     fn notify_state_changed(&self, report: DaemonStatusReport) {
         if let Ok(guard) = self.on_state_change.lock() {
             if let Some(cb) = guard.as_ref() {
@@ -773,6 +796,14 @@ impl SyncService {
         }
     }
 
+    fn notify_auto_mirror_reconciled(&self) {
+        if let Ok(guard) = self.on_auto_mirror_reconciled.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+    }
+
     /// Runs `V2Engine::run_auto_mirror_pass_with_progress` inside a panic- and error-isolated
     /// boundary so mirroring failures NEVER disrupt or fail a sync cycle, while emitting live
     /// incremental progress callbacks so `AgentsView` updates badges in real time.
@@ -782,29 +813,55 @@ impl SyncService {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().cloned());
+        let progress_event_cb = self
+            .on_auto_mirror_progress
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned());
         let emitted_by_harness: Arc<Mutex<HashMap<String, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let emitted_total = Arc::new(AtomicUsize::new(0));
 
-        let progress_cb: Option<AutoMirrorProgressCallback> = mirror_cb.map(|cb| {
-            let map_ref = Arc::clone(&emitted_by_harness);
-            let total_ref = Arc::clone(&emitted_total);
-            Arc::new(move |harness_slug: &str, count: usize| {
-                let (snapshot_map, total) = {
-                    let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    map.insert(harness_slug.to_string(), count);
-                    let sum: usize = map.values().sum();
-                    (map.clone(), sum)
-                };
-                total_ref.store(total, AtomicOrdering::SeqCst);
-                cb(AutoMirrorRunReport {
-                    mirrored_count: total,
-                    skipped_count: 0,
-                    failed_count: 0,
-                    by_harness: snapshot_map,
-                });
-            }) as AutoMirrorProgressCallback
-        });
+        let progress_cb: Option<AutoMirrorProgressCallback> =
+            if mirror_cb.is_some() || progress_event_cb.is_some() {
+                let map_ref = Arc::clone(&emitted_by_harness);
+                let total_ref = Arc::clone(&emitted_total);
+                Some(Arc::new(move |ev: AutoMirrorProgressEvent| {
+                    if let Some(ref pcb) = progress_event_cb {
+                        pcb(ev.clone());
+                    }
+                    if let Some(ref cb) = mirror_cb {
+                        let should_report = {
+                            let mut map = map_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            let prev = map.get(&ev.harness).copied().unwrap_or(0);
+                            let cadence_ok = !ev.active
+                                || requires_native_binary_mirror(&ev.harness)
+                                || ev.mirrored == 1
+                                || ev.mirrored % 5 == 0
+                                || ev.completed >= ev.total;
+                            if ev.mirrored > prev && cadence_ok {
+                                map.insert(ev.harness.clone(), ev.mirrored);
+                                let sum: usize = map.values().sum();
+                                total_ref.store(sum, AtomicOrdering::SeqCst);
+                                Some((map.clone(), sum))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((snapshot_map, total)) = should_report {
+                            cb(AutoMirrorRunReport {
+                                mirrored_count: total,
+                                skipped_count: 0,
+                                failed_count: 0,
+                                by_harness: snapshot_map,
+                                pending_antigravity_restart: false,
+                            });
+                        }
+                    }
+                }) as AutoMirrorProgressCallback)
+            } else {
+                None
+            };
 
         match std::panic::AssertUnwindSafe(self.engine.run_auto_mirror_pass_with_progress(
             None,
@@ -824,8 +881,9 @@ impl SyncService {
                         ),
                     );
                 }
-                if rep.mirrored_count > 0
-                    && emitted_total.load(AtomicOrdering::SeqCst) < rep.mirrored_count
+                let emitted_so_far = emitted_total.load(AtomicOrdering::SeqCst);
+                if (rep.mirrored_count > 0 && emitted_so_far < rep.mirrored_count)
+                    || (rep.pending_antigravity_restart && emitted_so_far == 0)
                 {
                     self.notify_auto_mirror(rep.clone());
                 }
@@ -867,6 +925,7 @@ impl SyncService {
     async fn reconcile_antigravity_mirrors_isolated(
         &self,
     ) -> Option<huma_adapters::AntigravityProtoReconcileReport> {
+        let was_pending = self.engine.is_antigravity_proto_reconcile_pending();
         let engine = Arc::clone(&self.engine);
         let log_path = self.paths.v2_sync_log_path.clone();
         match tokio::task::spawn_blocking(move || {
@@ -876,7 +935,18 @@ impl SyncService {
         })
         .await
         {
-            Ok(Ok(Ok(report))) => Some(report),
+            Ok(Ok(Ok(report))) => {
+                let now_pending = self.engine.is_antigravity_proto_reconcile_pending();
+                if (was_pending && !now_pending)
+                    || report.reinjected > 0
+                    || report.project_ids_repaired > 0
+                    || report.cli_clobbers_healed > 0
+                    || report.empty_stubs_quarantined > 0
+                {
+                    self.notify_auto_mirror_reconciled();
+                }
+                Some(report)
+            }
             Ok(Ok(Err(err))) => {
                 append_sync_log(
                     &log_path,
@@ -2477,8 +2547,8 @@ impl SyncService {
                         !now_ls_running && self.engine.is_antigravity_proto_reconcile_pending();
                     prev_ag_ls_running = now_ls_running;
 
-                    if (ls_just_exited || pending_now_safe)
-                        && self.engine.has_antigravity_mirrored_records()
+                    if pending_now_safe
+                        || (ls_just_exited && self.engine.has_antigravity_mirrored_records())
                     {
                         if ls_just_exited {
                             append_sync_log(
@@ -2994,9 +3064,9 @@ impl SyncService {
         let should_auto_mirror = (cycle_pulled_any
             && self.engine.has_auto_mirror_enabled_harnesses())
             || (committed && self.engine.has_cross_agent_auto_mirror_enabled());
-        let ag_auto_mirror_enabled = list_auto_mirror_enabled_harnesses(&self.paths)
-            .iter()
-            .any(|h| h == "antigravity");
+        let ag_auto_mirror_enabled =
+            get_harness_auto_mirror_mode(&self.paths, "antigravity").is_enabled()
+                && self.engine.is_antigravity_present_locally();
         let mut ran_auto_mirror_ok = false;
         if should_auto_mirror {
             ran_auto_mirror_ok = self.run_auto_mirror_isolated().await.is_some();

@@ -111,6 +111,50 @@ pub struct SetLanguageResponse {
     pub saved_language: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoMirrorMode {
+    #[default]
+    Off,
+    SameHarness,
+    CrossAgent,
+}
+
+impl AutoMirrorMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::SameHarness => "same-harness",
+            Self::CrossAgent => "cross-agent",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "same-harness" => Some(Self::SameHarness),
+            "cross-agent" => Some(Self::CrossAgent),
+            _ => None,
+        }
+    }
+}
+
+impl std::str::FromStr for AutoMirrorMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s).ok_or_else(|| {
+            format!(
+                "Unsupported autoMirrorMode \"{s}\". Expected \"off\", \"same-harness\", or \"cross-agent\"."
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessDetectionItem {
@@ -122,7 +166,13 @@ pub struct HarnessDetectionItem {
     #[serde(default)]
     pub auto_mirror: bool,
     #[serde(default)]
+    pub auto_mirror_mode: AutoMirrorMode,
+    #[serde(default)]
     pub supports_cross_agent_mirror: bool,
+    #[serde(default)]
+    pub supports_native_auto_mirror: bool,
+    #[serde(default)]
+    pub pending_antigravity_restart: bool,
     #[serde(default)]
     pub mirrored_sessions_count: usize,
 }
@@ -134,6 +184,18 @@ pub struct AutoMirrorRunReport {
     pub skipped_count: usize,
     pub failed_count: usize,
     pub by_harness: HashMap<String, usize>,
+    #[serde(default)]
+    pub pending_antigravity_restart: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoMirrorProgressEvent {
+    pub harness: String,
+    pub completed: usize,
+    pub total: usize,
+    pub mirrored: usize,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

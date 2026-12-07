@@ -1,12 +1,13 @@
 use crate::config::{
-    apply_harness_overrides, load_config, load_desktop_prefs, persist_onboarding_completed,
-    persist_onboarding_reset, resolve_effective_locale,
-    set_harness_auto_mirror as set_harness_auto_mirror_sync,
+    apply_harness_overrides, clamp_auto_mirror_mode, load_config, load_desktop_prefs,
+    persist_onboarding_completed, persist_onboarding_reset, requires_native_binary_mirror,
+    resolve_effective_locale, set_harness_auto_mirror as set_harness_auto_mirror_sync,
+    set_harness_auto_mirror_mode as set_harness_auto_mirror_mode_sync,
     set_harness_enabled as set_harness_enabled_sync, set_language as set_language_sync,
-    update_config as update_config_sync,
+    supports_cross_agent_mirror, update_config as update_config_sync,
 };
 use crate::engine::{
-    setup_antigravity_skill_sync, AutoMirrorProgressCallback, IngestSessionsParams,
+    setup_antigravity_skill_sync, AutoMirrorProgressCallback, IngestSessionsParams, V2Engine,
     DEFAULT_AUTO_MIRROR_PER_CYCLE,
 };
 use crate::error::{IpcError, IpcResult};
@@ -19,8 +20,9 @@ use crate::tray::{
     emit_navigate_main, hide_popover_window, refresh_tray_menu, show_main_window,
 };
 use crate::types::{
-    ActivityHeatmapReport, AppBootstrap, AutoMirrorRunReport, AutostartStatusResponse,
-    ClearAutoMirrorReport, ClearRemoteCredentialsResponse, CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch,
+    ActivityHeatmapReport, AppBootstrap, AutoMirrorMode, AutoMirrorProgressEvent,
+    AutoMirrorRunReport, AutostartStatusResponse, ClearAutoMirrorReport,
+    ClearRemoteCredentialsResponse, CompactRemoteResult, CompleteOnboardingResponse, ConfigPatch,
     ConfiguredRemote, DaemonControlResponse, DaemonLogsResponse, DaemonStatusReport,
     DaemonStopResponse, DaemonSyncNowResponse, DeleteBranchResponse, DesktopUpdateState,
     DetectHarnessesResponse, DlpAuditEventItem, ExportGitLayoutResult, GcRemoteResult,
@@ -42,7 +44,7 @@ use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
@@ -282,6 +284,148 @@ pub async fn set_harness_enabled(
     Ok(updated)
 }
 
+fn make_auto_mirror_progress_callback(
+    app: AppHandle,
+    emitted_by_harness: Arc<Mutex<HashMap<String, usize>>>,
+) -> AutoMirrorProgressCallback {
+    Arc::new(move |ev: AutoMirrorProgressEvent| {
+        let _ = app.emit("auto-mirror:progress", &ev);
+        let should_emit_refresh = {
+            if let Ok(mut map) = emitted_by_harness.lock() {
+                let prev = map.get(&ev.harness).copied().unwrap_or(0);
+                let cadence_ok = !ev.active
+                    || requires_native_binary_mirror(&ev.harness)
+                    || ev.mirrored == 1
+                    || ev.mirrored % 5 == 0
+                    || ev.completed >= ev.total;
+                if ev.mirrored > prev && cadence_ok {
+                    map.insert(ev.harness.clone(), ev.mirrored);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_emit_refresh {
+            let _ = app.emit("harnesses:changed", ());
+            let _ = app.emit("sessions:updated", ());
+        }
+        if !ev.active {
+            let _ = app.emit("auto-mirror:updated", ());
+            if !should_emit_refresh {
+                let _ = app.emit("harnesses:changed", ());
+            }
+        }
+    })
+}
+
+fn spawn_background_auto_mirror_for_harness(
+    app: AppHandle,
+    engine: Arc<V2Engine>,
+    log_path: PathBuf,
+    harness: String,
+) {
+    if harness == "antigravity" {
+        engine.notify_antigravity_watch_needed();
+    }
+    tauri::async_runtime::spawn(async move {
+        let emitted_by_harness: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let progress_cb =
+            make_auto_mirror_progress_callback(app.clone(), Arc::clone(&emitted_by_harness));
+
+        match std::panic::AssertUnwindSafe(engine.run_auto_mirror_pass_with_progress(
+            Some(&harness),
+            DEFAULT_AUTO_MIRROR_PER_CYCLE,
+            Some(progress_cb),
+        ))
+        .catch_unwind()
+        .await
+        {
+            Ok(Ok(rep)) => {
+                if rep.mirrored_count > 0 || rep.failed_count > 0 {
+                    crate::sync_service::append_sync_log(
+                        &log_path,
+                        &format!(
+                            "[auto-mirror] mirrored={} skipped={} failed={}",
+                            rep.mirrored_count, rep.skipped_count, rep.failed_count
+                        ),
+                    );
+                }
+                let emitted_total: usize = emitted_by_harness
+                    .lock()
+                    .ok()
+                    .map(|m| m.values().sum())
+                    .unwrap_or(0);
+                if rep.mirrored_count > 0 && emitted_total < rep.mirrored_count {
+                    let _ = app.emit("harnesses:changed", ());
+                    let _ = app.emit("sessions:updated", ());
+                }
+                if rep.mirrored_count > 0 || rep.pending_antigravity_restart {
+                    let _ = app.emit("auto-mirror:updated", ());
+                    let _ = app.emit("harnesses:changed", ());
+                }
+            }
+            Ok(Err(err)) => {
+                crate::sync_service::append_sync_log(
+                    &log_path,
+                    &format!(
+                        "[auto-mirror] background pass failed for harness={harness}: {}",
+                        crate::sync_service::format_ipc_error_readable(&err)
+                    ),
+                );
+            }
+            Err(panic_payload) => {
+                let panic_msg =
+                    crate::sync_service::format_panic_payload(panic_payload.as_ref());
+                crate::sync_service::append_sync_log(
+                    &log_path,
+                    &format!(
+                        "[auto-mirror] background pass panicked for harness={harness}: {panic_msg}"
+                    ),
+                );
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn set_harness_auto_mirror_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    harness: String,
+    mode: String,
+) -> IpcResult<Value> {
+    let parsed_mode = AutoMirrorMode::parse_str(&mode).ok_or_else(|| {
+        IpcError::invalid_input(format!(
+            "Unsupported autoMirrorMode \"{mode}\". Expected \"off\", \"same-harness\", or \"cross-agent\"."
+        ))
+    })?;
+    let paths = state.paths.clone();
+    let harness_for_persist = harness.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        set_harness_auto_mirror_mode_sync(&paths, &harness_for_persist, parsed_mode)
+    })
+    .await
+    .map_err(|e| IpcError::internal(format!("Harness auto-mirror mode task failed: {e}")))??;
+
+    let _ = app.emit("harnesses:changed", ());
+    let _ = app.emit("auto-mirror:updated", ());
+
+    if clamp_auto_mirror_mode(&harness, parsed_mode).is_enabled() {
+        spawn_background_auto_mirror_for_harness(
+            app,
+            state.engine.clone(),
+            state.paths.v2_sync_log_path.clone(),
+            harness,
+        );
+    }
+
+    Ok(updated)
+}
+
 #[tauri::command]
 pub async fn set_harness_auto_mirror(
     app: AppHandle,
@@ -298,70 +442,24 @@ pub async fn set_harness_auto_mirror(
     .map_err(|e| IpcError::internal(format!("Harness auto-mirror toggle task failed: {e}")))??;
 
     let _ = app.emit("harnesses:changed", ());
+    let _ = app.emit("auto-mirror:updated", ());
 
-    if auto_mirror {
-        if harness == "antigravity" {
-            state.engine.notify_antigravity_watch_needed();
+    let requested_mode = if auto_mirror {
+        if supports_cross_agent_mirror(&harness) {
+            AutoMirrorMode::CrossAgent
+        } else {
+            AutoMirrorMode::SameHarness
         }
-        let engine = state.engine.clone();
-        let app_bg = app.clone();
-        let log_path = state.paths.v2_sync_log_path.clone();
-        tauri::async_runtime::spawn(async move {
-            let emitted_count = Arc::new(AtomicUsize::new(0));
-            let emitted_count_cb = Arc::clone(&emitted_count);
-            let app_prog = app_bg.clone();
-            let progress_cb: AutoMirrorProgressCallback = Arc::new(move |_slug, count| {
-                emitted_count_cb.store(count, Ordering::SeqCst);
-                let _ = app_prog.emit("harnesses:changed", ());
-                let _ = app_prog.emit("sessions:updated", ());
-            });
-
-            match std::panic::AssertUnwindSafe(engine.run_auto_mirror_pass_with_progress(
-                Some(&harness),
-                DEFAULT_AUTO_MIRROR_PER_CYCLE,
-                Some(progress_cb),
-            ))
-            .catch_unwind()
-            .await
-            {
-                Ok(Ok(rep)) => {
-                    if rep.mirrored_count > 0 || rep.failed_count > 0 {
-                        crate::sync_service::append_sync_log(
-                            &log_path,
-                            &format!(
-                                "[auto-mirror] mirrored={} skipped={} failed={}",
-                                rep.mirrored_count, rep.skipped_count, rep.failed_count
-                            ),
-                        );
-                    }
-                    if rep.mirrored_count > 0
-                        && emitted_count.load(Ordering::SeqCst) < rep.mirrored_count
-                    {
-                        let _ = app_bg.emit("harnesses:changed", ());
-                        let _ = app_bg.emit("sessions:updated", ());
-                    }
-                }
-                Ok(Err(err)) => {
-                    crate::sync_service::append_sync_log(
-                        &log_path,
-                        &format!(
-                            "[auto-mirror] background pass failed for harness={harness}: {}",
-                            crate::sync_service::format_ipc_error_readable(&err)
-                        ),
-                    );
-                }
-                Err(panic_payload) => {
-                    let panic_msg =
-                        crate::sync_service::format_panic_payload(panic_payload.as_ref());
-                    crate::sync_service::append_sync_log(
-                        &log_path,
-                        &format!(
-                            "[auto-mirror] background pass panicked for harness={harness}: {panic_msg}"
-                        ),
-                    );
-                }
-            }
-        });
+    } else {
+        AutoMirrorMode::Off
+    };
+    if clamp_auto_mirror_mode(&harness, requested_mode).is_enabled() {
+        spawn_background_auto_mirror_for_harness(
+            app,
+            state.engine.clone(),
+            state.paths.v2_sync_log_path.clone(),
+            harness,
+        );
     }
 
     Ok(updated)
@@ -380,15 +478,8 @@ pub async fn run_auto_mirror_now(
 
     let emitted_by_harness: Arc<Mutex<HashMap<String, usize>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let emitted_by_harness_cb = Arc::clone(&emitted_by_harness);
-    let app_prog = app.clone();
-    let progress_cb: AutoMirrorProgressCallback = Arc::new(move |slug, count| {
-        if let Ok(mut map) = emitted_by_harness_cb.lock() {
-            map.insert(slug.to_string(), count);
-        }
-        let _ = app_prog.emit("harnesses:changed", ());
-        let _ = app_prog.emit("sessions:updated", ());
-    });
+    let progress_cb =
+        make_auto_mirror_progress_callback(app.clone(), Arc::clone(&emitted_by_harness));
 
     let report = state
         .engine
@@ -412,6 +503,10 @@ pub async fn run_auto_mirror_now(
         let _ = app.emit("harnesses:changed", ());
         let _ = app.emit("sessions:updated", ());
     }
+    if report.mirrored_count > 0 || report.pending_antigravity_restart {
+        let _ = app.emit("auto-mirror:updated", ());
+        let _ = app.emit("harnesses:changed", ());
+    }
     Ok(report)
 }
 
@@ -423,6 +518,7 @@ pub async fn clear_harness_auto_mirrors(
 ) -> IpcResult<ClearAutoMirrorReport> {
     let report = state.engine.clear_harness_auto_mirrors(&harness).await?;
     if report.removed_count > 0 {
+        let _ = app.emit("auto-mirror:updated", ());
         let _ = app.emit("harnesses:changed", ());
         let _ = app.emit("sessions:updated", ());
     }
