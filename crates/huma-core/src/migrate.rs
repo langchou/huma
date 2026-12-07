@@ -929,11 +929,15 @@ fn migrate_single_v1_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let source_device = if meta.source_device.trim().is_empty() {
-        local_device_id.to_string()
+    let raw_source_device = if meta.source_device.trim().is_empty() {
+        local_device_id
     } else {
-        meta.source_device.trim().to_string()
+        meta.source_device.trim()
     };
+    // Always store the sanitized 24-char device identifier so `sessions.origin_device_id`,
+    // `session_heads.owner_device_id`, `turns.source_device`, `HeadId`, and live v2 ingest
+    // (`resolve_device_id`) agree and never split a single machine across two IDs.
+    let source_device = sanitize_device_id(raw_source_device);
 
     // Parse all turns and sort deterministically by (sequence, createdAt, id).
     let mut v1_turns = read_v1_turns(&session_dir.join("turns"))?;
@@ -1036,8 +1040,8 @@ fn migrate_single_v1_session(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&source_device)
-            .to_string();
+            .map(sanitize_device_id)
+            .unwrap_or_else(|| source_device.clone());
 
         let role = TurnRole::from_str(v1_turn.role.trim()).map_err(|e| {
             CoreError::Migration(format!(

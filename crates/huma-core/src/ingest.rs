@@ -634,7 +634,9 @@ pub fn ingest_exported_session(
         sanitized_inputs.push(sanitized);
     }
 
-    // Detect if req.turns is a full re-export starting from the head's root (handles step_index == None too!).
+    // Detect if req.turns is a full re-export starting from the head's root (handles `step_index == None`
+    // as well as v1-migrated heads whose legacy turns had `step_index == None` while v2 adapters now emit
+    // `step_index == Some(n)`).
     let mut prefix_skip_count = 0usize;
     if !existing_chain.is_empty() && !sanitized_inputs.is_empty() {
         let mut expected_parent: Option<ContentHash> = None;
@@ -655,12 +657,53 @@ pub fn ingest_exported_session(
                 tool_calls: st.tool_calls.clone(),
                 created_at: input_turn.created_at.clone(),
             })?;
-            if candidate_hash == existing_chain[i].turn_hash {
+            let matched = if candidate_hash == existing_chain[i].turn_hash {
+                true
+            } else if existing_chain[i].step_index.is_none() && input_turn.step_index.is_some() {
+                let legacy_hash = hash_turn(&TurnHashInput {
+                    session_id,
+                    parent_turn_ids: expected_parent.clone().into_iter().collect(),
+                    step_index: None,
+                    role: input_turn.role,
+                    turn_type: input_turn.turn_type,
+                    source_harness: req.harness,
+                    content: st.content.clone(),
+                    thinking: st.thinking.clone(),
+                    tool_calls: st.tool_calls.clone(),
+                    created_at: input_turn.created_at.clone(),
+                })?;
+                legacy_hash == existing_chain[i].turn_hash
+            } else {
+                false
+            };
+            if matched {
                 prefix_skip_count += 1;
-                expected_parent = Some(candidate_hash);
+                if let Some(step_idx) = input_turn.step_index {
+                    ancestor_harness_steps.insert((req.harness, step_idx));
+                }
+                expected_parent = Some(existing_chain[i].turn_hash.clone());
             } else {
                 break;
             }
+        }
+    }
+
+    // Multiset of remaining legacy `step_index == None` ancestor turns so shifted re-exports
+    // after v1 migration do not append duplicate copies of already-migrated turns.
+    let mut legacy_stepless_counts: std::collections::HashMap<
+        (HarnessId, TurnRole, TurnType, String, String),
+        usize,
+    > = std::collections::HashMap::new();
+    for existing in existing_chain.iter().skip(prefix_skip_count) {
+        if existing.step_index.is_none() && !existing.created_at.trim().is_empty() {
+            let key = (
+                existing.source_harness,
+                existing.role,
+                existing.turn_type,
+                existing.created_at.clone(),
+                existing.content.clone(),
+            );
+            *legacy_stepless_counts.entry(key).or_insert(0) += 1;
         }
     }
 
@@ -682,6 +725,23 @@ pub fn ingest_exported_session(
             if ancestor_harness_steps.contains(&(req.harness, step_idx)) {
                 turns_deduplicated += 1;
                 continue;
+            }
+            if !legacy_stepless_counts.is_empty() && !input_turn.created_at.trim().is_empty() {
+                let legacy_key = (
+                    req.harness,
+                    input_turn.role,
+                    input_turn.turn_type,
+                    input_turn.created_at.clone(),
+                    st.content.clone(),
+                );
+                if let Some(remaining) = legacy_stepless_counts.get_mut(&legacy_key) {
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        ancestor_harness_steps.insert((req.harness, step_idx));
+                        turns_deduplicated += 1;
+                        continue;
+                    }
+                }
             }
         }
 

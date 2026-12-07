@@ -202,6 +202,11 @@ pub struct HydrateBridgeOptions {
     /// (`!art.hydrated`) so adapters do not materialize empty files or mis-trigger native restore
     /// in `RestoreMode::Auto`.
     pub include_unhydrated_artifacts: bool,
+    /// When `true`, clears `TurnObject::usage` across both primary and sibling branch turns so
+    /// mirrored/restored session files written into local agent directories are not double-counted
+    /// by external token/cost analyzers (e.g. Magpie, ccusage). Huma's own vault DB/CAS keeps
+    /// original usage intact.
+    pub strip_usage: bool,
 }
 
 impl HydrateBridgeOptions {
@@ -213,6 +218,24 @@ impl HydrateBridgeOptions {
     pub fn with_include_unhydrated_artifacts(mut self, include: bool) -> Self {
         self.include_unhydrated_artifacts = include;
         self
+    }
+
+    pub fn with_strip_usage(mut self, strip: bool) -> Self {
+        self.strip_usage = strip;
+        self
+    }
+}
+
+/// Clears `usage` metadata on every turn (primary head and all sibling branch heads) inside a
+/// [`HydratedHeadSnapshot`] before writing mirrored or restored copies into local agent stores.
+pub fn strip_snapshot_usage(snapshot: &mut HydratedHeadSnapshot) {
+    for turn in &mut snapshot.turns {
+        turn.usage = None;
+    }
+    for branch in &mut snapshot.extra_heads {
+        for turn in &mut branch.turns {
+            turn.usage = None;
+        }
     }
 }
 
@@ -517,7 +540,7 @@ pub fn hydrated_head_data_to_snapshot_with_options(
         }
     }
 
-    Ok(HydratedHeadSnapshot {
+    let mut out = HydratedHeadSnapshot {
         session: data.session,
         head: data.head,
         snapshot,
@@ -525,7 +548,11 @@ pub fn hydrated_head_data_to_snapshot_with_options(
         artifacts,
         context_markdown,
         extra_heads,
-    })
+    };
+    if opts.strip_usage {
+        strip_snapshot_usage(&mut out);
+    }
+    Ok(out)
 }
 
 impl TryFrom<HydratedHeadData> for HydratedHeadSnapshot {
@@ -706,5 +733,133 @@ mod tests {
             session_meta.metadata,
             Some(json!({ "modelsUsed": ["claude-sonnet-4"] }))
         );
+    }
+
+    #[test]
+    fn strip_usage_clears_primary_and_sibling_branch_usage_only_when_enabled() {
+        use huma_core::hlc::Hlc;
+        use huma_core::ids::{ContentHash, HeadId, OrgId, ProjectId, SessionId};
+        use huma_core::model::{
+            HeadStatus, Session, SessionHead, SessionVisibility, SnapshotKind, SnapshotObject,
+            TokenUsage,
+        };
+        use std::str::FromStr;
+
+        let sid = SessionId::from_str("01a22f7e-40c8-7d75-bcaf-b361f1df1e6a").unwrap();
+        let pid = ProjectId::new("dir-1234567890ab").unwrap();
+        let hlc = Hlc::new(1_796_089_523_000, 0, [0u8; 8]).unwrap();
+        let tip = ContentHash::from_bytes([0x11; 32]);
+        let snap_hash = ContentHash::from_bytes([0x22; 32]);
+        let make_turn = |byte: u8| TurnObject {
+            turn_hash: ContentHash::from_bytes([byte; 32]),
+            session_id: sid,
+            parent_turn_ids: Vec::new(),
+            seq_hint: 1,
+            step_index: Some(1),
+            role: TurnRole::Assistant,
+            turn_type: TurnType::Message,
+            source_harness: HarnessId::Antigravity,
+            source_device: "mac-a".to_string(),
+            model: Some("gemini-4-neon-xhigh".to_string()),
+            status: TurnStatus::Completed,
+            code_provenance: None,
+            usage: Some(TokenUsage {
+                input_tokens: Some(12_000),
+                output_tokens: Some(450),
+                cache_read_tokens: Some(900_000),
+                total_tokens: Some(912_450),
+            }),
+            content: "Answer body".to_string(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            pack_hash: None,
+            dlp_redactions: 0,
+            created_at: "2026-12-01T10:00:00.000Z".to_string(),
+            hlc,
+            metadata: None,
+        };
+        let make_data = |branch: &str, byte: u8| {
+            let hid = HeadId::new("mac-a", HarnessId::Antigravity, branch);
+            HydratedHeadData {
+                session: Session {
+                    session_id: sid,
+                    org_id: OrgId::local(),
+                    project_id: pid.clone(),
+                    display_slug: "demo".to_string(),
+                    title: "Demo".to_string(),
+                    title_hlc: hlc,
+                    origin_harness: HarnessId::Antigravity,
+                    origin_conversation_id: Some("conv-1".to_string()),
+                    origin_device_id: "mac-a".to_string(),
+                    visibility: SessionVisibility::Private,
+                    visibility_hlc: hlc,
+                    archived: false,
+                    archived_hlc: hlc,
+                    created_at: "2026-12-01T10:00:00.000Z".to_string(),
+                    updated_hlc: hlc,
+                },
+                head: SessionHead {
+                    session_id: sid,
+                    head_id: hid.clone(),
+                    owner_device_id: "mac-a".to_string(),
+                    owner_actor_id: None,
+                    harness: HarnessId::Antigravity,
+                    source_conversation_id: Some("conv-1".to_string()),
+                    head_snapshot_hash: Some(snap_hash.clone()),
+                    tip_turn_hash: Some(tip.clone()),
+                    forked_from: None,
+                    status: HeadStatus::Active,
+                    turn_count: 1,
+                    artifact_count: 0,
+                    has_native_mirror: false,
+                    native_mirror_hydrated: false,
+                    native_mirror_redacted: false,
+                    last_turn_at: Some("2026-12-01T10:00:00.000Z".to_string()),
+                    updated_hlc: hlc,
+                },
+                snapshot: Some(SnapshotObject {
+                    snapshot_hash: snap_hash.clone(),
+                    session_id: sid,
+                    head_id: hid,
+                    parent_snapshot_hash: None,
+                    tip_turn_hash: Some(tip.clone()),
+                    snapshot_kind: SnapshotKind::Auto,
+                    checkpoint_name: None,
+                    context_blob_sha256: None,
+                    artifacts: Vec::new(),
+                    pack_hash: None,
+                    created_at: "2026-12-01T10:00:00.000Z".to_string(),
+                    hlc,
+                }),
+                turns: vec![make_turn(byte)],
+                artifacts: Vec::new(),
+                context_markdown: None,
+            }
+        };
+
+        // Default preserves usage for lossless adapter round-trips.
+        let kept = hydrated_head_data_to_snapshot_with_options(
+            make_data("main", 0x11),
+            HydrateBridgeOptions::default().with_additional_heads(vec![make_data("fork-1", 0x33)]),
+        )
+        .unwrap();
+        assert!(kept.turns[0].usage.is_some());
+        assert!(kept.extra_heads[0].turns[0].usage.is_some());
+
+        // `with_strip_usage(true)` clears usage on both primary & sibling heads while preserving model/content.
+        let stripped = hydrated_head_data_to_snapshot_with_options(
+            make_data("main", 0x11),
+            HydrateBridgeOptions::default()
+                .with_additional_heads(vec![make_data("fork-1", 0x33)])
+                .with_strip_usage(true),
+        )
+        .unwrap();
+        assert!(stripped.turns[0].usage.is_none());
+        assert!(stripped.extra_heads[0].turns[0].usage.is_none());
+        assert_eq!(
+            stripped.turns[0].model.as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        assert_eq!(stripped.turns[0].content, "Answer body");
     }
 }

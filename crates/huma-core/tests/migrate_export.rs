@@ -2198,3 +2198,196 @@ fn regression_dlp_sanitizes_turn_metadata_in_hpack_and_audits_redacted_title() {
     assert!(matches!(blocked, CoreError::DlpBlocked { .. }));
     assert_eq!(db.count_sessions(None).unwrap(), 1);
 }
+
+#[test]
+fn migrate_sanitizes_long_device_id_and_ingest_deduplicates_legacy_stepless_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let v1_home = tmp.path().join("v1");
+    let v2_home = tmp.path().join("v2");
+    let long_device_id = "jontydemacbook-pro-2-cedd"; // 25 chars -> sanitizes to 24 chars ("...-ced")
+    let expected_sanitized = "jontydemacbook-pro-2-ced";
+    let proj_id = "dir-abcdef0123456789";
+    let conv_id = "63e7c517-abad-4d90-ab5d-cb0e39eb218f";
+
+    write_text(
+        &v1_home.join("config.json"),
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "deviceId": long_device_id,
+            "deviceName": "jontydeMacBook-Pro-2.local",
+            "defaultBranch": "main",
+            "autoSync": false,
+            "harnesses": {
+                "workbuddy": { "detected": true, "enabled": true }
+            },
+            "createdAt": "2026-12-01T00:00:00Z",
+            "updatedAt": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap(),
+    );
+    write_text(
+        &v1_home.join("repo/huma.json"),
+        &serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "blobThresholdBytes": 1048576,
+            "createdAt": "2026-12-01T00:00:00Z"
+        }))
+        .unwrap(),
+    );
+    let proj_dir = v1_home.join("repo/projects").join(proj_id);
+    write_text(
+        &proj_dir.join("project.yaml"),
+        "schemaVersion: 1\n\
+         fingerprint: dir-abcdef0123456789\n\
+         name: exam-helper\n\
+         kind: directory\n\
+         harnesses:\n\
+           - workbuddy\n\
+         createdAt: '2026-12-01T00:00:00Z'\n\
+         updatedAt: '2026-12-01T12:55:10Z'\n",
+    );
+    let sess_dir = proj_dir.join("sessions/wb-sess");
+    write_text(
+        &sess_dir.join("meta.yaml"),
+        &format!(
+            "schemaVersion: 1\n\
+             id: 99999999-1111-4222-8333-444444444444\n\
+             slug: wb-sess\n\
+             title: WorkBuddy Legacy Session\n\
+             sourceHarness: workbuddy\n\
+             sourceConversationId: {conv_id}\n\
+             sourceDevice: {long_device_id}\n\
+             createdAt: '2026-12-01T12:55:00.000Z'\n\
+             updatedAt: '2026-12-01T12:55:09.254Z'\n"
+        ),
+    );
+    write_text(
+        &sess_dir.join("turns/0001.json"),
+        &serde_json::to_string(&json!({
+            "schemaVersion": 1,
+            "id": "wb-t1",
+            "sequence": 1,
+            "role": "user",
+            "type": "message",
+            "sourceHarness": "workbuddy",
+            "sourceDevice": long_device_id,
+            "createdAt": "2026-12-01T12:55:00.000Z",
+            "status": "completed",
+            "content": "Summarize the question"
+        }))
+        .unwrap(),
+    );
+    write_text(
+        &sess_dir.join("turns/0002.json"),
+        &serde_json::to_string(&json!({
+            "schemaVersion": 1,
+            "id": "wb-t2",
+            "sequence": 2,
+            "role": "assistant",
+            "type": "tool_call",
+            "sourceHarness": "workbuddy",
+            "sourceDevice": long_device_id,
+            "createdAt": "2026-12-01T12:55:09.254Z",
+            "model": "deepseek-v4.1-flash",
+            "status": "completed",
+            "content": "[Tool call: Bash]"
+        }))
+        .unwrap(),
+    );
+
+    let db = V2Database::open(v2_home.join("index.db")).unwrap();
+    let cas = LocalCasStore::open(v2_home.join("objects")).unwrap();
+    let report = migrate_v1_repo(
+        &v1_home,
+        &v2_home,
+        &db,
+        &cas,
+        &MigrationOptions::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.sessions.len(), 1);
+    let sid = report.sessions[0].session_id;
+    let hid = report.sessions[0].head_id.clone();
+
+    // 1. Device ID sanitized consistently across session, head, and migrated turns.
+    let session = db.get_session(sid).unwrap().unwrap();
+    assert_eq!(session.origin_device_id, expected_sanitized);
+    let head = db.get_head(sid, &hid).unwrap().unwrap();
+    assert_eq!(head.owner_device_id, expected_sanitized);
+    assert!(head.head_id.as_str().starts_with(expected_sanitized));
+    let migrated_turns = db.list_turns_for_session(sid).unwrap();
+    assert_eq!(migrated_turns.len(), 2);
+    assert!(migrated_turns
+        .iter()
+        .all(|t| t.source_device == expected_sanitized && t.step_index.is_none()));
+
+    // 2. Subsequent v2 live re-export carrying `step_index: Some(n)` (both prefix & shifted
+    //    multiset match) must NOT duplicate the 2 migrated turns — only append turn 3!
+    let clock = HlcClock::new([0u8; 8], 60_000);
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::personal_e2ee_default();
+    let outcome = ingest_exported_session(
+        &IngestRequest {
+            device_id: expected_sanitized.to_string(),
+            harness: HarnessId::Workbuddy,
+            conversation_id: Some(conv_id.to_string()),
+            title: "WorkBuddy Legacy Session".to_string(),
+            turns: vec![
+                IngestTurn {
+                    step_index: Some(1),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Summarize the question".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-01T12:55:00.000Z".to_string(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(2),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::ToolCall,
+                    content: "[Tool call: Bash]".to_string(),
+                    thinking: Some("Extra v2 reasoning field shifting hash".to_string()),
+                    tool_calls: Vec::new(),
+                    model: Some("deepseek-v4.1-flash".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-01T12:55:09.254Z".to_string(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(3),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: "Brand new reply after migration".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("deepseek-v4.1-flash".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-01T12:56:00.000Z".to_string(),
+                    metadata: None,
+                },
+            ],
+            ..Default::default()
+        },
+        &db,
+        &cas,
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(outcome.session_id, sid);
+    assert_eq!(outcome.turns_deduplicated, 2);
+    assert_eq!(outcome.turns_added, 1);
+    assert_eq!(db.list_turns_for_session(sid).unwrap().len(), 3);
+}

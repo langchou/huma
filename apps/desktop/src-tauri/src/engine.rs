@@ -2326,8 +2326,10 @@ impl V2Engine {
         )
         .map_err(map_core_err)?;
 
-        // Tree-native multi-head restore for `pi` / `pi-desktop`: attach sibling heads
-        let mut bridge_opts = HydrateBridgeOptions::default();
+        // Tree-native multi-head restore for `pi` / `pi-desktop`: attach sibling heads.
+        // Strip historical `usage` on restored native files so external usage trackers (e.g.
+        // Magpie, ccusage) never double-count already-billed turns across agents/devices.
+        let mut bridge_opts = HydrateBridgeOptions::default().with_strip_usage(true);
         if matches!(target_harness, HarnessId::Pi | HarnessId::PiDesktop) && heads.len() > 1 {
             let mut extra = Vec::new();
             for sibling in &heads {
@@ -3469,7 +3471,9 @@ impl V2Engine {
             )
             .map_err(|e| format!("hydrate_head_snapshot: {e}"))?;
 
-            let mut bridge_opts = HydrateBridgeOptions::default();
+            // Strip historical `usage` on auto-mirrored native copies so external token counters
+            // (e.g. Magpie, ccusage) do not count mirrored turns multiple times across harnesses.
+            let mut bridge_opts = HydrateBridgeOptions::default().with_strip_usage(true);
             if matches!(target_hid, HarnessId::Pi | HarnessId::PiDesktop) {
                 if let Ok(heads) = db.list_heads(sid) {
                     if heads.len() > 1 {

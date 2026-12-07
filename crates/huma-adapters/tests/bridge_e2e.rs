@@ -776,3 +776,135 @@ async fn antigravity_native_mirror_and_bridge_edge_cases_e2e() {
         AdapterError::RestoreFailed { .. }
     ));
 }
+
+#[tokio::test]
+async fn strip_usage_restore_omits_usage_from_claude_and_pi_jsonl_while_keeping_db_usage() {
+    use huma_core::ingest::{IngestRequest, IngestTurn};
+    use huma_core::model::{TokenUsage, TurnRole, TurnStatus, TurnType};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let proj_dir = home.join("code").join("demo");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::create_dir_all(home.join(".claude").join("projects")).unwrap();
+    fs::create_dir_all(home.join(".pi").join("agent").join("sessions")).unwrap();
+
+    let db = V2Database::open(tmp.path().join("index.db")).unwrap();
+    let cas = LocalCasStore::open(tmp.path().join("objects")).unwrap();
+    let clock = HlcClock::new([0x12; 8], MAX_DRIFT_MS);
+    let dlp = DefaultDlpScanner::new();
+    let policy = DlpPolicy::personal_e2ee_default();
+
+    let outcome = ingest_exported_session(
+        &IngestRequest {
+            device_id: "remote-work-mac".to_string(),
+            harness: HarnessId::Antigravity,
+            conversation_id: Some("77777777-7777-4777-8777-777777777701".to_string()),
+            title: "Large Cached Session".to_string(),
+            project_path: Some(proj_dir.to_string_lossy().into_owned()),
+            created_at: "2026-12-01T02:45:00.000Z".to_string(),
+            updated_at: "2026-12-01T02:45:10.000Z".to_string(),
+            turns: vec![
+                IngestTurn {
+                    step_index: Some(0),
+                    role: TurnRole::User,
+                    turn_type: TurnType::Message,
+                    content: "Inspect sync engine".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: None,
+                    status: TurnStatus::Completed,
+                    usage: None,
+                    code_provenance: None,
+                    created_at: "2026-12-01T02:45:00.000Z".to_string(),
+                    metadata: None,
+                },
+                IngestTurn {
+                    step_index: Some(1),
+                    role: TurnRole::Assistant,
+                    turn_type: TurnType::Message,
+                    content: "Sync engine looks healthy.".to_string(),
+                    thinking: None,
+                    tool_calls: Vec::new(),
+                    model: Some("gemini-4-neon-xhigh".to_string()),
+                    status: TurnStatus::Completed,
+                    usage: Some(TokenUsage {
+                        input_tokens: Some(27_171_447),
+                        output_tokens: Some(4_965_400),
+                        cache_read_tokens: Some(789_511_604),
+                        total_tokens: Some(821_648_451),
+                    }),
+                    code_provenance: None,
+                    created_at: "2026-12-01T02:45:10.000Z".to_string(),
+                    metadata: None,
+                },
+            ],
+            snapshot_kind: SnapshotKind::HeadLatest,
+            ..Default::default()
+        },
+        &db,
+        &cas,
+        &clock,
+        &dlp,
+        &policy,
+    )
+    .unwrap();
+
+    let hydrated = hydrate_head_snapshot(&db, &cas, outcome.session_id, &outcome.head_id).unwrap();
+    let stripped = hydrated_head_data_to_snapshot_with_options(
+        hydrated,
+        HydrateBridgeOptions::default().with_strip_usage(true),
+    )
+    .unwrap();
+
+    let env = AdapterEnv::with_home(&home);
+    let cc_res = ClaudeCodeAdapter::new()
+        .restore_head(
+            &stripped,
+            &RestoreOptions {
+                env: Some(env.clone()),
+                target_project_path: Some(proj_dir.clone()),
+                target_conversation_id: Some("88888888-8888-5888-8888-888888888801".to_string()),
+                mode: RestoreMode::Native,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pi_res = PiAdapter::new()
+        .restore_head(
+            &stripped,
+            &RestoreOptions {
+                env: Some(env),
+                target_project_path: Some(proj_dir),
+                target_conversation_id: Some("88888888-8888-5888-8888-888888888802".to_string()),
+                mode: RestoreMode::Native,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    for path in [cc_res.native_path.unwrap(), pi_res.native_path.unwrap()] {
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("Sync engine looks healthy."));
+        assert!(
+            !raw.contains("\"usage\""),
+            "mirrored file {} must omit usage:\n{raw}",
+            path.display()
+        );
+        assert!(!raw.contains("789511604"));
+        assert!(!raw.contains("27171447"));
+    }
+
+    // Original usage remains intact in Huma's SQLite index.
+    let stored_turns = db.list_turns_for_session(outcome.session_id).unwrap();
+    let asst = stored_turns
+        .iter()
+        .find(|t| t.role == TurnRole::Assistant)
+        .unwrap();
+    let usage = asst.usage.as_ref().unwrap();
+    assert_eq!(usage.input_tokens, Some(27_171_447));
+    assert_eq!(usage.output_tokens, Some(4_965_400));
+    assert_eq!(usage.cache_read_tokens, Some(789_511_604));
+}

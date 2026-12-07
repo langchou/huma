@@ -407,26 +407,85 @@ fn format_tool_result_text(output: Option<&Value>) -> String {
 
 fn parse_workbuddy_usage(raw: Option<&Value>) -> Option<TokenUsage> {
     let map = raw?.as_object()?;
+    let val_to_u64 = |v: &Value| -> Option<u64> {
+        if let Some(u) = v.as_u64() {
+            return Some(u);
+        }
+        if let Some(f) = v.as_f64() {
+            if f.is_finite() && f >= 0.0 {
+                return Some(f.floor() as u64);
+            }
+        }
+        None
+    };
     let num = |keys: &[&str]| -> Option<u64> {
         for key in keys {
-            if let Some(v) = map.get(*key) {
-                if let Some(u) = v.as_u64() {
-                    return Some(u);
-                }
-                if let Some(f) = v.as_f64() {
-                    if f.is_finite() && f >= 0.0 {
-                        return Some(f.floor() as u64);
-                    }
-                }
+            if let Some(u) = map.get(*key).and_then(val_to_u64) {
+                return Some(u);
             }
         }
         None
     };
 
-    let input_tokens = num(&["input_tokens", "inputTokens"]);
+    let raw_input_tokens = num(&["input_tokens", "inputTokens"]);
     let output_tokens = num(&["output_tokens", "outputTokens"]);
-    let cache_read_tokens = num(&["cache_read_input_tokens", "cacheReadTokens"]);
-    let total_tokens = num(&["total_tokens", "totalTokens"]).or_else(|| {
+    let mut cache_read_tokens = num(&["cache_read_input_tokens", "cacheReadTokens"]);
+    if cache_read_tokens.is_none() {
+        for details_key in ["inputTokensDetails", "input_tokens_details"] {
+            let Some(details) = map.get(details_key) else {
+                continue;
+            };
+            let extracted = match details {
+                Value::Object(obj) => obj
+                    .get("cached_tokens")
+                    .or_else(|| obj.get("cachedTokens"))
+                    .and_then(val_to_u64),
+                Value::Array(items) => {
+                    let mut sum = 0u64;
+                    let mut found = false;
+                    for item in items {
+                        if let Some(u) = item
+                            .as_object()
+                            .and_then(|obj| {
+                                obj.get("cached_tokens").or_else(|| obj.get("cachedTokens"))
+                            })
+                            .and_then(val_to_u64)
+                        {
+                            sum = sum.saturating_add(u);
+                            found = true;
+                        }
+                    }
+                    found.then_some(sum)
+                }
+                _ => None,
+            };
+            if extracted.is_some() {
+                cache_read_tokens = extracted;
+                break;
+            }
+        }
+    }
+    let raw_total_tokens = num(&["total_tokens", "totalTokens"]);
+
+    // WorkBuddy emits OpenAI-inclusive `input_tokens` (already includes `cache_read_input_tokens`,
+    // so `total_tokens == input_tokens + output_tokens`). Normalize `TokenUsage.input_tokens` to
+    // non-cached input tokens so it matches Anthropic / Pi / Antigravity semantics and never
+    // double-counts cache reads when summed or serialized cross-agent.
+    let input_tokens = match (
+        raw_input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        raw_total_tokens,
+    ) {
+        (Some(inp), Some(out), Some(cr), Some(tot))
+            if cr > 0 && cr <= inp && tot == inp.saturating_add(out) =>
+        {
+            Some(inp - cr)
+        }
+        _ => raw_input_tokens,
+    };
+
+    let total_tokens = raw_total_tokens.or_else(|| {
         if input_tokens.is_some() || output_tokens.is_some() {
             Some(input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0))
         } else {
@@ -936,11 +995,16 @@ fn write_workbuddy_native_session(
         }
 
         let usage_obj = turn.usage.as_ref().map(|u| {
-            let input = u.input_tokens.unwrap_or(0);
+            let non_cached_input = u.input_tokens.unwrap_or(0);
             let output = u.output_tokens.unwrap_or(0);
-            let total = u.total_tokens.unwrap_or(input + output);
+            let cache_read = u.cache_read_tokens.unwrap_or(0);
+            // Emit WorkBuddy's native OpenAI-inclusive wire format (`input_tokens` includes
+            // `cache_read_input_tokens`, `total_tokens == input_tokens + output_tokens`) so
+            // standalone export -> restore -> export round-trips stay idempotent.
+            let wire_input = non_cached_input.saturating_add(cache_read);
+            let total = wire_input.saturating_add(output);
             let mut m = Map::new();
-            m.insert("input_tokens".into(), json!(input));
+            m.insert("input_tokens".into(), json!(wire_input));
             m.insert("output_tokens".into(), json!(output));
             if let Some(cr) = u.cache_read_tokens {
                 m.insert("cache_read_input_tokens".into(), json!(cr));
@@ -1603,5 +1667,55 @@ impl HarnessAdapter for WorkBuddyAdapter {
             instructions: instr.join("\n"),
             warnings: Vec::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_workbuddy_usage_normalizes_openai_inclusive_cache_reads() {
+        // Real WorkBuddy format: input_tokens (138468) includes cache_read_input_tokens (109056),
+        // because 138468 + 223 == 138691 (total_tokens).
+        let raw = json!({
+            "input_tokens": 138468,
+            "output_tokens": 223,
+            "cache_read_input_tokens": 109056,
+            "total_tokens": 138691
+        });
+        let usage = parse_workbuddy_usage(Some(&raw)).expect("parsed usage");
+        assert_eq!(usage.input_tokens, Some(138468 - 109056));
+        assert_eq!(usage.output_tokens, Some(223));
+        assert_eq!(usage.cache_read_tokens, Some(109056));
+        assert_eq!(usage.total_tokens, Some(138691));
+    }
+
+    #[test]
+    fn parse_workbuddy_usage_preserves_anthropic_exclusive_and_supports_details_array() {
+        // Already-exclusive format: 500 + 175 != 4775 -> do NOT subtract cache_read again.
+        let exclusive = json!({
+            "input_tokens": 500,
+            "output_tokens": 175,
+            "cache_read_input_tokens": 4100,
+            "total_tokens": 4775
+        });
+        let parsed_excl = parse_workbuddy_usage(Some(&exclusive)).expect("exclusive usage");
+        assert_eq!(parsed_excl.input_tokens, Some(500));
+        assert_eq!(parsed_excl.cache_read_tokens, Some(4100));
+        assert_eq!(parsed_excl.total_tokens, Some(4775));
+
+        // providerData.usage array details fallback (no message.usage).
+        let provider_raw = json!({
+            "inputTokens": 30432,
+            "outputTokens": 275,
+            "totalTokens": 30707,
+            "inputTokensDetails": [{ "cached_tokens": 11264 }]
+        });
+        let parsed_pd = parse_workbuddy_usage(Some(&provider_raw)).expect("provider usage");
+        assert_eq!(parsed_pd.input_tokens, Some(30432 - 11264));
+        assert_eq!(parsed_pd.output_tokens, Some(275));
+        assert_eq!(parsed_pd.cache_read_tokens, Some(11264));
+        assert_eq!(parsed_pd.total_tokens, Some(30707));
     }
 }

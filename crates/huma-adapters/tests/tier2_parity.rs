@@ -1047,6 +1047,11 @@ async fn workbuddy_wal_sqlite_jsonl_soft_delete_native_restore_and_multihead() {
         exported_a.turns[1].tool_calls[0].output,
         Some(json!({ "text": "export interface Slide { id: string; }" }))
     );
+    let usage_a = exported_a.turns[2].usage.as_ref().unwrap();
+    assert_eq!(usage_a.input_tokens, Some(500));
+    assert_eq!(usage_a.output_tokens, Some(175));
+    assert_eq!(usage_a.cache_read_tokens, Some(4100));
+    assert_eq!(usage_a.total_tokens, Some(4775));
 
     // Native restore onto Machine B
     let snap = exported_to_hydrated_snapshot(&exported_a, "main", "mac-a");
@@ -1089,10 +1094,11 @@ async fn workbuddy_wal_sqlite_jsonl_soft_delete_native_restore_and_multihead() {
         exported_b.turns[1].tool_calls[0].output,
         Some(json!({ "text": "export interface Slide { id: string; }" }))
     );
-    assert_eq!(
-        exported_b.turns[2].usage.as_ref().unwrap().cache_read_tokens,
-        Some(4100)
-    );
+    let usage_b = exported_b.turns[2].usage.as_ref().unwrap();
+    assert_eq!(usage_b.input_tokens, Some(500));
+    assert_eq!(usage_b.output_tokens, Some(175));
+    assert_eq!(usage_b.cache_read_tokens, Some(4100));
+    assert_eq!(usage_b.total_tokens, Some(4775));
 
     // Collision guard + Multi-head coexistence
     assert!(adapter

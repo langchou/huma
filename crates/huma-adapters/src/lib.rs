@@ -18,7 +18,7 @@ pub use bridge::{
     extract_session_metadata, extract_session_metadata_from_data,
     hydrated_artifact_data_to_artifact, hydrated_head_data_to_branch_head,
     hydrated_head_data_to_snapshot, hydrated_head_data_to_snapshot_with_options,
-    ExportedSessionMetadata, HydrateBridgeOptions, IngestBridgeOptions,
+    strip_snapshot_usage, ExportedSessionMetadata, HydrateBridgeOptions, IngestBridgeOptions,
     BRIDGE_SESSION_METADATA_ARTIFACT_PATH, META_NATIVE_PARENT_TURN_ID_KEY,
     META_NATIVE_TURN_ID_KEY, META_SESSION_METADATA_KEY,
 };
