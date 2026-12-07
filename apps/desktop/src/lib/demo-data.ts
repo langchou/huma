@@ -1637,7 +1637,7 @@ diff --git a/projects/huma-4f91a2/sessions/antigravity-23ff7628/context.md b/pro
       update: {
         autoCheck: true,
         checkIntervalHours: 6,
-        autoDownload: true,
+        autoDownload: false,
         mirror: "",
         proxy: "",
         snoozedUntil: null,

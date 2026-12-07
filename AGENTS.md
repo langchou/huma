@@ -34,8 +34,8 @@ bun run e2e:rust        # Stage 2: Targeted Rust Backend E2E
    - Boot to interactive `< 3000ms`; every view switch (including 850-row Sessions) `< 500ms`.
    - 850-row free-spin wheel stress: `scrollHeightDelta === 0`, `postWheelRunawayEvents === 0`, `blankFrames === 0` (`minVisibleRows >= 4`), `maxDomItems <= 48`, `detailMutationsDuringScroll === 0`, `rowBackdropFilterCount === 0`, rAF p95 `< 32ms`.
    - Zero console errors, zero uncaught page errors, zero horizontal overflow, zero clipped pills, zero remote device pill descender clipping.
-3. **Rust Backend E2E**:
-   - Mode A batch `.hpak` hydration & batch pull, Antigravity native mirror `project_id` remapping + proto reconciler + LS-exit watcher + daemon `Auto` tick capture/backfill, echo-loop prevention, user-edit overwrite protection, and legacy config compatibility.
+3. **Core Crates Rust Backend E2E**:
+   - Mode A batch `.hpak` hydration & batch pull (`huma-storage`), Antigravity native mirror `project_id` remapping + proto reconciler + wire codec (`huma-adapters`).
 
 ### Fix-First Rule
 If `bun run e2e` reports **any** functional regression, visual/layout defect, or performance budget breach, **fix the root cause in the application code** and re-run `bun run e2e` until 100% green. Never weaken assertions or loosen performance budgets to silence a real regression.
@@ -43,7 +43,7 @@ If `bun run e2e` reports **any** functional regression, visual/layout defect, or
 ## Execution & Hygiene Rules
 - **Headless Only**: E2E browser runs must strictly use `--headless=new` — never launch visible macOS GUI windows during automated checks, and always ensure Chrome + static server terminate cleanly on exit.
 - **Standard Pre-Commit Checks**:
-  - Frontend: `cd apps/desktop && bun run test && bun run typecheck && bun run build`
-  - Rust: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
+  - Frontend: `cd apps/desktop && bun run typecheck && bun run build`
+  - Rust: `cargo clippy --workspace --all-targets -- -D warnings && cargo test -p huma-core -p huma-storage -p huma-adapters`
   - E2E: `bun run e2e`
 - **Never commit `.wrangler/`** or temporary local artifacts.

@@ -442,7 +442,7 @@ export function SettingsView({
 
   const closeToTrayEnabled = config?.closeToTray ?? bootstrap?.closeToTray ?? true;
   const autoCheckEnabled = config?.update?.autoCheck ?? true;
-  const autoDownloadEnabled = config?.update?.autoDownload ?? true;
+  const autoDownloadEnabled = config?.update?.autoDownload ?? false;
 
   return (
     <div className="page-scroll mg-view mg-view-settings">

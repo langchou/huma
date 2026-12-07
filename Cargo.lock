@@ -1941,7 +1941,6 @@ dependencies = [
  "tauri-plugin-autostart",
  "tauri-plugin-dialog",
  "tauri-plugin-single-instance",
- "tempfile",
  "tokio",
  "url",
  "uuid",

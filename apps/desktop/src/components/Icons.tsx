@@ -10,8 +10,11 @@ import ChevronLeft from "kubai-icons-react/line/icons/chevron-left";
 import ChevronRight from "kubai-icons-react/line/icons/chevron-right";
 import ChevronUp from "kubai-icons-react/line/icons/chevron-up";
 import CircleAlert from "kubai-icons-react/line/icons/circle-alert";
+import Cloud from "kubai-icons-react/line/icons/cloud";
 import CloudBackup from "kubai-icons-react/line/icons/cloud-backup";
+import CloudCheck from "kubai-icons-react/line/icons/cloud-check";
 import CloudDownload from "kubai-icons-react/line/icons/cloud-download";
+import CloudUpload from "kubai-icons-react/line/icons/cloud-upload";
 import Copy from "kubai-icons-react/line/icons/copy";
 import Download from "kubai-icons-react/line/icons/download";
 import ExternalLink from "kubai-icons-react/line/icons/external-link";
@@ -32,6 +35,7 @@ import Pin from "kubai-icons-react/line/icons/pin";
 import Play from "kubai-icons-react/line/icons/play";
 import Plus from "kubai-icons-react/line/icons/plus";
 import Power from "kubai-icons-react/line/icons/power";
+import Radio from "kubai-icons-react/line/icons/radio";
 import RotateCw from "kubai-icons-react/line/icons/rotate-cw";
 import Search from "kubai-icons-react/line/icons/search";
 import Settings from "kubai-icons-react/line/icons/settings";
@@ -319,6 +323,22 @@ export function IconPower(props: IconProps) {
 
 export function IconCloudDownload(props: IconProps) {
   return renderKubaiLine(CloudDownload, 13, props);
+}
+
+export function IconCloud(props: IconProps) {
+  return renderKubaiLine(Cloud, 14, props);
+}
+
+export function IconCloudCheck(props: IconProps) {
+  return renderKubaiLine(CloudCheck, 14, props);
+}
+
+export function IconCloudUpload(props: IconProps) {
+  return renderKubaiLine(CloudUpload, 14, props);
+}
+
+export function IconRadio(props: IconProps) {
+  return renderKubaiLine(Radio, 14, props);
 }
 
 export function IconSynthesize(props: IconProps) {

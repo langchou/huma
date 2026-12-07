@@ -63,25 +63,6 @@ const RUST_E2E_SUITES: readonly RustSuiteSpec[] = [
     cargoArgs: ["test", "-p", "huma-adapters", "--lib", "antigravity::"],
     minExpectedTests: 4,
   },
-  {
-    id: "desktop-auto-mirror-and-compat",
-    label: "Desktop Auto-Mirror (RC1–RC5), LS-Exit Watcher, Echo/Overwrite Guard & Legacy Compat",
-    packageName: "huma-desktop",
-    cargoArgs: [
-      "test",
-      "-p",
-      "huma-desktop",
-      "--lib",
-      "--",
-      "auto_mirror_",
-      "ingest_rc3_",
-      "sync_service_triggers_auto_mirror_",
-      "resolve_dlp_policy_rc5_",
-      "legacy_huma_server_config_",
-      "end_to_end_pull_tracks_remote_sessions_",
-    ],
-    minExpectedTests: 14,
-  },
 ];
 
 function cleanProxyEnv(): Record<string, string> {

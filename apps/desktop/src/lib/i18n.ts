@@ -1081,7 +1081,7 @@ export const TRANSLATIONS = {
       autoCheck: "自动检查更新",
       checkInterval: "检查频率",
       autoDownload: "后台自动预下载更新",
-      autoDownloadDesc: "关闭后仅提示新版本（适合流量计费网络）；开启后预下载就绪并在退出时静默安装",
+      autoDownloadDesc: "默认关闭，仅提示新版本；开启后将在后台预下载并在退出时静默安装",
       mirrorLabel: "下载加速镜像前缀（可选）",
       mirrorDesc: "仅用于加速大文件下载，latest.json 与 SHA256SUMS 始终强制走官方 GitHub 校验",
       proxyLabel: "更新专用代理（可选）",
@@ -2293,7 +2293,7 @@ export const TRANSLATIONS = {
       autoCheck: "Automatically check for updates",
       checkInterval: "Check Interval",
       autoDownload: "Download updates in background",
-      autoDownloadDesc: "Disable for notify-only on metered networks; staged updates install quietly on quit",
+      autoDownloadDesc: "Off by default (notify-only); enable to download in background and install quietly on quit",
       mirrorLabel: "Download Mirror Prefix (optional)",
       mirrorDesc:
         "Used for bulk asset downloads only; latest.json and SHA256SUMS always verify against canonical GitHub",

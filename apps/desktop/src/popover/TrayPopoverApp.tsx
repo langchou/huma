@@ -1135,7 +1135,7 @@ export function TrayPopoverApp() {
                 </button>
 
                 <span
-                  className="pop-status-pill"
+                  className={`pop-status-pill tone-${statusPill.tone}`}
                   title={cleanDaemonError || statusPill.label}
                 >
                   <span

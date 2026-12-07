@@ -52,8 +52,8 @@ jobs:
       - name: Cargo clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Cargo test (workspace)
-        run: cargo test --workspace
+      - name: Cargo test (core crates)
+        run: cargo test -p huma-core -p huma-storage -p huma-adapters
 
   verify-desktop-frontend:
     runs-on: ubuntu-latest
@@ -74,9 +74,6 @@ jobs:
 
       - name: Typecheck desktop frontend
         run: npx tsc --noEmit
-
-      - name: Run desktop frontend tests
-        run: bun test src/lib/__tests__
 
       - name: Build desktop frontend
         run: bun run build

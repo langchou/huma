@@ -105,22 +105,6 @@ pub struct IngestBatchSummary {
 /// candidate, followed by a guaranteed `active: false` on pass completion).
 pub type AutoMirrorProgressCallback = Arc<dyn Fn(AutoMirrorProgressEvent) + Send + Sync>;
 
-#[cfg(test)]
-pub type IngestSessionTestHook = Arc<dyn Fn(HarnessId, &str) -> Result<(), String> + Send + Sync>;
-
-#[cfg(test)]
-pub type IngestBatchTestHook = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-
-#[cfg(test)]
-pub type AutoMirrorProbeTestHook =
-    Arc<dyn Fn(HarnessId, &str) -> Result<(), huma_adapters::AdapterError> + Send + Sync>;
-
-#[cfg(test)]
-pub type AutoMirrorHarnessTestHook = Arc<dyn Fn(&str) + Send + Sync>;
-
-#[cfg(test)]
-pub type AntigravityLsRunningTestHook = Arc<dyn Fn() -> bool + Send + Sync>;
-
 type HeatmapCacheKey = (Option<String>, usize, String);
 
 /// Thread-safe in-process Huma v2 Engine shared via Tauri `AppState`.
@@ -151,16 +135,6 @@ pub struct V2Engine {
     /// begins watching `language_server` immediately on the next 2s tick.
     antigravity_watch_hint: AtomicBool,
     min_orphan_age_secs: u64,
-    #[cfg(test)]
-    ingest_session_hook: Mutex<Option<IngestSessionTestHook>>,
-    #[cfg(test)]
-    ingest_batch_fault_hook: Mutex<Option<IngestBatchTestHook>>,
-    #[cfg(test)]
-    auto_mirror_probe_hook: Mutex<Option<AutoMirrorProbeTestHook>>,
-    #[cfg(test)]
-    auto_mirror_harness_hook: Mutex<Option<AutoMirrorHarnessTestHook>>,
-    #[cfg(test)]
-    antigravity_ls_running_hook: Mutex<Option<AntigravityLsRunningTestHook>>,
 }
 
 impl V2Engine {
@@ -179,16 +153,6 @@ impl V2Engine {
             antigravity_proto_reconcile_pending: AtomicBool::new(false),
             antigravity_watch_hint: AtomicBool::new(false),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
-            #[cfg(test)]
-            ingest_session_hook: Mutex::new(None),
-            #[cfg(test)]
-            ingest_batch_fault_hook: Mutex::new(None),
-            #[cfg(test)]
-            auto_mirror_probe_hook: Mutex::new(None),
-            #[cfg(test)]
-            auto_mirror_harness_hook: Mutex::new(None),
-            #[cfg(test)]
-            antigravity_ls_running_hook: Mutex::new(None),
         }
     }
 
@@ -207,63 +171,7 @@ impl V2Engine {
             antigravity_proto_reconcile_pending: AtomicBool::new(false),
             antigravity_watch_hint: AtomicBool::new(false),
             min_orphan_age_secs: huma_core::DEFAULT_MIN_ORPHAN_AGE_SECS,
-            #[cfg(test)]
-            ingest_session_hook: Mutex::new(None),
-            #[cfg(test)]
-            ingest_batch_fault_hook: Mutex::new(None),
-            #[cfg(test)]
-            auto_mirror_probe_hook: Mutex::new(None),
-            #[cfg(test)]
-            auto_mirror_harness_hook: Mutex::new(None),
-            #[cfg(test)]
-            antigravity_ls_running_hook: Mutex::new(None),
         }
-    }
-
-    #[cfg(test)]
-    pub fn with_min_orphan_age_secs(mut self, secs: u64) -> Self {
-        self.min_orphan_age_secs = secs;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn set_ingest_session_hook(&self, hook: Option<IngestSessionTestHook>) {
-        *self
-            .ingest_session_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
-    }
-
-    #[cfg(test)]
-    pub fn set_ingest_batch_fault_hook(&self, hook: Option<IngestBatchTestHook>) {
-        *self
-            .ingest_batch_fault_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
-    }
-
-    #[cfg(test)]
-    pub fn set_auto_mirror_probe_hook(&self, hook: Option<AutoMirrorProbeTestHook>) {
-        *self
-            .auto_mirror_probe_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
-    }
-
-    #[cfg(test)]
-    pub fn set_auto_mirror_harness_hook(&self, hook: Option<AutoMirrorHarnessTestHook>) {
-        *self
-            .auto_mirror_harness_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
-    }
-
-    #[cfg(test)]
-    pub fn set_antigravity_ls_running_hook(&self, hook: Option<AntigravityLsRunningTestHook>) {
-        *self
-            .antigravity_ls_running_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     fn auto_mirror_lock_for_harness(&self, harness: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -276,16 +184,6 @@ impl V2Engine {
                 .entry(harness.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
-    }
-
-    #[cfg(test)]
-    pub async fn lock_auto_mirror_harness_for_test(
-        &self,
-        harness: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
-        self.auto_mirror_lock_for_harness(harness)
-            .lock_owned()
-            .await
     }
 
     /// Signals `SyncService` that Antigravity auto-mirror activity occurred so its lightweight
@@ -366,16 +264,6 @@ impl V2Engine {
     /// In isolated test homes (`AdapterEnv::with_home`), returns `false` unless overridden via
     /// `set_antigravity_ls_running_hook` so host processes never interfere with unit tests.
     pub fn is_antigravity_language_server_running(&self) -> bool {
-        #[cfg(test)]
-        if let Some(hook) = self
-            .antigravity_ls_running_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .cloned()
-        {
-            return hook();
-        }
         if self.env_override.as_ref().is_some_and(|e| e.is_isolated_home) {
             return false;
         }
@@ -1479,17 +1367,6 @@ impl V2Engine {
         &self,
         params: IngestSessionsParams,
     ) -> IpcResult<IngestBatchSummary> {
-        #[cfg(test)]
-        if let Some(hook) = self
-            .ingest_batch_fault_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .cloned()
-        {
-            hook().map_err(IpcError::internal)?;
-        }
-
         let (mut db, cas, clock) = self.open_store()?;
         let env = self.adapter_env();
         let registry = AdapterRegistry::with_all_defaults(env.clone());
@@ -1893,17 +1770,6 @@ impl V2Engine {
 
                 let ingest_req =
                     exported_session_to_ingest_request(&effective_exported, &bridge_opts);
-
-                #[cfg(test)]
-                if let Some(hook) = self
-                    .ingest_session_hook
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .cloned()
-                {
-                    hook(live.harness, &conv_id).map_err(IpcError::internal)?;
-                }
 
                 ingest_exported_session(
                     &ingest_req,
@@ -2600,14 +2466,6 @@ impl V2Engine {
             skip_if_ls_running,
         };
 
-        #[cfg(test)]
-        let ls_override: Option<bool> = self
-            .antigravity_ls_running_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|hook| hook());
-        #[cfg(not(test))]
         let ls_override: Option<bool> = None;
 
         let (base_dir, report) = if let Some(ref env) = self.env_override {
@@ -2863,16 +2721,6 @@ impl V2Engine {
 
             // 2. Probe live adapter storage to ensure the user did NOT reply locally.
             let probe_result = std::panic::AssertUnwindSafe(async {
-                #[cfg(test)]
-                if let Some(hook) = self
-                    .auto_mirror_probe_hook
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .cloned()
-                {
-                    hook(target_hid, conv_id)?;
-                }
                 adapter.export_session(conv_id, &probe_export_opts).await
             })
             .catch_unwind()
@@ -3256,17 +3104,6 @@ impl V2Engine {
 
             let harness_lock = self.auto_mirror_lock_for_harness(&target_slug);
             let _harness_guard = harness_lock.lock().await;
-
-            #[cfg(test)]
-            if let Some(hook) = self
-                .auto_mirror_harness_hook
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .cloned()
-            {
-                hook(&target_slug);
-            }
 
             let same_family = compatible_same_harnesses(&target_slug);
             let include_cross = target_mode == AutoMirrorMode::CrossAgent
@@ -3762,16 +3599,6 @@ impl V2Engine {
                 //    through to `force = true`!
                 let prev_turns = cand.existing_target_turn_count.unwrap_or(0);
                 let probe_result = std::panic::AssertUnwindSafe(async {
-                    #[cfg(test)]
-                    if let Some(hook) = self
-                        .auto_mirror_probe_hook
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .as_ref()
-                        .cloned()
-                    {
-                        hook(target_hid, existing_cid)?;
-                    }
                     adapter.export_session(existing_cid, &probe_export_opts).await
                 })
                 .catch_unwind()

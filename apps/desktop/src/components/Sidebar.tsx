@@ -17,7 +17,13 @@ import type {
 import {
   HumaBirdMark,
   IconAgents,
+  IconAlert,
+  IconCloud,
+  IconCloudCheck,
+  IconCloudUpload,
   IconOverview,
+  IconPause,
+  IconRadio,
   IconRemotes,
   IconSearch,
   IconSessions,
@@ -356,8 +362,8 @@ export function Sidebar({
           data-tauri-drag-region
         >
           <div className="sidebar-brand" data-tauri-drag-region>
-            <span className="huma-inline-mark huma-inline-mark-sm" aria-hidden="true">
-              <HumaBirdMark size={17} />
+            <span className="huma-inline-mark huma-inline-mark-md" aria-hidden="true">
+              <HumaBirdMark size={22} />
             </span>
             <span className="sidebar-brand-wordmark">{tr.appName}</span>
           </div>
@@ -371,7 +377,7 @@ export function Sidebar({
             title={`${tr.top.collapseSidebar} (⌘\\)`}
             aria-label={tr.top.collapseSidebar}
           >
-            <IconSidebar size={15} />
+            <IconSidebar size={16} />
           </button>
         </div>
 
@@ -424,13 +430,30 @@ export function Sidebar({
             <button
               type="button"
               className="side-sync-nav-btn"
+              data-kubai-trigger
               onClick={() => onSelectNav("remotes")}
               tabIndex={collapsed ? -1 : 0}
             >
               <span
-                className={`side-sync-dot tone-${dotTone} ${isTransferring ? "pulse" : ""}`}
+                className={`side-sync-icon tone-${dotTone}`}
                 aria-hidden="true"
-              />
+              >
+                {indicator.icon === "sync" ? (
+                  <IconSync size={13.5} className="spin" />
+                ) : indicator.icon === "cloud" ? (
+                  <IconRadio size={14} />
+                ) : indicator.icon === "check" ? (
+                  <IconCloudCheck size={14} />
+                ) : indicator.icon === "pending" ? (
+                  <IconCloudUpload size={14} />
+                ) : indicator.icon === "pause" ? (
+                  <IconPause size={13.5} />
+                ) : indicator.icon === "alert" ? (
+                  <IconAlert size={14} />
+                ) : (
+                  <IconCloud size={14} />
+                )}
+              </span>
               <span className="side-sync-title truncate">{anchorHeadline}</span>
             </button>
 

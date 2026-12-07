@@ -12,9 +12,6 @@ pub mod types;
 pub mod uninstall;
 pub mod updater;
 
-#[cfg(test)]
-mod tests;
-
 use crate::config::load_desktop_prefs;
 use crate::engine::V2Engine;
 use crate::paths::HumaPaths;

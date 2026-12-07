@@ -1016,7 +1016,7 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
       idleSeconds: 45,
       intervalSeconds: 10,
       resourceProfile: "balanced",
-      update: { autoCheck: true, checkIntervalHours: 6, autoDownload: true, mirror: null, proxy: null },
+      update: { autoCheck: true, checkIntervalHours: 6, autoDownload: false, mirror: null, proxy: null },
       harnesses: Object.fromEntries(
         harnesses.map((h) => [h.harness, { detected: h.detected, enabled: h.enabled, autoMirror: h.autoMirror, autoMirrorMode: h.autoMirrorMode, dataDir: h.dataDir }]),
       ),

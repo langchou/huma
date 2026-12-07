@@ -55,11 +55,11 @@ export function TitleBar({
               title={`${tr.top.expandSidebar} (⌘\\)`}
               aria-label={tr.top.expandSidebar}
             >
-              <IconSidebar size={15} />
+              <IconSidebar size={16} />
             </button>
             <span className="topbar-collapsed-brand" aria-hidden="true">
-              <span className="huma-inline-mark huma-inline-mark-sm">
-                <HumaBirdMark size={15} />
+              <span className="huma-inline-mark huma-inline-mark-md">
+                <HumaBirdMark size={20} />
               </span>
               <span className="topbar-brand-wordmark">{tr.appName}</span>
             </span>

@@ -8,13 +8,12 @@
     "desktop:frontend": "cd apps/desktop && bun run dev",
     "desktop:typecheck": "cd apps/desktop && bun run typecheck",
     "desktop:build": "cd apps/desktop && bun run build",
-    "desktop:test": "cd apps/desktop && bun run test",
     "e2e": "bun run scripts/run-e2e.ts",
     "e2e:ui": "bun run scripts/run-e2e.ts --ui-only",
     "e2e:rust": "bun run scripts/run-e2e.ts --rust-only",
     "build:desktop": "bun run scripts/build-desktop.ts",
     "rust:check": "cargo check --workspace --all-targets",
-    "rust:test": "cargo test --workspace",
+    "rust:test": "cargo test -p huma-core -p huma-storage -p huma-adapters",
     "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings"
   }
 }

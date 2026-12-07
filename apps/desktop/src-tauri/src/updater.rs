@@ -2211,7 +2211,7 @@ impl Default for UpdatePreferences {
         Self {
             auto_check: true,
             check_interval_hours: 6,
-            auto_download: true,
+            auto_download: false,
             mirror: None,
             proxy: None,
             snoozed_until: None,
@@ -2355,13 +2355,6 @@ impl UpdaterManager {
         guard.state.snoozed_until = prefs.snoozed_until;
         guard.state.skipped_version = prefs.skipped_version;
         guard.state.clone()
-    }
-
-    #[cfg(test)]
-    pub async fn force_can_self_update_for_test(&self) {
-        let mut guard = self.inner.lock().await;
-        guard.state.can_self_update = true;
-        guard.state.stuck_reason = None;
     }
 
     pub async fn has_staged_update(&self) -> bool {

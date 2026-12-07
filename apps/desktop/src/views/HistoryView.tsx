@@ -14,7 +14,6 @@ import {
   IconTag,
   IconX,
 } from "../components/Icons.tsx";
-import { buildDagLayout, DAG_LANE_COLORS, type DagRowLayout } from "../lib/dag-layout.ts";
 import {
   formatRelativeTime,
   getHarnessMeta,
@@ -54,118 +53,68 @@ interface HistoryViewProps {
 }
 
 const ROW_HEIGHT = 40;
-const LANE_SPACING = 15;
-const LANE_PAD_X = 12;
+const TIMELINE_WIDTH = 24;
 
-function laneX(lane: number): number {
-  return LANE_PAD_X + lane * LANE_SPACING;
-}
-
-function DagCellSvg({ row }: { row: DagRowLayout }) {
-  const width = Math.max(44, LANE_PAD_X * 2 + (row.maxLanes - 1) * LANE_SPACING + 4);
+/**
+ * Single-rail version timeline node for Huma's fork-first Per-Writer WAL architecture.
+ * Replaces multi-lane Git rainbow spaghetti (which turns 30+ parallel device/session forks
+ * into an unreadable wall of vertical bars) with a crisp 24px chronological spine:
+ * - Regular snapshot: calm monochrome dot
+ * - HEAD / Checkpoint: restrained live green / warm amber dot
+ * - Manual merge commit (`parents.length > 1`): opaque hollow ring (`var(--dag-node-hollow)`)
+ */
+function TimelineNodeSvg({
+  isFirst,
+  isLast,
+  isMerge,
+  isHead,
+  isCheckpoint,
+  isSelected,
+}: {
+  isFirst: boolean;
+  isLast: boolean;
+  isMerge: boolean;
+  isHead: boolean;
+  isCheckpoint: boolean;
+  isSelected: boolean;
+}) {
+  const cx = TIMELINE_WIDTH / 2;
   const cy = ROW_HEIGHT / 2;
-  const cx = laneX(row.lane);
-  const nodeColor = DAG_LANE_COLORS[row.colorIndex % DAG_LANE_COLORS.length];
-
-  const inByLane = new Map(row.lanesIn.map((l) => [l.lane, l.colorIndex]));
-  const outByLane = new Map(row.lanesOut.map((l) => [l.lane, l.colorIndex]));
-
-  const passThroughLanes = new Set<number>();
-  for (const l of row.lanesIn) {
-    if (l.lane !== row.lane && outByLane.has(l.lane)) {
-      passThroughLanes.add(l.lane);
-    }
-  }
+  const y1 = isFirst ? cy : 0;
+  const y2 = isLast ? cy : ROW_HEIGHT;
+  const dotColor = isMerge || isHead
+    ? "var(--sp-live)"
+    : isCheckpoint
+      ? "var(--sp-amber-fg)"
+      : isSelected
+        ? "var(--sp-fg)"
+        : "var(--sp-muted)";
 
   return (
     <svg
-      width={width}
+      width={TIMELINE_WIDTH}
       height={ROW_HEIGHT}
-      viewBox={`0 0 ${width} ${ROW_HEIGHT}`}
+      viewBox={`0 0 ${TIMELINE_WIDTH} ${ROW_HEIGHT}`}
       style={{ flexShrink: 0 }}
       aria-hidden="true"
     >
-      {/* Continuous pass-through rails */}
-      {Array.from(passThroughLanes).map((l) => {
-        const x = laneX(l);
-        const col = DAG_LANE_COLORS[(inByLane.get(l) ?? 0) % DAG_LANE_COLORS.length];
-        return (
-          <line
-            key={`pass-${l}`}
-            x1={x}
-            y1={0}
-            x2={x}
-            y2={ROW_HEIGHT}
-            stroke={col}
-            strokeWidth={1.9}
-            opacity={0.78}
-          />
-        );
-      })}
-
-      {/* Incoming line on this commit's own lane */}
-      {inByLane.has(row.lane) && (
+      {!(isFirst && isLast) && (
         <line
           x1={cx}
-          y1={0}
+          y1={y1}
           x2={cx}
-          y2={cy}
-          stroke={nodeColor}
-          strokeWidth={2}
+          y2={y2}
+          stroke="var(--sp-divider-strong)"
+          strokeWidth={1.5}
         />
       )}
-
-      {/* Converging curves from duplicate lanes into this node */}
-      {row.edgesIn.map((edge, idx) => {
-        const fx = laneX(edge.fromLane);
-        const col = DAG_LANE_COLORS[edge.colorIndex % DAG_LANE_COLORS.length];
-        return (
-          <path
-            key={`in-${idx}`}
-            d={`M ${fx} 0 C ${fx} ${cy * 0.65}, ${cx} ${cy * 0.35}, ${cx} ${cy}`}
-            fill="none"
-            stroke={col}
-            strokeWidth={1.9}
-          />
-        );
-      })}
-
-      {/* Outgoing edges from this node down toward parents */}
-      {row.edgesDown.map((edge, idx) => {
-        const tx = laneX(edge.toLane);
-        const col = DAG_LANE_COLORS[edge.colorIndex % DAG_LANE_COLORS.length];
-        if (edge.fromLane === edge.toLane) {
-          return (
-            <line
-              key={`down-${idx}`}
-              x1={cx}
-              y1={cy}
-              x2={tx}
-              y2={ROW_HEIGHT}
-              stroke={col}
-              strokeWidth={2}
-            />
-          );
-        }
-        return (
-          <path
-            key={`down-${idx}`}
-            d={`M ${cx} ${cy} C ${cx} ${cy + 10}, ${tx} ${cy + 4}, ${tx} ${ROW_HEIGHT}`}
-            fill="none"
-            stroke={col}
-            strokeWidth={1.9}
-          />
-        );
-      })}
-
-      {/* Commit node dot */}
       <circle
         cx={cx}
         cy={cy}
-        r={row.isMerge ? 4.6 : 3.6}
-        fill={row.isMerge ? "var(--dag-node-hollow)" : nodeColor}
-        stroke={nodeColor}
-        strokeWidth={row.isMerge ? 2.2 : 1.6}
+        r={isMerge ? 4.6 : isHead || isCheckpoint ? 3.8 : 3.2}
+        fill={isMerge ? "var(--dag-node-hollow)" : dotColor}
+        stroke={dotColor}
+        strokeWidth={isMerge ? 2.2 : 0}
       />
     </svg>
   );
@@ -255,11 +204,6 @@ export function HistoryView({
       return true;
     });
   }, [commits, branchFilter, search, refs?.headBranch]);
-
-  const dagRows = useMemo(
-    () => buildDagLayout(filteredCommits.map((c) => ({ sha: c.sha, parents: c.parents }))),
-    [filteredCommits],
-  );
 
   const activeCommit = useMemo(() => {
     if (filteredCommits.length === 0) return null;
@@ -558,7 +502,12 @@ export function HistoryView({
         {/* Left Refs Rail */}
         <aside className="refs-rail chrome" aria-label={tr.history.localBranches}>
           <div className="ref-group">
-            <div className="ref-group-title">{tr.history.localBranches}</div>
+            <div className="ref-group-title">
+              <span>{tr.history.localBranches}</span>
+              {(refs?.localBranches?.length ?? 0) > 0 && (
+                <span className="sp-ref-group-count tabular">{refs!.localBranches.length}</span>
+              )}
+            </div>
             <div className={`ref-row ${branchFilter === "all" ? "active" : ""}`}>
               <button
                 type="button"
@@ -573,7 +522,7 @@ export function HistoryView({
             {(refs?.localBranches ?? []).map((b) => (
               <div
                 key={b.name}
-                className={`ref-row ${branchFilter === b.name ? "active" : ""}`}
+                className={`ref-row ${!b.isCurrent ? "has-action" : ""} ${branchFilter === b.name ? "active" : ""}`}
               >
                 <button
                   type="button"
@@ -617,7 +566,7 @@ export function HistoryView({
               {refs!.remoteBranches.map((rb) => (
                 <div
                   key={rb.fullName}
-                  className={`ref-row ${branchFilter === rb.fullName ? "active" : ""}`}
+                  className={`ref-row ${rb.isDeviceBranch ? "has-action" : ""} ${branchFilter === rb.fullName ? "active" : ""}`}
                 >
                   <button
                     type="button"
@@ -693,8 +642,19 @@ export function HistoryView({
               <>
                 {filteredCommits.map((c, idx) => {
                   const selected = activeCommit?.sha === c.sha;
-                  const dagRow = dagRows[idx];
                   const device = c.trailers["Huma-Device"] || c.authorName;
+                  const classifiedRefs = c.refs.map(classifyRefPill);
+                  const isMerge = c.parents.length > 1;
+                  const isHead = classifiedRefs.some((p) => p.kind === "head");
+                  const isCheckpoint =
+                    c.checkpoints.length > 0 || classifiedRefs.some((p) => p.kind === "tag");
+                  const prioritizedRefs = [
+                    ...classifiedRefs.filter((p) => p.kind === "head"),
+                    ...classifiedRefs.filter((p) => p.kind === "tag"),
+                    ...classifiedRefs.filter((p) => p.kind !== "head" && p.kind !== "tag"),
+                  ];
+                  const visibleRefs = prioritizedRefs.slice(0, 2);
+                  const extraRefCount = Math.max(0, prioritizedRefs.length - visibleRefs.length);
                   return (
                     <button
                       key={c.sha}
@@ -705,7 +665,14 @@ export function HistoryView({
                       className={`commit-row ${selected ? "selected" : ""}`}
                       onClick={() => onSelectCommitSha(c.sha)}
                     >
-                      {dagRow && <DagCellSvg row={dagRow} />}
+                      <TimelineNodeSvg
+                        isFirst={idx === 0}
+                        isLast={idx === filteredCommits.length - 1}
+                        isMerge={isMerge}
+                        isHead={isHead}
+                        isCheckpoint={isCheckpoint}
+                        isSelected={selected}
+                      />
                       <div
                         style={{
                           display: "flex",
@@ -716,17 +683,22 @@ export function HistoryView({
                           overflow: "hidden",
                         }}
                       >
-                        {c.refs.map((r) => {
-                          const pill = classifyRefPill(r);
-                          return (
-                            <span
-                              key={r}
-                              className={`commit-ref-pill ${pill.kind}`}
-                            >
-                              {pill.label}
-                            </span>
-                          );
-                        })}
+                        {visibleRefs.map((pill) => (
+                          <span
+                            key={`${pill.kind}:${pill.label}`}
+                            className={`commit-ref-pill ${pill.kind}`}
+                          >
+                            {pill.label}
+                          </span>
+                        ))}
+                        {extraRefCount > 0 && (
+                          <span
+                            className="commit-ref-pill remote tabular"
+                            title={prioritizedRefs.map((p) => p.label).join(", ")}
+                          >
+                            +{extraRefCount}
+                          </span>
+                        )}
                         <span className="truncate sp-commit-subject">{c.subject}</span>
                       </div>
 
