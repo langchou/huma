@@ -486,8 +486,8 @@ export function AgentsView({
             <h1 className="page-title">{tr.agents.title}</h1>
             <p className="page-subtitle">
               {isZh
-                ? "开启接入后自动备份与跨设备镜像；次要操作悬停显示，界面保持干净"
-                : "Auto-backups and cross-device mirroring when connected; secondary actions appear on hover"}
+                ? "开启接入自动备份，按工具切换本地写回模式"
+                : "Connect to auto-backup encrypted, and pick each tool's local write-back mode"}
             </p>
           </div>
           <div className="mg-header-actions">
@@ -578,7 +578,27 @@ export function AgentsView({
                   </div>
                 </div>
               ) : (
-                <div className="mg-agent-list">
+                <>
+                  <div className="mg-agent-list-head" aria-hidden="true">
+                    <span className="tabular">
+                      {isZh
+                        ? `已接入 (${sortedConnected.length})`
+                        : `Connected (${sortedConnected.length})`}
+                    </span>
+                    <span className="mg-agent-list-head-right">
+                      <span className="mg-head-col-mode">
+                        {isZh ? "写回模式" : "Write-back"}
+                      </span>
+                      <span className="mg-head-col-action">
+                        {isZh ? "操作" : "Action"}
+                      </span>
+                      <span className="mg-head-col-more" />
+                      <span className="mg-head-col-connect">
+                        {isZh ? "接入" : "Connect"}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="mg-agent-list">
                   {sortedConnected.map((agent) => {
                     const vis = getHarnessMeta(agent.harness);
                     const name = agent.displayName || vis.displayName;
@@ -623,12 +643,6 @@ export function AgentsView({
                       : isSameHarness
                         ? "off"
                         : "same-harness";
-                    const mainToggleLabel = supportsCrossAgent
-                      ? tr.agents.crossAgentMirrorLabel
-                      : tr.agents.sameHarnessSyncLabel;
-                    const mainToggleAria = supportsCrossAgent
-                      ? tr.agents.crossAgentMirrorToggleAria(name)
-                      : tr.agents.sameHarnessSyncToggleAria(name);
 
                     let badgeClass = "agent-mirror-badge tabular ";
                     let badgeLabel = "";
@@ -652,21 +666,34 @@ export function AgentsView({
                     const countLabel =
                       count > 0
                         ? isZh
-                          ? `${count} 个会话`
+                          ? `${count} 会话`
                           : `${count} sessions`
                         : isZh
                           ? "静默监听中"
                           : "Listening";
 
-                    const conciseScopeSubtitle = !showToggle
-                      ? null
-                      : mode === "off"
-                        ? scopeCopy
-                        : isCrossAgent
-                          ? tr.agents.autoMirrorScopeCrossAgent
-                          : isZh
-                            ? "自动镜像其他设备的同工具会话"
-                            : "Auto-mirrors same-tool sessions from other devices";
+                    const conciseScopeSubtitle =
+                      showToggle && mode === "off" && mirroredCount > 0
+                        ? isZh
+                          ? `已保留 ${mirroredCount} 个未修改副本`
+                          : `${mirroredCount} mirrored copies kept`
+                        : null;
+
+                    const modeSegmentTip = {
+                      off: isZh
+                        ? "仅备份本机对话，不自动写回其他设备的会话"
+                        : "Back up local sessions only — do not write remote sessions back",
+                      sameHarness: isZh
+                        ? "自动把其他电脑上同一工具的会话写回本地"
+                        : "Automatically write same-tool sessions from other devices locally",
+                      crossAgent: supportsCrossAgent
+                        ? isZh
+                          ? "同时把其他 AI 工具的会话转换格式写回本工具"
+                          : "Also convert and mirror sessions from other AI agents into this tool"
+                        : isZh
+                          ? "原生二进制格式暂不支持跨 Agent 自动写入"
+                          : "Native binary format does not support cross-agent mirroring",
+                    };
 
                     const restartBannerText =
                       mirroredCount > 0
@@ -708,18 +735,8 @@ export function AgentsView({
                               </div>
                               <div
                                 className="agent-connect-status tabular"
-                                title={
-                                  conciseScopeSubtitle
-                                    ? `${countLabel} · ${conciseScopeSubtitle}`
-                                    : countLabel
-                                }
+                                title={scopeCopy}
                               >
-                                {isCrossAgent && (
-                                  <span
-                                    className="agent-mirror-scope-dot cross-agent"
-                                    aria-hidden="true"
-                                  />
-                                )}
                                 <span className="truncate agent-mirror-scope-text">
                                   {countLabel}
                                   {conciseScopeSubtitle ? ` · ${conciseScopeSubtitle}` : ""}
@@ -729,68 +746,113 @@ export function AgentsView({
                           </div>
 
                           <div className="agent-connect-actions">
-                            {showToggle && (
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={mainToggleChecked}
-                                aria-label={mainToggleAria}
-                                title={scopeCopy}
-                                disabled={busy || mirrorBusy || clearBusy}
-                                className={`agent-mirror-toggle mg-hover-reveal chrome${
-                                  mainToggleChecked ? " on" : ""
-                                }${supportsCrossAgent ? " cross-agent" : " same-harness"}`}
-                                onClick={() =>
-                                  void handleSetMode(agent.harness, mainToggleNextMode)
-                                }
-                              >
-                                <span className="agent-mirror-toggle-label">
-                                  {mainToggleLabel}
-                                </span>
-                                <span className="agent-mirror-mini-track" aria-hidden="true">
-                                  <span className="agent-mirror-mini-thumb" />
-                                </span>
-                              </button>
-                            )}
+                            {showToggle ? (
+                              <>
+                                <div
+                                  className="agent-mode-seg"
+                                  role="radiogroup"
+                                  aria-label={
+                                    isZh ? `${name} 本地写回模式` : `${name} local write-back mode`
+                                  }
+                                >
+                                  <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={mode === "off"}
+                                    aria-label={isZh ? `${name} 仅备份` : `${name} Backup only`}
+                                    title={modeSegmentTip.off}
+                                    disabled={busy || mirrorBusy || clearBusy}
+                                    className={`agent-mode-opt chrome${
+                                      mode === "off" ? " is-active is-neutral" : ""
+                                    }`}
+                                    onClick={() => {
+                                      if (mode !== "off") {
+                                        void handleSetMode(agent.harness, "off");
+                                      }
+                                    }}
+                                  >
+                                    {isZh ? "仅备份" : "Backup"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={mode === "same-harness"}
+                                    aria-label={
+                                      isZh ? `${name} 同工具同步` : `${name} Same-tool sync`
+                                    }
+                                    title={modeSegmentTip.sameHarness}
+                                    disabled={busy || mirrorBusy || clearBusy}
+                                    className={`agent-mode-opt chrome${
+                                      mode === "same-harness" ? " is-active is-live" : ""
+                                    }`}
+                                    onClick={() => {
+                                      if (mode !== "same-harness") {
+                                        void handleSetMode(agent.harness, "same-harness");
+                                      }
+                                    }}
+                                  >
+                                    {isZh ? "同工具" : "Same"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={mode === "cross-agent"}
+                                    aria-label={
+                                      isZh ? `${name} 跨 Agent 镜像` : `${name} Cross-Agent mirror`
+                                    }
+                                    title={modeSegmentTip.crossAgent}
+                                    disabled={!supportsCrossAgent || busy || mirrorBusy || clearBusy}
+                                    className={`agent-mode-opt chrome${
+                                      mode === "cross-agent" ? " is-active is-blue" : ""
+                                    }${!supportsCrossAgent ? " is-unsupported" : ""}`}
+                                    onClick={() => {
+                                      if (supportsCrossAgent && mode !== "cross-agent") {
+                                        void handleSetMode(agent.harness, "cross-agent");
+                                      }
+                                    }}
+                                  >
+                                    {isZh ? "跨 Agent" : "Cross"}
+                                  </button>
+                                </div>
 
-                            {showToggle && mode !== "off" && (
-                              <button
-                                type="button"
-                                className={`agent-mirror-now-btn mg-hover-reveal chrome${
-                                  runBusy || progressActive ? " is-active" : ""
-                                }`}
-                                data-kubai-trigger=""
-                                aria-label={tr.agents.autoMirrorNowAria(name)}
-                                disabled={
-                                  runBusy || progressActive || clearBusy || mirrorBusy || busy
+                                <button
+                                  type="button"
+                                  className={`agent-mirror-now-btn chrome${
+                                    runBusy || progressActive ? " is-active" : ""
+                                  }`}
+                                  data-kubai-trigger=""
+                                  aria-label={tr.agents.autoMirrorNowAria(name)}
+                                  disabled={
+                                    mode === "off" ||
+                                    runBusy ||
+                                    progressActive ||
+                                    clearBusy ||
+                                    mirrorBusy ||
+                                    busy
+                                  }
+                                  onClick={() => void handleRunAutoMirror(agent.harness)}
+                                >
+                                  {(runBusy || progressActive) && (
+                                    <IconSync size={11} className="spin" />
+                                  )}
+                                  <span>
+                                    {runBusy || progressActive
+                                      ? tr.agents.autoMirrorRunning
+                                      : tr.agents.autoMirrorNow}
+                                  </span>
+                                </button>
+                              </>
+                            ) : (
+                              <span
+                                className="mg-handoff-hint"
+                                title={
+                                  isZh
+                                    ? "自动加密备份；可在会话页导出 HANDOFF.md 交接给其他工具"
+                                    : "Auto-encrypted backup; export HANDOFF.md from Sessions"
                                 }
-                                onClick={() => void handleRunAutoMirror(agent.harness)}
                               >
-                                {(runBusy || progressActive) && (
-                                  <IconSync size={11} className="spin" />
-                                )}
-                                <span>
-                                  {runBusy || progressActive
-                                    ? tr.agents.autoMirrorRunning
-                                    : tr.agents.autoMirrorNow}
-                                </span>
-                              </button>
-                            )}
-
-                            {showToggle && mode === "off" && supportsCrossAgent && (
-                              <button
-                                type="button"
-                                className="agent-mirror-resume-btn chrome"
-                                data-kubai-trigger=""
-                                aria-label={tr.agents.enableSameHarnessSyncAria(name)}
-                                disabled={clearBusy || mirrorBusy || busy}
-                                onClick={() =>
-                                  void handleSetMode(agent.harness, "same-harness")
-                                }
-                              >
-                                <IconPlay size={10} />
-                                <span>{isZh ? "恢复落盘" : "Resume Mirror"}</span>
-                              </button>
+                                {isZh ? "仅备份 · HANDOFF" : "Backup · HANDOFF"}
+                              </span>
                             )}
 
                             <div
@@ -1047,7 +1109,8 @@ export function AgentsView({
                       </div>
                     );
                   })}
-                </div>
+                  </div>
+                </>
               )}
             </section>
 

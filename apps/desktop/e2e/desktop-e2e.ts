@@ -1076,51 +1076,60 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Switch to AgentsView took ${viewSwitchMs.agents}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
         );
 
-        // 1. Verify default same-harness mode on Antigravity & Claude Code without manual toggling,
+        // 1. Verify always-visible 3-mode segmented control on Antigravity & Claude Code,
         //    unified 立即镜像 action + overflow menu (no redundant idle badge when mirroredCount === 0),
-        //    and verify handoff-only Claude Desktop renders NO toggle pill or subrow.
+        //    and verify handoff-only Claude Desktop renders NO mode switcher, badge, or subrow.
         const defaultsCheck = await mainPage.eval<{
           subtitleText: string;
           rowBorder: string;
           agyMode: string;
-          agyToggleLabel: string;
-          agyChecked: string;
+          agySameChecked: string;
+          agyCrossDisabled: boolean;
+          agySegOpacity: string;
           agyBadge: string;
-          agyHasMirrorBtn: boolean;
+          agyMirrorBtnEnabled: boolean;
           claudeMode: string;
-          claudeToggleLabel: string;
-          claudeChecked: string;
+          claudeSameChecked: string;
+          claudeCrossChecked: string;
+          claudeCrossDisabled: boolean;
           claudeBadge: string;
-          claudeScope: string;
-          claudeHasMirrorBtn: boolean;
+          claudeMirrorBtnEnabled: boolean;
           claudeHasOverflowBtn: boolean;
-          handoffHasToggle: boolean;
+          handoffHasSeg: boolean;
           handoffHasBadge: boolean;
           handoffHasSubrow: boolean;
+          handoffHint: string;
         }>(`(() => {
           const agyRow = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
           const claudeRow = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
           const handoffRow = document.querySelector('.agent-connect-row[data-harness="claude-desktop"]');
-          const agyToggle = agyRow?.querySelector(".agent-mirror-toggle");
-          const claudeToggle = claudeRow?.querySelector(".agent-mirror-toggle");
+          const agySeg = agyRow?.querySelector(".agent-mode-seg");
+          const agySame = agyRow?.querySelector('button[aria-label="Antigravity 同工具同步"]');
+          const agyCross = agyRow?.querySelector('button[aria-label="Antigravity 跨 Agent 镜像"]');
+          const agyMirrorBtn = agyRow?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]');
+          const claudeSame = claudeRow?.querySelector('button[aria-label="Claude Code 同工具同步"]');
+          const claudeCross = claudeRow?.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]');
+          const claudeMirrorBtn = claudeRow?.querySelector('button[aria-label="立即镜像会话到 Claude Code"]');
           return {
             subtitleText: (document.querySelector(".mg-view-agents .page-subtitle")?.textContent || "").trim(),
             rowBorder: agyRow ? getComputedStyle(agyRow).borderTopWidth : "",
             agyMode: agyRow?.getAttribute("data-auto-mirror-mode") || "",
-            agyToggleLabel: (agyToggle?.querySelector(".agent-mirror-toggle-label")?.textContent || "").trim(),
-            agyChecked: agyToggle?.getAttribute("aria-checked") || "",
+            agySameChecked: agySame?.getAttribute("aria-checked") || "",
+            agyCrossDisabled: Boolean(agyCross?.disabled),
+            agySegOpacity: agySeg ? getComputedStyle(agySeg).opacity : "",
             agyBadge: (agyRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
-            agyHasMirrorBtn: Boolean(agyRow?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]')),
+            agyMirrorBtnEnabled: Boolean(agyMirrorBtn && !agyMirrorBtn.disabled),
             claudeMode: claudeRow?.getAttribute("data-auto-mirror-mode") || "",
-            claudeToggleLabel: (claudeToggle?.querySelector(".agent-mirror-toggle-label")?.textContent || "").trim(),
-            claudeChecked: claudeToggle?.getAttribute("aria-checked") || "",
+            claudeSameChecked: claudeSame?.getAttribute("aria-checked") || "",
+            claudeCrossChecked: claudeCross?.getAttribute("aria-checked") || "",
+            claudeCrossDisabled: Boolean(claudeCross?.disabled),
             claudeBadge: (claudeRow?.querySelector(".agent-mirror-badge")?.textContent || "").trim(),
-            claudeScope: (claudeRow?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
-            claudeHasMirrorBtn: Boolean(claudeRow?.querySelector('button[aria-label="立即镜像会话到 Claude Code"]')),
+            claudeMirrorBtnEnabled: Boolean(claudeMirrorBtn && !claudeMirrorBtn.disabled),
             claudeHasOverflowBtn: Boolean(claudeRow?.querySelector('button[aria-label="Claude Code 更多操作"]')),
-            handoffHasToggle: Boolean(handoffRow?.querySelector(".agent-mirror-toggle")),
+            handoffHasSeg: Boolean(handoffRow?.querySelector(".agent-mode-seg")),
             handoffHasBadge: Boolean(handoffRow?.querySelector(".agent-mirror-badge")),
             handoffHasSubrow: Boolean(handoffRow?.querySelector(".agent-mirror-subrow")),
+            handoffHint: (handoffRow?.querySelector(".mg-handoff-hint")?.textContent || "").trim(),
           };
         })()`);
 
@@ -1130,27 +1139,29 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         );
         assert(
           defaultsCheck.agyMode === "same-harness" &&
-            defaultsCheck.agyToggleLabel === "同工具同步" &&
-            defaultsCheck.agyChecked === "true" &&
+            defaultsCheck.agySameChecked === "true" &&
+            defaultsCheck.agyCrossDisabled &&
+            defaultsCheck.agySegOpacity === "1" &&
             defaultsCheck.agyBadge === "" &&
-            defaultsCheck.agyHasMirrorBtn,
+            defaultsCheck.agyMirrorBtnEnabled,
           `Antigravity default same-harness state invalid: ${JSON.stringify(defaultsCheck)}`,
         );
         assert(
           defaultsCheck.claudeMode === "same-harness" &&
-            defaultsCheck.claudeToggleLabel === "跨 Agent 镜像" &&
-            defaultsCheck.claudeChecked === "false" &&
+            defaultsCheck.claudeSameChecked === "true" &&
+            defaultsCheck.claudeCrossChecked === "false" &&
+            !defaultsCheck.claudeCrossDisabled &&
             defaultsCheck.claudeBadge === "" &&
-            defaultsCheck.claudeScope.includes("自动镜像其他设备的同工具会话") &&
-            defaultsCheck.claudeHasMirrorBtn &&
+            defaultsCheck.claudeMirrorBtnEnabled &&
             defaultsCheck.claudeHasOverflowBtn,
           `Claude Code default same-harness state invalid: ${JSON.stringify(defaultsCheck)}`,
         );
         assert(
-          !defaultsCheck.handoffHasToggle &&
+          !defaultsCheck.handoffHasSeg &&
             !defaultsCheck.handoffHasBadge &&
-            !defaultsCheck.handoffHasSubrow,
-          `Handoff-only Claude Desktop must not render toggle/badge/subrow: ${JSON.stringify(defaultsCheck)}`,
+            !defaultsCheck.handoffHasSubrow &&
+            defaultsCheck.handoffHint.includes("HANDOFF"),
+          `Handoff-only Claude Desktop must render hint only without mode seg/badge/subrow: ${JSON.stringify(defaultsCheck)}`,
         );
 
         // 2. Live progress badge rendering via auto-mirror:progress event on Antigravity
@@ -1214,24 +1225,26 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           { label: "Antigravity pending restart hint cleared via auto-mirror:reconciled" },
         );
 
-        // Toggle Antigravity 同工具同步 OFF -> retained 已保留 4 -> back ON -> 已镜像 4
-        await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 同工具同步"]').click()`);
+        // Switch Antigravity to 仅备份 (off) -> retained 已保留 4 + disabled 立即镜像 -> back to 同工具 -> 已镜像 4
+        await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 仅备份"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.retained");
-            return Boolean(badge && (badge.textContent || "").trim() === "已保留 4" && !row?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]'));
+            const mirrorBtn = row?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]');
+            return Boolean(badge && (badge.textContent || "").trim() === "已保留 4" && mirrorBtn?.disabled);
           })()`,
-          { label: "Antigravity 同工具同步 toggled OFF with retained badge" },
+          { label: "Antigravity switched to 仅备份 with retained badge & disabled mirror button" },
         );
         await mainPage.eval(`document.querySelector('button[aria-label="Antigravity 同工具同步"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="antigravity"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.same-harness");
-            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 4" && row?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]'));
+            const mirrorBtn = row?.querySelector('button[aria-label="立即镜像会话到 Antigravity"]');
+            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 4" && mirrorBtn && !mirrorBtn.disabled);
           })()`,
-          { label: "Antigravity 同工具同步 toggled back ON" },
+          { label: "Antigravity switched back to 同工具同步" },
         );
 
         const agyModeCalls = await mainPage.eval<{ offCalled: boolean; onCalled: boolean }>(`(() => {
@@ -1246,32 +1259,29 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           `Antigravity set_harness_auto_mirror_mode IPC missing: ${JSON.stringify(agyModeCalls)}`,
         );
 
-        // 4. Opt-in 跨 Agent 镜像 on Claude Code -> 立即镜像 -> 已镜像 6 -> toggle back to same-harness
+        // 4. Opt-in 跨 Agent 镜像 on Claude Code via 3-mode seg -> 立即镜像 -> 已镜像 6 -> switch back to 同工具
         await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]').click()`);
         await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]'))`,
-          { label: "Claude Code 立即镜像 button visible after opting into cross-agent" },
+          `document.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]')?.getAttribute("aria-checked") === "true"`,
+          { label: "Claude Code cross-agent radio active" },
         );
         const claudeCrossCheck = await mainPage.eval<{
           ipcInvoked: boolean;
+          modeAttr: string;
           checked: string;
-          scopeText: string;
-          hasCrossDot: boolean;
         }>(`(() => {
           const calls = window.__HUMA_E2E__.ipcCalls;
           const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
           return {
             ipcInvoked: calls.some((c) => c.cmd === "set_harness_auto_mirror_mode" && c.args?.harness === "claude-code" && c.args?.mode === "cross-agent"),
-            checked: row?.querySelector(".agent-mirror-toggle")?.getAttribute("aria-checked") || "",
-            scopeText: (row?.querySelector(".agent-mirror-scope-text")?.textContent || "").trim(),
-            hasCrossDot: Boolean(row?.querySelector(".agent-mirror-scope-dot.cross-agent")),
+            modeAttr: row?.getAttribute("data-auto-mirror-mode") || "",
+            checked: row?.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]')?.getAttribute("aria-checked") || "",
           };
         })()`);
         assert(
           claudeCrossCheck.ipcInvoked &&
-            claudeCrossCheck.checked === "true" &&
-            claudeCrossCheck.hasCrossDot &&
-            claudeCrossCheck.scopeText.includes("跨 Agent"),
+            claudeCrossCheck.modeAttr === "cross-agent" &&
+            claudeCrossCheck.checked === "true",
           `Claude Code cross-agent opt-in failed: ${JSON.stringify(claudeCrossCheck)}`,
         );
 
@@ -1339,31 +1349,27 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
         await mainPage.waitFrames(2);
 
-        // Toggle 跨 Agent 镜像 back OFF on Claude Code -> returns to same-harness (已镜像 6)
-        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 跨 Agent 镜像"]').click()`);
+        // Switch Claude Code back to 同工具 -> same-harness (已镜像 6)
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 同工具同步"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.same-harness");
-            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 6" && row?.querySelector('button[aria-label="立即镜像会话到 Claude Code"]'));
+            return Boolean(badge && (badge.textContent || "").trim() === "已镜像 6");
           })()`,
-          { label: "Claude Code toggled back from cross-agent to same-harness" },
+          { label: "Claude Code switched back from cross-agent to same-harness" },
         );
 
-        // 5. Open ••• overflow menu -> 暂停落盘 on Claude Code -> mode=off, retained 已保留 6 + 开启同工具同步
-        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 更多操作"]').click()`);
-        await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]'))`,
-          { label: "Claude Code overflow menu open with pause option" },
-        );
-        await mainPage.eval(`document.querySelector('button[aria-label="暂停 Claude Code 本地落盘"]').click()`);
+        // 5. Switch Claude Code directly to 仅备份 -> mode=off, retained 已保留 6 + disabled 立即镜像
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 仅备份"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
             const badge = row?.querySelector(".agent-mirror-badge.mirrored.retained");
-            return Boolean(badge && (badge.textContent || "").trim() === "已保留 6" && row?.querySelector('button[aria-label="开启 Claude Code 同工具同步"]'));
+            const mirrorBtn = row?.querySelector('button[aria-label="立即镜像会话到 Claude Code"]');
+            return Boolean(badge && (badge.textContent || "").trim() === "已保留 6" && mirrorBtn?.disabled);
           })()`,
-          { label: "Claude Code paused to off with retained badge & resume button" },
+          { label: "Claude Code switched to 仅备份 with retained badge & disabled mirror button" },
         );
 
         const claudeOffState = await mainPage.eval<{
@@ -1379,7 +1385,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         })()`);
         assert(claudeOffState.pauseCalled, "set_harness_auto_mirror_mode(off) IPC not invoked for claude-code");
         assert(
-          claudeOffState.hintText.includes("已暂停本地落盘") && claudeOffState.hintText.includes("6"),
+          claudeOffState.hintText.includes("已保留") && claudeOffState.hintText.includes("6"),
           `Claude Code paused retained hint unexpected: "${claudeOffState.hintText}"`,
         );
 
@@ -1423,14 +1429,14 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         );
         assertLayoutClean(await auditLayout(mainPage), "AgentsView/dark/confirm");
 
-        // Confirm cleaning Claude Code copies -> badge cleared, toast shows freed MB, 开启同工具同步 remains
+        // Confirm cleaning Claude Code copies -> badge cleared, toast shows freed MB, 仅备份 radio remains active
         await mainPage.eval(`document.querySelector('button[aria-label="确认清理 Claude Code 的未修改副本"]').click()`);
         await mainPage.waitFor(
           `(() => {
             const row = document.querySelector('.agent-connect-row[data-harness="claude-code"]');
-            return Boolean(row && !row.querySelector(".agent-mirror-badge") && row.querySelector('button[aria-label="开启 Claude Code 同工具同步"]'));
+            return Boolean(row && !row.querySelector(".agent-mirror-badge") && row.querySelector('button[aria-label="Claude Code 仅备份"]')?.getAttribute("aria-checked") === "true");
           })()`,
-          { label: "Claude Code badge cleared after clean while resume button remains" },
+          { label: "Claude Code badge cleared after clean while 仅备份 remains selected" },
         );
         await mainPage.waitFrames(2);
 
@@ -1455,10 +1461,13 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         );
         assert(clearVerify.agyStillMirrored, "Antigravity mirrored badge should remain untouched");
 
-        // Resume Claude Code back to same-harness and re-arm Antigravity pending restart for the Light sweep
-        await mainPage.eval(`document.querySelector('button[aria-label="开启 Claude Code 同工具同步"]').click()`);
+        // Resume Claude Code back to 同工具 and re-arm Antigravity pending restart for the Light sweep
+        await mainPage.eval(`document.querySelector('button[aria-label="Claude Code 同工具同步"]').click()`);
         await mainPage.waitFor(
-          `Boolean(document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]'))`,
+          `(() => {
+            const btn = document.querySelector('button[aria-label="立即镜像会话到 Claude Code"]');
+            return Boolean(btn && !btn.disabled);
+          })()`,
           { label: "Claude Code resumed to same-harness" },
         );
         await mainPage.eval(`window.__HUMA_E2E__.setPendingAntigravityRestart(true)`);
@@ -1560,9 +1569,27 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         await mainPage.waitFor(`Boolean(document.querySelector(".dlp-audit-list"))`, {
           label: "DLP audit banner expanded",
         });
-        for (const tabLabel of ["提交记录", "对话与产物", "还原到本地"]) {
+        // Verify default tab is 对话与产物, hero CTA jumps to 3-card Restore, and all 3 tabs preserve panel heights
+        const initialActiveTab = await mainPage.eval<string>(
+          `(document.querySelector('.sp-detail-tabs .sp-detail-tab[aria-selected="true"]')?.textContent || "").trim()`,
+        );
+        assert(
+          initialActiveTab === "对话与产物",
+          `SessionsView default active tab must be "对话与产物", got "${initialActiveTab}"`,
+        );
+        for (const tabLabel of ["对话与产物", "还原到本地", "同步记录"]) {
           await clickByText(mainPage, ".sp-detail-tabs .sp-detail-tab", tabLabel);
           await mainPage.waitFrames(2);
+          if (tabLabel === "还原到本地") {
+            const restoreCardCount = await mainPage.eval<number>(
+              `document.querySelectorAll(".sp-restore-mode-grid .sp-restore-card").length`,
+            );
+            assert(restoreCardCount === 3, `Expected 3 visual restore mode cards, got ${restoreCardCount}`);
+            await clickByText(mainPage, ".sp-restore-card", "跨工具接力");
+            await mainPage.waitFor(`document.querySelectorAll(".sp-target-chip").length >= 3`, {
+              label: "Cross-agent target chips rendered",
+            });
+          }
           const panelStats = await mainPage.eval<{
             headTreeH: number;
             headTreeClip: boolean;
@@ -1588,7 +1615,7 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
           );
         }
         await mainPage.eval(`document.querySelector(".dlp-banner-toggle")?.click()`);
-        await clickByText(mainPage, ".sp-detail-tabs .sp-detail-tab", "提交记录");
+        await clickByText(mainPage, ".sp-detail-tabs .sp-detail-tab", "对话与产物");
 
         // Duplicate-slug selection: scroll to duplicate group #5 (indices 155, 156, 157), click 2nd & 3rd duplicate rows
         const dupTarget = await mainPage.eval<{

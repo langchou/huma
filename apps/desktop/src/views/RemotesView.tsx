@@ -2166,6 +2166,15 @@ export function RemotesView({
                 </button>
               </div>
 
+              <div className="mg-sync-tip-strip">
+                <IconLock size={13} />
+                <span>
+                  {isZh
+                    ? "多设备互通：在每台电脑挂载同一个云端目录，并填写相同的端到端加密口令即可自动双向同步。"
+                    : "Multi-device sync: mount the same cloud path with the same encryption passphrase on each computer."}
+                </span>
+              </div>
+
               {/* Visual Provider Card Grid (7 Personal Cloud & Local Destinations) */}
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <span className="field-label">{tr.remotes.providerLabel}</span>
@@ -2176,11 +2185,13 @@ export function RemotesView({
                         ? form.provider === "cf-r2" || form.provider === "r2"
                         : form.provider === cardId;
                     const badge =
-                      cardId === "gdrive"
-                        ? { label: tr.remotes.providerBadgeGdriveFree, tone: "pill-green" }
-                        : cardId === "cloudflare-r2"
-                          ? { label: tr.remotes.providerBadgeR2Free, tone: "" }
-                          : null;
+                      cardId === "cloudflare-r2"
+                        ? { label: isZh ? "推荐 · 10GB 免费" : "10 GB Free", tone: "pill-live" }
+                        : cardId === "gdrive"
+                          ? { label: isZh ? "一键登录" : "1-Click OAuth", tone: "pill-blue" }
+                          : cardId === "local-folder"
+                            ? { label: "iCloud / NAS", tone: "" }
+                            : null;
                     const cardLabel =
                       cardId === "cloudflare-r2"
                         ? tr.remotes.providerCardR2

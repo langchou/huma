@@ -705,6 +705,14 @@
   background: var(--ov-amber);
 }
 
+.ov-agent-tile-dot.is-cross {
+  background: var(--ov-pull);
+}
+
+.ov-agent-tile-dot.is-muted {
+  background: var(--faint);
+}
+
 .ov-agent-tile-copy {
   display: flex;
   flex-direction: column;
@@ -728,6 +736,53 @@
 
 .ov-agent-tile-sub.is-restart {
   color: var(--ov-amber-fg);
+}
+
+.ov-agent-tile-sub.is-cross {
+  color: var(--ov-pull);
+}
+
+/* Compact 1-Row Quickstart Bar (Only shown until agents + remote configured) */
+.ov-quickstart-bar {
+  border-radius: 10px;
+  background: var(--ov-card);
+  padding: 10px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: -16px;
+}
+
+.ov-qs-steps {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.ov-qs-step.is-done {
+  color: var(--ov-live);
+  font-weight: 550;
+}
+
+.ov-qs-step.is-todo {
+  color: var(--fg);
+  font-weight: 500;
+}
+
+.ov-qs-sep {
+  color: var(--faint);
+}
+
+.ov-qs-btn {
+  height: 30px;
+  padding: 0 13px;
+  font-size: 12px;
+  background: var(--ov-card-active);
+  color: var(--fg);
 }
 
 /* ============================================================================

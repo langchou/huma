@@ -46,6 +46,7 @@ import {
   type OverviewProviderIconKind,
 } from "../lib/quota-helpers.ts";
 import { formatRemoteDeviceLabel } from "../lib/session-helpers.ts";
+import { resolveAutoMirrorMode, resolveAutoMirrorSupportsNative } from "./AgentsView.tsx";
 import type {
   ActivityHeatmapReport,
   AppBootstrap,
@@ -1072,6 +1073,46 @@ export function OverviewView<T extends OverviewRecentSession = SessionSummary>({
           </div>
         )}
 
+        {/* Compact 1-Row Quickstart Strip (Only shown until agents + cloud remote are both ready) */}
+        {bootstrap?.initialized && (!defaultRemote || connectedAgents.length === 0) && (
+          <div className="ov-quickstart-bar" role="region" aria-label={isZh ? "快速配置指引" : "Quick setup"}>
+            <div className="ov-qs-steps">
+              <span className={`ov-qs-step ${connectedAgents.length > 0 ? "is-done" : "is-todo"}`}>
+                {connectedAgents.length > 0
+                  ? isZh
+                    ? `✓ 已接入 ${connectedAgents.length} 个 Agent`
+                    : `✓ ${connectedAgents.length} agents connected`
+                  : isZh
+                    ? "1. 选择本地 AI 工具"
+                    : "1. Connect local AI tools"}
+              </span>
+              <span className="ov-qs-sep" aria-hidden="true">→</span>
+              <span className={`ov-qs-step ${defaultRemote ? "is-done" : "is-todo"}`}>
+                {defaultRemote
+                  ? isZh
+                    ? `✓ 已挂载 ${defaultRemote.name}`
+                    : `✓ ${defaultRemote.name} mounted`
+                  : isZh
+                    ? "挂载云盘即可跨设备同步"
+                    : "Mount personal cloud storage to sync across devices"}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="ov-secondary-pill ov-qs-btn chrome"
+              onClick={connectedAgents.length === 0 ? onNavigateAgents : onNavigateRemotes}
+            >
+              {connectedAgents.length === 0
+                ? isZh
+                  ? "去接入 Agent →"
+                  : "Connect Agents →"
+                : isZh
+                  ? "去挂载云盘 →"
+                  : "Mount Cloud →"}
+            </button>
+          </div>
+        )}
+
         {/* Section 1: Recent Sessions (2x3 borderless cards, zero play buttons) */}
         <section className="ov-section" aria-label={tr.overview.jumpBackIn}>
           <div className="ov-section-head">
@@ -1113,7 +1154,7 @@ export function OverviewView<T extends OverviewRecentSession = SessionSummary>({
                     <span className="ov-jump-top">
                       <span className="ov-jump-title truncate">{item.title}</span>
                       <span className="ov-jump-open" aria-hidden="true">
-                        {isZh ? "打开 ↗" : "Open ↗"}
+                        {isZh ? "查看 / 还原 ↗" : "View / Restore ↗"}
                       </span>
                     </span>
                     <span className="ov-jump-meta tabular">
@@ -1207,17 +1248,60 @@ export function OverviewView<T extends OverviewRecentSession = SessionSummary>({
                 const vis = getHarnessMeta(agent.harness);
                 const count = sessionCountsByHarness[agent.harness] ?? 0;
                 const needsRestart = Boolean(agent.pendingAntigravityRestart);
+                const mirrorMode = resolveAutoMirrorMode(agent);
+                const supportsNative = resolveAutoMirrorSupportsNative(agent);
+                const isCrossAgent = mirrorMode === "cross-agent";
+                const isSameTool = mirrorMode === "same-harness";
                 const isScoped = selectedHarness === agent.harness;
                 const pathTip = agent.dataDir
                   ? shortenHomePath(agent.dataDir, bootstrap?.humaHome)
                   : undefined;
+                const modeSuffix = needsRestart
+                  ? isZh
+                    ? "需重启"
+                    : "restart"
+                  : isCrossAgent
+                    ? isZh
+                      ? "跨 Agent"
+                      : "cross-agent"
+                    : isSameTool
+                      ? isZh
+                        ? "同工具"
+                        : "same-tool"
+                      : supportsNative
+                        ? isZh
+                          ? "仅备份"
+                          : "backup only"
+                        : isZh
+                          ? "仅备份"
+                          : "backup only";
+                const dotToneClass = needsRestart
+                  ? " is-restart"
+                  : isCrossAgent
+                    ? " is-cross"
+                    : isSameTool
+                      ? ""
+                      : " is-muted";
+                const subToneClass = needsRestart
+                  ? " is-restart"
+                  : isCrossAgent
+                    ? " is-cross"
+                    : "";
                 const statusTitle = needsRestart
                   ? isZh
                     ? "需重启生效"
                     : "Restart required"
-                  : isZh
-                    ? "已接入"
-                    : "Connected";
+                  : isCrossAgent
+                    ? isZh
+                      ? "跨 Agent 自动镜像"
+                      : "Cross-Agent auto-mirror"
+                    : isSameTool
+                      ? isZh
+                        ? "同工具自动同步"
+                        : "Same-tool auto-sync"
+                      : isZh
+                        ? "仅加密备份"
+                        : "Encrypted backup only";
                 return (
                   <button
                     key={agent.harness}
@@ -1231,7 +1315,7 @@ export function OverviewView<T extends OverviewRecentSession = SessionSummary>({
                         <AgentIcon harness={agent.harness} variant="bare" size={20} />
                       </span>
                       <span
-                        className={`ov-agent-tile-dot${needsRestart ? " is-restart" : ""}`}
+                        className={`ov-agent-tile-dot${dotToneClass}`}
                         title={statusTitle}
                         aria-label={statusTitle}
                       />
@@ -1242,11 +1326,11 @@ export function OverviewView<T extends OverviewRecentSession = SessionSummary>({
                         {agent.displayName || vis.displayName}
                       </span>
                       <span
-                        className={`ov-agent-tile-sub truncate tabular${needsRestart ? " is-restart" : ""}`}
+                        className={`ov-agent-tile-sub truncate tabular${subToneClass}`}
                       >
                         {isZh
-                          ? `${count} 会话${needsRestart ? " · 需重启" : ""}`
-                          : `${count} ${count === 1 ? "session" : "sessions"}${needsRestart ? " · restart" : ""}`}
+                          ? `${count} 会话 · ${modeSuffix}`
+                          : `${count} ${count === 1 ? "session" : "sessions"} · ${modeSuffix}`}
                       </span>
                     </span>
                   </button>

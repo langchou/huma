@@ -9,7 +9,10 @@ import {
   IconCamera,
   IconCheck,
   IconCloudDownload,
+  IconDownload,
   IconFolder,
+  IconFolderExport,
+  IconLayers,
   IconSearch,
   IconShieldCheck,
   IconSync,
@@ -774,7 +777,8 @@ export function SessionsView({
     },
     [onSelectDeviceFilter],
   );
-  const [detailTab, setDetailTab] = useState<DetailTab>("merges");
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const detailTabsSectionRef = useRef<HTMLDivElement | null>(null);
   const [restoreMode, setRestoreMode] = useState<RestoreMode>("native");
   const [crossTarget, setCrossTarget] = useState<HarnessType>("claude-code");
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -1332,7 +1336,7 @@ export function SessionsView({
 
   const handleDetailTabKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
-      const order: DetailTab[] = ["merges", "overview", "restore"];
+      const order: DetailTab[] = ["overview", "restore", "merges"];
       const idx = order.indexOf(detailTab);
       if (e.key === "ArrowRight") {
         e.preventDefault();
@@ -1536,7 +1540,11 @@ export function SessionsView({
                     )}
                     <button
                       type="button"
-                      className="btn btn-sm btn-primary sp-detail-btn-primary chrome"
+                      className={`btn btn-sm ${
+                        currentRow.isUntrackedLive
+                          ? "btn-primary sp-detail-btn-primary"
+                          : "sp-detail-btn-secondary"
+                      } chrome`}
                       data-kubai-trigger=""
                       title={tr.sessions.snapshotSingle}
                       onClick={() => void handleSnapshot(currentRow)}
@@ -1547,10 +1555,30 @@ export function SessionsView({
                         {snapshotting
                           ? tr.sessions.snapshotting
                           : isZh
-                            ? "打快照"
+                            ? "快照"
                             : "Snapshot"}
                       </span>
                     </button>
+                    {!currentRow.isUntrackedLive && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary sp-detail-btn-primary chrome"
+                        data-kubai-trigger=""
+                        title={tr.sessions.restoreTitle}
+                        onClick={() => {
+                          setDetailTab("restore");
+                          requestAnimationFrame(() => {
+                            detailTabsSectionRef.current?.scrollIntoView({
+                              behavior: "smooth",
+                              block: "nearest",
+                            });
+                          });
+                        }}
+                      >
+                        <IconDownload size={14} />
+                        <span>{isZh ? "还原 / 续聊" : "Restore"}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1620,8 +1648,8 @@ export function SessionsView({
                       <IconBranch size={14} />
                       <span>
                         {isZh
-                          ? `多分支谱系 · ${headTreeNodes.length} 个分支`
-                          : `Fork Tree · ${headTreeNodes.length} ${headTreeNodes.length === 1 ? "branch" : "branches"}`}
+                          ? `多端分支 · ${headTreeNodes.length}`
+                          : `Branches · ${headTreeNodes.length}`}
                       </span>
                     </span>
                     {headTreeNodes.length >= 2 && (
@@ -1713,8 +1741,8 @@ export function SessionsView({
                                   {isHydrating
                                     ? tr.sessions.hydratingBtn
                                     : isZh
-                                      ? "拉取镜像"
-                                      : "Pull mirror"}
+                                      ? "下载镜像"
+                                      : "Download"}
                                 </span>
                               </button>
                             ) : h.hasNativeMirror && h.nativeMirrorHydrated ? (
@@ -1746,24 +1774,22 @@ export function SessionsView({
                       <span className="sp-dlp-text">
                         <span className="sp-dlp-title tabular">
                           {isZh
-                            ? `已自动脱敏 ${dlpEvents.length} 处敏感信息`
-                            : `Redacted ${dlpEvents.length} sensitive items`}
+                            ? `已脱敏 ${dlpEvents.length} 处敏感信息`
+                            : `Redacted ${dlpEvents.length} secrets`}
                         </span>
                         <span className="sp-dlp-reassurance">
-                          {isZh
-                            ? "本地原文件未修改，仅云端副本在上传前自动脱敏。"
-                            : "Local originals are untouched; only cloud copies are redacted before upload."}
+                          {isZh ? "仅云端副本脱敏" : "Cloud copies only"}
                         </span>
                       </span>
                     </span>
                     <span className="sp-dlp-action-label">
                       {dlpExpanded
                         ? isZh
-                          ? "收起明细 ↑"
-                          : "Hide details ↑"
+                          ? "收起 ↑"
+                          : "Hide ↑"
                         : isZh
-                          ? "查看明细 →"
-                          : "View details →"}
+                          ? "明细 →"
+                          : "Details →"}
                     </span>
                   </button>
 
@@ -1817,24 +1843,13 @@ export function SessionsView({
               )}
 
               {/* Clean Underline Tab Bar + Detail Panels */}
-              <div className="sp-detail-tabs-section">
+              <div ref={detailTabsSectionRef} className="sp-detail-tabs-section">
                 <div
                   className="sp-detail-tabs chrome"
                   role="tablist"
                   aria-label={isZh ? "会话详情视图" : "Session detail views"}
                   onKeyDown={handleDetailTabKeyDown}
                 >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={detailTab === "merges"}
-                    className={`sp-detail-tab tabular ${detailTab === "merges" ? "active" : ""}`}
-                    onClick={() => setDetailTab("merges")}
-                  >
-                    {isZh
-                      ? `提交记录 (${timelineEntries.length})`
-                      : `Commits (${timelineEntries.length})`}
-                  </button>
                   <button
                     type="button"
                     role="tab"
@@ -1852,6 +1867,17 @@ export function SessionsView({
                     onClick={() => setDetailTab("restore")}
                   >
                     {isZh ? "还原到本地" : "Restore locally"}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={detailTab === "merges"}
+                    className={`sp-detail-tab tabular ${detailTab === "merges" ? "active" : ""}`}
+                    onClick={() => setDetailTab("merges")}
+                  >
+                    {isZh
+                      ? `同步记录 (${timelineEntries.length})`
+                      : `Sync log (${timelineEntries.length})`}
                   </button>
                 </div>
 
@@ -2115,163 +2141,262 @@ export function SessionsView({
                     </div>
                   </div>
                 ) : (
-                  /* Tab 3: Pure-Rust In-Process Restore & Handoff */
-                  <div className="list" style={{ padding: "18px 20px" }}>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                      <div
-                        style={{
-                          display: "flex",
-                          flexWrap: "wrap",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                        }}
-                      >
-                        <div style={{ fontSize: 14, fontWeight: 600, color: "var(--sp-fg)" }}>
-                          {tr.sessions.restoreTitle}
-                        </div>
-                        {activeHeadLabel && (
-                          <span
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 5,
-                              fontSize: 12,
-                              color: "var(--sp-muted)",
-                            }}
-                          >
-                            <IconBranch size={12} />
-                            <span>{tr.sessions.restoreHeadContext(activeHeadLabel)}</span>
-                          </span>
-                        )}
-                      </div>
+                  /* Tab 2: Visual 3-Card Restore & Cross-Agent Handoff */
+                  (() => {
+                    const originHarness = activeHead?.harness ?? currentRow.harness;
+                    const originName = getHarnessMeta(originHarness).displayName;
+                    const crossTargetName = getHarnessMeta(crossTarget).displayName;
+                    const restoreActionLabel = restoring
+                      ? tr.sessions.restoring
+                      : restoreMode === "native"
+                        ? isZh
+                          ? `一键还原到 ${originName}`
+                          : `Restore to ${originName}`
+                        : restoreMode === "cross"
+                          ? isZh
+                            ? `一键导入到 ${crossTargetName}`
+                            : `Import into ${crossTargetName}`
+                          : isZh
+                            ? "生成 HANDOFF.md"
+                            : "Export HANDOFF.md";
 
-                      <div className="form-grid">
-                        <label className="field">
-                          <span className="field-label">{tr.sessions.targetMode}</span>
-                          <select
-                            className="select"
-                            value={restoreMode}
-                            onChange={(e) => setRestoreMode(e.target.value as RestoreMode)}
+                    return (
+                      <div className="list sp-restore-panel">
+                        <div className="sp-restore-head">
+                          <div className="sp-restore-title">{tr.sessions.restoreTitle}</div>
+                          {activeHeadLabel && (
+                            <span className="sp-restore-branch">
+                              <IconBranch size={12} />
+                              <span>{activeHeadLabel}</span>
+                            </span>
+                          )}
+                        </div>
+
+                        <div
+                          className="sp-restore-mode-grid"
+                          role="radiogroup"
+                          aria-label={tr.sessions.targetMode}
+                        >
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={restoreMode === "native"}
+                            className={`sp-restore-card chrome ${
+                              restoreMode === "native" ? "active" : ""
+                            }`}
+                            onClick={() => setRestoreMode("native")}
                           >
-                            <option value="native">{tr.sessions.modeNative}</option>
-                            <option value="handoff">{tr.sessions.modeHandoff}</option>
-                            <option value="cross">{tr.sessions.modeCross}</option>
-                          </select>
-                        </label>
+                            <div className="sp-restore-card-top">
+                              <span className="sp-restore-card-ico">
+                                <IconDownload size={14} />
+                              </span>
+                              <span className="pill pill-green">
+                                {isZh ? "推荐" : "Native"}
+                              </span>
+                            </div>
+                            <div className="sp-restore-card-name">
+                              {isZh ? "原工具还原" : "Native Restore"}
+                            </div>
+                            <div className="sp-restore-card-desc">
+                              {isZh
+                                ? `写回本机 ${originName} 继续聊`
+                                : `Write back into local ${originName}`}
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={restoreMode === "cross"}
+                            className={`sp-restore-card chrome ${
+                              restoreMode === "cross" ? "active" : ""
+                            }`}
+                            onClick={() => setRestoreMode("cross")}
+                          >
+                            <div className="sp-restore-card-top">
+                              <span className="sp-restore-card-ico is-blue">
+                                <IconLayers size={14} />
+                              </span>
+                              <span className="pill sp-pill-blue">
+                                {isZh ? "跨 Agent" : "Cross-Agent"}
+                              </span>
+                            </div>
+                            <div className="sp-restore-card-name">
+                              {isZh ? "跨工具接力" : "Cross-Agent"}
+                            </div>
+                            <div className="sp-restore-card-desc">
+                              {isZh
+                                ? "转换格式导入其他本地工具"
+                                : "Convert & import into another agent"}
+                            </div>
+                          </button>
+
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={restoreMode === "handoff"}
+                            className={`sp-restore-card chrome ${
+                              restoreMode === "handoff" ? "active" : ""
+                            }`}
+                            onClick={() => setRestoreMode("handoff")}
+                          >
+                            <div className="sp-restore-card-top">
+                              <span className="sp-restore-card-ico">
+                                <IconFolderExport size={14} />
+                              </span>
+                              <span className="pill">{isZh ? "通用" : "Portable"}</span>
+                            </div>
+                            <div className="sp-restore-card-name">
+                              {isZh ? "导出 HANDOFF.md" : "Export HANDOFF.md"}
+                            </div>
+                            <div className="sp-restore-card-desc">
+                              {isZh
+                                ? "生成交接文档，任意工具可用"
+                                : "Portable brief for any agent"}
+                            </div>
+                          </button>
+                        </div>
 
                         {restoreMode === "cross" && (
-                          <label className="field">
+                          <div className="sp-target-section">
                             <span className="field-label">{tr.sessions.targetAgent}</span>
-                            <select
-                              className="select"
-                              value={crossTarget}
-                              onChange={(e) => setCrossTarget(e.target.value as HarnessType)}
+                            <div
+                              className="sp-target-chips"
+                              role="radiogroup"
+                              aria-label={tr.sessions.targetAgent}
                             >
-                              {crossImportTargets.map((h) => (
-                                <option key={h} value={h}>
-                                  {getHarnessMeta(h).displayName}
-                                </option>
-                              ))}
-                            </select>
-                          </label>
-                        )}
-                      </div>
-
-                      {activeHead?.nativeMirrorRedacted && restoreMode === "native" && (
-                        <div className="notice-box notice-amber">
-                          <IconShieldCheck size={14} />
-                          <span>{tr.sessions.restoreRedactedMirrorHint}</span>
-                        </div>
-                      )}
-
-                      {activeHead &&
-                        activeHead.hasNativeMirror &&
-                        !activeHead.nativeMirrorHydrated &&
-                        !activeHead.nativeMirrorRedacted &&
-                        restoreMode === "native" && (
-                          <div className="notice-box notice-neutral">
-                            <IconCloudDownload size={14} />
-                            <span>{tr.sessions.restoreAutoHydrateHint}</span>
+                              {crossImportTargets.map((h) => {
+                                const selected = crossTarget === h;
+                                return (
+                                  <button
+                                    key={h}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={selected}
+                                    className={`sp-target-chip chrome ${
+                                      selected ? "active" : ""
+                                    }`}
+                                    onClick={() => setCrossTarget(h)}
+                                  >
+                                    <AgentIcon harness={h} variant="bare" size={14} />
+                                    <span>{getHarnessMeta(h).displayName}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </div>
                         )}
 
-                      {(activeHead?.harness ?? currentRow.harness) === "antigravity" &&
-                        restoreMode === "native" && (
+                        {activeHead?.nativeMirrorRedacted && restoreMode === "native" && (
+                          <div className="notice-box notice-amber">
+                            <IconShieldCheck size={14} />
+                            <span>{tr.sessions.restoreRedactedMirrorHint}</span>
+                          </div>
+                        )}
+
+                        {activeHead &&
+                          activeHead.hasNativeMirror &&
+                          !activeHead.nativeMirrorHydrated &&
+                          !activeHead.nativeMirrorRedacted &&
+                          restoreMode === "native" && (
+                            <div className="notice-box notice-neutral">
+                              <IconCloudDownload size={14} />
+                              <span>{tr.sessions.restoreAutoHydrateHint}</span>
+                            </div>
+                          )}
+
+                        {originHarness === "antigravity" && restoreMode === "native" && (
                           <div className="notice-box notice-amber">
                             <IconAlert size={14} />
                             <span>{tr.sessions.restoreNativeNote}</span>
                           </div>
                         )}
 
-                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-                        <button
-                          type="button"
-                          className="btn btn-primary chrome"
-                          onClick={() => void handleRestore(currentRow)}
-                          disabled={restoring}
-                        >
-                          {restoring ? tr.sessions.restoring : tr.sessions.restoreBtn}
-                        </button>
-                        {activeHead &&
-                          activeHead.hasNativeMirror &&
-                          !activeHead.nativeMirrorHydrated &&
-                          !activeHead.nativeMirrorRedacted && (
-                            <button
-                              type="button"
-                              className="btn sp-head-hydrate-btn chrome"
-                              data-kubai-trigger=""
-                              disabled={Boolean(hydratingHeadId)}
-                              onClick={() => void handleHydrateHead(activeHead)}
-                            >
-                              <IconCloudDownload size={13} />
-                              <span>
-                                {hydratingHeadId === activeHead.headId
-                                  ? tr.sessions.hydratingBtn
-                                  : isZh
-                                    ? "拉取镜像"
-                                    : tr.sessions.hydrateNowBtn}
-                              </span>
-                            </button>
-                          )}
-                      </div>
-
-                      {restoreResult?.restore && (
-                        <div className="notice-box notice-green">
-                          <IconCheck size={14} />
-                          <div
-                            style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}
+                        <div className="sp-restore-footer">
+                          <button
+                            type="button"
+                            className="btn btn-primary chrome"
+                            onClick={() => void handleRestore(currentRow)}
+                            disabled={restoring}
                           >
-                            <div style={{ fontWeight: 600 }}>{tr.sessions.restoreSuccess}</div>
-                            {restoreResult.restore.instructions && (
-                              <div>{restoreResult.restore.instructions}</div>
+                            {restoreMode === "cross" ? (
+                              <IconLayers size={13} />
+                            ) : restoreMode === "handoff" ? (
+                              <IconFolderExport size={13} />
+                            ) : (
+                              <IconDownload size={13} />
                             )}
-                            {restoreResult.restore.handoffPath && (
-                              <div
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  marginTop: 2,
-                                }}
+                            <span>{restoreActionLabel}</span>
+                          </button>
+                          {activeHead &&
+                            activeHead.hasNativeMirror &&
+                            !activeHead.nativeMirrorHydrated &&
+                            !activeHead.nativeMirrorRedacted && (
+                              <button
+                                type="button"
+                                className="btn sp-head-hydrate-btn chrome"
+                                data-kubai-trigger=""
+                                disabled={Boolean(hydratingHeadId)}
+                                onClick={() => void handleHydrateHead(activeHead)}
                               >
-                                <span className="mono selectable" style={{ fontSize: 12 }}>
-                                  {restoreResult.restore.handoffPath}
+                                <IconCloudDownload size={13} />
+                                <span>
+                                  {hydratingHeadId === activeHead.headId
+                                    ? tr.sessions.hydratingBtn
+                                    : isZh
+                                      ? "下载镜像"
+                                      : tr.sessions.hydrateNowBtn}
                                 </span>
-                                <button
-                                  type="button"
-                                  className="btn-link"
-                                  onClick={() => onCopyText(restoreResult.restore!.handoffPath!)}
-                                >
-                                  {tr.sessions.copyCmd}
-                                </button>
-                              </div>
+                              </button>
                             )}
-                          </div>
                         </div>
-                      )}
-                    </div>
-                  </div>
+
+                        {restoreResult?.restore && (
+                          <div className="notice-box notice-green">
+                            <IconCheck size={14} />
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 4,
+                                minWidth: 0,
+                              }}
+                            >
+                              <div style={{ fontWeight: 600 }}>
+                                {tr.sessions.restoreSuccess}
+                              </div>
+                              {restoreResult.restore.instructions && (
+                                <div>{restoreResult.restore.instructions}</div>
+                              )}
+                              {restoreResult.restore.handoffPath && (
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 8,
+                                    marginTop: 2,
+                                  }}
+                                >
+                                  <span className="mono selectable" style={{ fontSize: 12 }}>
+                                    {restoreResult.restore.handoffPath}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="btn-link"
+                                    onClick={() =>
+                                      onCopyText(restoreResult.restore!.handoffPath!)
+                                    }
+                                  >
+                                    {tr.sessions.copyCmd}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()
                 )}
               </div>
             </>

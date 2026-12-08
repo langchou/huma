@@ -907,71 +907,204 @@
   color: var(--mg-live-text);
 }
 
+.mg-view-agents .agent-mirror-badge.mirrored.cross-agent {
+  color: var(--mg-blue);
+}
+
 .mg-view-agents .agent-mirror-badge.mirrored.retained {
   background: transparent;
   color: var(--mg-muted);
 }
 
-/* Hover / Focus-Reveal Controls (Hidden cleanly at rest to match comp-03!) */
-.mg-view-agents .mg-hover-reveal {
-  opacity: 0;
-  transition: opacity 140ms ease, background-color 120ms ease, color 120ms ease;
+/* Column Header above Connected Agents List */
+.mg-agent-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px 8px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--mg-faint);
+  user-select: none;
 }
 
-.mg-view-agents .agent-connect-row:hover .mg-hover-reveal,
-.mg-view-agents .agent-connect-row:focus-within .mg-hover-reveal,
-.mg-view-agents .agent-connect-row.is-menu-open .mg-hover-reveal,
-.mg-view-agents .mg-hover-reveal.is-active,
-.mg-view-agents .mg-hover-reveal:focus-visible {
-  opacity: 1;
+.mg-agent-list-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
-.mg-view-agents .agent-mirror-toggle {
-  height: 30px;
-  padding: 0 7px 0 11px;
+.mg-head-col-mode {
+  width: 204px;
+  text-align: center;
+}
+
+.mg-head-col-action {
+  width: 78px;
+  text-align: center;
+}
+
+.mg-head-col-more {
+  width: 32px;
+}
+
+.mg-head-col-connect {
+  width: 34px;
+  text-align: right;
+}
+
+/* Always-Visible 3-Mode Segmented Control (仅备份 | 同工具 | 跨 Agent) */
+.mg-view-agents .agent-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 204px;
+  padding: 2px;
+  gap: 2px;
   border-radius: 999px;
+  background: var(--mg-island);
+  flex-shrink: 0;
+}
+
+.mg-view-agents .agent-mode-opt {
+  height: 26px;
+  padding: 0 6px;
   border: none;
-  background: var(--mg-card-quiet-bg);
-  box-shadow: none;
-  color: var(--mg-fg-2);
-  font-size: 12px;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--mg-muted);
+  font-size: 11.5px;
   font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.mg-view-agents .agent-mirror-toggle:hover:not(:disabled) {
-  background: var(--mg-card-quiet-hover);
+.mg-view-agents .agent-mode-opt:hover:not(:disabled):not(.is-active) {
   color: var(--mg-fg);
+  background: var(--mg-surface-hover);
 }
 
-.mg-view-agents .agent-mirror-toggle.on {
+.mg-view-agents .agent-mode-opt.is-active.is-neutral {
+  background: var(--mg-card-quiet-bg);
+  color: var(--mg-fg);
+  font-weight: 600;
+}
+
+.mg-view-agents .agent-mode-opt.is-active.is-live {
   background: var(--mg-live-soft);
   color: var(--mg-live-text);
+  font-weight: 600;
 }
 
-.mg-view-agents .agent-mirror-toggle.on:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mg-live-soft) 75%, var(--mg-live) 20%);
-  color: var(--mg-live-text);
+.mg-view-agents .agent-mode-opt.is-active.is-blue {
+  background: var(--mg-blue-soft);
+  color: var(--mg-blue);
+  font-weight: 600;
 }
 
-.mg-view-agents .agent-mirror-toggle.on .agent-mirror-mini-track {
-  background: var(--mg-live);
+.mg-view-agents .agent-mode-opt.is-unsupported {
+  color: var(--mg-faint);
+  opacity: 0.45;
+  text-decoration: line-through;
+  cursor: not-allowed;
+}
+
+.mg-view-agents .agent-mode-opt:disabled:not(.is-unsupported) {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mg-handoff-hint {
+  font-size: 12px;
+  color: var(--mg-faint);
+  padding-right: 8px;
+  white-space: nowrap;
 }
 
 .mg-view-agents .agent-mirror-now-btn {
-  height: 32px;
-  padding: 0 14px;
+  height: 30px;
+  min-width: 78px;
+  padding: 0 12px;
   border-radius: 999px;
   border: none;
   background: var(--mg-card-quiet-bg);
   box-shadow: none;
   color: var(--mg-fg);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
+  justify-content: center;
 }
 
 .mg-view-agents .agent-mirror-now-btn:hover:not(:disabled) {
   background: var(--mg-cta-bg);
   color: var(--mg-cta-fg);
+}
+
+.mg-view-agents .agent-mirror-now-btn:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+@media (max-width: 960px) {
+  .mg-view-agents .agent-connect-row-top {
+    gap: 10px;
+  }
+
+  .mg-view-agents .agent-connect-actions {
+    gap: 6px;
+  }
+
+  .mg-agent-list-head-right {
+    gap: 6px;
+  }
+
+  .mg-view-agents .agent-mode-seg,
+  .mg-head-col-mode {
+    width: 174px;
+  }
+
+  .mg-view-agents .agent-mode-opt {
+    font-size: 11px;
+    padding: 0 4px;
+  }
+
+  .mg-view-agents .agent-mirror-now-btn,
+  .mg-head-col-action {
+    min-width: 66px;
+    width: 66px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+}
+
+/* Multi-device concise sync tip strip in RemotesView wizard & empty state */
+.mg-sync-tip-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: var(--mg-live-soft);
+  color: var(--mg-fg-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mg-sync-tip-strip svg {
+  color: var(--mg-live-text);
+  flex-shrink: 0;
+}
+
+.mg-view .pill-blue {
+  background: var(--mg-blue-soft);
+  color: var(--mg-blue);
 }
 
 .mg-view-agents .agent-mirror-resume-btn {
