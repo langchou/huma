@@ -63,6 +63,13 @@ const RUST_E2E_SUITES: readonly RustSuiteSpec[] = [
     cargoArgs: ["test", "-p", "huma-adapters", "--lib", "antigravity::"],
     minExpectedTests: 4,
   },
+  {
+    id: "tailscale-peer-sync",
+    label: "Embedded Tailscale Peer-to-Peer Sync, CAS Framing & Transitive Mesh",
+    packageName: "huma-storage",
+    cargoArgs: ["test", "-p", "huma-storage", "--test", "tailscale_peer_sync"],
+    minExpectedTests: 3,
+  },
 ];
 
 function cleanProxyEnv(): Record<string, string> {

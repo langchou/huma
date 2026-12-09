@@ -7,6 +7,7 @@ pub mod permissions;
 pub mod remotes;
 pub mod sessions;
 pub mod sync_service;
+pub mod tailscale;
 pub mod tray;
 pub mod types;
 pub mod uninstall;
@@ -17,6 +18,7 @@ use crate::engine::V2Engine;
 use crate::paths::HumaPaths;
 use crate::permissions::should_auto_start_daemon;
 use crate::sync_service::SyncService;
+use crate::tailscale::TailscaleService;
 use crate::tray::{
     monotonic_now_ms, refresh_tray_menu, setup_tray, should_hide_popover_on_blur,
     show_main_window, POPOVER_WINDOW_LABEL,
@@ -65,6 +67,7 @@ pub struct AppState {
     pub resource_dir: Option<PathBuf>,
     pub engine: Arc<V2Engine>,
     pub sync_service: Arc<SyncService>,
+    pub tailscale: Arc<TailscaleService>,
     pub updater: Arc<UpdaterManager>,
     pub explicit_quit: Arc<AtomicBool>,
     pub close_to_tray: Arc<AtomicBool>,
@@ -216,6 +219,34 @@ pub fn run() {
 
             let engine = Arc::new(V2Engine::new(paths.clone()));
             let sync_service = Arc::new(SyncService::new(paths.clone(), Arc::clone(&engine)));
+            let tailscale = Arc::new(TailscaleService::new(
+                paths.clone(),
+                resource_dir.clone(),
+                Arc::clone(&engine),
+            ));
+            sync_service.set_tailscale_service(Arc::clone(&tailscale));
+
+            let app_for_ts_state = app.handle().clone();
+            tailscale.set_state_change_callback(Arc::new(move |report| {
+                let _ = app_for_ts_state.emit("tailscale:state-changed", &report);
+                refresh_tray_menu(&app_for_ts_state);
+            }));
+
+            let app_for_ts_progress = app.handle().clone();
+            tailscale.set_progress_callback(Arc::new(move |prog| {
+                let _ = app_for_ts_progress.emit("tailscale:sync-progress", &prog);
+            }));
+
+            let app_for_ts_pulled = app.handle().clone();
+            let svc_for_ts_pulled = Arc::clone(&sync_service);
+            tailscale.set_pulled_callback(Arc::new(move |ev| {
+                let _ = app_for_ts_pulled.emit("sync:pulled", &ev);
+                let _ = app_for_ts_pulled.emit("sessions:updated", ());
+                let svc = Arc::clone(&svc_for_ts_pulled);
+                tauri::async_runtime::spawn(async move {
+                    svc.trigger_auto_mirror_after_external_pull().await;
+                });
+            }));
 
             // Push live `daemon:state-changed` events, emit `quota:invalidated` whenever
             // `lastUploadAt` advances, and refresh tray menu on every transition.
@@ -310,6 +341,7 @@ pub fn run() {
                 resource_dir: resource_dir.clone(),
                 engine: Arc::clone(&engine),
                 sync_service: Arc::clone(&sync_service),
+                tailscale: Arc::clone(&tailscale),
                 updater,
                 explicit_quit: explicit_quit.clone(),
                 close_to_tray: close_to_tray.clone(),
@@ -331,7 +363,12 @@ pub fn run() {
             let prefs_for_sync = prefs.clone();
             let engine_for_boot = Arc::clone(&engine);
             let svc_for_boot = Arc::clone(&sync_service);
+            let ts_for_boot = Arc::clone(&tailscale);
             tauri::async_runtime::spawn(async move {
+                let ts_boot_clone = Arc::clone(&ts_for_boot);
+                tauri::async_runtime::spawn(async move {
+                    ts_boot_clone.auto_connect_on_boot().await;
+                });
                 let engine_for_heal = Arc::clone(&engine_for_boot);
                 match tokio::task::spawn_blocking(move || {
                     engine_for_heal.run_v210_boot_auto_heal_if_needed()
@@ -532,6 +569,14 @@ pub fn run() {
             commands::compact_remote,
             commands::gc_remote,
             commands::compact_local_storage,
+            // Embedded Tailscale Mesh Networking & Direct Peer Sync
+            commands::tailscale_status,
+            commands::tailscale_connect,
+            commands::tailscale_disconnect,
+            commands::tailscale_logout,
+            commands::tailscale_update_settings,
+            commands::tailscale_refresh_peers,
+            commands::tailscale_sync_peer,
         ]);
 
     let app = builder
@@ -553,7 +598,12 @@ pub fn run() {
         #[cfg(not(target_os = "macos"))]
         let _ = app_handle;
         if matches!(event, RunEvent::Exit) {
-            let _ = tauri::async_runtime::block_on(cancel_in_flight_oauth_on_quit());
+            let state = app_handle.state::<AppState>();
+            let ts = Arc::clone(&state.tailscale);
+            tauri::async_runtime::block_on(async move {
+                let _ = cancel_in_flight_oauth_on_quit().await;
+                ts.shutdown().await;
+            });
         }
     });
 }

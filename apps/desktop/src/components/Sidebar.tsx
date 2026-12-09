@@ -282,7 +282,7 @@ export function Sidebar({
       label: tr.nav.storageAndHistory,
       icon: <IconRemotes size={16} />,
       badge: remotesCount,
-      isActive: nav === "remotes" || nav === "history",
+      isActive: nav === "remotes" || nav === "tailscale" || nav === "history",
     },
     {
       id: "settings",

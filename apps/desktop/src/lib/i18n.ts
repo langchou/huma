@@ -60,6 +60,7 @@ export const TRANSLATIONS = {
       searchAria: "搜索会话 (⌘K)",
       storageSubtitle: "直接同步到你自己的云存储或本地目录，凭据与加密口令仅保存在本机",
       storageTabRemotes: "云端上游",
+      storageTabTailscale: "Tailscale 组网",
       storageTabHistory: "版本时间轴",
       storageTabsAria: "存储与版本视图切换",
       mountRemoteBtn: "挂载新上游",
@@ -1212,6 +1213,96 @@ export const TRANSLATIONS = {
         `${name} 没有可清理的未修改镜像（已保留 ${kept} 个已修改会话）`,
       clearMirrorsNothing: (name: string) => `${name} 当前没有可清理的镜像会话`,
     },
+    tailscale: {
+      badgeConnected: "Tailscale 已入网",
+      badgePeersCount: (n: number) => `${n} 台设备在线`,
+      heroTitle: "内置 Tailscale 组网",
+      heroSubtitle:
+        "无需系统安装 Tailscale、不占用系统 VPN 或代理，一键将 Huma 加入 Tailscale / Headscale 私有组网，同账号设备自动发现并端到端加密直连同步。",
+      joinBtn: "一键加入 Tailscale 组网",
+      joiningBtn: "正在启动内置节点…",
+      sidecarMissingTitle: "未找到内置 huma-tsnet 组件",
+      sidecarMissingDesc:
+        "开发环境下请先执行 bun run build:tsnet 编译内置 Tailscale 节点，正式安装包已默认自带。",
+      advancedToggle: "高级选项（Headscale / 节点名 / Auth Key）",
+      hostnameLabel: "本机节点名",
+      hostnamePlaceholder: "例如 huma-macbook（留空自动按本机名生成）",
+      controlUrlLabel: "控制服务器地址（Headscale 可选）",
+      controlUrlPlaceholder: "留空使用 Tailscale 官方，或填写 https://headscale.example.com",
+      authKeyLabel: "Pre-Auth Key（可选，免浏览器登录）",
+      authKeyPlaceholder: "tskey-auth-...（仅保存在本机 0600 凭据文件）",
+      authKeySavedHint: "已保存 Auth Key，留空将复用现有密钥",
+      authWaitingTitle: "请在浏览器中完成 Tailscale 授权",
+      authWaitingDesc:
+        "授权完成后本页面会自动进入已连接状态，同账号下的其他 Huma 设备将立即出现。",
+      needsApprovalTitle: "等待 Tailnet 管理员批准此节点",
+      needsApprovalDesc: "请在 Tailscale / Headscale 控制台批准此设备后继续。",
+      openAuthPageBtn: "在浏览器打开授权页",
+      copyAuthUrlBtn: "复制授权链接",
+      copiedUrlToast: "已复制授权链接",
+      copiedIpToast: "已复制 Tailscale IP",
+      cancelConnectBtn: "取消并断开",
+      statusRunning: "已入网",
+      statusStarting: "连接中",
+      statusNeedsLogin: "等待授权",
+      statusStopped: "未连接",
+      statusError: "连接异常",
+      selfIpLabel: "组网 IP",
+      selfAccountLabel: "账号",
+      selfTailnetLabel: "Tailnet",
+      refreshPeersBtn: "刷新设备",
+      refreshingBtn: "探测中…",
+      syncAllBtn: "同步全部",
+      syncingBtn: "同步中…",
+      disconnectBtn: "断开连接",
+      logoutMenuItem: "退出登录并清除节点状态",
+      logoutConfirmTitle: "确认退出 Tailscale 组网？",
+      logoutConfirmDesc:
+        "将从当前 Tailnet 注销此内置节点并删除本机 ~/.huma/v2/tailscale 节点密钥，不会删除任何本地 AI 会话。下次需要重新浏览器授权。",
+      logoutConfirmBtn: "退出并清除",
+      optionsSectionTitle: "组网与同步策略",
+      optInboundTitle: "允许同账号设备直连同步",
+      optInboundDesc:
+        "仅监听 Tailscale WireGuard 虚拟接口并经 WhoIs 严格校验同账号身份，绝不暴露到局域网或公网。",
+      optAutoSyncTitle: "后台自动同步在线设备",
+      optAutoSyncDesc:
+        "随 Huma 后台同步周期与实时通知自动互拉增量会话，即使不配置云盘也能多机保持一致。",
+      optTunnelTitle: "经内置 Tailscale 访问内网云盘",
+      optTunnelDesc:
+        "WebDAV / S3 / MinIO 地址为 *.ts.net 或 100.64.x.x 时自动经内置节点隧道连接，无需系统 VPN。",
+      humaPeersTitle: "同组网 Huma 设备",
+      humaPeersEmptyTitle: "暂未发现其他在线 Huma 设备",
+      humaPeersEmptyDesc:
+        "在另一台电脑打开 Huma，进入「存储与版本 › Tailscale 组网」点击一键加入，即可自动发现并直连同步。",
+      otherPeersToggle: (n: number) => `同组网其他设备（${n} 台，如 NAS / 服务器）`,
+      connDirect: "直连 P2P",
+      connRelay: (relay?: string | null) => (relay ? `中继 ${relay.toUpperCase()}` : "DERP 中继"),
+      connOffline: "离线",
+      sessionsMeta: (n: number) => `${n} 个会话`,
+      latencyMeta: (ms: number) => `${ms} ms`,
+      lastSyncedMeta: (rel: string) => `上次同步 ${rel}`,
+      syncPeerBtn: "立即同步",
+      syncingPeerStage: (stage: string, done: number, total: number) => {
+        if (stage === "fetching-delta") return "拉取增量清单…";
+        if (stage === "downloading-cas")
+          return total > 0 ? `传输数据块 ${done}/${total}…` : "传输数据块…";
+        if (stage === "applying") return "合并写入会话…";
+        if (stage === "nudging") return "通知对端反向同步…";
+        return "同步中…";
+      },
+      toastConnected: "已接入 Tailscale 组网",
+      toastNeedsLogin: "已打开浏览器，请完成 Tailscale 登录授权",
+      toastDisconnected: "已断开 Tailscale 组网",
+      toastLoggedOut: "已退出 Tailscale 并清除本机节点状态",
+      toastSyncDone: (sessions: number, turns: number, peers: number) =>
+        sessions > 0 || turns > 0
+          ? `已与 ${peers} 台设备同步：拉取 ${sessions} 个会话、${turns} 条消息`
+          : `已与 ${peers} 台设备核对完成，当前已是最新`,
+      toastNoOnlinePeers: "当前没有在线的同账号 Huma 设备可同步",
+      toastSettingsSaved: "Tailscale 组网设置已更新",
+      offlineNotice:
+        "提示：纯 P2P 直连需要两台设备同时在线；如需离线异步兜底，可同时挂载免费云盘或保留一台常在线设备。",
+    },
   },
   en: {
     appName: "Huma",
@@ -1233,6 +1324,7 @@ export const TRANSLATIONS = {
       searchAria: "Search sessions (⌘K)",
       storageSubtitle: "Sync directly to your own cloud storage or local folder — credentials and passphrases stay strictly on this device",
       storageTabRemotes: "Cloud Remotes",
+      storageTabTailscale: "Tailscale Mesh",
       storageTabHistory: "Version Timeline",
       storageTabsAria: "Storage and history tabs",
       mountRemoteBtn: "Add Remote",
@@ -2434,6 +2526,96 @@ export const TRANSLATIONS = {
       clearMirrorsOnlyKept: (kept: number, name: string) =>
         `No unmodified mirrors to clean for ${name} (kept ${kept} modified)`,
       clearMirrorsNothing: (name: string) => `No mirrored sessions to clean for ${name}`,
+    },
+    tailscale: {
+      badgeConnected: "Tailscale Connected",
+      badgePeersCount: (n: number) => `${n} ${n === 1 ? "peer" : "peers"} online`,
+      heroTitle: "Built-in Tailscale Mesh",
+      heroSubtitle:
+        "No system Tailscale install, no TUN interface, no VPN/proxy conflict. Join your Tailscale or Headscale tailnet in one click to auto-discover your devices and sync end-to-end.",
+      joinBtn: "Join Tailscale Mesh",
+      joiningBtn: "Starting built-in node…",
+      sidecarMissingTitle: "Built-in huma-tsnet binary not found",
+      sidecarMissingDesc:
+        "Run `bun run build:tsnet` in development to compile the embedded Tailscale sidecar; release bundles ship with it pre-installed.",
+      advancedToggle: "Advanced options (Headscale / Hostname / Auth Key)",
+      hostnameLabel: "Node Hostname",
+      hostnamePlaceholder: "e.g. huma-macbook (leave blank to derive from device name)",
+      controlUrlLabel: "Control Server URL (Optional Headscale)",
+      controlUrlPlaceholder: "Leave blank for Tailscale, or enter https://headscale.example.com",
+      authKeyLabel: "Pre-Auth Key (Optional, skip browser login)",
+      authKeyPlaceholder: "tskey-auth-... (stored locally in 0600 credentials)",
+      authKeySavedHint: "Auth key saved locally — leave blank to reuse",
+      authWaitingTitle: "Finish Tailscale authorization in your browser",
+      authWaitingDesc:
+        "Once authorized, this page will connect automatically and discover your other Huma devices.",
+      needsApprovalTitle: "Waiting for Tailnet admin approval",
+      needsApprovalDesc: "Approve this node in your Tailscale or Headscale admin console.",
+      openAuthPageBtn: "Open Auth Page",
+      copyAuthUrlBtn: "Copy Link",
+      copiedUrlToast: "Authorization link copied",
+      copiedIpToast: "Tailscale IP copied",
+      cancelConnectBtn: "Cancel & Disconnect",
+      statusRunning: "Connected",
+      statusStarting: "Connecting",
+      statusNeedsLogin: "Needs Login",
+      statusStopped: "Disconnected",
+      statusError: "Error",
+      selfIpLabel: "Tailnet IP",
+      selfAccountLabel: "Account",
+      selfTailnetLabel: "Tailnet",
+      refreshPeersBtn: "Refresh Peers",
+      refreshingBtn: "Probing…",
+      syncAllBtn: "Sync All",
+      syncingBtn: "Syncing…",
+      disconnectBtn: "Disconnect",
+      logoutMenuItem: "Log out & wipe node state",
+      logoutConfirmTitle: "Log out of Tailscale Mesh?",
+      logoutConfirmDesc:
+        "This logs out the embedded node and wipes ~/.huma/v2/tailscale node keys without deleting any local AI sessions. You will need to authorize again next time.",
+      logoutConfirmBtn: "Log Out & Clear",
+      optionsSectionTitle: "Mesh & Sync Policies",
+      optInboundTitle: "Allow same-account direct peer sync",
+      optInboundDesc:
+        "Listens strictly on the Tailscale WireGuard interface with WhoIs same-owner verification — never exposed to LAN or WAN.",
+      optAutoSyncTitle: "Auto-sync with online Huma peers",
+      optAutoSyncDesc:
+        "Exchanges incremental deltas automatically during background cycles and live nudges — works even without cloud remotes.",
+      optTunnelTitle: "Tunnel private remotes via built-in Tailscale",
+      optTunnelDesc:
+        "Automatically routes WebDAV / S3 / MinIO remotes targeting *.ts.net or 100.64.x.x through this node without a system VPN.",
+      humaPeersTitle: "Huma Devices on Tailnet",
+      humaPeersEmptyTitle: "No other online Huma devices found yet",
+      humaPeersEmptyDesc:
+        "Open Huma on another computer and click Join Tailscale Mesh under Storage & History to discover and sync directly.",
+      otherPeersToggle: (n: number) => `Other Tailnet devices (${n}, e.g. NAS / servers)`,
+      connDirect: "Direct P2P",
+      connRelay: (relay?: string | null) => (relay ? `Relay ${relay.toUpperCase()}` : "DERP Relay"),
+      connOffline: "Offline",
+      sessionsMeta: (n: number) => `${n} ${n === 1 ? "session" : "sessions"}`,
+      latencyMeta: (ms: number) => `${ms} ms`,
+      lastSyncedMeta: (rel: string) => `Synced ${rel}`,
+      syncPeerBtn: "Sync Now",
+      syncingPeerStage: (stage: string, done: number, total: number) => {
+        if (stage === "fetching-delta") return "Fetching delta…";
+        if (stage === "downloading-cas")
+          return total > 0 ? `Transferring ${done}/${total}…` : "Transferring blocks…";
+        if (stage === "applying") return "Merging sessions…";
+        if (stage === "nudging") return "Notifying peer…";
+        return "Syncing…";
+      },
+      toastConnected: "Connected to Tailscale mesh",
+      toastNeedsLogin: "Browser opened — complete Tailscale sign-in to finish joining",
+      toastDisconnected: "Disconnected from Tailscale mesh",
+      toastLoggedOut: "Logged out of Tailscale and cleared node state",
+      toastSyncDone: (sessions: number, turns: number, peers: number) =>
+        sessions > 0 || turns > 0
+          ? `Synced with ${peers} ${peers === 1 ? "peer" : "peers"}: pulled ${sessions} sessions, ${turns} turns`
+          : `Checked ${peers} ${peers === 1 ? "peer" : "peers"} — already up to date`,
+      toastNoOnlinePeers: "No online Huma peers available to sync right now",
+      toastSettingsSaved: "Tailscale mesh settings updated",
+      offlineNotice:
+        "Tip: Pure P2P sync requires both machines online together. Pair with a cloud remote or an always-on home machine for offline catch-up.",
     },
   },
 } as const;

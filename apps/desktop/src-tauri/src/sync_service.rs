@@ -459,6 +459,7 @@ pub struct SyncService {
     on_auto_mirror: Mutex<Option<AutoMirrorCallback>>,
     on_auto_mirror_progress: Mutex<Option<AutoMirrorProgressEventCallback>>,
     on_auto_mirror_reconciled: Mutex<Option<AutoMirrorReconciledCallback>>,
+    tailscale: Mutex<Option<Arc<crate::tailscale::TailscaleService>>>,
     progress_gen: Arc<AtomicU64>,
     last_auto_maint: Mutex<HashMap<String, Instant>>,
     startup_catchup_delay: Duration,
@@ -484,6 +485,7 @@ impl SyncService {
             on_auto_mirror: Mutex::new(None),
             on_auto_mirror_progress: Mutex::new(None),
             on_auto_mirror_reconciled: Mutex::new(None),
+            tailscale: Mutex::new(None),
             progress_gen: Arc::new(AtomicU64::new(0)),
             last_auto_maint: Mutex::new(HashMap::new()),
             startup_catchup_delay: STARTUP_CATCHUP_DELAY,
@@ -493,6 +495,20 @@ impl SyncService {
 
     /// Creates an RAII [`SyncPhaseResetGuard`] that automatically resets `"snapshotting"` /
     /// `"uploading"` state if dropped before being disarmed (e.g., on panic, cancel, or early return).
+    pub fn set_tailscale_service(&self, ts: Arc<crate::tailscale::TailscaleService>) {
+        if let Ok(mut guard) = self.tailscale.lock() {
+            *guard = Some(ts);
+        }
+    }
+
+    pub async fn trigger_auto_mirror_after_external_pull(self: &Arc<Self>) {
+        if self.engine.has_auto_mirror_enabled_harnesses() {
+            let _ = self.run_auto_mirror_isolated().await;
+        } else if self.engine.has_antigravity_mirrored_records() {
+            let _ = self.reconcile_antigravity_mirrors_isolated().await;
+        }
+    }
+
     pub fn phase_reset_guard(
         self: &Arc<Self>,
         remote_name: Option<String>,
@@ -3002,7 +3018,21 @@ impl SyncService {
 
         drop(_remote_guard);
 
-        let should_auto_mirror = (cycle_pulled_any
+        // Also sync with online Tailscale Huma peers whenever built-in Tailscale auto-sync is active
+        // (works even when zero cloud object-storage remotes are configured!).
+        let mut tailscale_pulled_any = false;
+        let ts_opt = self.tailscale.lock().ok().and_then(|g| g.clone());
+        if let Some(ts_svc) = ts_opt {
+            if ts_svc.is_auto_sync_ready().await {
+                if let Ok(ts_res) = ts_svc.sync_peers(None, true).await {
+                    if ts_res.total_pulled_sessions > 0 || ts_res.total_pulled_turns > 0 {
+                        tailscale_pulled_any = true;
+                    }
+                }
+            }
+        }
+
+        let should_auto_mirror = ((cycle_pulled_any || tailscale_pulled_any)
             && self.engine.has_auto_mirror_enabled_harnesses())
             || (committed && self.engine.has_cross_agent_auto_mirror_enabled());
         let ag_auto_mirror_enabled =

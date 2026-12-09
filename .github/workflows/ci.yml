@@ -106,3 +106,24 @@ jobs:
             echo "Checking ${script}..."
             bun build --no-bundle --target=bun "$script" >/dev/null
           done
+
+  verify-tsnet:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/huma-tsnet/go.mod
+          cache-dependency-path: tools/huma-tsnet/go.sum
+
+      - name: Verify huma-tsnet Go sidecar (vet, test, build)
+        working-directory: tools/huma-tsnet
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -v ./...
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/huma-tsnet .
+          /tmp/huma-tsnet --version

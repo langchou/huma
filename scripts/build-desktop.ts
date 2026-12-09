@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { buildTsnetSidecar } from "./build-tsnet.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
 const DESKTOP_DIR = join(ROOT, "apps", "desktop");
@@ -376,10 +377,20 @@ function invokeTauriBuild(params: {
   readonly version: string;
   readonly stagingRoot: string;
 }): void {
+  buildTsnetSidecar({ rustTarget: params.rustTarget });
+
   const versionConfigPath = join(params.stagingRoot, "tauri-version-override.json");
   writeFileSync(
     versionConfigPath,
-    `${JSON.stringify({ version: params.version, build: { beforeBuildCommand: "" } }, null, 2)}\n`,
+    `${JSON.stringify(
+      {
+        version: params.version,
+        build: { beforeBuildCommand: "" },
+        bundle: { externalBin: ["binaries/huma-tsnet"] },
+      },
+      null,
+      2,
+    )}\n`,
     "utf-8",
   );
 
@@ -485,12 +496,29 @@ function packageMacOsArtifacts(params: {
     });
   }
 
-  // Sign pure-Rust Huma.app (Developer ID + hardened runtime if MACOS_SIGN_IDENTITY set, else ad-hoc)
+  // Sign bundled binaries (inner huma-tsnet sidecar FIRST, then outer Huma.app) for
+  // Developer ID + hardened runtime notarization or ad-hoc local builds.
   const signingConfig = readSigningAndNotarizationConfig();
+  const bundledTsnetPath = join(appBundlePath, "Contents", "MacOS", "huma-tsnet");
   if (signingConfig) {
     console.log(
       `[3/4] Signing Huma.app with Developer ID ("${signingConfig.signIdentity}") and verifying...`,
     );
+    if (existsSync(bundledTsnetPath)) {
+      runChecked(
+        [
+          codesign,
+          "--force",
+          "--options",
+          "runtime",
+          "--timestamp",
+          "--sign",
+          signingConfig.signIdentity,
+          bundledTsnetPath,
+        ],
+        "codesign huma-tsnet sidecar (Developer ID)",
+      );
+    }
     runChecked(
       [
         codesign,
@@ -506,6 +534,12 @@ function packageMacOsArtifacts(params: {
     );
   } else {
     console.log("[3/4] Ad-hoc signing and verifying Huma.app...");
+    if (existsSync(bundledTsnetPath)) {
+      runChecked(
+        [codesign, "--force", "--sign", "-", bundledTsnetPath],
+        "codesign huma-tsnet sidecar",
+      );
+    }
     runChecked([codesign, "--force", "--sign", "-", appBundlePath], "codesign Huma.app");
   }
   runChecked(

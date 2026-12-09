@@ -569,3 +569,30 @@ export function IconOssCloud({ size = 17, ...rest }: BrandIconProps) {
     </svg>
   );
 }
+
+/**
+ * Tailscale 3x3 mesh dot-matrix mark (adapts cleanly to monochrome / dark & light surfaces).
+ */
+export function IconTailscale({ size = 16, ...rest }: BrandIconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      style={{ flexShrink: 0, display: "block" }}
+      {...rest}
+    >
+      <circle cx="5.5" cy="5.5" r="2.1" fill="currentColor" fillOpacity="0.32" />
+      <circle cx="12" cy="5.5" r="2.1" fill="currentColor" fillOpacity="0.32" />
+      <circle cx="18.5" cy="5.5" r="2.1" fill="currentColor" fillOpacity="0.32" />
+      <circle cx="5.5" cy="12" r="2.1" fill="currentColor" />
+      <circle cx="12" cy="12" r="2.1" fill="currentColor" />
+      <circle cx="18.5" cy="12" r="2.1" fill="currentColor" />
+      <circle cx="5.5" cy="18.5" r="2.1" fill="currentColor" fillOpacity="0.32" />
+      <circle cx="12" cy="18.5" r="2.1" fill="currentColor" />
+      <circle cx="18.5" cy="18.5" r="2.1" fill="currentColor" fillOpacity="0.32" />
+    </svg>
+  );
+}

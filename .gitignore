@@ -6,4 +6,6 @@ coverage/
 .env
 .env.local
 /target/
+apps/desktop/src-tauri/binaries/
+
 

@@ -34,7 +34,8 @@ use crate::types::{
     RemoteQuotaReport, RemoteRotateResult, RemoveRemoteResponse, ResetOnboardingResponse,
     SearchSessionsResult, SessionDetailResponse, SetAutostartResponse, SetDefaultRemoteResponse,
     SetLanguageResponse, SetPopoverPinnedResult, SetupAntigravityResponse, StatusResponse,
-    SynthesizeHeadsResult, ToolAvailabilityResponse, UninstallExecuteResponse, UninstallOptions,
+    SynthesizeHeadsResult, TailscaleConnectRequest, TailscaleSettingsPatch, TailscaleStatusReport,
+    TailscaleSyncPeersResult, ToolAvailabilityResponse, UninstallExecuteResponse, UninstallOptions,
     UninstallPreviewResponse, UpdateLaunchResponse, V1MigrationReport, V1MigrationStatus,
     VerifyRemoteResponse,
 };
@@ -1990,10 +1991,27 @@ pub async fn hydrate_head(
     head_id: String,
     remote_name: Option<String>,
 ) -> IpcResult<HydrateHeadResult> {
-    state
+    match state
         .engine
         .hydrate_head(&session_id, &head_id, remote_name.as_deref())
         .await
+    {
+        Ok(res) => Ok(res),
+        Err(cloud_err) => {
+            if remote_name.is_none() {
+                if let Ok(ts_res) = state
+                    .tailscale
+                    .hydrate_head_chunks(&session_id, &head_id)
+                    .await
+                {
+                    if ts_res.hydrated {
+                        return Ok(ts_res);
+                    }
+                }
+            }
+            Err(cloud_err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -2191,6 +2209,71 @@ pub async fn compact_local_storage(
     }
 
     Ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// 3.9 Embedded Tailscale Mesh Networking & Direct Peer Sync
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn tailscale_status(state: State<'_, AppState>) -> IpcResult<TailscaleStatusReport> {
+    Ok(state.tailscale.status().await)
+}
+
+#[tauri::command]
+pub async fn tailscale_connect(
+    state: State<'_, AppState>,
+    request: Option<TailscaleConnectRequest>,
+) -> IpcResult<TailscaleStatusReport> {
+    state
+        .tailscale
+        .connect(request.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub async fn tailscale_disconnect(state: State<'_, AppState>) -> IpcResult<TailscaleStatusReport> {
+    state.tailscale.disconnect().await
+}
+
+#[tauri::command]
+pub async fn tailscale_logout(state: State<'_, AppState>) -> IpcResult<TailscaleStatusReport> {
+    state.tailscale.logout().await
+}
+
+#[tauri::command]
+pub async fn tailscale_update_settings(
+    state: State<'_, AppState>,
+    patch: TailscaleSettingsPatch,
+) -> IpcResult<TailscaleStatusReport> {
+    state.tailscale.update_settings(patch).await
+}
+
+#[tauri::command]
+pub async fn tailscale_refresh_peers(
+    state: State<'_, AppState>,
+) -> IpcResult<TailscaleStatusReport> {
+    state.tailscale.refresh_peers().await
+}
+
+#[tauri::command]
+pub async fn tailscale_sync_peer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: Option<String>,
+) -> IpcResult<TailscaleSyncPeersResult> {
+    let result = state
+        .tailscale
+        .sync_peers(peer_id.as_deref(), true)
+        .await?;
+    if result.total_pulled_sessions > 0 || result.total_pulled_turns > 0 {
+        let _ = app.emit("sessions:updated", ());
+        state
+            .sync_service
+            .trigger_auto_mirror_after_external_pull()
+            .await;
+    }
+    Ok(result)
 }
 
 /// Helper kept for unit tests validating `StatusResponse` shape from JSON values.

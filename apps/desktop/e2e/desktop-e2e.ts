@@ -1885,6 +1885,101 @@ export async function runDesktopE2E(options: { skipBuild?: boolean } = {}): Prom
         return `switch=${viewSwitchMs.remotes}ms, 7 personal providers, 0 Mode B refs, inline drawer OK, 0 overlaps@880px`;
       });
 
+      // Scenario 6b: TailscaleView via 存储与版本 › Tailscale 组网 (1200x820 + narrow 880x820, Dark)
+      await runCheck("Storage & History — Tailscale Mesh Join, Peer Discovery, Sync & Logout Guard", async () => {
+        const tTs = performance.now();
+        await mainPage.eval(`document.querySelector("#storage-tab-tailscale").click()`);
+        await mainPage.waitFor(`Boolean(document.querySelector(".ts-mesh-view"))`, {
+          timeoutMs: 5_000,
+          label: "TailscaleView sub-tab mounted",
+        });
+        await mainPage.waitFrames(2);
+        const tsSwitchMs = Math.round((performance.now() - tTs) * 10) / 10;
+        assert(
+          tsSwitchMs < BUDGETS.viewSwitchMs,
+          `Switch to TailscaleView took ${tsSwitchMs}ms (budget <${BUDGETS.viewSwitchMs}ms)`,
+        );
+
+        // Expand advanced Headscale options disclosure
+        await clickByText(mainPage, ".ts-mesh-view .ts-advanced-trigger", "高级选项");
+        await mainPage.waitFor(`Boolean(document.querySelector(".ts-advanced-panel"))`, {
+          label: "Tailscale advanced Headscale options expanded",
+        });
+        assertLayoutClean(await auditLayout(mainPage), "TailscaleView/disconnected/1200x820");
+
+        // One-click join Tailscale mesh -> Running + auto-discovered Huma peer
+        await clickByText(mainPage, ".ts-mesh-view .ts-join-cta", "一键加入 Tailscale 组网");
+        await mainPage.waitFor(
+          `Boolean(document.querySelector(".ts-self-card")) && document.querySelectorAll(".ts-peer-row").length >= 1`,
+          { label: "Tailscale connected & discovered Huma peer" },
+        );
+        await mainPage.waitFrames(2);
+
+        const connectedAudit = await mainPage.eval<{
+          hasSelfIp: boolean;
+          hasMacStudio: boolean;
+          hasDirectBadge: boolean;
+          switchCount: number;
+        }>(`(() => {
+          const text = document.querySelector(".ts-mesh-view")?.innerText || "";
+          return {
+            hasSelfIp: text.includes("100.64.0.10"),
+            hasMacStudio: text.includes("Mac Studio (Home)"),
+            hasDirectBadge: text.includes("直连 P2P"),
+            switchCount: document.querySelectorAll('.ts-mesh-view button[role="switch"]').length,
+          };
+        })()`);
+        assert(
+          connectedAudit.hasSelfIp && connectedAudit.hasMacStudio && connectedAudit.hasDirectBadge && connectedAudit.switchCount === 3,
+          `Tailscale connected view audit failed: ${JSON.stringify(connectedAudit)}`,
+        );
+
+        // Sync discovered Huma peer & verify lastSyncedAt updates
+        await clickByText(mainPage, ".ts-peer-row button", "立即同步");
+        await mainPage.waitFor(
+          `(document.querySelector(".ts-peer-row")?.innerText || "").includes("上次同步")`,
+          { label: "Tailscale peer sync updated lastSyncedAt" },
+        );
+
+        // Toggle policy switch cleanly
+        const switchBefore = await mainPage.eval<string>(
+          `document.querySelector('.ts-mesh-view button[role="switch"]')?.getAttribute("aria-checked") || ""`,
+        );
+        await mainPage.eval(`document.querySelector('.ts-mesh-view button[role="switch"]')?.click()`);
+        await mainPage.waitFrames(3);
+        const switchAfter = await mainPage.eval<string>(
+          `document.querySelector('.ts-mesh-view button[role="switch"]')?.getAttribute("aria-checked") || ""`,
+        );
+        assert(
+          switchBefore !== switchAfter,
+          `Tailscale policy switch did not toggle: before=${switchBefore} after=${switchAfter}`,
+        );
+
+        // Layout audit at 1200x820 and narrow 880x820
+        assertLayoutClean(await auditLayout(mainPage), "TailscaleView/connected/1200x820");
+        await mainPage.setViewport({ width: 880, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(3);
+        assertLayoutClean(await auditLayout(mainPage), "TailscaleView/connected/880x820");
+        await mainPage.setViewport({ width: 1200, height: 820, deviceScaleFactor: 1 });
+        await mainPage.waitFrames(2);
+
+        // Overflow menu -> P0 confirmation modal on Logout -> returns cleanly to disconnected hero
+        await mainPage.eval(`document.querySelector('.ts-self-card .sp-overflow-trigger')?.click()`);
+        await mainPage.waitFor(`Boolean(document.querySelector(".ts-self-card .sp-overflow-menu"))`, {
+          label: "Tailscale overflow menu open",
+        });
+        await clickByText(mainPage, ".ts-self-card .sp-overflow-item", "退出登录");
+        await mainPage.waitFor(`Boolean(document.querySelector(".sp-confirm-modal"))`, {
+          label: "Tailscale P0 logout confirmation modal open",
+        });
+        await clickByText(mainPage, ".sp-confirm-modal button", "退出并清除");
+        await mainPage.waitFor(`Boolean(document.querySelector(".ts-hero-card"))`, {
+          label: "Returned to disconnected Tailscale hero after logout",
+        });
+
+        return `switch=${tsSwitchMs}ms, one-click join, peer sync, policy switch, P0 logout guard, clean@1200px+880px`;
+      });
+
       // Scenario 7: SettingsView (1200x820 Dark <-> Light toggle + Daemon Log tab)
       await runCheck("SettingsView — General, Daemon Log & Theme Toggle", async () => {
         viewSwitchMs.settings = await switchSidebarNav(

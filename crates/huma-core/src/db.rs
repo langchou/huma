@@ -202,6 +202,16 @@ pub struct RemotePackfileSummary {
     pub latest_synced_at: String,
 }
 
+/// Row representation for the `session_tags` OR-Set table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTagRecord {
+    pub session_id: SessionId,
+    pub tag: String,
+    pub added_hlc: Hlc,
+    pub deleted_hlc: Option<Hlc>,
+}
+
 /// Row representation for the `sync_cursors` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -597,8 +607,20 @@ impl V2Database {
         self.with_read_connection(|conn| DbTx::new(conn).list_sessions(filter))
     }
 
+    pub fn list_all_sessions_raw(&self) -> CoreResult<Vec<Session>> {
+        self.with_read_connection(|conn| DbTx::new(conn).list_all_sessions_raw())
+    }
+
     pub fn count_sessions(&self, project_id: Option<&ProjectId>) -> CoreResult<u64> {
         self.with_read_connection(|conn| DbTx::new(conn).count_sessions(project_id))
+    }
+
+    pub fn count_heads(&self) -> CoreResult<u64> {
+        self.with_read_connection(|conn| DbTx::new(conn).count_heads())
+    }
+
+    pub fn max_vault_hlc(&self) -> CoreResult<Option<Hlc>> {
+        self.with_read_connection(|conn| DbTx::new(conn).max_vault_hlc())
     }
 
     pub fn count_sessions_by_project(&self) -> CoreResult<HashMap<String, u64>> {
@@ -822,6 +844,10 @@ impl V2Database {
 
     pub fn list_all_active_tags_grouped(&self) -> CoreResult<HashMap<SessionId, Vec<String>>> {
         self.with_read_connection(|conn| DbTx::new(conn).list_all_active_tags_grouped())
+    }
+
+    pub fn list_all_session_tag_records(&self) -> CoreResult<Vec<SessionTagRecord>> {
+        self.with_read_connection(|conn| DbTx::new(conn).list_all_session_tag_records())
     }
 
     // -- Sync Cursors --
@@ -2748,6 +2774,87 @@ impl<'a> DbTx<'a> {
             }
         }
         Ok(grouped)
+    }
+
+    /// Reads all session rows (including archived) ordered by `updated_hlc ASC` for peer delta export.
+    pub fn list_all_sessions_raw(&self) -> CoreResult<Vec<Session>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, org_id, project_id, display_slug, title, title_hlc,
+                    origin_harness, origin_conversation_id, origin_device_id,
+                    visibility, visibility_hlc, archived, archived_hlc, created_at, updated_hlc
+             FROM sessions
+             ORDER BY updated_hlc ASC, session_id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_session)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Counts all `session_heads` rows in the local vault.
+    pub fn count_heads(&self) -> CoreResult<u64> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM session_heads", [], |row| row.get(0))?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Returns the maximum HLC currently recorded across `projects`, `sessions`, `session_heads`,
+    /// `snapshots`, and `session_tags`.
+    pub fn max_vault_hlc(&self) -> CoreResult<Option<Hlc>> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT MAX(h) FROM (
+                SELECT MAX(updated_hlc) AS h FROM projects
+                UNION ALL
+                SELECT MAX(updated_hlc) AS h FROM sessions
+                UNION ALL
+                SELECT MAX(updated_hlc) AS h FROM session_heads
+                UNION ALL
+                SELECT MAX(hlc) AS h FROM snapshots
+                UNION ALL
+                SELECT MAX(added_hlc) AS h FROM session_tags
+                UNION ALL
+                SELECT MAX(deleted_hlc) AS h FROM session_tags WHERE deleted_hlc IS NOT NULL
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        match raw {
+            Some(s) if !s.trim().is_empty() => Ok(Some(s.parse::<Hlc>()?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Lists all `session_tags` rows with full OR-Set timestamps (`added_hlc` & `deleted_hlc`).
+    pub fn list_all_session_tag_records(&self) -> CoreResult<Vec<SessionTagRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, tag, added_hlc, deleted_hlc
+             FROM session_tags
+             ORDER BY added_hlc ASC, session_id ASC, tag ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let sid_str: String = row.get(0)?;
+            let tag: String = row.get(1)?;
+            let added_str: String = row.get(2)?;
+            let deleted_str: Option<String> = row.get(3)?;
+            let deleted_hlc = match deleted_str {
+                Some(ref s) if !s.trim().is_empty() => Some(parse_col_hlc(s, 3)?),
+                _ => None,
+            };
+            Ok(SessionTagRecord {
+                session_id: parse_col_session_id(&sid_str, 0)?,
+                tag,
+                added_hlc: parse_col_hlc(&added_str, 2)?,
+                deleted_hlc,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------

@@ -1478,3 +1478,167 @@ pub struct ActivityHeatmapReport {
     pub active_days_30d: u64,
     pub peak_daily_turns: u64,
 }
+
+// ---------------------------------------------------------------------------
+// 3.9 Embedded Tailscale Mesh Networking & Direct Peer Sync
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    #[serde(default = "default_true")]
+    pub auto_sync: bool,
+    #[serde(default = "default_true")]
+    pub allow_peer_inbound: bool,
+    #[serde(default = "default_true")]
+    pub tunnel_private_remotes: bool,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub control_url: String,
+    #[serde(default = "default_tailscale_mesh_port")]
+    pub mesh_port: u16,
+}
+
+fn default_tailscale_mesh_port() -> u16 {
+    huma_storage::tailscale::DEFAULT_TAILSCALE_MESH_PORT
+}
+
+impl Default for TailscaleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_connect: true,
+            auto_sync: true,
+            allow_peer_inbound: true,
+            tunnel_private_remotes: true,
+            hostname: String::new(),
+            control_url: String::new(),
+            mesh_port: default_tailscale_mesh_port(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleConnectRequest {
+    pub hostname: Option<String>,
+    pub control_url: Option<String>,
+    pub auth_key: Option<String>,
+    pub save_auth_key: Option<bool>,
+    pub allow_peer_inbound: Option<bool>,
+    pub tunnel_private_remotes: Option<bool>,
+    pub open_browser: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleSettingsPatch {
+    pub auto_connect: Option<bool>,
+    pub auto_sync: Option<bool>,
+    pub allow_peer_inbound: Option<bool>,
+    pub tunnel_private_remotes: Option<bool>,
+    pub hostname: Option<String>,
+    pub control_url: Option<String>,
+    pub auth_key: Option<String>,
+    pub clear_auth_key: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleSelfNode {
+    pub id: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub tailscale_ips: Vec<String>,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscalePeerNode {
+    pub id: String,
+    pub hostname: String,
+    pub dns_name: String,
+    pub tailscale_ips: Vec<String>,
+    pub online: bool,
+    pub same_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cur_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    pub connection_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+    pub is_huma_peer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huma_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huma_device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huma_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huma_session_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huma_head_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub huma_latest_hlc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    #[serde(default)]
+    pub syncing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleStatusReport {
+    pub sidecar_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_path: Option<String>,
+    pub backend_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub settings: TailscaleSettings,
+    pub has_saved_auth_key: bool,
+    #[serde(default)]
+    pub health: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_node: Option<TailscaleSelfNode>,
+    #[serde(default)]
+    pub peers: Vec<TailscalePeerNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syncing_peer_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TailscaleSyncPeersResult {
+    pub synced_peers: usize,
+    pub total_pulled_events: usize,
+    pub total_pulled_sessions: usize,
+    pub total_pulled_turns: usize,
+    pub total_downloaded_bytes: u64,
+    pub reports: Vec<huma_storage::tailscale::PeerSyncReport>,
+    pub errors: Vec<String>,
+}

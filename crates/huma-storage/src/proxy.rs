@@ -14,11 +14,111 @@
 //! `rclone` subprocess tries to dial `oauth2.googleapis.com:443` directly and hangs.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use url::Url;
 
 const LOOPBACK_NO_PROXY_ENTRIES: &[&str] = &["127.0.0.1", "localhost", "::1"];
+const TAILNET_PROXY_USERNAME: &str = "huma";
+
+/// Runtime configuration of the active embedded `huma-tsnet` local forward proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TailnetProxyConfig {
+    /// Loopback `host:port` of the `huma-tsnet` proxy (e.g. `127.0.0.1:54322`).
+    pub proxy_addr: String,
+    /// Per-session random secret matching `huma-tsnet`'s `Proxy-Authorization` check.
+    pub proxy_secret: String,
+    /// When `true`, standard Huma HTTP clients (`WebDAV`, `S3/MinIO`, etc.) automatically route
+    /// Tailnet targets (`*.ts.net`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`) through `huma-tsnet`.
+    pub tunnel_private_remotes: bool,
+}
+
+impl TailnetProxyConfig {
+    /// Builds an authenticated loopback proxy URL (`http://huma:<secret>@127.0.0.1:<port>`).
+    pub fn authenticated_proxy_url(&self) -> Result<Url, url::ParseError> {
+        let mut parsed = Url::parse(&format!("http://{}", self.proxy_addr.trim()))?;
+        let _ = parsed.set_username(TAILNET_PROXY_USERNAME);
+        let _ = parsed.set_password(Some(&self.proxy_secret));
+        Ok(parsed)
+    }
+}
+
+static ACTIVE_TAILNET_PROXY: OnceLock<RwLock<Option<TailnetProxyConfig>>> = OnceLock::new();
+
+fn active_tailnet_proxy_cell() -> &'static RwLock<Option<TailnetProxyConfig>> {
+    ACTIVE_TAILNET_PROXY.get_or_init(|| RwLock::new(None))
+}
+
+/// Registers or clears the active embedded `huma-tsnet` forward proxy for dynamic Tailnet routing.
+pub fn set_active_tailnet_proxy(cfg: Option<TailnetProxyConfig>) {
+    if let Ok(mut guard) = active_tailnet_proxy_cell().write() {
+        *guard = cfg;
+    }
+}
+
+/// Returns the currently registered embedded `huma-tsnet` forward proxy, if connected.
+pub fn get_active_tailnet_proxy() -> Option<TailnetProxyConfig> {
+    active_tailnet_proxy_cell()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+/// Returns `true` when `host` targets a Tailscale MagicDNS name (`*.ts.net`), Tailscale IPv4
+/// CGNAT address (`100.64.0.0/10`), or Tailscale IPv6 ULA address (`fd7a:115c:a1e0::/48`).
+pub fn is_tailnet_host(host: &str) -> bool {
+    let trimmed = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".ts.net") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_tailnet_ipv4(v4),
+            IpAddr::V6(v6) => is_tailnet_ipv6(v6),
+        };
+    }
+    false
+}
+
+fn is_tailnet_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+fn is_tailnet_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+}
+
+/// Builds a dedicated `reqwest::Client` that unconditionally tunnels requests through the given
+/// `huma-tsnet` local forward proxy (`127.0.0.1:<port>`).
+pub fn build_tailnet_reqwest_client(
+    proxy_addr: &str,
+    proxy_secret: &str,
+    timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
+    let proxy = reqwest::Proxy::all(format!("http://{}", proxy_addr.trim()))?
+        .basic_auth(TAILNET_PROXY_USERNAME, proxy_secret);
+    reqwest::Client::builder()
+        .user_agent("huma-v2/2.0")
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(timeout)
+        .pool_idle_timeout(Duration::from_secs(60))
+        .no_proxy()
+        .proxy(proxy)
+        .build()
+}
 
 /// Normalized proxy configuration resolved from explicit config, environment variables,
 /// or OS system proxy settings.
@@ -592,7 +692,8 @@ pub fn apply_proxy_env_to_tokio_command(
     display_proxy
 }
 
-/// Applies resolved proxy settings (including loopback-safe `NoProxy`) to a `reqwest::ClientBuilder`.
+/// Applies resolved proxy settings (including loopback-safe `NoProxy` and dynamic Tailnet
+/// tunneling for `*.ts.net` / `100.64.0.0/10` hosts) to a `reqwest::ClientBuilder`.
 pub fn apply_proxy_to_reqwest_builder(
     builder: reqwest::ClientBuilder,
     config_proxy: Option<&str>,
@@ -600,6 +701,22 @@ pub fn apply_proxy_to_reqwest_builder(
 ) -> reqwest::ClientBuilder {
     let cfg = resolve_effective_proxy_config(config_proxy, refresh_system_cache);
     let mut builder = builder.no_proxy();
+
+    // Dynamic Tailnet tunnel evaluated FIRST per request: when embedded Tailscale is connected
+    // with `tunnel_private_remotes == true`, private Tailnet hosts route through `huma-tsnet`
+    // while normal public hosts fall through cleanly to OS/config proxies below.
+    builder = builder.proxy(reqwest::Proxy::custom(|url| {
+        let host = url.host_str()?;
+        if !is_tailnet_host(host) {
+            return None;
+        }
+        let ts = get_active_tailnet_proxy()?;
+        if !ts.tunnel_private_remotes {
+            return None;
+        }
+        ts.authenticated_proxy_url().ok()
+    }));
+
     if cfg.is_empty() {
         return builder;
     }

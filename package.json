@@ -4,7 +4,8 @@
   "version": "2.4.2",
   "description": "Pure-Rust Multi-Harness AI Coding Session Asset Manager & High-Concurrency Sync Engine",
   "scripts": {
-    "desktop:dev": "cd apps/desktop && bun x tauri dev",
+    "build:tsnet": "bun run scripts/build-tsnet.ts",
+    "desktop:dev": "bun run build:tsnet && cd apps/desktop && bun x tauri dev",
     "desktop:frontend": "cd apps/desktop && bun run dev",
     "desktop:typecheck": "cd apps/desktop && bun run typecheck",
     "desktop:build": "cd apps/desktop && bun run build",

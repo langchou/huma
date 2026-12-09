@@ -83,6 +83,11 @@ import type {
   StorageSyncResult,
   SyncPulledEvent,
   SynthesizeHeadsResult,
+  TailscaleConnectRequest,
+  TailscalePeerSyncProgress,
+  TailscaleSettingsPatch,
+  TailscaleStatusReport,
+  TailscaleSyncPeersResult,
   ThemePreference,
   ToolAvailability,
   UninstallExecuteResponse,
@@ -183,7 +188,9 @@ type EventName =
   | "sync:pulled"
   | "auto-mirror:progress"
   | "auto-mirror:updated"
-  | "auto-mirror:reconciled";
+  | "auto-mirror:reconciled"
+  | "tailscale:state-changed"
+  | "tailscale:sync-progress";
 
 export interface OpenMainWindowOptions {
   tab?: string;
@@ -209,6 +216,32 @@ type EventPayloadMap = {
   "auto-mirror:progress": AutoMirrorProgressEvent;
   "auto-mirror:updated": unknown;
   "auto-mirror:reconciled": unknown;
+  "tailscale:state-changed": TailscaleStatusReport;
+  "tailscale:sync-progress": TailscalePeerSyncProgress;
+};
+
+let demoTailscaleState: TailscaleStatusReport = {
+  sidecarAvailable: true,
+  sidecarPath: "/Applications/Huma.app/Contents/MacOS/huma-tsnet",
+  backendState: "Stopped",
+  authUrl: null,
+  lastError: null,
+  settings: {
+    enabled: false,
+    autoConnect: true,
+    autoSync: true,
+    allowPeerInbound: true,
+    tunnelPrivateRemotes: true,
+    hostname: "huma-macbook-pro",
+    controlUrl: "",
+    meshPort: 24862,
+  },
+  hasSavedAuthKey: false,
+  health: [],
+  selfNode: null,
+  peers: [],
+  lastSyncAt: null,
+  syncingPeerId: null,
 };
 
 let demoStoreInstance: DemoStore | null = null;
@@ -2868,6 +2901,187 @@ async function runDemoCommand<T>(cmd: string, args: Record<string, unknown> = {}
       } satisfies UninstallExecuteResponse) as T;
     }
 
+    case "tailscale_status": {
+      return clone(demoTailscaleState) as T;
+    }
+
+    case "tailscale_connect": {
+      const req = (args?.request ?? {}) as TailscaleConnectRequest;
+      const hostname = (req.hostname ?? demoTailscaleState.settings.hostname).trim() || "huma-macbook-pro";
+      const controlUrl = (req.controlUrl ?? demoTailscaleState.settings.controlUrl).trim();
+      demoTailscaleState = {
+        ...demoTailscaleState,
+        backendState: "Running",
+        authUrl: null,
+        lastError: null,
+        settings: {
+          ...demoTailscaleState.settings,
+          enabled: true,
+          hostname,
+          controlUrl,
+          allowPeerInbound: req.allowPeerInbound ?? demoTailscaleState.settings.allowPeerInbound,
+          tunnelPrivateRemotes:
+            req.tunnelPrivateRemotes ?? demoTailscaleState.settings.tunnelPrivateRemotes,
+        },
+        hasSavedAuthKey: Boolean(req.authKey?.trim()) || demoTailscaleState.hasSavedAuthKey,
+        selfNode: {
+          id: "n-self-macbook",
+          hostname,
+          dnsName: `${hostname}.tail9f2c.ts.net`,
+          tailscaleIps: ["100.64.0.10"],
+          online: true,
+          tailnetName: controlUrl ? "headscale.local" : "jonty.github",
+          loginName: "jonty@github",
+          displayName: "Jonty",
+          userId: 1001,
+        },
+        peers: [
+          {
+            id: "n-peer-macstudio",
+            hostname: "huma-mac-studio",
+            dnsName: "huma-mac-studio.tail9f2c.ts.net",
+            tailscaleIps: ["100.64.0.18"],
+            online: true,
+            sameUser: true,
+            os: "macOS",
+            curAddr: "192.168.1.42:41641",
+            relay: "hkg",
+            connectionKind: "direct",
+            lastSeen: new Date().toISOString(),
+            isHumaPeer: true,
+            humaDeviceId: "mac-studio-home",
+            humaDeviceName: "Mac Studio (Home)",
+            humaVersion: "2.4.2",
+            humaSessionCount: 164,
+            humaHeadCount: 218,
+            humaLatestHlc: "0000000000000000000000",
+            latencyMs: 9,
+            probeError: null,
+            lastSyncedAt: null,
+            syncing: false,
+          },
+          {
+            id: "n-peer-nas",
+            hostname: "home-nas",
+            dnsName: "home-nas.tail9f2c.ts.net",
+            tailscaleIps: ["100.64.0.50"],
+            online: true,
+            sameUser: true,
+            os: "linux",
+            curAddr: "192.168.1.50:41641",
+            relay: "hkg",
+            connectionKind: "direct",
+            lastSeen: new Date().toISOString(),
+            isHumaPeer: false,
+            lastSyncedAt: null,
+            syncing: false,
+          },
+        ],
+      };
+      emitDemoEvent("tailscale:state-changed", clone(demoTailscaleState));
+      return clone(demoTailscaleState) as T;
+    }
+
+    case "tailscale_disconnect": {
+      demoTailscaleState = {
+        ...demoTailscaleState,
+        backendState: "Stopped",
+        authUrl: null,
+        settings: { ...demoTailscaleState.settings, enabled: false },
+        selfNode: null,
+        peers: [],
+        syncingPeerId: null,
+      };
+      emitDemoEvent("tailscale:state-changed", clone(demoTailscaleState));
+      return clone(demoTailscaleState) as T;
+    }
+
+    case "tailscale_logout": {
+      demoTailscaleState = {
+        ...demoTailscaleState,
+        backendState: "Stopped",
+        authUrl: null,
+        lastError: null,
+        hasSavedAuthKey: false,
+        settings: { ...demoTailscaleState.settings, enabled: false },
+        selfNode: null,
+        peers: [],
+        lastSyncAt: null,
+        syncingPeerId: null,
+      };
+      emitDemoEvent("tailscale:state-changed", clone(demoTailscaleState));
+      return clone(demoTailscaleState) as T;
+    }
+
+    case "tailscale_update_settings": {
+      const patch = (args?.patch ?? {}) as TailscaleSettingsPatch;
+      demoTailscaleState = {
+        ...demoTailscaleState,
+        settings: {
+          ...demoTailscaleState.settings,
+          ...(patch.autoConnect !== undefined ? { autoConnect: patch.autoConnect } : {}),
+          ...(patch.autoSync !== undefined ? { autoSync: patch.autoSync } : {}),
+          ...(patch.allowPeerInbound !== undefined
+            ? { allowPeerInbound: patch.allowPeerInbound }
+            : {}),
+          ...(patch.tunnelPrivateRemotes !== undefined
+            ? { tunnelPrivateRemotes: patch.tunnelPrivateRemotes }
+            : {}),
+          ...(patch.hostname !== undefined ? { hostname: patch.hostname } : {}),
+          ...(patch.controlUrl !== undefined ? { controlUrl: patch.controlUrl } : {}),
+        },
+        hasSavedAuthKey: patch.clearAuthKey
+          ? false
+          : patch.authKey?.trim()
+            ? true
+            : demoTailscaleState.hasSavedAuthKey,
+      };
+      emitDemoEvent("tailscale:state-changed", clone(demoTailscaleState));
+      return clone(demoTailscaleState) as T;
+    }
+
+    case "tailscale_refresh_peers": {
+      emitDemoEvent("tailscale:state-changed", clone(demoTailscaleState));
+      return clone(demoTailscaleState) as T;
+    }
+
+    case "tailscale_sync_peer": {
+      const peerId = typeof args?.peerId === "string" ? args.peerId : null;
+      const nowIso = new Date().toISOString();
+      const targetPeers = demoTailscaleState.peers.filter((p) =>
+        peerId ? p.id === peerId : p.sameUser && p.online && p.isHumaPeer,
+      );
+      demoTailscaleState = {
+        ...demoTailscaleState,
+        lastSyncAt: nowIso,
+        peers: demoTailscaleState.peers.map((p) =>
+          targetPeers.some((tp) => tp.id === p.id) ? { ...p, lastSyncedAt: nowIso } : p,
+        ),
+      };
+      emitDemoEvent("tailscale:state-changed", clone(demoTailscaleState));
+      return clone({
+        syncedPeers: targetPeers.length,
+        totalPulledEvents: targetPeers.length * 4,
+        totalPulledSessions: targetPeers.length * 2,
+        totalPulledTurns: targetPeers.length * 6,
+        totalDownloadedBytes: targetPeers.length * 14_200,
+        reports: targetPeers.map((p) => ({
+          peerId: p.id,
+          peerName: p.humaDeviceName ?? p.hostname,
+          peerDeviceId: p.humaDeviceId ?? p.id,
+          pulledEvents: 4,
+          pulledSessions: 2,
+          pulledTurns: 6,
+          downloadedPacks: 2,
+          downloadedChunks: 1,
+          downloadedBytes: 14_200,
+          nudgedPeer: true,
+          serverLatestHlc: p.humaLatestHlc ?? null,
+        })),
+        errors: [],
+      } satisfies TailscaleSyncPeersResult) as T;
+    }
+
     default:
       throw { code: "UNKNOWN_COMMAND", message: `Unsupported demo command: ${cmd}` };
   }
@@ -3224,4 +3438,19 @@ export const humaApi = {
     invokeCommand<{ pinned: boolean }>("set_popover_pinned", { pinned }),
   setPopoverAppearance: (theme: ThemePreference) =>
     invokeCommand<void>("set_popover_appearance", { theme }),
+
+  // 3.9 Embedded Tailscale Mesh Networking & Direct Peer Sync
+  tailscaleStatus: () => invokeCommand<TailscaleStatusReport>("tailscale_status"),
+  tailscaleConnect: (request?: TailscaleConnectRequest) =>
+    invokeCommand<TailscaleStatusReport>("tailscale_connect", request ? { request } : {}),
+  tailscaleDisconnect: () => invokeCommand<TailscaleStatusReport>("tailscale_disconnect"),
+  tailscaleLogout: () => invokeCommand<TailscaleStatusReport>("tailscale_logout"),
+  tailscaleUpdateSettings: (patch: TailscaleSettingsPatch) =>
+    invokeCommand<TailscaleStatusReport>("tailscale_update_settings", { patch }),
+  tailscaleRefreshPeers: () => invokeCommand<TailscaleStatusReport>("tailscale_refresh_peers"),
+  tailscaleSyncPeer: (peerId?: string) =>
+    invokeCommand<TailscaleSyncPeersResult>(
+      "tailscale_sync_peer",
+      peerId ? { peerId } : {},
+    ),
 };

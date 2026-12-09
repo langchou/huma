@@ -945,6 +945,8 @@ pub struct CredentialsFile {
     pub remotes: HashMap<String, StoredRemoteCredential>,
     #[serde(default)]
     pub encryption: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_auth_key: Option<String>,
     #[serde(default = "now_iso_string")]
     pub updated_at: String,
 }
@@ -959,6 +961,7 @@ impl Default for CredentialsFile {
             schema_version: HUMA_SCHEMA_VERSION,
             remotes: HashMap::new(),
             encryption: HashMap::new(),
+            tailscale_auth_key: None,
             updated_at: now_iso_string(),
         }
     }

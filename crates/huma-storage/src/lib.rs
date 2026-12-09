@@ -6,6 +6,7 @@ pub mod mode_a;
 pub mod proxy;
 pub mod quota;
 pub mod stores;
+pub mod tailscale;
 pub mod url;
 
 use huma_core::error::CoreError;
@@ -25,10 +26,12 @@ pub use mode_a::{
     VaultManifest, WriterCursor,
 };
 pub use proxy::{
-    apply_proxy_env_to_tokio_command, apply_proxy_to_reqwest_builder, discover_system_proxy_config,
+    apply_proxy_env_to_tokio_command, apply_proxy_to_reqwest_builder, build_tailnet_reqwest_client,
+    discover_system_proxy_config, get_active_tailnet_proxy, is_tailnet_host,
     normalize_proxy_url_for_go_subprocess, parse_macos_scutil_proxy,
     parse_macos_scutil_proxy_config, parse_windows_reg_proxy_config, proxy_env_vars_for_subprocess,
-    resolve_effective_proxy, resolve_effective_proxy_config, sanitize_proxy_url, SystemProxyConfig,
+    resolve_effective_proxy, resolve_effective_proxy_config, sanitize_proxy_url,
+    set_active_tailnet_proxy, SystemProxyConfig, TailnetProxyConfig,
 };
 #[cfg(target_os = "macos")]
 pub use proxy::discover_macos_system_proxy;

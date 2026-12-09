@@ -64,6 +64,8 @@ import type {
   SessionSummary,
   SettingsTab,
   StatusReport,
+  TailscalePeerSyncProgress,
+  TailscaleStatusReport,
   ThemePreference,
   ToolAvailability,
   V1MigrationReport,
@@ -83,6 +85,7 @@ import {
   type UnifiedSessionRow,
 } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
+import { TailscaleView } from "./views/TailscaleView.tsx";
 
 const HARNESS_CACHE_TTL_MS = 30_000;
 const DEFAULT_TOAST_DURATION_MS = 3400;
@@ -108,6 +111,7 @@ const VALID_NAV_VIEWS: ReadonlySet<NavView> = new Set([
   "sessions",
   "history",
   "remotes",
+  "tailscale",
   "settings",
 ]);
 
@@ -176,6 +180,9 @@ export function App() {
   const [commits, setCommits] = useState<GitLogEntry[]>([]);
   const [hasMoreCommits, setHasMoreCommits] = useState(false);
   const [remotes, setRemotes] = useState<ConfiguredRemote[]>([]);
+  const [tailscaleStatus, setTailscaleStatus] = useState<TailscaleStatusReport | null>(null);
+  const [tailscaleSyncProgress, setTailscaleSyncProgress] =
+    useState<TailscalePeerSyncProgress | null>(null);
   const [remoteQuotas, setRemoteQuotas] = useState<Record<string, RemoteQuotaReport>>(() =>
     getCachedRemoteQuotasSnapshot(),
   );
@@ -717,7 +724,24 @@ export function App() {
           if (!active) return;
           schedulePulledRefresh();
         }),
+        subscribeEvent("tailscale:state-changed", (payload) => {
+          if (!active) return;
+          setTailscaleStatus(payload);
+          if (!payload.syncingPeerId) {
+            setTailscaleSyncProgress(null);
+          }
+        }),
+        subscribeEvent("tailscale:sync-progress", (payload) => {
+          if (!active) return;
+          setTailscaleSyncProgress(payload);
+        }),
       ]);
+      void humaApi
+        .tailscaleStatus()
+        .then((ts) => {
+          if (active) setTailscaleStatus(ts);
+        })
+        .catch(() => {});
       if (!active) {
         for (const u of subs) u();
       } else {
@@ -1537,16 +1561,23 @@ export function App() {
         return;
       }
       e.preventDefault();
+      const order: readonly NavView[] = ["remotes", "tailscale", "history"];
+      const currentIdx = Math.max(0, order.indexOf(nav));
       const nextNav: NavView =
         e.key === "Home"
           ? "remotes"
           : e.key === "End"
             ? "history"
-            : nav === "remotes"
-              ? "history"
-              : "remotes";
+            : e.key === "ArrowRight"
+              ? order[(currentIdx + 1) % order.length]!
+              : order[(currentIdx + order.length - 1) % order.length]!;
       setNav(nextNav);
-      const nextId = nextNav === "remotes" ? "storage-tab-remotes" : "storage-tab-history";
+      const nextId =
+        nextNav === "remotes"
+          ? "storage-tab-remotes"
+          : nextNav === "tailscale"
+            ? "storage-tab-tailscale"
+            : "storage-tab-history";
       requestAnimationFrame(() => {
         document.getElementById(nextId)?.focus();
       });
@@ -1737,7 +1768,7 @@ export function App() {
             />
           )}
 
-          {(nav === "remotes" || nav === "history") && (
+          {(nav === "remotes" || nav === "tailscale" || nav === "history") && (
             <div className={`storage-shell${nav === "history" ? " is-history" : ""}`}>
               <div className="storage-shell-head">
                 <div className="storage-shell-top">
@@ -1777,6 +1808,25 @@ export function App() {
                     {tr.top.storageTabRemotes} ({remotes.length})
                   </button>
                   <button
+                    id="storage-tab-tailscale"
+                    type="button"
+                    role="tab"
+                    aria-selected={nav === "tailscale"}
+                    aria-controls="storage-panel-tailscale"
+                    tabIndex={nav === "tailscale" ? 0 : -1}
+                    className={`storage-subtab tabular ${nav === "tailscale" ? "active" : ""}`}
+                    onClick={() => setNav("tailscale")}
+                  >
+                    {tailscaleStatus?.backendState === "Running" && (
+                      <span
+                        className="ts-live-dot"
+                        style={{ display: "inline-block", marginRight: 6 }}
+                        aria-hidden="true"
+                      />
+                    )}
+                    {tr.top.storageTabTailscale}
+                  </button>
+                  <button
                     id="storage-tab-history"
                     type="button"
                     role="tab"
@@ -1794,9 +1844,19 @@ export function App() {
               <div
                 className="storage-shell-body"
                 role="tabpanel"
-                id={nav === "remotes" ? "storage-panel-remotes" : "storage-panel-history"}
+                id={
+                  nav === "remotes"
+                    ? "storage-panel-remotes"
+                    : nav === "tailscale"
+                      ? "storage-panel-tailscale"
+                      : "storage-panel-history"
+                }
                 aria-labelledby={
-                  nav === "remotes" ? "storage-tab-remotes" : "storage-tab-history"
+                  nav === "remotes"
+                    ? "storage-tab-remotes"
+                    : nav === "tailscale"
+                      ? "storage-tab-tailscale"
+                      : "storage-tab-history"
                 }
               >
                 {nav === "remotes" ? (
@@ -1816,6 +1876,19 @@ export function App() {
                     onQuotaUpdated={(remoteName, report) => {
                       setCachedRemoteQuota(remoteName, report);
                       setRemoteQuotas((prev) => ({ ...prev, [remoteName]: report }));
+                    }}
+                    onNotify={notify}
+                  />
+                ) : nav === "tailscale" ? (
+                  <TailscaleView
+                    status={tailscaleStatus}
+                    syncProgress={tailscaleSyncProgress}
+                    locale={locale}
+                    tr={tr}
+                    onStatusUpdated={setTailscaleStatus}
+                    onSessionsSynced={async () => {
+                      setRefreshToken((n) => n + 1);
+                      await loadAll();
                     }}
                     onNotify={notify}
                   />

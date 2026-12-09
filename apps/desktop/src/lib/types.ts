@@ -39,7 +39,14 @@ export type Locale = "en" | "zh-CN";
 export type LanguagePreference = Locale | "auto";
 export type ThemePreference = "system" | "light" | "dark";
 export type ResourceProfile = "eco" | "balanced" | "fast";
-export type NavView = "overview" | "agents" | "sessions" | "history" | "remotes" | "settings";
+export type NavView =
+  | "overview"
+  | "agents"
+  | "sessions"
+  | "history"
+  | "remotes"
+  | "tailscale"
+  | "settings";
 export type SettingsTab = "general" | "daemon" | "agents" | "permissions" | "updates";
 export type PermissionPane = "fullDiskAccess" | "loginItems" | "privacySecurity";
 export type DirectoryAccessStatus = "readable" | "permission_denied" | "not_found";
@@ -1296,4 +1303,124 @@ export interface ActivityHeatmapReport {
   totalTurns: number;
   activeDays30d: number;
   peakDailyTurns: number;
+}
+
+export interface TailscaleSettings {
+  enabled: boolean;
+  autoConnect: boolean;
+  autoSync: boolean;
+  allowPeerInbound: boolean;
+  tunnelPrivateRemotes: boolean;
+  hostname: string;
+  controlUrl: string;
+  meshPort: number;
+}
+
+export interface TailscaleConnectRequest {
+  hostname?: string;
+  controlUrl?: string;
+  authKey?: string;
+  saveAuthKey?: boolean;
+  allowPeerInbound?: boolean;
+  tunnelPrivateRemotes?: boolean;
+  openBrowser?: boolean;
+}
+
+export interface TailscaleSettingsPatch {
+  autoConnect?: boolean;
+  autoSync?: boolean;
+  allowPeerInbound?: boolean;
+  tunnelPrivateRemotes?: boolean;
+  hostname?: string;
+  controlUrl?: string;
+  authKey?: string;
+  clearAuthKey?: boolean;
+}
+
+export interface TailscaleSelfNode {
+  id: string;
+  hostname: string;
+  dnsName: string;
+  tailscaleIps: string[];
+  online: boolean;
+  tailnetName?: string | null;
+  loginName?: string | null;
+  displayName?: string | null;
+  userId: number;
+}
+
+export interface TailscalePeerNode {
+  id: string;
+  hostname: string;
+  dnsName: string;
+  tailscaleIps: string[];
+  online: boolean;
+  sameUser: boolean;
+  os?: string | null;
+  curAddr?: string | null;
+  relay?: string | null;
+  connectionKind: "direct" | "relay" | "offline" | string;
+  lastSeen?: string | null;
+  isHumaPeer: boolean;
+  humaDeviceId?: string | null;
+  humaDeviceName?: string | null;
+  humaVersion?: string | null;
+  humaSessionCount?: number | null;
+  humaHeadCount?: number | null;
+  humaLatestHlc?: string | null;
+  latencyMs?: number | null;
+  probeError?: string | null;
+  lastSyncedAt?: string | null;
+  syncing: boolean;
+}
+
+export interface TailscaleStatusReport {
+  sidecarAvailable: boolean;
+  sidecarPath?: string | null;
+  backendState: "Stopped" | "Starting" | "NeedsLogin" | "NeedsMachineAuth" | "Running" | "Error" | string;
+  authUrl?: string | null;
+  lastError?: string | null;
+  settings: TailscaleSettings;
+  hasSavedAuthKey: boolean;
+  health: string[];
+  selfNode?: TailscaleSelfNode | null;
+  peers: TailscalePeerNode[];
+  lastSyncAt?: string | null;
+  syncingPeerId?: string | null;
+}
+
+export interface TailscalePeerSyncProgress {
+  peerId: string;
+  peerName: string;
+  stage: "fetching-delta" | "downloading-cas" | "applying" | "nudging" | string;
+  completedObjects: number;
+  totalObjects: number;
+  downloadedBytes: number;
+  pulledEvents: number;
+  pulledSessions: number;
+  pulledTurns: number;
+}
+
+export interface TailscalePeerSyncReport {
+  peerId: string;
+  peerName: string;
+  peerDeviceId: string;
+  pulledEvents: number;
+  pulledSessions: number;
+  pulledTurns: number;
+  downloadedPacks: number;
+  downloadedChunks: number;
+  downloadedBytes: number;
+  nudgedPeer: boolean;
+  serverLatestHlc?: string | null;
+}
+
+export interface TailscaleSyncPeersResult {
+  syncedPeers: number;
+  totalPulledEvents: number;
+  totalPulledSessions: number;
+  totalPulledTurns: number;
+  totalDownloadedBytes: number;
+  reports: TailscalePeerSyncReport[];
+  errors: string[];
 }

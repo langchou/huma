@@ -1640,6 +1640,193 @@ export function buildTauriMockInitScript(options: TauriMockOptions = {}): string
         return { pinned: store.popoverPinned };
       case "get_activity_heatmap":
         return buildHeatmap(args.harness ?? null, args.days ?? 182);
+      case "tailscale_status": {
+        if (!store.tailscale) {
+          store.tailscale = {
+            sidecarAvailable: true,
+            sidecarPath: "/Applications/Huma.app/Contents/MacOS/huma-tsnet",
+            backendState: "Stopped",
+            authUrl: null,
+            lastError: null,
+            settings: {
+              enabled: false,
+              autoConnect: true,
+              autoSync: true,
+              allowPeerInbound: true,
+              tunnelPrivateRemotes: true,
+              hostname: "huma-macbook-e2e",
+              controlUrl: "",
+              meshPort: 24862,
+            },
+            hasSavedAuthKey: false,
+            health: [],
+            selfNode: null,
+            peers: [],
+            lastSyncAt: null,
+            syncingPeerId: null,
+          };
+        }
+        return structuredClone(store.tailscale);
+      }
+      case "tailscale_connect": {
+        const req = args.request || {};
+        const cur = await handleInvoke("tailscale_status", {});
+        const hostname = (req.hostname || cur.settings.hostname || "huma-macbook-e2e").trim();
+        const controlUrl = (req.controlUrl || cur.settings.controlUrl || "").trim();
+        store.tailscale = {
+          ...cur,
+          backendState: "Running",
+          authUrl: null,
+          lastError: null,
+          settings: {
+            ...cur.settings,
+            enabled: true,
+            hostname,
+            controlUrl,
+            allowPeerInbound: req.allowPeerInbound ?? cur.settings.allowPeerInbound,
+            tunnelPrivateRemotes: req.tunnelPrivateRemotes ?? cur.settings.tunnelPrivateRemotes,
+          },
+          hasSavedAuthKey: Boolean(req.authKey && req.authKey.trim()) || cur.hasSavedAuthKey,
+          selfNode: {
+            id: "n-self-e2e",
+            hostname,
+            dnsName: hostname + ".tail9f2c.ts.net",
+            tailscaleIps: ["100.64.0.10"],
+            online: true,
+            tailnetName: controlUrl ? "headscale.local" : "jonty.github",
+            loginName: "jonty@github",
+            displayName: "Jonty",
+            userId: 1001,
+          },
+          peers: [
+            {
+              id: "n-peer-macstudio",
+              hostname: "huma-mac-studio",
+              dnsName: "huma-mac-studio.tail9f2c.ts.net",
+              tailscaleIps: ["100.64.0.18"],
+              online: true,
+              sameUser: true,
+              os: "macOS",
+              curAddr: "192.168.1.42:41641",
+              relay: "hkg",
+              connectionKind: "direct",
+              lastSeen: new Date().toISOString(),
+              isHumaPeer: true,
+              humaDeviceId: "yskj0849-9927",
+              humaDeviceName: "Mac Studio (Home)",
+              humaVersion: "2.4.2",
+              humaSessionCount: 164,
+              humaHeadCount: 218,
+              humaLatestHlc: "0000000000000000000000",
+              latencyMs: 9,
+              probeError: null,
+              lastSyncedAt: null,
+              syncing: false,
+            },
+            {
+              id: "n-peer-nas",
+              hostname: "home-nas",
+              dnsName: "home-nas.tail9f2c.ts.net",
+              tailscaleIps: ["100.64.0.50"],
+              online: true,
+              sameUser: true,
+              os: "linux",
+              curAddr: "192.168.1.50:41641",
+              relay: "hkg",
+              connectionKind: "direct",
+              lastSeen: new Date().toISOString(),
+              isHumaPeer: false,
+              lastSyncedAt: null,
+              syncing: false,
+            },
+          ],
+        };
+        emitTauriEvent("tailscale:state-changed", structuredClone(store.tailscale));
+        return structuredClone(store.tailscale);
+      }
+      case "tailscale_disconnect": {
+        const cur = await handleInvoke("tailscale_status", {});
+        store.tailscale = {
+          ...cur,
+          backendState: "Stopped",
+          authUrl: null,
+          settings: { ...cur.settings, enabled: false },
+          selfNode: null,
+          peers: [],
+          syncingPeerId: null,
+        };
+        emitTauriEvent("tailscale:state-changed", structuredClone(store.tailscale));
+        return structuredClone(store.tailscale);
+      }
+      case "tailscale_logout": {
+        const cur = await handleInvoke("tailscale_status", {});
+        store.tailscale = {
+          ...cur,
+          backendState: "Stopped",
+          authUrl: null,
+          lastError: null,
+          hasSavedAuthKey: false,
+          settings: { ...cur.settings, enabled: false },
+          selfNode: null,
+          peers: [],
+          lastSyncAt: null,
+          syncingPeerId: null,
+        };
+        emitTauriEvent("tailscale:state-changed", structuredClone(store.tailscale));
+        return structuredClone(store.tailscale);
+      }
+      case "tailscale_update_settings": {
+        const patch = args.patch || {};
+        const cur = await handleInvoke("tailscale_status", {});
+        store.tailscale = {
+          ...cur,
+          settings: { ...cur.settings, ...patch },
+        };
+        emitTauriEvent("tailscale:state-changed", structuredClone(store.tailscale));
+        return structuredClone(store.tailscale);
+      }
+      case "tailscale_refresh_peers": {
+        const cur = await handleInvoke("tailscale_status", {});
+        emitTauriEvent("tailscale:state-changed", structuredClone(cur));
+        return structuredClone(cur);
+      }
+      case "tailscale_sync_peer": {
+        const peerId = args.peerId || null;
+        const cur = await handleInvoke("tailscale_status", {});
+        const nowIso = new Date().toISOString();
+        const targets = (cur.peers || []).filter((p) =>
+          peerId ? p.id === peerId : p.sameUser && p.online && p.isHumaPeer,
+        );
+        store.tailscale = {
+          ...cur,
+          lastSyncAt: nowIso,
+          peers: (cur.peers || []).map((p) =>
+            targets.some((t) => t.id === p.id) ? { ...p, lastSyncedAt: nowIso } : p,
+          ),
+        };
+        emitTauriEvent("tailscale:state-changed", structuredClone(store.tailscale));
+        return {
+          syncedPeers: targets.length,
+          totalPulledEvents: targets.length * 4,
+          totalPulledSessions: targets.length * 2,
+          totalPulledTurns: targets.length * 6,
+          totalDownloadedBytes: targets.length * 14200,
+          reports: targets.map((p) => ({
+            peerId: p.id,
+            peerName: p.humaDeviceName || p.hostname,
+            peerDeviceId: p.humaDeviceId || p.id,
+            pulledEvents: 4,
+            pulledSessions: 2,
+            pulledTurns: 6,
+            downloadedPacks: 2,
+            downloadedChunks: 1,
+            downloadedBytes: 14200,
+            nudgedPeer: true,
+            serverLatestHlc: p.humaLatestHlc || null,
+          })),
+          errors: [],
+        };
+      }
       default:
         console.error("[E2E mock] Unhandled Tauri IPC command:", cmd, args);
         throw { code: "UNMOCKED_COMMAND", message: "Unhandled E2E mock command: " + cmd };

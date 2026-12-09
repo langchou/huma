@@ -1940,7 +1940,7 @@ pub async fn gc_remote(
 // Native Pure-Rust Google Drive PKCE OAuth & Cloudflare R2 Setup
 // ---------------------------------------------------------------------------
 
-fn open_browser_url(url: &str) -> IpcResult<()> {
+pub(crate) fn open_browser_url(url: &str) -> IpcResult<()> {
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("/usr/bin/open")
         .arg(url)
