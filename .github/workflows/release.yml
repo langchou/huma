@@ -245,7 +245,9 @@ jobs:
           retention-days: 5
 
   build-desktop-linux:
-    runs-on: ubuntu-latest
+    # Pin to the oldest supported Ubuntu LTS (glibc 2.35) so the AppImage runs across
+    # Ubuntu 22.04/24.04 LTS, Debian 12+, and AppImageHub's compatibility test runner.
+    runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -280,7 +282,7 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-x64
+          shared-key: linux-x64-ubuntu2204
           cache-on-failure: true
       - name: Determine release version
         id: meta

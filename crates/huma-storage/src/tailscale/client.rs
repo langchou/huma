@@ -171,10 +171,7 @@ impl TailscalePeerClient {
             .send()
             .await
             .map_err(|e| StorageError::Transport(format!("peer nudge failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(resp.status().is_success())
     }
 
     /// Hydrates specific missing FastCDC chunks directly from this Tailscale peer (used for
